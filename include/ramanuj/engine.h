@@ -46,7 +46,15 @@ int rmj_engine_run(rmj_engine* engine, u32 max_frames); /* 0 = unlimited until c
 
 void rmj_engine_set_render_mode(rmj_engine* engine, rmj_render_mode mode);
 void rmj_engine_set_camera(rmj_engine* engine, rmj_vec3 pos, f32 yaw_rad, f32 pitch_rad);
+void rmj_engine_get_camera(const rmj_engine* engine, rmj_vec3* out_pos, f32* out_yaw_rad, f32* out_pitch_rad);
 void rmj_engine_set_debug_draw(rmj_engine* engine, bool enabled);
+void rmj_engine_resize(rmj_engine* engine, u32 width, u32 height);
+void rmj_engine_set_paused(rmj_engine* engine, bool paused);
+bool rmj_engine_is_paused(const rmj_engine* engine);
+void rmj_engine_inject_input(rmj_engine* engine, const rmj_input_state* input);
+void rmj_engine_mark_scene_dirty(rmj_engine* engine);
+void rmj_engine_step_sim_only(rmj_engine* engine, f32 dt);
+bool rmj_engine_reload_world(rmj_engine* engine, rmj_map* new_map);
 
 rmj_engine_stats rmj_engine_get_stats(const rmj_engine* engine);
 rmj_map* rmj_engine_get_map(rmj_engine* engine);

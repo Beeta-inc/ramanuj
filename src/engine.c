@@ -20,6 +20,10 @@ struct rmj_engine {
     f32 cam_pitch;
     bool debug_draw;
     bool scene_dirty;
+    bool paused;
+    bool force_sim_once;
+    bool has_injected_input;
+    rmj_input_state injected_input;
 
     rmj_render_instance* inst_buf;
     rmj_debug_line* line_buf;
@@ -167,10 +171,21 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
     if (!rmj_window_poll(e->window, &input)) {
         return false;
     }
+    if (e->has_injected_input) {
+        for (int k = 0; k < RMJ_KEY_COUNT; ++k) {
+            if (e->injected_input.keys[k]) input.keys[k] = true;
+        }
+        if (e->injected_input.mouse_left) input.mouse_left = true;
+        if (e->injected_input.mouse_right) input.mouse_right = true;
+        input.mouse_dx += e->injected_input.mouse_dx;
+        input.mouse_dy += e->injected_input.mouse_dy;
+        e->injected_input.mouse_dx = 0.0f;
+        e->injected_input.mouse_dy = 0.0f;
+    }
 
     u32 w = e->cfg.width, h = e->cfg.height;
     rmj_window_get_size(e->window, &w, &h);
-    if (w != e->cfg.width || h != e->cfg.height) {
+    if (!rmj_window_is_headless(e->window) && (w != e->cfg.width || h != e->cfg.height)) {
         e->cfg.width = w;
         e->cfg.height = h;
         rmj_rhi_resize(e->rhi, w, h);
@@ -178,12 +193,15 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
 
     handle_camera_input(e, &input, dt);
 
-    /* 1. Multi-layer NPC update */
-    rmj_npc_world_update(e->npcs, dt, e->cam_pos, e->map, e->phys);
+    if (!e->paused || e->force_sim_once) {
+        e->force_sim_once = false;
+        /* 1. Multi-layer NPC update */
+        rmj_npc_world_update(e->npcs, dt, e->cam_pos, e->map, e->phys);
 
-    /* 2. High-fidelity fixed-substep physics step */
-    rmj_physics_step(e->phys, dt);
-    rmj_map_sync_from_physics(e->map, e->phys);
+        /* 2. High-fidelity fixed-substep physics step */
+        rmj_physics_step(e->phys, dt);
+        rmj_map_sync_from_physics(e->map, e->phys);
+    }
 
     /* 3. Build render scene */
     rmj_vec3 fwd = rmj_v3_norm((rmj_vec3){
@@ -274,8 +292,60 @@ void rmj_engine_set_camera(rmj_engine* e, rmj_vec3 pos, f32 yaw_rad, f32 pitch_r
     e->cam_pitch = pitch_rad;
 }
 
+void rmj_engine_get_camera(const rmj_engine* e, rmj_vec3* out_pos, f32* out_yaw_rad, f32* out_pitch_rad) {
+    if (!e) return;
+    if (out_pos) *out_pos = e->cam_pos;
+    if (out_yaw_rad) *out_yaw_rad = e->cam_yaw;
+    if (out_pitch_rad) *out_pitch_rad = e->cam_pitch;
+}
+
 void rmj_engine_set_debug_draw(rmj_engine* e, bool enabled) {
     if (e) e->debug_draw = enabled;
+}
+
+void rmj_engine_resize(rmj_engine* e, u32 width, u32 height) {
+    if (!e || width == 0 || height == 0) return;
+    if (e->cfg.width == width && e->cfg.height == height) return;
+    e->cfg.width = width;
+    e->cfg.height = height;
+    rmj_rhi_resize(e->rhi, width, height);
+}
+
+void rmj_engine_set_paused(rmj_engine* e, bool paused) {
+    if (e) e->paused = paused;
+}
+
+bool rmj_engine_is_paused(const rmj_engine* e) {
+    return e ? e->paused : false;
+}
+
+void rmj_engine_inject_input(rmj_engine* e, const rmj_input_state* input) {
+    if (!e || !input) return;
+    e->injected_input = *input;
+    e->has_injected_input = true;
+}
+
+void rmj_engine_mark_scene_dirty(rmj_engine* e) {
+    if (e) e->scene_dirty = true;
+}
+
+void rmj_engine_step_sim_only(rmj_engine* e, f32 dt) {
+    if (!e) return;
+    e->force_sim_once = true;
+    rmj_engine_step(e, dt > 0.0f ? dt : (1.0f / 60.0f));
+}
+
+bool rmj_engine_reload_world(rmj_engine* e, rmj_map* new_map) {
+    if (!e || !new_map) return false;
+    rmj_map_destroy(e->map);
+    e->map = new_map;
+    rmj_physics_clear(e->phys);
+    rmj_map_populate_physics(e->map, e->phys);
+    rmj_npc_world_destroy(e->npcs);
+    e->npcs = rmj_npc_world_create(256);
+    rmj_npc_populate_from_map(e->npcs, e->map, e->phys);
+    e->scene_dirty = true;
+    return true;
 }
 
 rmj_engine_stats rmj_engine_get_stats(const rmj_engine* e) {

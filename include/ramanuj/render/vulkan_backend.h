@@ -18,6 +18,7 @@ bool rmj_vk_backend_render(
     rmj_render_mode mode,
     const u8* pt_rgba8_if_fallback
 );
+bool rmj_vk_backend_readback_rgba8(rmj_vk_backend* vk, u8* out_rgba8, u32 width, u32 height);
 
 #ifdef __cplusplus
 }

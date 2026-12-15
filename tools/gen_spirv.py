@@ -246,7 +246,7 @@ def make_raster_vert():
     t_v3 = b.id(); b.inst(b.types_consts, OpTypeVector, t_v3, t_f32, 3)
     t_v4 = b.id(); b.inst(b.types_consts, OpTypeVector, t_v4, t_f32, 4)
     t_m4 = b.id(); b.inst(b.types_consts, OpTypeMatrix, t_m4, t_v4, 4)
-    t_pc_struct = b.id(); b.inst(b.types_consts, OpTypeStruct, t_pc_struct, t_m4)
+    t_pc_struct = b.id(); b.inst(b.types_consts, OpTypeStruct, t_pc_struct, t_m4, t_v4)
 
     t_ptr_in_v3 = b.id(); b.inst(b.types_consts, OpTypePointer, t_ptr_in_v3, SCInput, t_v3)
     t_ptr_in_v2 = b.id(); b.inst(b.types_consts, OpTypePointer, t_ptr_in_v2, SCInput, t_v2)
@@ -255,8 +255,10 @@ def make_raster_vert():
     t_ptr_out_v4 = b.id(); b.inst(b.types_consts, OpTypePointer, t_ptr_out_v4, SCOutput, t_v4)
     t_ptr_pc = b.id(); b.inst(b.types_consts, OpTypePointer, t_ptr_pc, SCPushConstant, t_pc_struct)
     t_ptr_pc_m4 = b.id(); b.inst(b.types_consts, OpTypePointer, t_ptr_pc_m4, SCPushConstant, t_m4)
+    t_ptr_pc_v4 = b.id(); b.inst(b.types_consts, OpTypePointer, t_ptr_pc_v4, SCPushConstant, t_v4)
 
     c_0 = b.id(); b.inst(b.types_consts, OpConstant, t_i32, c_0, 0)
+    c_1 = b.id(); b.inst(b.types_consts, OpConstant, t_i32, c_1, 1)
     c_f1 = b.id(); b.inst(b.types_consts, OpConstant, t_f32, c_f1, 0x3f800000)
 
     v_in_pos = b.id(); b.inst(b.globals, OpVariable, t_ptr_in_v3, v_in_pos, SCInput)
@@ -282,6 +284,7 @@ def make_raster_vert():
     b.inst(b.annotations, OpMemberDecorate, t_pc_struct, 0, DecColMajor)
     b.inst(b.annotations, OpMemberDecorate, t_pc_struct, 0, DecOffset, 0)
     b.inst(b.annotations, OpMemberDecorate, t_pc_struct, 0, DecMatrixStride, 16)
+    b.inst(b.annotations, OpMemberDecorate, t_pc_struct, 1, DecOffset, 64)
 
     fn_main = b.id()
     b.inst(b.entry_points, OpEntryPoint, ExecVertex, fn_main, *encode_str("main"),
@@ -304,7 +307,10 @@ def make_raster_vert():
     nrm = b.id(); b.inst(b.funcs, OpLoad, t_v3, nrm, v_in_nrm)
     b.inst(b.funcs, OpStore, v_out_nrm, nrm)
     col = b.id(); b.inst(b.funcs, OpLoad, t_v4, col, v_in_col)
-    b.inst(b.funcs, OpStore, v_out_col, col)
+    p_tint = b.id(); b.inst(b.funcs, OpAccessChain, t_ptr_pc_v4, p_tint, v_pc, c_1)
+    tint = b.id(); b.inst(b.funcs, OpLoad, t_v4, tint, p_tint)
+    tcol = b.id(); b.inst(b.funcs, OpFMul, t_v4, tcol, col, tint)
+    b.inst(b.funcs, OpStore, v_out_col, tcol)
 
     b.inst(b.funcs, OpReturn)
     b.inst(b.funcs, OpFunctionEnd)

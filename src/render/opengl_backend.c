@@ -258,8 +258,16 @@ bool rmj_gl_backend_render(
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(sizeof(u32) * mesh->index_count), mesh->indices, GL_STREAM_DRAW);
 
             rmj_mat4 mvp = rmj_mat4_mul(vp, inst->transform);
+            rmj_vec4 eff_tint = inst->tint;
+            if (scene->materials && inst->material_id < scene->material_count) {
+                const rmj_material* m = &scene->materials[inst->material_id];
+                rmj_vec3 base_c = (rmj_v3_len_sq(m->emission) > 0.1f) ? rmj_v3(1.0f, 0.95f, 0.78f) : m->albedo;
+                eff_tint.x *= base_c.x;
+                eff_tint.y *= base_c.y;
+                eff_tint.z *= base_c.z;
+            }
             glUniformMatrix4fv(loc_mvp, 1, GL_FALSE, mvp.m);
-            glUniform4fv(loc_tint, 1, &inst->tint.x);
+            glUniform4fv(loc_tint, 1, &eff_tint.x);
             glDrawElements(GL_TRIANGLES, (GLsizei)mesh->index_count, GL_UNSIGNED_INT, NULL);
         }
     }

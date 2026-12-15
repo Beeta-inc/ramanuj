@@ -952,3 +952,11 @@ rmj_physics_stats rmj_physics_get_stats(const rmj_physics_world* world) {
     }
     return world->stats;
 }
+
+void rmj_physics_set_gravity(rmj_physics_world* world, rmj_vec3 gravity) {
+    if (world) world->gravity = gravity;
+}
+
+rmj_vec3 rmj_physics_get_gravity(const rmj_physics_world* world) {
+    return world ? world->gravity : rmj_v3(0.0f, -9.81f, 0.0f);
+}

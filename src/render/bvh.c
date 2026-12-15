@@ -1,5 +1,7 @@
 #include "ramanuj/render/bvh.h"
+#include "ramanuj/core/platform.h"
 #include "ramanuj/core/log.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -559,6 +561,68 @@ static rmj_vec3 trace_path(
     return radiance;
 }
 
+typedef struct pt_worker_ctx {
+    rmj_pathtracer* pt;
+    const rmj_bvh* bvh;
+    const rmj_material* materials;
+    u32 material_count;
+    const rmj_pt_light* lights;
+    u32 light_count;
+    const rmj_pt_camera* cam;
+    bool rt_direct_only;
+    f32 half_w;
+    f32 half_h;
+    f32 inv_n;
+    u32 y_start;
+    u32 y_end;
+} pt_worker_ctx;
+
+static void* pt_worker_fn(void* arg) {
+    pt_worker_ctx* c = (pt_worker_ctx*)arg;
+    rmj_pathtracer* pt = c->pt;
+    rmj_rng rng;
+    u64 seed_base = ((u64)pt->sample_count * 0x9E3779B97F4A7C15ULL) ^ ((u64)c->y_start * 0xBF58476D1CE4E5B9ULL);
+    rmj_rng_seed(&rng, seed_base ? seed_base : 1ULL);
+
+    for (u32 y = c->y_start; y < c->y_end; ++y) {
+        for (u32 x = 0; x < pt->width; ++x) {
+            f32 jx = rmj_rng_f32(&rng);
+            f32 jy = rmj_rng_f32(&rng);
+            f32 u = (((f32)x + jx) / (f32)pt->width) * 2.0f - 1.0f;
+            f32 v = 1.0f - (((f32)y + jy) / (f32)pt->height) * 2.0f;
+
+            rmj_vec3 dir = rmj_v3_norm(rmj_v3_add(
+                c->cam->forward,
+                rmj_v3_add(
+                    rmj_v3_scale(c->cam->right, u * c->half_w),
+                    rmj_v3_scale(c->cam->up, v * c->half_h)
+                )
+            ));
+
+            rmj_ray r = {c->cam->pos, dir, 1e-3f, 1e6f};
+            rmj_vec3 sample_rgb = trace_path(
+                c->bvh, c->materials, c->material_count, c->lights, c->light_count,
+                r, pt->max_bounces, c->rt_direct_only, &rng
+            );
+
+            size_t idx = (size_t)y * pt->width + x;
+            rmj_vec4 acc = pt->accum_hdr[idx];
+            acc.x += (sample_rgb.x - acc.x) * c->inv_n;
+            acc.y += (sample_rgb.y - acc.y) * c->inv_n;
+            acc.z += (sample_rgb.z - acc.z) * c->inv_n;
+            acc.w = 1.0f;
+            pt->accum_hdr[idx] = acc;
+
+            rmj_vec3 tm = aces_tonemap((rmj_vec3){acc.x, acc.y, acc.z});
+            pt->rgba8_out[idx * 4 + 0] = linear_to_srgb_u8(tm.x);
+            pt->rgba8_out[idx * 4 + 1] = linear_to_srgb_u8(tm.y);
+            pt->rgba8_out[idx * 4 + 2] = linear_to_srgb_u8(tm.z);
+            pt->rgba8_out[idx * 4 + 3] = 255;
+        }
+    }
+    return NULL;
+}
+
 void rmj_pathtracer_render_sample(
     rmj_pathtracer* pt,
     const rmj_bvh* bvh,
@@ -576,41 +640,34 @@ void rmj_pathtracer_render_sample(
     pt->sample_count++;
     f32 inv_n = 1.0f / (f32)pt->sample_count;
 
-    for (u32 y = 0; y < pt->height; ++y) {
-        for (u32 x = 0; x < pt->width; ++x) {
-            f32 jx = rmj_rng_f32(&pt->rng);
-            f32 jy = rmj_rng_f32(&pt->rng);
-            f32 u = (((f32)x + jx) / (f32)pt->width) * 2.0f - 1.0f;
-            f32 v = 1.0f - (((f32)y + jy) / (f32)pt->height) * 2.0f;
+    u32 nthreads = rmj_cpu_count();
+    if (nthreads > 16) nthreads = 16;
+    if (pt->height < 32 || nthreads <= 1) {
+        pt_worker_ctx single = {
+            pt, bvh, materials, material_count, lights, light_count, cam,
+            rt_direct_only, half_w, half_h, inv_n, 0, pt->height
+        };
+        pt_worker_fn(&single);
+        return;
+    }
 
-            rmj_vec3 dir = rmj_v3_norm(rmj_v3_add(
-                cam->forward,
-                rmj_v3_add(
-                    rmj_v3_scale(cam->right, u * half_w),
-                    rmj_v3_scale(cam->up, v * half_h)
-                )
-            ));
+    pthread_t threads[16];
+    pt_worker_ctx ctxs[16];
+    u32 rows_per = pt->height / nthreads;
+    u32 rem = pt->height % nthreads;
+    u32 cur_y = 0;
 
-            rmj_ray r = {cam->pos, dir, 1e-3f, 1e6f};
-            rmj_vec3 sample_rgb = trace_path(
-                bvh, materials, material_count, lights, light_count,
-                r, pt->max_bounces, rt_direct_only, &pt->rng
-            );
-
-            size_t idx = (size_t)y * pt->width + x;
-            rmj_vec4 acc = pt->accum_hdr[idx];
-            acc.x += (sample_rgb.x - acc.x) * inv_n;
-            acc.y += (sample_rgb.y - acc.y) * inv_n;
-            acc.z += (sample_rgb.z - acc.z) * inv_n;
-            acc.w = 1.0f;
-            pt->accum_hdr[idx] = acc;
-
-            rmj_vec3 tm = aces_tonemap((rmj_vec3){acc.x, acc.y, acc.z});
-            pt->rgba8_out[idx * 4 + 0] = linear_to_srgb_u8(tm.x);
-            pt->rgba8_out[idx * 4 + 1] = linear_to_srgb_u8(tm.y);
-            pt->rgba8_out[idx * 4 + 2] = linear_to_srgb_u8(tm.z);
-            pt->rgba8_out[idx * 4 + 3] = 255;
-        }
+    for (u32 t = 0; t < nthreads; ++t) {
+        u32 span = rows_per + (t < rem ? 1U : 0U);
+        ctxs[t] = (pt_worker_ctx){
+            pt, bvh, materials, material_count, lights, light_count, cam,
+            rt_direct_only, half_w, half_h, inv_n, cur_y, cur_y + span
+        };
+        cur_y += span;
+        pthread_create(&threads[t], NULL, pt_worker_fn, &ctxs[t]);
+    }
+    for (u32 t = 0; t < nthreads; ++t) {
+        pthread_join(threads[t], NULL);
     }
 }
 

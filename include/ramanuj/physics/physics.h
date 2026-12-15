@@ -138,6 +138,8 @@ rmj_physics_hit rmj_physics_raycast(const rmj_physics_world* world, rmj_ray ray,
 rmj_physics_hit rmj_physics_sphere_sweep(const rmj_physics_world* world, rmj_vec3 start, rmj_vec3 dir, f32 radius, f32 max_dist, u32 layer_mask, u32 ignore_body_id);
 
 rmj_physics_stats rmj_physics_get_stats(const rmj_physics_world* world);
+void rmj_physics_set_gravity(rmj_physics_world* world, rmj_vec3 gravity);
+rmj_vec3 rmj_physics_get_gravity(const rmj_physics_world* world);
 
 #ifdef __cplusplus
 }

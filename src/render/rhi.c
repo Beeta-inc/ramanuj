@@ -196,6 +196,9 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
 
 const u8* rmj_rhi_get_framebuffer_rgba8(const rmj_rhi* rhi, u32* out_w, u32* out_h) {
     if (!rhi) return NULL;
+    if (rhi->mode == RMJ_RENDER_RASTER && rhi->vk && rhi->pt.rgba8_out) {
+        rmj_vk_backend_readback_rgba8(rhi->vk, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
+    }
     if (out_w) *out_w = rhi->pt.width;
     if (out_h) *out_h = rhi->pt.height;
     return rhi->pt.rgba8_out;
