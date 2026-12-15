@@ -1,0 +1,130 @@
+#ifndef RAMANUJ_WORLD_MAP_H
+#define RAMANUJ_WORLD_MAP_H
+
+#include "../core/types.h"
+#include "../render/rhi.h"
+#include "../physics/physics.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define RMJ_MAP_MAGIC 0x4D4A4D52u /* "RMJM" */
+#define RMJ_MAP_VERSION 1u
+#define RMJ_MAX_MAP_NAME 64
+#define RMJ_MAX_NAV_LAYERS 3
+
+typedef enum rmj_entity_mesh_kind {
+    RMJ_MESH_CUBE = 0,
+    RMJ_MESH_SPHERE,
+    RMJ_MESH_CAPSULE,
+    RMJ_MESH_PLANE,
+    RMJ_MESH_TERRAIN
+} rmj_entity_mesh_kind;
+
+typedef struct rmj_map_entity {
+    u32 id;
+    char name[32];
+    rmj_entity_mesh_kind mesh_kind;
+    u32 material_id;
+    rmj_vec3 pos;
+    rmj_quat rot;
+    rmj_vec3 scale;
+    bool has_physics;
+    bool is_static;
+    f32 mass;
+    f32 restitution;
+    f32 friction;
+    u32 physics_body_id; /* Runtime link into rmj_physics_world */
+} rmj_map_entity;
+
+typedef struct rmj_map_npc_spawn {
+    char name[32];
+    u32 faction;
+    rmj_vec3 pos;
+    f32 yaw_rad;
+    rmj_vec3 patrol_a;
+    rmj_vec3 patrol_b;
+    u32 archetype;
+} rmj_map_npc_spawn;
+
+typedef struct rmj_nav_layer {
+    u32 width;
+    u32 height;
+    f32 cell_size;
+    rmj_vec3 origin;
+    u8* cost; /* 0 = blocked, 1..254 = traversal cost */
+} rmj_nav_layer;
+
+typedef struct rmj_terrain_data {
+    u32 grid_x;
+    u32 grid_z;
+    f32 cell_size;
+    rmj_vec3 origin;
+    f32* heights; /* grid_x * grid_z */
+} rmj_terrain_data;
+
+typedef struct rmj_map {
+    char name[RMJ_MAX_MAP_NAME];
+    rmj_aabb world_bounds;
+    f32 time_of_day_hours; /* 0..24 for lighting & NPC schedules */
+
+    rmj_terrain_data terrain;
+    rmj_nav_layer nav_layers[RMJ_MAX_NAV_LAYERS];
+
+    rmj_material* materials;
+    u32 material_count;
+    u32 material_capacity;
+
+    rmj_map_entity* entities;
+    u32 entity_count;
+    u32 entity_capacity;
+
+    rmj_pt_light* lights;
+    u32 light_count;
+    u32 light_capacity;
+
+    rmj_map_npc_spawn* npc_spawns;
+    u32 npc_spawn_count;
+    u32 npc_spawn_capacity;
+
+    /* Built-in procedural primitive meshes + terrain mesh for RHI & BVH */
+    rmj_render_mesh builtin_meshes[5];
+    rmj_vertex* terrain_verts;
+    u32 terrain_vert_count;
+    u32* terrain_indices;
+    u32 terrain_index_count;
+} rmj_map;
+
+rmj_map* rmj_map_create(const char* name);
+void rmj_map_destroy(rmj_map* map);
+
+/* Map Builder helpers */
+u32 rmj_map_add_material(rmj_map* map, const rmj_material* mat);
+u32 rmj_map_add_entity(rmj_map* map, const rmj_map_entity* ent);
+u32 rmj_map_add_light(rmj_map* map, const rmj_pt_light* light);
+u32 rmj_map_add_npc_spawn(rmj_map* map, const rmj_map_npc_spawn* spawn);
+bool rmj_map_init_terrain(rmj_map* map, u32 gx, u32 gz, f32 cell_size, rmj_vec3 origin);
+f32 rmj_map_sample_terrain_height(const rmj_map* map, f32 x, f32 z);
+bool rmj_map_init_nav_layers(rmj_map* map, u32 w, u32 h, f32 cell_size, rmj_vec3 origin);
+u8 rmj_map_sample_nav_cost(const rmj_map* map, u32 layer_idx, rmj_vec3 world_pos);
+
+/* Builds a rich Cornell-style + outdoor terrain + physics stack + multi-layer NPC demo world */
+rmj_map* rmj_map_build_default_demo(void);
+
+/* Binary .rmjmap serialization (full map save/load) */
+bool rmj_map_save(const rmj_map* map, const char* filepath);
+rmj_map* rmj_map_load(const char* filepath);
+
+/* Populate physics world from map entities & terrain, and sync dynamic transforms back */
+void rmj_map_populate_physics(rmj_map* map, rmj_physics_world* phys);
+void rmj_map_sync_from_physics(rmj_map* map, const rmj_physics_world* phys);
+
+/* Gather render instances for RHI */
+u32 rmj_map_collect_render_instances(const rmj_map* map, rmj_render_instance* out_instances, u32 max_instances);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RAMANUJ_WORLD_MAP_H */

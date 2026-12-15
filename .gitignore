@@ -1,0 +1,7 @@
+build/
+*.o
+*.d
+*.a
+*.ppm
+*.rmjmap
+.idea/
