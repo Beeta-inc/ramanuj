@@ -5,8 +5,8 @@
 ## Live Codebase Telemetry
 
 - **Baseline (commit `442d502`)**: 8,750 LOC across 31 files
-- **Current Workspace**: 8,750 LOC across 33 C/C++ source & header files
-- **Bare `malloc`/`calloc`/`realloc` calls outside `src/core/alloc.c`**: `45`
+- **Current Workspace**: 9,107 LOC across 40 C/C++ source & header files
+- **Bare `malloc`/`calloc`/`realloc` calls outside `src/core/alloc.c`**: `51`
 
 ## Capability Scorecard (0–5 Rubric)
 
@@ -23,7 +23,7 @@
 - [x] **Portable Makefile (no personal paths)** (`PASS`)
 - [x] **Strict -Werror + ASan/TSan targets** (`PASS`)
 - [x] **GitHub Actions CI (.github/workflows/ci.yml)** (`PASS`)
-- [ ] **Split Vulkan backend (src/render/vulkan/)** (`PENDING`)
+- [x] **Split Vulkan backend (src/render/vulkan/)** (`PASS`)
 - [ ] **Zero bare malloc/calloc outside alloc.c** (`PENDING`)
 - [ ] **Live shader watcher in src/** (`PENDING`)
 
@@ -31,18 +31,18 @@
 
 | Year | Release | Theme | Done / Total Hours | Progress |
 |---|---|---|---|---|
-| Y1 | `0.1` | Platform & Iteration Loop | 120 / 1000 h | 12.0% |
+| Y1 | `0.1` | Platform & Iteration Loop | 320 / 1000 h | 32.0% |
 | Y2 | `0.3` | Render Targets, Lighting & External Content | 0 / 1100 h | 0.0% |
 | Y3 | `0.5` | Buildable Game Framework & Editor Level 3 | 0 / 1100 h | 0.0% |
 | Y4 | `0.7` | Modern Visuals, Dynamic GI & Advanced VFX | 0 / 1000 h | 0.0% |
 | Y5 | `0.9` | Content at Scale, Material Graphs & Streaming | 0 / 800 h | 0.0% |
 | Y6 | `1.0` | Release, Hardware Matrix & Documentation | 0 / 400 h | 0.0% |
 
-**Overall Program Completion**: **120 / 5400 h (2.2%)** | In Progress: 0 h
+**Overall Program Completion**: **320 / 5400 h (5.9%)** | In Progress: 0 h
 
 ## Detailed Breakdown
 
-### Y1 — `v0.1`: Platform & Iteration Loop (120/1000 h)
+### Y1 — `v0.1`: Platform & Iteration Loop (320/1000 h)
 
 | ID | Phase | Deliverable | Est. Hours | Status |
 |---|---|---|---|---|
@@ -50,8 +50,8 @@
 | `Y1-Q1-2` | Q1 | Strict compiler flags (-Werror), debug/release/asan/tsan targets | 30 h | ✅ DONE |
 | `Y1-Q1-3` | Q1 | GitHub Actions CI (.github/workflows/ci.yml) under Xvfb | 40 h | ✅ DONE |
 | `Y1-Q1-4` | Q1 | README reality alignment & progress tracking infrastructure | 40 h | ✅ DONE |
-| `Y1-Q2-1` | Q2 | Split vulkan_backend.c into src/render/vulkan/ (device, swapchain, pipeline, descriptor, raytracing) | 140 h | ⬜ TODO |
-| `Y1-Q2-2` | Q2 | Adopt GPU memory suballocator (VMA) replacing raw vkAllocateMemory | 60 h | ⬜ TODO |
+| `Y1-Q2-1` | Q2 | Split vulkan_backend.c into src/render/vulkan/ (device, swapchain, pipeline, descriptor, raytracing) | 140 h | ✅ DONE |
+| `Y1-Q2-2` | Q2 | Adopt GPU memory suballocator (VMA) replacing raw vkAllocateMemory | 60 h | ✅ DONE |
 | `Y1-Q3-1` | Q3 | RHI v2 handle-based resources (buffers, textures, pipelines, materials, command lists) | 130 h | ⬜ TODO |
 | `Y1-Q3-2` | Q3 | Vulkan vs OpenGL conformance test suite | 50 h | ⬜ TODO |
 | `Y1-Q4-1` | Q4 | Runtime GLSL shader compilation & live hot-reload watcher on shaders/ | 120 h | ⬜ TODO |

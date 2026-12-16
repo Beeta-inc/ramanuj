@@ -44,7 +44,13 @@ CORE_SRCS := \
 RENDER_SRCS := \
 	src/render/bvh.c \
 	src/render/spirv_embed.c \
-	src/render/vulkan_backend.c \
+	src/render/vulkan/vk_alloc.c \
+	src/render/vulkan/vk_device.c \
+	src/render/vulkan/vk_swapchain.c \
+	src/render/vulkan/vk_pipeline.c \
+	src/render/vulkan/vk_descriptor.c \
+	src/render/vulkan/vk_raytracing.c \
+	src/render/vulkan/vk_backend.c \
 	src/render/opengl_backend.c \
 	src/render/rhi.c
 
