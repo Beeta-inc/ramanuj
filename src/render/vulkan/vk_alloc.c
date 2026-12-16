@@ -1,5 +1,5 @@
 #include "vk_internal.h"
-#include <stdlib.h>
+#include "ramanuj/core/alloc.h"
 #include <string.h>
 
 static uint32_t find_mem_type(VkPhysicalDevice phys, uint32_t type_filter, VkMemoryPropertyFlags props) {
@@ -25,7 +25,7 @@ void rmj_vk_allocator_init(rmj_vk_backend* vk) {
     vkGetPhysicalDeviceProperties(vk->phys_dev, &props);
     vk->gpu_alloc.buffer_image_granularity = RMJ_MAX(props.limits.bufferImageGranularity, 1ULL);
     vk->gpu_alloc.slab_capacity = 16;
-    vk->gpu_alloc.slabs = (rmj_vk_slab*)calloc(vk->gpu_alloc.slab_capacity, sizeof(rmj_vk_slab));
+    vk->gpu_alloc.slabs = (rmj_vk_slab*)rmj_calloc(RMJ_MEM_VULKAN, vk->gpu_alloc.slab_capacity, sizeof(rmj_vk_slab));
 }
 
 void rmj_vk_allocator_destroy(rmj_vk_backend* vk) {
@@ -39,7 +39,7 @@ void rmj_vk_allocator_destroy(rmj_vk_backend* vk) {
                 vkFreeMemory(vk->device, a->slabs[i].memory, NULL);
             }
         }
-        free(a->slabs);
+        rmj_free(RMJ_MEM_VULKAN, a->slabs);
     }
     memset(a, 0, sizeof(*a));
 }
@@ -49,7 +49,7 @@ static bool create_slab(rmj_vk_backend* vk, uint32_t mem_type, VkDeviceSize min_
     rmj_vk_allocator* a = &vk->gpu_alloc;
     if (a->slab_count >= a->slab_capacity) {
         u32 new_cap = a->slab_capacity ? a->slab_capacity * 2 : 16;
-        rmj_vk_slab* grown = (rmj_vk_slab*)realloc(a->slabs, sizeof(rmj_vk_slab) * new_cap);
+        rmj_vk_slab* grown = (rmj_vk_slab*)rmj_realloc(RMJ_MEM_VULKAN, a->slabs, sizeof(rmj_vk_slab) * new_cap);
         if (!grown) return false;
         a->slabs = grown;
         a->slab_capacity = new_cap;

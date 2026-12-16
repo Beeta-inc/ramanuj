@@ -1,5 +1,5 @@
 #include "vk_internal.h"
-#include <stdlib.h>
+#include "ramanuj/core/alloc.h"
 #include <string.h>
 
 bool rmj_vk_swapchain_choose_format(rmj_vk_backend* vk) {
@@ -9,7 +9,7 @@ bool rmj_vk_swapchain_choose_format(rmj_vk_backend* vk) {
     uint32_t fmt_count = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(vk->phys_dev, vk->surface, &fmt_count, NULL);
     if (fmt_count > 0) {
-        VkSurfaceFormatKHR* fmts = (VkSurfaceFormatKHR*)calloc(fmt_count, sizeof(VkSurfaceFormatKHR));
+        VkSurfaceFormatKHR* fmts = (VkSurfaceFormatKHR*)rmj_calloc(RMJ_MEM_VULKAN, fmt_count, sizeof(VkSurfaceFormatKHR));
         if (!fmts) return false;
         vkGetPhysicalDeviceSurfaceFormatsKHR(vk->phys_dev, vk->surface, &fmt_count, fmts);
         vk->swap_format = fmts[0].format;
@@ -20,7 +20,7 @@ bool rmj_vk_swapchain_choose_format(rmj_vk_backend* vk) {
                 break;
             }
         }
-        free(fmts);
+        rmj_free(RMJ_MEM_VULKAN, fmts);
     }
     return true;
 }
@@ -82,9 +82,9 @@ bool rmj_vk_targets_create(rmj_vk_backend* vk) {
     if (vkCreateSwapchainKHR(vk->device, &sci, NULL, &vk->swapchain) != VK_SUCCESS) return false;
 
     vkGetSwapchainImagesKHR(vk->device, vk->swapchain, &vk->swap_image_count, NULL);
-    vk->swap_images = (VkImage*)calloc(vk->swap_image_count, sizeof(VkImage));
-    vk->swap_views = (VkImageView*)calloc(vk->swap_image_count, sizeof(VkImageView));
-    vk->framebuffers = (VkFramebuffer*)calloc(vk->swap_image_count, sizeof(VkFramebuffer));
+    vk->swap_images = (VkImage*)rmj_calloc(RMJ_MEM_VULKAN, vk->swap_image_count, sizeof(VkImage));
+    vk->swap_views = (VkImageView*)rmj_calloc(RMJ_MEM_VULKAN, vk->swap_image_count, sizeof(VkImageView));
+    vk->framebuffers = (VkFramebuffer*)rmj_calloc(RMJ_MEM_VULKAN, vk->swap_image_count, sizeof(VkFramebuffer));
     if (!vk->swap_images || !vk->swap_views || !vk->framebuffers) return false;
 
     vkGetSwapchainImagesKHR(vk->device, vk->swapchain, &vk->swap_image_count, vk->swap_images);
@@ -127,9 +127,9 @@ void rmj_vk_targets_destroy(rmj_vk_backend* vk) {
             if (vk->framebuffers[i]) vkDestroyFramebuffer(vk->device, vk->framebuffers[i], NULL);
             if (vk->swap_views[i]) vkDestroyImageView(vk->device, vk->swap_views[i], NULL);
         }
-        free(vk->framebuffers);
-        free(vk->swap_views);
-        free(vk->swap_images);
+        rmj_free(RMJ_MEM_VULKAN, vk->framebuffers);
+        rmj_free(RMJ_MEM_VULKAN, vk->swap_views);
+        rmj_free(RMJ_MEM_VULKAN, vk->swap_images);
         vk->framebuffers = NULL;
         vk->swap_views = NULL;
         vk->swap_images = NULL;

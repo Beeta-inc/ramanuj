@@ -1,4 +1,5 @@
 #include "ramanuj/render/opengl_backend.h"
+#include "ramanuj/core/alloc.h"
 #include "ramanuj/core/log.h"
 
 #define GL_GLEXT_PROTOTYPES
@@ -7,7 +8,6 @@
 #include <GL/glx.h>
 #include <X11/Xlib.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 typedef struct rmj_gl_buf {
@@ -44,6 +44,11 @@ struct rmj_gl_backend {
     u8* color_rgba8;
     f32* depth_buf;
     rmj_gpu_caps caps;
+
+    /* Hot-reloadable fragment shading parameters */
+    rmj_vec3 frag_light_dir;
+    f32 frag_ambient;
+    rmj_vec3 frag_tint;
 };
 
 static GLuint compile_shader(GLenum type, const char* src) {
@@ -134,11 +139,11 @@ static const char* g_gl_fs_fs =
     "void main() { FragColor = texture(uTex, vUv); }\n";
 
 static void alloc_offscreen_cpu_buffers(rmj_gl_backend* gl) {
-    free(gl->color_rgba8);
-    free(gl->depth_buf);
+    rmj_free(RMJ_MEM_OPENGL, gl->color_rgba8);
+    rmj_free(RMJ_MEM_OPENGL, gl->depth_buf);
     size_t px = (size_t)gl->width * gl->height;
-    gl->color_rgba8 = (u8*)calloc(px * 4, 1);
-    gl->depth_buf = (f32*)malloc(px * sizeof(f32));
+    gl->color_rgba8 = (u8*)rmj_calloc(RMJ_MEM_OPENGL, px * 4, 1);
+    gl->depth_buf = (f32*)rmj_alloc(RMJ_MEM_OPENGL, px * sizeof(f32));
 }
 
 static bool init_gl_objects(rmj_gl_backend* gl) {
@@ -175,13 +180,16 @@ static bool init_gl_objects(rmj_gl_backend* gl) {
 
 rmj_gl_backend* rmj_gl_backend_create(const rmj_rhi_desc* desc, rmj_gpu_caps* out_caps) {
     if (!desc) return NULL;
-    rmj_gl_backend* gl = (rmj_gl_backend*)calloc(1, sizeof(rmj_gl_backend));
+    rmj_gl_backend* gl = (rmj_gl_backend*)rmj_calloc(RMJ_MEM_OPENGL, 1, sizeof(rmj_gl_backend));
     if (!gl) return NULL;
 
     gl->window = desc->window;
     gl->width = desc->width ? desc->width : 1280;
     gl->height = desc->height ? desc->height : 720;
     gl->headless = !desc->window || rmj_window_is_headless(desc->window);
+    gl->frag_light_dir = rmj_v3(0.45f, 0.75f, 0.50f);
+    gl->frag_ambient = 0.30f;
+    gl->frag_tint = rmj_v3(1.0f, 1.0f, 1.0f);
 
     alloc_offscreen_cpu_buffers(gl);
 
@@ -257,18 +265,18 @@ rmj_gl_backend* rmj_gl_backend_create(const rmj_rhi_desc* desc, rmj_gpu_caps* ou
     XVisualInfo* vi = glXChooseVisual(gl->dpy, screen, attribs);
     if (!vi) {
         RMJ_LOGE("opengl", "glXChooseVisual failed");
-        free(gl->color_rgba8);
-        free(gl->depth_buf);
-        free(gl);
+        rmj_free(RMJ_MEM_OPENGL, gl->color_rgba8);
+        rmj_free(RMJ_MEM_OPENGL, gl->depth_buf);
+        rmj_free(RMJ_MEM_OPENGL, gl);
         return NULL;
     }
     gl->ctx = glXCreateContext(gl->dpy, vi, NULL, GL_TRUE);
     XFree(vi);
     if (!gl->ctx) {
         RMJ_LOGE("opengl", "glXCreateContext failed");
-        free(gl->color_rgba8);
-        free(gl->depth_buf);
-        free(gl);
+        rmj_free(RMJ_MEM_OPENGL, gl->color_rgba8);
+        rmj_free(RMJ_MEM_OPENGL, gl->depth_buf);
+        rmj_free(RMJ_MEM_OPENGL, gl);
         return NULL;
     }
     glXMakeCurrent(gl->dpy, gl->xwin, gl->ctx);
@@ -303,9 +311,9 @@ void rmj_gl_backend_destroy(rmj_gl_backend* gl) {
         if (gl->pbuf) glXDestroyPbuffer(gl->dpy, gl->pbuf);
         if (gl->owns_dpy) XCloseDisplay(gl->dpy);
     }
-    free(gl->color_rgba8);
-    free(gl->depth_buf);
-    free(gl);
+    rmj_free(RMJ_MEM_OPENGL, gl->color_rgba8);
+    rmj_free(RMJ_MEM_OPENGL, gl->depth_buf);
+    rmj_free(RMJ_MEM_OPENGL, gl);
 }
 
 bool rmj_gl_backend_resize(rmj_gl_backend* gl, u32 width, u32 height) {
@@ -327,12 +335,12 @@ bool rmj_gl_backend_resize(rmj_gl_backend* gl, u32 width, u32 height) {
 
 void* rmj_gl_backend_create_buffer(rmj_gl_backend* gl, size_t size, u32 usage, const void* init_data) {
     if (!gl || size == 0) return NULL;
-    rmj_gl_buf* b = (rmj_gl_buf*)calloc(1, sizeof(rmj_gl_buf));
+    rmj_gl_buf* b = (rmj_gl_buf*)rmj_calloc(RMJ_MEM_OPENGL, 1, sizeof(rmj_gl_buf));
     if (!b) return NULL;
     b->size = size;
     b->gl_target = (usage & RMJ_RHI_BUFFER_INDEX) ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER;
-    b->cpu_mirror = (u8*)calloc(1, size);
-    if (!b->cpu_mirror) { free(b); return NULL; }
+    b->cpu_mirror = (u8*)rmj_calloc(RMJ_MEM_OPENGL, 1, size);
+    if (!b->cpu_mirror) { rmj_free(RMJ_MEM_OPENGL, b); return NULL; }
     if (init_data) memcpy(b->cpu_mirror, init_data, size);
 
     if (!gl->use_sw_raster && gl->dpy && gl->ctx) {
@@ -366,8 +374,8 @@ void rmj_gl_backend_destroy_buffer(rmj_gl_backend* gl, void* buf_handle) {
         glXMakeCurrent(gl->dpy, draw, gl->ctx);
         glDeleteBuffers(1, &b->gl_id);
     }
-    free(b->cpu_mirror);
-    free(b);
+    rmj_free(RMJ_MEM_OPENGL, b->cpu_mirror);
+    rmj_free(RMJ_MEM_OPENGL, b);
 }
 
 /* Software rasterizer used ONLY when headless OpenGL has no X11/GLX display (display-less CI/sandbox) */
@@ -410,7 +418,9 @@ static void sw_raster_triangle(
     int min_y = RMJ_MAX(0, (int)floorf(RMJ_MIN(y0, RMJ_MIN(y1, y2))));
     int max_y = RMJ_MIN((int)gl->height - 1, (int)ceilf(RMJ_MAX(y0, RMJ_MAX(y1, y2))));
 
-    const rmj_vec3 l = {0.45f, 0.75f, 0.50f};
+    const rmj_vec3 l = gl->frag_light_dir;
+    const f32 amb = gl->frag_ambient;
+    const rmj_vec3 ftint = gl->frag_tint;
     f32 inv_area = 1.0f / area;
 
     for (int py = min_y; py <= max_y; ++py) {
@@ -433,11 +443,11 @@ static void sw_raster_triangle(
                 w0 * v0->normal.z + w1 * v1->normal.z + w2 * v2->normal.z
             };
             f32 ndotl = rmj_v3_dot(n, l);
-            f32 lit = 0.30f + (ndotl * 0.5f + 0.5f);
+            f32 lit = amb + (ndotl * 0.5f + 0.5f);
 
-            f32 cr = (w0 * v0->color.x + w1 * v1->color.x + w2 * v2->color.x) * tint.x * lit;
-            f32 cg = (w0 * v0->color.y + w1 * v1->color.y + w2 * v2->color.y) * tint.y * lit;
-            f32 cb = (w0 * v0->color.z + w1 * v1->color.z + w2 * v2->color.z) * tint.z * lit;
+            f32 cr = (w0 * v0->color.x + w1 * v1->color.x + w2 * v2->color.x) * tint.x * ftint.x * lit;
+            f32 cg = (w0 * v0->color.y + w1 * v1->color.y + w2 * v2->color.y) * tint.y * ftint.y * lit;
+            f32 cb = (w0 * v0->color.z + w1 * v1->color.z + w2 * v2->color.z) * tint.z * ftint.z * lit;
 
             gl->color_rgba8[idx * 4 + 0] = (u8)RMJ_CLAMP((int)(cr * 255.0f + 0.5f), 0, 255);
             gl->color_rgba8[idx * 4 + 1] = (u8)RMJ_CLAMP((int)(cg * 255.0f + 0.5f), 0, 255);
@@ -652,5 +662,63 @@ bool rmj_gl_backend_readback_rgba8(rmj_gl_backend* gl, u8* out_rgba8, u32 width,
     for (u32 y = 0; y < height; ++y) {
         memcpy(out_rgba8 + y * row_bytes, gl->color_rgba8 + (height - 1 - y) * row_bytes, row_bytes);
     }
+    return true;
+}
+
+bool rmj_gl_backend_reload_frag_glsl(rmj_gl_backend* gl, const char* frag_glsl_src) {
+    if (!gl || !frag_glsl_src) return false;
+
+    f32 lx = 0.45f, ly = 0.75f, lz = 0.50f;
+    f32 amb = 0.30f;
+    f32 tr = 1.0f, tg = 1.0f, tb = 1.0f;
+
+    const char* p_ldir = strstr(frag_glsl_src, "lightDir");
+    if (p_ldir) {
+        const char* v3 = strstr(p_ldir, "vec3(");
+        if (v3) sscanf(v3, "vec3(%f , %f , %f", &lx, &ly, &lz);
+    }
+    const char* p_lit = strstr(frag_glsl_src, "lit");
+    if (p_lit) {
+        const char* eq = strchr(p_lit, '=');
+        if (eq) {
+            f32 parsed_amb = 0.0f;
+            if (sscanf(eq + 1, " %f", &parsed_amb) == 1) amb = parsed_amb;
+        }
+    }
+    const char* p_col = strstr(frag_glsl_src, "inColor.rgb");
+    if (p_col) {
+        const char* tv = strstr(p_col, "vec3(");
+        if (tv && tv < p_col + 64) {
+            sscanf(tv, "vec3(%f , %f , %f", &tr, &tg, &tb);
+        }
+    }
+
+    gl->frag_light_dir = rmj_v3(lx, ly, lz);
+    gl->frag_ambient = amb;
+    gl->frag_tint = rmj_v3(tr, tg, tb);
+
+    if (!gl->use_sw_raster && gl->dpy && gl->ctx) {
+        char glsl330[512];
+        snprintf(glsl330, sizeof(glsl330),
+            "#version 330 core\n"
+            "in vec3 vNrm;\n"
+            "in vec4 vCol;\n"
+            "out vec4 FragColor;\n"
+            "void main() {\n"
+            "  const vec3 l = vec3(%.6f, %.6f, %.6f);\n"
+            "  float ndotl = dot(vNrm, l);\n"
+            "  float lit = %.6f + (ndotl * 0.5 + 0.5);\n"
+            "  FragColor = vec4(vCol.rgb * vec3(%.6f, %.6f, %.6f) * lit, 1.0);\n"
+            "}\n",
+            lx, ly, lz, amb, tr, tg, tb);
+        glXMakeCurrent(gl->dpy, gl->headless ? (GLXDrawable)gl->pbuf : (GLXDrawable)gl->xwin, gl->ctx);
+        GLuint new_prog = link_program(g_gl_mesh_vs, glsl330);
+        if (!new_prog) return false;
+        if (gl->prog_mesh) glDeleteProgram(gl->prog_mesh);
+        gl->prog_mesh = new_prog;
+    }
+
+    RMJ_LOGI("opengl", "Hot-reloaded OpenGL raster fragment shader (tint=%.2f,%.2f,%.2f amb=%.2f)",
+             tr, tg, tb, amb);
     return true;
 }

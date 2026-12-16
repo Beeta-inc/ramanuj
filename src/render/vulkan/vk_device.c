@@ -1,6 +1,6 @@
 #include "vk_internal.h"
+#include "ramanuj/core/alloc.h"
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 static bool has_ext(const VkExtensionProperties* exts, u32 count, const char* name) {
@@ -18,7 +18,7 @@ static int score_physical_device(VkPhysicalDevice pd, VkSurfaceKHR surface,
     uint32_t qcount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &qcount, NULL);
     if (qcount == 0) return -1;
-    VkQueueFamilyProperties* qprops = (VkQueueFamilyProperties*)calloc(qcount, sizeof(VkQueueFamilyProperties));
+    VkQueueFamilyProperties* qprops = (VkQueueFamilyProperties*)rmj_calloc(RMJ_MEM_VULKAN, qcount, sizeof(VkQueueFamilyProperties));
     if (!qprops) return -1;
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &qcount, qprops);
 
@@ -37,12 +37,12 @@ static int score_physical_device(VkPhysicalDevice pd, VkSurfaceKHR surface,
             break;
         }
     }
-    free(qprops);
+    rmj_free(RMJ_MEM_VULKAN, qprops);
     if (chosen_q == UINT32_MAX) return -1;
 
     uint32_t ecount = 0;
     vkEnumerateDeviceExtensionProperties(pd, NULL, &ecount, NULL);
-    VkExtensionProperties* exts = ecount ? (VkExtensionProperties*)calloc(ecount, sizeof(VkExtensionProperties)) : NULL;
+    VkExtensionProperties* exts = ecount ? (VkExtensionProperties*)rmj_calloc(RMJ_MEM_VULKAN, ecount, sizeof(VkExtensionProperties)) : NULL;
     if (exts) vkEnumerateDeviceExtensionProperties(pd, NULL, &ecount, exts);
 
     bool has_as  = exts && has_ext(exts, ecount, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
@@ -50,7 +50,7 @@ static int score_physical_device(VkPhysicalDevice pd, VkSurfaceKHR surface,
     bool has_rq  = exts && has_ext(exts, ecount, VK_KHR_RAY_QUERY_EXTENSION_NAME);
     bool has_dho = exts && has_ext(exts, ecount, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
     bool has_bda = exts && has_ext(exts, ecount, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
-    free(exts);
+    rmj_free(RMJ_MEM_VULKAN, exts);
 
     int score = 10;
     if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
@@ -111,7 +111,7 @@ bool rmj_vk_device_init(rmj_vk_backend* vk, bool enable_validation) {
     if (enable_validation) {
         uint32_t avail_layers = 0;
         vkEnumerateInstanceLayerProperties(&avail_layers, NULL);
-        VkLayerProperties* lp = avail_layers ? (VkLayerProperties*)calloc(avail_layers, sizeof(VkLayerProperties)) : NULL;
+        VkLayerProperties* lp = avail_layers ? (VkLayerProperties*)rmj_calloc(RMJ_MEM_VULKAN, avail_layers, sizeof(VkLayerProperties)) : NULL;
         if (lp) {
             vkEnumerateInstanceLayerProperties(&avail_layers, lp);
             for (u32 i = 0; i < avail_layers; ++i) {
@@ -120,7 +120,7 @@ bool rmj_vk_device_init(rmj_vk_backend* vk, bool enable_validation) {
                     break;
                 }
             }
-            free(lp);
+            rmj_free(RMJ_MEM_VULKAN, lp);
         }
     }
 
@@ -156,7 +156,7 @@ bool rmj_vk_device_init(rmj_vk_backend* vk, bool enable_validation) {
         RMJ_LOGW("vulkan", "No Vulkan physical devices found");
         return false;
     }
-    VkPhysicalDevice* pds = (VkPhysicalDevice*)calloc(pd_count, sizeof(VkPhysicalDevice));
+    VkPhysicalDevice* pds = (VkPhysicalDevice*)rmj_calloc(RMJ_MEM_VULKAN, pd_count, sizeof(VkPhysicalDevice));
     if (!pds) return false;
     vkEnumeratePhysicalDevices(vk->instance, &pd_count, pds);
 
@@ -172,7 +172,7 @@ bool rmj_vk_device_init(rmj_vk_backend* vk, bool enable_validation) {
             vk->caps = c;
         }
     }
-    free(pds);
+    rmj_free(RMJ_MEM_VULKAN, pds);
     if (best_score < 0) return false;
 
     const char* dev_exts[8];

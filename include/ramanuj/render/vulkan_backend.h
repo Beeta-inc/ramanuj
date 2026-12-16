@@ -45,6 +45,7 @@ bool rmj_vk_backend_render(
     const u8* pt_rgba8_if_fallback
 );
 bool rmj_vk_backend_readback_rgba8(rmj_vk_backend* vk, u8* out_rgba8, u32 width, u32 height);
+bool rmj_vk_backend_reload_frag_spv(rmj_vk_backend* vk, const u32* frag_words, size_t frag_bytes);
 
 #ifdef __cplusplus
 }

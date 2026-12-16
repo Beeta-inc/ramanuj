@@ -5,8 +5,8 @@
 ## Live Codebase Telemetry
 
 - **Baseline (commit `442d502`)**: 8,750 LOC across 31 files
-- **Current Workspace**: 10,306 LOC across 40 C/C++ source & header files
-- **Bare `malloc`/`calloc`/`realloc` calls outside `src/core/alloc.c`**: `65`
+- **Current Workspace**: 11,287 LOC across 46 C/C++ source & header files
+- **Bare `malloc`/`calloc`/`realloc` calls outside `src/core/alloc.c`**: `0`
 
 ## Capability Scorecard (0–5 Rubric)
 
@@ -16,7 +16,7 @@
 | Editor Tooling | 2 / 5 | 5 / 5 | Qt6 viewport + 4 dock panels; needs Undo/Redo, Transform Gizmos, PIE rollback |
 | Asset Pipeline | 1 / 5 | 5 / 5 | Binary .rmjmap + 5 built-ins; needs cgltf, KTX2, meshoptimizer, asset DB |
 | Scripting Gameplay | 2 / 5 | 5 / 5 | C ABI + 4-layer NPC GOAP; needs ECS with reflection + hot-reload script VM |
-| Cross Cutting | 2 / 5 | 5 / 5 | CI, sanitizers, -Werror, portable build, 6 tests & Qt smoke test DONE; frame budget & profiler pending Q4 for Level 3 |
+| Cross Cutting | 3 / 5 | 5 / 5 | CI, sanitizers (ASan/TSan), -Werror, tagged host allocator, hierarchical frame profiler & live shader hot-reload DONE (Gate 0.1) |
 
 ## Automated Gate 0.1 Checks
 
@@ -25,25 +25,25 @@
 - [x] **GitHub Actions CI (.github/workflows/ci.yml)** (`PASS`)
 - [x] **Split Vulkan backend (src/render/vulkan/)** (`PASS`)
 - [x] **RHI v2 handles & Vulkan/GL conformance test** (`PASS`)
-- [ ] **Zero bare malloc/calloc outside alloc.c** (`PENDING`)
-- [ ] **Live shader watcher in src/** (`PENDING`)
+- [x] **Zero bare malloc/calloc outside alloc.c** (`PASS`)
+- [x] **Live shader watcher in src/** (`PASS`)
 
 ## Six-Year Program Summary
 
 | Year | Release | Theme | Done / Total Hours | Progress |
 |---|---|---|---|---|
-| Y1 | `0.1` | Platform & Iteration Loop | 500 / 1000 h | 50.0% |
+| Y1 | `0.1` | Platform & Iteration Loop | 750 / 1000 h | 75.0% |
 | Y2 | `0.3` | Render Targets, Lighting & External Content | 0 / 1100 h | 0.0% |
 | Y3 | `0.5` | Buildable Game Framework & Editor Level 3 | 0 / 1100 h | 0.0% |
 | Y4 | `0.7` | Modern Visuals, Dynamic GI & Advanced VFX | 0 / 1000 h | 0.0% |
 | Y5 | `0.9` | Content at Scale, Material Graphs & Streaming | 0 / 800 h | 0.0% |
 | Y6 | `1.0` | Release, Hardware Matrix & Documentation | 0 / 400 h | 0.0% |
 
-**Overall Program Completion**: **500 / 5400 h (9.3%)** | In Progress: 0 h
+**Overall Program Completion**: **750 / 5400 h (13.9%)** | In Progress: 0 h
 
 ## Detailed Breakdown
 
-### Y1 — `v0.1`: Platform & Iteration Loop (500/1000 h)
+### Y1 — `v0.1`: Platform & Iteration Loop (750/1000 h)
 
 | ID | Phase | Deliverable | Est. Hours | Status |
 |---|---|---|---|---|
@@ -55,9 +55,9 @@
 | `Y1-Q2-2` | Q2 | Adopt GPU memory suballocator (VMA) replacing raw vkAllocateMemory | 60 h | ✅ DONE |
 | `Y1-Q3-1` | Q3 | RHI v2 handle-based resources (buffers, textures, pipelines, materials, command lists) | 130 h | ✅ DONE |
 | `Y1-Q3-2` | Q3 | Vulkan vs OpenGL conformance test suite | 50 h | ✅ DONE |
-| `Y1-Q4-1` | Q4 | Runtime GLSL shader compilation & live hot-reload watcher on shaders/ | 120 h | ⬜ TODO |
-| `Y1-Q4-2` | Q4 | Frame profiler (Tracy / built-in zones) & frame-budget accounting | 70 h | ⬜ TODO |
-| `Y1-Q4-3` | Q4 | Unified tagged host allocator (src/core/alloc.c / mimalloc) | 60 h | ⬜ TODO |
+| `Y1-Q4-1` | Q4 | Runtime GLSL shader compilation & live hot-reload watcher on shaders/ | 120 h | ✅ DONE |
+| `Y1-Q4-2` | Q4 | Frame profiler (Tracy / built-in zones) & frame-budget accounting | 70 h | ✅ DONE |
+| `Y1-Q4-3` | Q4 | Unified tagged host allocator (src/core/alloc.c / mimalloc) | 60 h | ✅ DONE |
 | `Y1-BUF` | Buffer | Year 1 regression & profiling buffer | 250 h | ⬜ TODO |
 
 ### Y2 — `v0.3`: Render Targets, Lighting & External Content (0/1100 h)

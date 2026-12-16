@@ -3,6 +3,8 @@
 
 #include "core/types.h"
 #include "core/platform.h"
+#include "core/alloc.h"
+#include "core/profiler.h"
 #include "render/rhi.h"
 #include "physics/physics.h"
 #include "world/map.h"
@@ -34,6 +36,8 @@ typedef struct rmj_engine_stats {
     rmj_gpu_caps gpu;
     rmj_backend_type active_backend;
     rmj_render_mode active_mode;
+    rmj_prof_frame_snap profiler;
+    rmj_alloc_stats memory;
 } rmj_engine_stats;
 
 typedef struct rmj_engine rmj_engine;
@@ -55,6 +59,8 @@ void rmj_engine_inject_input(rmj_engine* engine, const rmj_input_state* input);
 void rmj_engine_mark_scene_dirty(rmj_engine* engine);
 void rmj_engine_step_sim_only(rmj_engine* engine, f32 dt);
 bool rmj_engine_reload_world(rmj_engine* engine, rmj_map* new_map);
+void rmj_engine_set_frame_budget_ms(rmj_engine* engine, f64 budget_ms);
+bool rmj_engine_reload_shaders(rmj_engine* engine);
 
 rmj_engine_stats rmj_engine_get_stats(const rmj_engine* engine);
 rmj_map* rmj_engine_get_map(rmj_engine* engine);

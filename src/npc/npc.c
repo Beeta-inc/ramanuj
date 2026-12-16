@@ -1,9 +1,9 @@
 #include "ramanuj/npc/npc.h"
+#include "ramanuj/core/alloc.h"
 #include "ramanuj/core/platform.h"
 #include "ramanuj/core/log.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 struct rmj_npc_world {
@@ -30,12 +30,12 @@ static void init_default_factions(rmj_npc_world* nw) {
 }
 
 rmj_npc_world* rmj_npc_world_create(u32 max_npcs) {
-    rmj_npc_world* nw = (rmj_npc_world*)calloc(1, sizeof(rmj_npc_world));
+    rmj_npc_world* nw = (rmj_npc_world*)rmj_calloc(RMJ_MEM_NPC, 1, sizeof(rmj_npc_world));
     if (!nw) return NULL;
     nw->capacity = max_npcs ? max_npcs : 256;
-    nw->npcs = (rmj_npc*)calloc(nw->capacity, sizeof(rmj_npc));
+    nw->npcs = (rmj_npc*)rmj_calloc(RMJ_MEM_NPC, nw->capacity, sizeof(rmj_npc));
     if (!nw->npcs) {
-        free(nw);
+        rmj_free(RMJ_MEM_NPC, nw);
         return NULL;
     }
     nw->next_id = 1;
@@ -45,8 +45,8 @@ rmj_npc_world* rmj_npc_world_create(u32 max_npcs) {
 
 void rmj_npc_world_destroy(rmj_npc_world* nw) {
     if (!nw) return;
-    free(nw->npcs);
-    free(nw);
+    rmj_free(RMJ_MEM_NPC, nw->npcs);
+    rmj_free(RMJ_MEM_NPC, nw);
 }
 
 void rmj_npc_set_faction_relation(rmj_npc_world* nw, rmj_npc_faction a, rmj_npc_faction b, f32 relation) {

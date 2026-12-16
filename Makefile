@@ -36,12 +36,15 @@ OBJ_DIR   := $(BUILD_DIR)/obj
 MOC_DIR   := $(BUILD_DIR)/moc
 
 CORE_SRCS := \
+	src/core/alloc.c \
+	src/core/profiler.c \
 	src/core/math.c \
 	src/core/arena.c \
 	src/core/log.c \
 	src/core/platform_linux.c
 
 RENDER_SRCS := \
+	src/render/shader_watch.c \
 	src/render/bvh.c \
 	src/render/spirv_embed.c \
 	src/render/vulkan/vk_alloc.c \

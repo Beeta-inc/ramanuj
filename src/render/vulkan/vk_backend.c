@@ -1,5 +1,5 @@
 #include "vk_internal.h"
-#include <stdlib.h>
+#include "ramanuj/core/alloc.h"
 #include <string.h>
 
 static bool ensure_geometry_capacity(rmj_vk_backend* vk, const rmj_render_scene* scene) {
@@ -13,8 +13,8 @@ static bool ensure_geometry_capacity(rmj_vk_backend* vk, const rmj_render_scene*
 
     if (scene->mesh_count > vk->mesh_offset_capacity) {
         u32 new_cap = RMJ_MAX(scene->mesh_count, 32U);
-        u32* vo = (u32*)realloc(vk->mesh_v_offsets, sizeof(u32) * new_cap);
-        u32* io = (u32*)realloc(vk->mesh_i_offsets, sizeof(u32) * new_cap);
+        u32* vo = (u32*)rmj_realloc(RMJ_MEM_VULKAN, vk->mesh_v_offsets, sizeof(u32) * new_cap);
+        u32* io = (u32*)rmj_realloc(RMJ_MEM_VULKAN, vk->mesh_i_offsets, sizeof(u32) * new_cap);
         if (!vo || !io) return false;
         vk->mesh_v_offsets = vo;
         vk->mesh_i_offsets = io;
@@ -45,7 +45,7 @@ static bool ensure_geometry_capacity(rmj_vk_backend* vk, const rmj_render_scene*
 
 rmj_vk_backend* rmj_vk_backend_create(const rmj_rhi_desc* desc, rmj_gpu_caps* out_caps) {
     if (!desc) return NULL;
-    rmj_vk_backend* vk = (rmj_vk_backend*)calloc(1, sizeof(rmj_vk_backend));
+    rmj_vk_backend* vk = (rmj_vk_backend*)rmj_calloc(RMJ_MEM_VULKAN, 1, sizeof(rmj_vk_backend));
     if (!vk) return NULL;
 
     vk->window = desc->window;
@@ -108,8 +108,8 @@ void rmj_vk_backend_destroy(rmj_vk_backend* vk) {
     rmj_vk_rt_destroy_as(vk);
     rmj_vk_buffer_destroy(vk, &vk->vbo);
     rmj_vk_buffer_destroy(vk, &vk->ibo);
-    free(vk->mesh_v_offsets);
-    free(vk->mesh_i_offsets);
+    rmj_free(RMJ_MEM_VULKAN, vk->mesh_v_offsets);
+    rmj_free(RMJ_MEM_VULKAN, vk->mesh_i_offsets);
 
     rmj_vk_pt_resources_destroy(vk);
 
@@ -122,7 +122,7 @@ void rmj_vk_backend_destroy(rmj_vk_backend* vk) {
     rmj_vk_targets_destroy(vk);
     rmj_vk_allocator_destroy(vk);
     rmj_vk_device_shutdown(vk);
-    free(vk);
+    rmj_free(RMJ_MEM_VULKAN, vk);
 }
 
 bool rmj_vk_backend_resize(rmj_vk_backend* vk, u32 width, u32 height) {
@@ -294,13 +294,13 @@ void* rmj_vk_backend_create_buffer(rmj_vk_backend* vk, size_t size, u32 usage, c
     if (usage & RMJ_RHI_BUFFER_STORAGE) vk_usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     if (vk_usage == 0) vk_usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 
-    rmj_vk_buffer* buf = (rmj_vk_buffer*)calloc(1, sizeof(rmj_vk_buffer));
+    rmj_vk_buffer* buf = (rmj_vk_buffer*)rmj_calloc(RMJ_MEM_VULKAN, 1, sizeof(rmj_vk_buffer));
     if (!buf) return NULL;
 
     VkMemoryPropertyFlags host_vis =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     if (!rmj_vk_buffer_create(vk, (VkDeviceSize)size, vk_usage, host_vis, false, buf)) {
-        free(buf);
+        rmj_free(RMJ_MEM_VULKAN, buf);
         return NULL;
     }
     if (init_data && buf->alloc.mapped) {
@@ -323,7 +323,7 @@ void rmj_vk_backend_destroy_buffer(rmj_vk_backend* vk, void* buf_handle) {
     if (!vk || !buf) return;
     vkDeviceWaitIdle(vk->device);
     rmj_vk_buffer_destroy(vk, buf);
-    free(buf);
+    rmj_free(RMJ_MEM_VULKAN, buf);
 }
 
 bool rmj_vk_backend_execute_cmds(

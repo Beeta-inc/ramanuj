@@ -187,6 +187,7 @@ bool rmj_rhi_end_frame(rmj_rhi* rhi);
 /* High-level scene helper (caches scene meshes into RHI v2 buffers & encodes draw commands) */
 bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene);
 const u8* rmj_rhi_get_framebuffer_rgba8(const rmj_rhi* rhi, u32* out_w, u32* out_h);
+bool rmj_rhi_hot_reload_shaders(rmj_rhi* rhi, const char* shader_dir);
 
 #ifdef __cplusplus
 }

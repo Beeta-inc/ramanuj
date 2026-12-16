@@ -1,5 +1,5 @@
 #include "vk_internal.h"
-#include <stdlib.h>
+#include "ramanuj/core/alloc.h"
 #include <string.h>
 
 void rmj_vk_rt_destroy_as(rmj_vk_backend* vk) {
@@ -18,7 +18,7 @@ void rmj_vk_rt_destroy_as(rmj_vk_backend* vk) {
             }
         }
     }
-    free(vk->blas_list);
+    rmj_free(RMJ_MEM_VULKAN, vk->blas_list);
     vk->blas_list = NULL;
     vk->blas_count = 0;
     rmj_vk_buffer_destroy(vk, &vk->tlas_buf);
@@ -55,7 +55,7 @@ void rmj_vk_rt_build_scene_as(rmj_vk_backend* vk, const rmj_render_scene* scene)
 
     rmj_vk_rt_destroy_as(vk);
 
-    vk->blas_list = (rmj_vk_blas_entry*)calloc(scene->mesh_count, sizeof(rmj_vk_blas_entry));
+    vk->blas_list = (rmj_vk_blas_entry*)rmj_calloc(RMJ_MEM_VULKAN, scene->mesh_count, sizeof(rmj_vk_blas_entry));
     if (!vk->blas_list) return;
     vk->blas_count = scene->mesh_count;
 
@@ -173,8 +173,8 @@ void rmj_vk_rt_build_scene_as(rmj_vk_backend* vk, const rmj_render_scene* scene)
     }
 
     /* Collect all instances referencing valid BLAS entries */
-    VkAccelerationStructureInstanceKHR* tlas_insts = (VkAccelerationStructureInstanceKHR*)calloc(
-        scene->instance_count, sizeof(VkAccelerationStructureInstanceKHR));
+    VkAccelerationStructureInstanceKHR* tlas_insts = (VkAccelerationStructureInstanceKHR*)rmj_calloc(
+        RMJ_MEM_VULKAN, scene->instance_count, sizeof(VkAccelerationStructureInstanceKHR));
     if (!tlas_insts) return;
 
     u32 valid_inst_count = 0;
@@ -261,5 +261,5 @@ void rmj_vk_rt_build_scene_as(rmj_vk_backend* vk, const rmj_render_scene* scene)
         }
     }
 
-    free(tlas_insts);
+    rmj_free(RMJ_MEM_VULKAN, tlas_insts);
 }

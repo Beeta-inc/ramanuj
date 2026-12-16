@@ -1,10 +1,10 @@
 #include "ramanuj/core/arena.h"
-#include <stdlib.h>
+#include "ramanuj/core/alloc.h"
 #include <string.h>
 
 bool rmj_arena_init(rmj_arena* arena, size_t capacity) {
     if (!arena || capacity == 0) return false;
-    arena->base = (u8*)malloc(capacity);
+    arena->base = (u8*)rmj_alloc(RMJ_MEM_ARENA, capacity);
     if (!arena->base) return false;
     arena->capacity = capacity;
     arena->offset = 0;
@@ -23,7 +23,7 @@ void rmj_arena_init_buffer(rmj_arena* arena, void* buffer, size_t capacity) {
 void rmj_arena_destroy(rmj_arena* arena) {
     if (!arena) return;
     if (arena->owns_memory && arena->base) {
-        free(arena->base);
+        rmj_free(RMJ_MEM_ARENA, arena->base);
     }
     arena->base = NULL;
     arena->capacity = 0;

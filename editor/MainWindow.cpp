@@ -413,16 +413,33 @@ void MainWindow::refreshPhysicsStats() {
 
 void MainWindow::refreshGpuCaps() {
     rmj_engine_stats st = rmj_engine_get_stats(m_engine);
+    double live_mb = (double)st.memory.total_live_bytes / (1024.0 * 1024.0);
+    double peak_mb = (double)st.memory.total_peak_bytes / (1024.0 * 1024.0);
+
+    QString zonesStr;
+    u32 maxZones = st.profiler.zone_count < 5 ? st.profiler.zone_count : 5;
+    for (u32 i = 0; i < maxZones; ++i) {
+        if (!zonesStr.isEmpty()) zonesStr += " ";
+        zonesStr += QString("%1:%2ms")
+                        .arg(QString::fromUtf8(st.profiler.zones[i].name))
+                        .arg(st.profiler.zones[i].last_ms, 0, 'f', 2);
+    }
+
     m_gpuCapsLabel->setText(
-        QString("Active Device: %1 (Vulkan %2.%3) | Software: %4 | AS: %5 | RT Pipeline: %6 | RayQuery: %7 | MaxRayDepth: %8")
+        QString("Device: %1 (Vulkan %2.%3 | SW:%4 | AS:%5 | RT:%6)\n"
+                "Profiler: Frame %7 / %8 ms (%9) | Heap: %10 / peak %11 MB | Zones: [%12]")
             .arg(QString::fromUtf8(st.gpu.device_name))
             .arg(st.gpu.api_version_major)
             .arg(st.gpu.api_version_minor)
-            .arg(st.gpu.is_software_device ? "Yes" : "No")
-            .arg(st.gpu.supports_acceleration_structure ? "Yes" : "No")
-            .arg(st.gpu.supports_ray_tracing_pipeline ? "Yes" : "No")
-            .arg(st.gpu.supports_ray_query ? "Yes" : "No")
-            .arg(st.gpu.max_ray_recursion_depth)
+            .arg(st.gpu.is_software_device ? "Y" : "N")
+            .arg(st.gpu.supports_acceleration_structure ? "Y" : "N")
+            .arg(st.gpu.supports_ray_tracing_pipeline ? "Y" : "N")
+            .arg(st.profiler.frame_ms, 0, 'f', 2)
+            .arg(st.profiler.budget_ms, 0, 'f', 2)
+            .arg(st.profiler.over_budget ? "OVER BUDGET" : "ON BUDGET")
+            .arg(live_mb, 0, 'f', 2)
+            .arg(peak_mb, 0, 'f', 2)
+            .arg(zonesStr.isEmpty() ? "idle" : zonesStr)
     );
 }
 
@@ -431,6 +448,7 @@ void MainWindow::onFrameStepped() {
     if ((m_uiRefreshCounter % 10) == 0) {
         refreshNpcTable();
         refreshPhysicsStats();
+        refreshGpuCaps();
     }
 }
 

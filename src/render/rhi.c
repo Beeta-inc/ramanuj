@@ -1,9 +1,11 @@
 #include "ramanuj/render/rhi.h"
 #include "ramanuj/render/vulkan_backend.h"
 #include "ramanuj/render/opengl_backend.h"
+#include "ramanuj/render/shader_watch.h"
+#include "ramanuj/core/alloc.h"
 #include "ramanuj/core/log.h"
 
-#include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #define RHI_MAX_RESOURCES 1024
@@ -119,7 +121,7 @@ static void rebuild_scene_bvh(rmj_rhi* rhi, const rmj_render_scene* scene) {
     }
     if (total_tris == 0) return;
 
-    rmj_rt_triangle* tris = (rmj_rt_triangle*)malloc(sizeof(rmj_rt_triangle) * total_tris);
+    rmj_rt_triangle* tris = (rmj_rt_triangle*)rmj_alloc(RMJ_MEM_RENDER, sizeof(rmj_rt_triangle) * total_tris);
     if (!tris) return;
 
     u32 cursor = 0;
@@ -147,7 +149,7 @@ static void rebuild_scene_bvh(rmj_rhi* rhi, const rmj_render_scene* scene) {
     }
 
     rhi->bvh_ready = rmj_bvh_build(&rhi->bvh, tris, cursor);
-    free(tris);
+    rmj_free(RMJ_MEM_RENDER, tris);
     rmj_pathtracer_reset(&rhi->pt);
 }
 
@@ -157,19 +159,19 @@ static bool camera_changed(const rmj_pt_camera* a, const rmj_pt_camera* b) {
 
 rmj_rhi* rmj_rhi_create(const rmj_rhi_desc* desc) {
     if (!desc) return NULL;
-    rmj_rhi* rhi = (rmj_rhi*)calloc(1, sizeof(rmj_rhi));
+    rmj_rhi* rhi = (rmj_rhi*)rmj_calloc(RMJ_MEM_RENDER, 1, sizeof(rmj_rhi));
     if (!rhi) return NULL;
 
     rhi->width = desc->width ? desc->width : 1280;
     rhi->height = desc->height ? desc->height : 720;
     rhi->mode = desc->mode;
 
-    rhi->buffers   = (rhi_buf_slot*)calloc(RHI_MAX_RESOURCES, sizeof(rhi_buf_slot));
-    rhi->textures  = (rhi_tex_slot*)calloc(RHI_MAX_RESOURCES, sizeof(rhi_tex_slot));
-    rhi->materials = (rhi_mat_slot*)calloc(RHI_MAX_RESOURCES, sizeof(rhi_mat_slot));
-    rhi->pipelines = (rhi_pip_slot*)calloc(RHI_MAX_RESOURCES, sizeof(rhi_pip_slot));
+    rhi->buffers   = (rhi_buf_slot*)rmj_calloc(RMJ_MEM_RENDER, RHI_MAX_RESOURCES, sizeof(rhi_buf_slot));
+    rhi->textures  = (rhi_tex_slot*)rmj_calloc(RMJ_MEM_RENDER, RHI_MAX_RESOURCES, sizeof(rhi_tex_slot));
+    rhi->materials = (rhi_mat_slot*)rmj_calloc(RMJ_MEM_RENDER, RHI_MAX_RESOURCES, sizeof(rhi_mat_slot));
+    rhi->pipelines = (rhi_pip_slot*)rmj_calloc(RMJ_MEM_RENDER, RHI_MAX_RESOURCES, sizeof(rhi_pip_slot));
     rhi->draw_capacity = 256;
-    rhi->draw_items = (rmj_vk_draw_item*)calloc(rhi->draw_capacity, sizeof(rmj_vk_draw_item));
+    rhi->draw_items = (rmj_vk_draw_item*)rmj_calloc(RMJ_MEM_RENDER, rhi->draw_capacity, sizeof(rmj_vk_draw_item));
 
     if (!rhi->buffers || !rhi->textures || !rhi->materials || !rhi->pipelines || !rhi->draw_items ||
         !rmj_pathtracer_init(&rhi->pt, rhi->width, rhi->height, desc->pt_max_bounces ? desc->pt_max_bounces : 5)) {
@@ -210,7 +212,7 @@ static void free_cached_scene_handles(rmj_rhi* rhi) {
             rmj_rhi_destroy_buffer(rhi, rhi->cached_meshes[i].vbo);
             rmj_rhi_destroy_buffer(rhi, rhi->cached_meshes[i].ibo);
         }
-        free(rhi->cached_meshes);
+        rmj_free(RMJ_MEM_RENDER, rhi->cached_meshes);
         rhi->cached_meshes = NULL;
         rhi->cached_mesh_count = 0;
     }
@@ -218,7 +220,7 @@ static void free_cached_scene_handles(rmj_rhi* rhi) {
         for (u32 i = 0; i < rhi->cached_mat_count; ++i) {
             rmj_rhi_destroy_material(rhi, rhi->cached_mats[i]);
         }
-        free(rhi->cached_mats);
+        rmj_free(RMJ_MEM_RENDER, rhi->cached_mats);
         rhi->cached_mats = NULL;
         rhi->cached_mat_count = 0;
     }
@@ -235,23 +237,23 @@ void rmj_rhi_destroy(rmj_rhi* rhi) {
                 if (rhi->gl) rmj_gl_backend_destroy_buffer(rhi->gl, rhi->buffers[i].backend_handle);
             }
         }
-        free(rhi->buffers);
+        rmj_free(RMJ_MEM_RENDER, rhi->buffers);
     }
     if (rhi->textures) {
         for (u32 i = 0; i < RHI_MAX_RESOURCES; ++i) {
-            if (rhi->textures[i].alive) free(rhi->textures[i].cpu_pixels);
+            if (rhi->textures[i].alive) rmj_free(RMJ_MEM_RENDER, rhi->textures[i].cpu_pixels);
         }
-        free(rhi->textures);
+        rmj_free(RMJ_MEM_RENDER, rhi->textures);
     }
-    free(rhi->materials);
-    free(rhi->pipelines);
-    free(rhi->draw_items);
+    rmj_free(RMJ_MEM_RENDER, rhi->materials);
+    rmj_free(RMJ_MEM_RENDER, rhi->pipelines);
+    rmj_free(RMJ_MEM_RENDER, rhi->draw_items);
 
     if (rhi->vk) rmj_vk_backend_destroy(rhi->vk);
     if (rhi->gl) rmj_gl_backend_destroy(rhi->gl);
     rmj_bvh_destroy(&rhi->bvh);
     rmj_pathtracer_destroy(&rhi->pt);
-    free(rhi);
+    rmj_free(RMJ_MEM_RENDER, rhi);
 }
 
 void rmj_rhi_resize(rmj_rhi* rhi, u32 width, u32 height) {
@@ -335,7 +337,7 @@ rmj_rhi_texture_h rmj_rhi_create_texture(rmj_rhi* rhi, const rmj_rhi_texture_des
             rhi->textures[i].desc = *desc;
             if (desc->initial_data && desc->format == RMJ_RHI_TEX_RGBA8) {
                 size_t sz = (size_t)desc->width * desc->height * 4;
-                rhi->textures[i].cpu_pixels = (u8*)malloc(sz);
+                rhi->textures[i].cpu_pixels = (u8*)rmj_alloc(RMJ_MEM_RENDER, sz);
                 if (rhi->textures[i].cpu_pixels) memcpy(rhi->textures[i].cpu_pixels, desc->initial_data, sz);
             }
             return (rmj_rhi_texture_h){pack_handle(i, rhi->textures[i].gen)};
@@ -349,7 +351,7 @@ void rmj_rhi_destroy_texture(rmj_rhi* rhi, rmj_rhi_texture_h h) {
     if (!rhi || !unpack_handle(h.id, RHI_MAX_RESOURCES, &idx, &gen)) return;
     rhi_tex_slot* s = &rhi->textures[idx];
     if (!s->alive || s->gen != gen) return;
-    free(s->cpu_pixels);
+    rmj_free(RMJ_MEM_RENDER, s->cpu_pixels);
     s->cpu_pixels = NULL;
     s->alive = false;
 }
@@ -444,7 +446,7 @@ void rmj_rhi_cmd_draw_indexed(rmj_rhi* rhi, const rmj_rhi_draw_cmd* cmd) {
 
     if (rhi->draw_count >= rhi->draw_capacity) {
         u32 new_cap = rhi->draw_capacity * 2;
-        rmj_vk_draw_item* grown = (rmj_vk_draw_item*)realloc(rhi->draw_items, sizeof(rmj_vk_draw_item) * new_cap);
+        rmj_vk_draw_item* grown = (rmj_vk_draw_item*)rmj_realloc(RMJ_MEM_RENDER, rhi->draw_items, sizeof(rmj_vk_draw_item) * new_cap);
         if (!grown) return;
         rhi->draw_items = grown;
         rhi->draw_capacity = new_cap;
@@ -498,7 +500,7 @@ static void sync_scene_cache(rmj_rhi* rhi, const rmj_render_scene* scene) {
     if (scene->mesh_count != rhi->cached_mesh_count) {
         free_cached_scene_handles(rhi);
         if (scene->mesh_count > 0) {
-            rhi->cached_meshes = (cached_mesh_entry*)calloc(scene->mesh_count, sizeof(cached_mesh_entry));
+            rhi->cached_meshes = (cached_mesh_entry*)rmj_calloc(RMJ_MEM_RENDER, scene->mesh_count, sizeof(cached_mesh_entry));
             rhi->cached_mesh_count = scene->mesh_count;
         }
     }
@@ -532,9 +534,9 @@ static void sync_scene_cache(rmj_rhi* rhi, const rmj_render_scene* scene) {
         for (u32 i = 0; i < rhi->cached_mat_count; ++i) {
             rmj_rhi_destroy_material(rhi, rhi->cached_mats[i]);
         }
-        free(rhi->cached_mats);
+        rmj_free(RMJ_MEM_RENDER, rhi->cached_mats);
         rhi->cached_mats = scene->material_count
-            ? (rmj_rhi_material_h*)calloc(scene->material_count, sizeof(rmj_rhi_material_h))
+            ? (rmj_rhi_material_h*)rmj_calloc(RMJ_MEM_RENDER, scene->material_count, sizeof(rmj_rhi_material_h))
             : NULL;
         rhi->cached_mat_count = scene->material_count;
     }
@@ -620,4 +622,28 @@ const u8* rmj_rhi_get_framebuffer_rgba8(const rmj_rhi* rhi, u32* out_w, u32* out
     if (out_w) *out_w = rhi->pt.width;
     if (out_h) *out_h = rhi->pt.height;
     return rhi->pt.rgba8_out;
+}
+
+bool rmj_rhi_hot_reload_shaders(rmj_rhi* rhi, const char* shader_dir) {
+    if (!rhi || !shader_dir) return false;
+
+    char frag_path[512];
+    snprintf(frag_path, sizeof(frag_path), "%s/raster.frag", shader_dir);
+
+    bool ok = false;
+    if (rhi->vk) {
+        u32* words = NULL;
+        size_t bytes = 0;
+        if (rmj_shader_compile_frag_spv(frag_path, &words, &bytes)) {
+            ok = rmj_vk_backend_reload_frag_spv(rhi->vk, words, bytes);
+            rmj_free(RMJ_MEM_RENDER, words);
+        }
+    } else if (rhi->gl) {
+        char* src = rmj_shader_read_text_file(frag_path);
+        if (src) {
+            ok = rmj_gl_backend_reload_frag_glsl(rhi->gl, src);
+            rmj_free(RMJ_MEM_RENDER, src);
+        }
+    }
+    return ok;
 }

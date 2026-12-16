@@ -1,8 +1,8 @@
 #include "ramanuj/world/map.h"
+#include "ramanuj/core/alloc.h"
 #include "ramanuj/core/log.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 /* Built-in procedural primitive mesh storage */
@@ -147,8 +147,8 @@ static void attach_builtin_meshes(rmj_map* map) {
 }
 
 static void rebuild_terrain_mesh(rmj_map* map) {
-    free(map->terrain_verts);
-    free(map->terrain_indices);
+    rmj_free(RMJ_MEM_WORLD, map->terrain_verts);
+    rmj_free(RMJ_MEM_WORLD, map->terrain_indices);
     map->terrain_verts = NULL;
     map->terrain_indices = NULL;
     map->terrain_vert_count = 0;
@@ -160,8 +160,8 @@ static void rebuild_terrain_mesh(rmj_map* map) {
 
     u32 vc = gx * gz;
     u32 ic = (gx - 1) * (gz - 1) * 6;
-    map->terrain_verts = (rmj_vertex*)calloc(vc, sizeof(rmj_vertex));
-    map->terrain_indices = (u32*)calloc(ic, sizeof(u32));
+    map->terrain_verts = (rmj_vertex*)rmj_calloc(RMJ_MEM_WORLD, vc, sizeof(rmj_vertex));
+    map->terrain_indices = (u32*)rmj_calloc(RMJ_MEM_WORLD, ic, sizeof(u32));
     if (!map->terrain_verts || !map->terrain_indices) return;
 
     f32 cs = map->terrain.cell_size;
@@ -204,20 +204,20 @@ static void rebuild_terrain_mesh(rmj_map* map) {
 }
 
 rmj_map* rmj_map_create(const char* name) {
-    rmj_map* map = (rmj_map*)calloc(1, sizeof(rmj_map));
+    rmj_map* map = (rmj_map*)rmj_calloc(RMJ_MEM_WORLD, 1, sizeof(rmj_map));
     if (!map) return NULL;
     snprintf(map->name, sizeof(map->name), "%s", name ? name : "untitled_map");
     map->world_bounds = (rmj_aabb){{-100, -20, -100}, {100, 100, 100}};
     map->time_of_day_hours = 14.0f;
 
     map->material_capacity = 32;
-    map->materials = (rmj_material*)calloc(map->material_capacity, sizeof(rmj_material));
+    map->materials = (rmj_material*)rmj_calloc(RMJ_MEM_WORLD, map->material_capacity, sizeof(rmj_material));
     map->entity_capacity = 256;
-    map->entities = (rmj_map_entity*)calloc(map->entity_capacity, sizeof(rmj_map_entity));
+    map->entities = (rmj_map_entity*)rmj_calloc(RMJ_MEM_WORLD, map->entity_capacity, sizeof(rmj_map_entity));
     map->light_capacity = 32;
-    map->lights = (rmj_pt_light*)calloc(map->light_capacity, sizeof(rmj_pt_light));
+    map->lights = (rmj_pt_light*)rmj_calloc(RMJ_MEM_WORLD, map->light_capacity, sizeof(rmj_pt_light));
     map->npc_spawn_capacity = 128;
-    map->npc_spawns = (rmj_map_npc_spawn*)calloc(map->npc_spawn_capacity, sizeof(rmj_map_npc_spawn));
+    map->npc_spawns = (rmj_map_npc_spawn*)rmj_calloc(RMJ_MEM_WORLD, map->npc_spawn_capacity, sizeof(rmj_map_npc_spawn));
 
     attach_builtin_meshes(map);
     return map;
@@ -225,24 +225,24 @@ rmj_map* rmj_map_create(const char* name) {
 
 void rmj_map_destroy(rmj_map* map) {
     if (!map) return;
-    free(map->terrain.heights);
-    free(map->terrain_verts);
-    free(map->terrain_indices);
+    rmj_free(RMJ_MEM_WORLD, map->terrain.heights);
+    rmj_free(RMJ_MEM_WORLD, map->terrain_verts);
+    rmj_free(RMJ_MEM_WORLD, map->terrain_indices);
     for (u32 i = 0; i < RMJ_MAX_NAV_LAYERS; ++i) {
-        free(map->nav_layers[i].cost);
+        rmj_free(RMJ_MEM_WORLD, map->nav_layers[i].cost);
     }
-    free(map->materials);
-    free(map->entities);
-    free(map->lights);
-    free(map->npc_spawns);
-    free(map);
+    rmj_free(RMJ_MEM_WORLD, map->materials);
+    rmj_free(RMJ_MEM_WORLD, map->entities);
+    rmj_free(RMJ_MEM_WORLD, map->lights);
+    rmj_free(RMJ_MEM_WORLD, map->npc_spawns);
+    rmj_free(RMJ_MEM_WORLD, map);
 }
 
 u32 rmj_map_add_material(rmj_map* map, const rmj_material* mat) {
     if (!map || !mat) return 0;
     if (map->material_count >= map->material_capacity) {
         map->material_capacity *= 2;
-        map->materials = (rmj_material*)realloc(map->materials, sizeof(rmj_material) * map->material_capacity);
+        map->materials = (rmj_material*)rmj_realloc(RMJ_MEM_WORLD, map->materials, sizeof(rmj_material) * map->material_capacity);
     }
     u32 id = map->material_count++;
     map->materials[id] = *mat;
@@ -253,7 +253,7 @@ u32 rmj_map_add_entity(rmj_map* map, const rmj_map_entity* ent) {
     if (!map || !ent) return 0;
     if (map->entity_count >= map->entity_capacity) {
         map->entity_capacity *= 2;
-        map->entities = (rmj_map_entity*)realloc(map->entities, sizeof(rmj_map_entity) * map->entity_capacity);
+        map->entities = (rmj_map_entity*)rmj_realloc(RMJ_MEM_WORLD, map->entities, sizeof(rmj_map_entity) * map->entity_capacity);
     }
     u32 idx = map->entity_count++;
     map->entities[idx] = *ent;
@@ -265,7 +265,7 @@ u32 rmj_map_add_light(rmj_map* map, const rmj_pt_light* light) {
     if (!map || !light) return 0;
     if (map->light_count >= map->light_capacity) {
         map->light_capacity *= 2;
-        map->lights = (rmj_pt_light*)realloc(map->lights, sizeof(rmj_pt_light) * map->light_capacity);
+        map->lights = (rmj_pt_light*)rmj_realloc(RMJ_MEM_WORLD, map->lights, sizeof(rmj_pt_light) * map->light_capacity);
     }
     u32 idx = map->light_count++;
     map->lights[idx] = *light;
@@ -276,7 +276,7 @@ u32 rmj_map_add_npc_spawn(rmj_map* map, const rmj_map_npc_spawn* spawn) {
     if (!map || !spawn) return 0;
     if (map->npc_spawn_count >= map->npc_spawn_capacity) {
         map->npc_spawn_capacity *= 2;
-        map->npc_spawns = (rmj_map_npc_spawn*)realloc(map->npc_spawns, sizeof(rmj_map_npc_spawn) * map->npc_spawn_capacity);
+        map->npc_spawns = (rmj_map_npc_spawn*)rmj_realloc(RMJ_MEM_WORLD, map->npc_spawns, sizeof(rmj_map_npc_spawn) * map->npc_spawn_capacity);
     }
     u32 idx = map->npc_spawn_count++;
     map->npc_spawns[idx] = *spawn;
@@ -285,12 +285,12 @@ u32 rmj_map_add_npc_spawn(rmj_map* map, const rmj_map_npc_spawn* spawn) {
 
 bool rmj_map_init_terrain(rmj_map* map, u32 gx, u32 gz, f32 cell_size, rmj_vec3 origin) {
     if (!map || gx < 2 || gz < 2) return false;
-    free(map->terrain.heights);
+    rmj_free(RMJ_MEM_WORLD, map->terrain.heights);
     map->terrain.grid_x = gx;
     map->terrain.grid_z = gz;
     map->terrain.cell_size = cell_size;
     map->terrain.origin = origin;
-    map->terrain.heights = (f32*)calloc((size_t)gx * gz, sizeof(f32));
+    map->terrain.heights = (f32*)rmj_calloc(RMJ_MEM_WORLD, (size_t)gx * gz, sizeof(f32));
     if (!map->terrain.heights) return false;
     rebuild_terrain_mesh(map);
     return true;
@@ -320,12 +320,12 @@ f32 rmj_map_sample_terrain_height(const rmj_map* map, f32 x, f32 z) {
 bool rmj_map_init_nav_layers(rmj_map* map, u32 w, u32 h, f32 cell_size, rmj_vec3 origin) {
     if (!map || w == 0 || h == 0) return false;
     for (u32 i = 0; i < RMJ_MAX_NAV_LAYERS; ++i) {
-        free(map->nav_layers[i].cost);
+        rmj_free(RMJ_MEM_WORLD, map->nav_layers[i].cost);
         map->nav_layers[i].width = w;
         map->nav_layers[i].height = h;
         map->nav_layers[i].cell_size = cell_size;
         map->nav_layers[i].origin = origin;
-        map->nav_layers[i].cost = (u8*)malloc((size_t)w * h);
+        map->nav_layers[i].cost = (u8*)rmj_alloc(RMJ_MEM_WORLD, (size_t)w * h);
         if (!map->nav_layers[i].cost) return false;
         memset(map->nav_layers[i].cost, (i == 0) ? 1 : 2, (size_t)w * h);
     }
@@ -554,7 +554,7 @@ rmj_map* rmj_map_load(const char* filepath) {
             map->nav_layers[i].height = nh;
             map->nav_layers[i].cell_size = ncs;
             map->nav_layers[i].origin = norg;
-            map->nav_layers[i].cost = (u8*)malloc((size_t)nw * nh);
+            map->nav_layers[i].cost = (u8*)rmj_alloc(RMJ_MEM_WORLD, (size_t)nw * nh);
             if (!map->nav_layers[i].cost || fread(map->nav_layers[i].cost, 1, (size_t)nw * nh, f) != (size_t)nw * nh) {
                 rmj_map_destroy(map); fclose(f); return NULL;
             }

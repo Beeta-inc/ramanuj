@@ -1,8 +1,8 @@
 #include "ramanuj/physics/physics.h"
+#include "ramanuj/core/alloc.h"
 #include "ramanuj/core/platform.h"
 #include "ramanuj/core/log.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #define MAX_CONTACTS_PER_STEP 4096
@@ -119,7 +119,7 @@ static rmj_vec3 apply_world_inv_inertia(const rmj_rigid_body* b, rmj_vec3 v) {
 }
 
 rmj_physics_world* rmj_physics_create(const rmj_physics_desc* desc) {
-    rmj_physics_world* w = (rmj_physics_world*)calloc(1, sizeof(rmj_physics_world));
+    rmj_physics_world* w = (rmj_physics_world*)rmj_calloc(RMJ_MEM_PHYSICS, 1, sizeof(rmj_physics_world));
     if (!w) return NULL;
 
     w->max_bodies = (desc && desc->max_bodies) ? desc->max_bodies : 1024;
@@ -129,9 +129,9 @@ rmj_physics_world* rmj_physics_create(const rmj_physics_desc* desc) {
     w->substeps = (desc && desc->substeps) ? desc->substeps : 4;
     w->fixed_dt = (desc && desc->fixed_dt > 0.0f) ? desc->fixed_dt : (1.0f / 60.0f);
 
-    w->bodies = (rmj_rigid_body*)calloc(w->max_bodies, sizeof(rmj_rigid_body));
-    w->joints = (rmj_joint*)calloc(w->max_joints, sizeof(rmj_joint));
-    w->contacts = (contact_pair*)calloc(MAX_CONTACTS_PER_STEP, sizeof(contact_pair));
+    w->bodies = (rmj_rigid_body*)rmj_calloc(RMJ_MEM_PHYSICS, w->max_bodies, sizeof(rmj_rigid_body));
+    w->joints = (rmj_joint*)rmj_calloc(RMJ_MEM_PHYSICS, w->max_joints, sizeof(rmj_joint));
+    w->contacts = (contact_pair*)rmj_calloc(RMJ_MEM_PHYSICS, MAX_CONTACTS_PER_STEP, sizeof(contact_pair));
     w->next_body_id = 1;
     w->next_joint_id = 1;
 
@@ -144,10 +144,10 @@ rmj_physics_world* rmj_physics_create(const rmj_physics_desc* desc) {
 
 void rmj_physics_destroy(rmj_physics_world* world) {
     if (!world) return;
-    free(world->bodies);
-    free(world->joints);
-    free(world->contacts);
-    free(world);
+    rmj_free(RMJ_MEM_PHYSICS, world->bodies);
+    rmj_free(RMJ_MEM_PHYSICS, world->joints);
+    rmj_free(RMJ_MEM_PHYSICS, world->contacts);
+    rmj_free(RMJ_MEM_PHYSICS, world);
 }
 
 void rmj_physics_clear(rmj_physics_world* world) {

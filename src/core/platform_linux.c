@@ -1,11 +1,11 @@
 #include "ramanuj/core/platform.h"
+#include "ramanuj/core/alloc.h"
 #include "ramanuj/core/log.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <GL/glx.h>
-#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,7 +50,7 @@ static rmj_key translate_keysym(KeySym ks) {
 
 rmj_window* rmj_window_create(const rmj_window_desc* desc) {
     if (!desc) return NULL;
-    rmj_window* win = (rmj_window*)calloc(1, sizeof(rmj_window));
+    rmj_window* win = (rmj_window*)rmj_calloc(RMJ_MEM_CORE, 1, sizeof(rmj_window));
     if (!win) return NULL;
 
     win->width = desc->width ? desc->width : 1280;
@@ -113,7 +113,7 @@ rmj_window* rmj_window_create(const rmj_window_desc* desc) {
     if (!win->xwin) {
         RMJ_LOGE("plat", "XCreateWindow failed");
         XCloseDisplay(win->display);
-        free(win);
+        rmj_free(RMJ_MEM_CORE, win);
         return NULL;
     }
 
@@ -135,7 +135,7 @@ void rmj_window_destroy(rmj_window* win) {
         if (win->colormap) XFreeColormap(win->display, win->colormap);
         XCloseDisplay(win->display);
     }
-    free(win);
+    rmj_free(RMJ_MEM_CORE, win);
 }
 
 bool rmj_window_poll(rmj_window* win, rmj_input_state* out_input) {

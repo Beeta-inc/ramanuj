@@ -1,9 +1,9 @@
 #include "ramanuj/render/bvh.h"
+#include "ramanuj/core/alloc.h"
 #include "ramanuj/core/platform.h"
 #include "ramanuj/core/log.h"
 #include <pthread.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 static rmj_aabb tri_bounds(const rmj_rt_triangle* t) {
@@ -162,10 +162,10 @@ bool rmj_bvh_build(rmj_bvh* bvh, const rmj_rt_triangle* tris, u32 tri_count) {
     memset(bvh, 0, sizeof(*bvh));
     if (!tris || tri_count == 0) return true;
 
-    bvh->tris = (rmj_rt_triangle*)malloc(sizeof(rmj_rt_triangle) * tri_count);
-    bvh->tri_indices = (u32*)malloc(sizeof(u32) * tri_count);
+    bvh->tris = (rmj_rt_triangle*)rmj_alloc(RMJ_MEM_BVH, sizeof(rmj_rt_triangle) * tri_count);
+    bvh->tri_indices = (u32*)rmj_alloc(RMJ_MEM_BVH, sizeof(u32) * tri_count);
     bvh->node_capacity = tri_count * 2 + 1;
-    bvh->nodes = (rmj_bvh_node*)calloc(bvh->node_capacity, sizeof(rmj_bvh_node));
+    bvh->nodes = (rmj_bvh_node*)rmj_calloc(RMJ_MEM_BVH, bvh->node_capacity, sizeof(rmj_bvh_node));
     if (!bvh->tris || !bvh->tri_indices || !bvh->nodes) {
         rmj_bvh_destroy(bvh);
         return false;
@@ -186,9 +186,9 @@ bool rmj_bvh_build(rmj_bvh* bvh, const rmj_rt_triangle* tris, u32 tri_count) {
 
 void rmj_bvh_destroy(rmj_bvh* bvh) {
     if (!bvh) return;
-    free(bvh->tris);
-    free(bvh->tri_indices);
-    free(bvh->nodes);
+    rmj_free(RMJ_MEM_BVH, bvh->tris);
+    rmj_free(RMJ_MEM_BVH, bvh->tri_indices);
+    rmj_free(RMJ_MEM_BVH, bvh->nodes);
     memset(bvh, 0, sizeof(*bvh));
 }
 
@@ -356,8 +356,8 @@ bool rmj_pathtracer_init(rmj_pathtracer* pt, u32 width, u32 height, u32 max_boun
     pt->height = height;
     pt->max_bounces = max_bounces ? max_bounces : 5;
     size_t count = (size_t)width * (size_t)height;
-    pt->accum_hdr = (rmj_vec4*)calloc(count, sizeof(rmj_vec4));
-    pt->rgba8_out = (u8*)calloc(count * 4, 1);
+    pt->accum_hdr = (rmj_vec4*)rmj_calloc(RMJ_MEM_BVH, count, sizeof(rmj_vec4));
+    pt->rgba8_out = (u8*)rmj_calloc(RMJ_MEM_BVH, count * 4, 1);
     if (!pt->accum_hdr || !pt->rgba8_out) {
         rmj_pathtracer_destroy(pt);
         return false;
@@ -369,14 +369,14 @@ bool rmj_pathtracer_init(rmj_pathtracer* pt, u32 width, u32 height, u32 max_boun
 void rmj_pathtracer_resize(rmj_pathtracer* pt, u32 width, u32 height) {
     if (!pt || width == 0 || height == 0) return;
     if (pt->width == width && pt->height == height) return;
-    free(pt->accum_hdr);
-    free(pt->rgba8_out);
+    rmj_free(RMJ_MEM_BVH, pt->accum_hdr);
+    rmj_free(RMJ_MEM_BVH, pt->rgba8_out);
     pt->width = width;
     pt->height = height;
     pt->sample_count = 0;
     size_t count = (size_t)width * (size_t)height;
-    pt->accum_hdr = (rmj_vec4*)calloc(count, sizeof(rmj_vec4));
-    pt->rgba8_out = (u8*)calloc(count * 4, 1);
+    pt->accum_hdr = (rmj_vec4*)rmj_calloc(RMJ_MEM_BVH, count, sizeof(rmj_vec4));
+    pt->rgba8_out = (u8*)rmj_calloc(RMJ_MEM_BVH, count * 4, 1);
 }
 
 void rmj_pathtracer_reset(rmj_pathtracer* pt) {
@@ -389,8 +389,8 @@ void rmj_pathtracer_reset(rmj_pathtracer* pt) {
 
 void rmj_pathtracer_destroy(rmj_pathtracer* pt) {
     if (!pt) return;
-    free(pt->accum_hdr);
-    free(pt->rgba8_out);
+    rmj_free(RMJ_MEM_BVH, pt->accum_hdr);
+    rmj_free(RMJ_MEM_BVH, pt->rgba8_out);
     memset(pt, 0, sizeof(*pt));
 }
 

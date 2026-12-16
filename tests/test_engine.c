@@ -1,14 +1,19 @@
 #include "ramanuj/engine.h"
+#include "ramanuj/core/alloc.h"
+#include "ramanuj/core/profiler.h"
 #include "ramanuj/core/arena.h"
 #include "ramanuj/core/log.h"
 #include "ramanuj/render/bvh.h"
 #include "ramanuj/render/spirv_embed.h"
+#include "ramanuj/render/shader_watch.h"
 
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define TEST_ASSERT(cond) do { \
     if (!(cond)) { \
@@ -355,6 +360,163 @@ static int test_rhi_v2_conformance(void) {
     return 0;
 }
 
+static int write_text_file(const char* path, const char* contents) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+    fwrite(contents, 1, strlen(contents), f);
+    fclose(f);
+    return 0;
+}
+
+static int verify_shader_reload_backend(rmj_backend_type backend, const char* dir, const char* frag_path) {
+    const u32 w = 64, h = 64;
+    static const char* k_red_frag =
+        "#version 450\n"
+        "layout(location = 0) in vec3 inNormal;\n"
+        "layout(location = 1) in vec4 inColor;\n"
+        "layout(location = 0) out vec4 outColor;\n"
+        "void main() {\n"
+        "    const vec3 lightDir = vec3(0.45, 0.75, 0.50);\n"
+        "    float ndotl = dot(inNormal, lightDir);\n"
+        "    float lit = 0.30 + (ndotl * 0.5 + 0.5);\n"
+        "    outColor = vec4(inColor.rgb * vec3(1.0, 0.15, 0.15) * lit, 1.0);\n"
+        "}\n";
+    static const char* k_green_frag =
+        "#version 450\n"
+        "layout(location = 0) in vec3 inNormal;\n"
+        "layout(location = 1) in vec4 inColor;\n"
+        "layout(location = 0) out vec4 outColor;\n"
+        "void main() {\n"
+        "    const vec3 lightDir = vec3(0.45, 0.75, 0.50);\n"
+        "    float ndotl = dot(inNormal, lightDir);\n"
+        "    float lit = 0.30 + (ndotl * 0.5 + 0.5);\n"
+        "    outColor = vec4(inColor.rgb * vec3(0.15, 1.0, 0.15) * lit, 1.0);\n"
+        "}\n";
+
+    TEST_ASSERT(write_text_file(frag_path, k_red_frag) == 0);
+    rmj_shader_watch* sw = rmj_shader_watch_create(dir);
+    TEST_ASSERT(sw != NULL);
+
+    rmj_window* win = rmj_window_create(&(rmj_window_desc){
+        .title = "ShaderHotReload", .width = w, .height = h, .headless = true
+    });
+    TEST_ASSERT(win != NULL);
+    rmj_rhi* rhi = rmj_rhi_create(&(rmj_rhi_desc){
+        .backend = backend, .mode = RMJ_RENDER_RASTER, .window = win, .width = w, .height = h
+    });
+    TEST_ASSERT(rhi != NULL);
+
+    static const rmj_vertex qv[4] = {
+        {{-0.75f, -0.75f, 0.0f}, {0, 0, 1}, {0, 0}, {1, 1, 1, 1}},
+        {{ 0.75f, -0.75f, 0.0f}, {0, 0, 1}, {1, 0}, {1, 1, 1, 1}},
+        {{ 0.75f,  0.75f, 0.0f}, {0, 0, 1}, {1, 1}, {1, 1, 1, 1}},
+        {{-0.75f,  0.75f, 0.0f}, {0, 0, 1}, {0, 1}, {1, 1, 1, 1}}
+    };
+    static const u32 qi[6] = {0, 1, 2, 0, 2, 3};
+    rmj_rhi_buffer_h vbo = rmj_rhi_create_buffer(rhi, &(rmj_rhi_buffer_desc){
+        .size = sizeof(qv), .usage = RMJ_RHI_BUFFER_VERTEX, .initial_data = qv
+    });
+    rmj_rhi_buffer_h ibo = rmj_rhi_create_buffer(rhi, &(rmj_rhi_buffer_desc){
+        .size = sizeof(qi), .usage = RMJ_RHI_BUFFER_INDEX, .initial_data = qi
+    });
+    rmj_rhi_material_h mat = rmj_rhi_create_material(rhi, &(rmj_rhi_material_desc){
+        .albedo = {1.0f, 1.0f, 1.0f}, .roughness = 0.5f
+    });
+    rmj_rhi_pipeline_h pip = rmj_rhi_create_pipeline(rhi, &(rmj_rhi_pipeline_desc){
+        .depth_test = true, .depth_write = true, .cull_backface = true
+    });
+
+    rmj_mat4 view = rmj_mat4_look_at(rmj_v3(0, 0, 2.5f), rmj_v3(0, 0, 0), rmj_v3(0, 1, 0));
+    rmj_mat4 proj = rmj_mat4_perspective(60.0f * (RMJ_PI / 180.0f), 1.0f, 0.1f, 50.0f);
+    rmj_rhi_draw_cmd dc = {
+        .pipeline = pip, .vbo = vbo, .ibo = ibo, .index_count = 6,
+        .model = rmj_mat4_identity(), .material = mat, .tint = rmj_v4(1, 1, 1, 1)
+    };
+
+    /* 1. Reload initial red shader & verify red-dominant center pixel */
+    TEST_ASSERT(rmj_rhi_hot_reload_shaders(rhi, dir));
+    TEST_ASSERT(rmj_rhi_begin_frame(rhi, rmj_v4(0.05f, 0.05f, 0.05f, 1.0f)));
+    rmj_rhi_cmd_set_camera(rhi, view, proj);
+    rmj_rhi_cmd_draw_indexed(rhi, &dc);
+    TEST_ASSERT(rmj_rhi_end_frame(rhi));
+
+    u32 fw = 0, fh = 0;
+    const u8* fb = rmj_rhi_get_framebuffer_rgba8(rhi, &fw, &fh);
+    TEST_ASSERT(fb != NULL);
+    size_t mid = ((size_t)(h / 2) * w + (w / 2)) * 4;
+    TEST_ASSERT(fb[mid + 0] > fb[mid + 1] + 50);
+
+    /* 2. Edit raster.frag on disk, catch via inotify, hot-reload live without restart */
+    (void)rmj_shader_watch_poll(sw); /* drain any creation event */
+    TEST_ASSERT(write_text_file(frag_path, k_green_frag) == 0);
+    TEST_ASSERT(rmj_shader_watch_poll(sw));
+    TEST_ASSERT(rmj_rhi_hot_reload_shaders(rhi, dir));
+
+    TEST_ASSERT(rmj_rhi_begin_frame(rhi, rmj_v4(0.05f, 0.05f, 0.05f, 1.0f)));
+    rmj_rhi_cmd_set_camera(rhi, view, proj);
+    rmj_rhi_cmd_draw_indexed(rhi, &dc);
+    TEST_ASSERT(rmj_rhi_end_frame(rhi));
+
+    fb = rmj_rhi_get_framebuffer_rgba8(rhi, &fw, &fh);
+    TEST_ASSERT(fb != NULL);
+    TEST_ASSERT(fb[mid + 1] > fb[mid + 0] + 50);
+
+    rmj_rhi_destroy_pipeline(rhi, pip);
+    rmj_rhi_destroy_material(rhi, mat);
+    rmj_rhi_destroy_buffer(rhi, ibo);
+    rmj_rhi_destroy_buffer(rhi, vbo);
+    rmj_rhi_destroy(rhi);
+    rmj_window_destroy(win);
+    rmj_shader_watch_destroy(sw);
+    return 0;
+}
+
+static int test_alloc_profiler_and_shader_hot_reload(void) {
+    /* 1. Tagged allocator stats */
+    rmj_alloc_stats s0 = rmj_alloc_get_stats();
+    void* blk = rmj_alloc(RMJ_MEM_RENDER, 1024);
+    TEST_ASSERT(blk != NULL);
+    rmj_alloc_stats s1 = rmj_alloc_get_stats();
+    TEST_ASSERT(s1.by_tag[RMJ_MEM_RENDER].live_bytes == s0.by_tag[RMJ_MEM_RENDER].live_bytes + 1024);
+    TEST_ASSERT(s1.by_tag[RMJ_MEM_RENDER].alloc_count == s0.by_tag[RMJ_MEM_RENDER].alloc_count + 1);
+    blk = rmj_realloc(RMJ_MEM_RENDER, blk, 2048);
+    TEST_ASSERT(blk != NULL);
+    rmj_alloc_stats s2 = rmj_alloc_get_stats();
+    TEST_ASSERT(s2.by_tag[RMJ_MEM_RENDER].live_bytes == s0.by_tag[RMJ_MEM_RENDER].live_bytes + 2048);
+    rmj_free(RMJ_MEM_RENDER, blk);
+    rmj_alloc_stats s3 = rmj_alloc_get_stats();
+    TEST_ASSERT(s3.by_tag[RMJ_MEM_RENDER].live_bytes == s0.by_tag[RMJ_MEM_RENDER].live_bytes);
+    TEST_ASSERT(strcmp(rmj_mem_tag_name(RMJ_MEM_VULKAN), "Vulkan") == 0);
+
+    /* 2. Profiler & budget accounting via headless engine */
+    rmj_engine* eng = rmj_engine_create(&(rmj_engine_config){
+        .title = "ProfTest", .width = 128, .height = 128, .headless = true,
+        .backend = RMJ_BACKEND_VULKAN, .render_mode = RMJ_RENDER_RASTER
+    });
+    TEST_ASSERT(eng != NULL);
+    rmj_engine_set_frame_budget_ms(eng, 0.001);
+    TEST_ASSERT(rmj_engine_step(eng, 1.0f / 60.0f));
+    rmj_engine_stats st = rmj_engine_get_stats(eng);
+    TEST_ASSERT(st.profiler.over_budget);
+    TEST_ASSERT(st.profiler.zone_count >= 4);
+    TEST_ASSERT(st.memory.total_live_bytes > 0);
+    rmj_engine_set_frame_budget_ms(eng, 500.0);
+    TEST_ASSERT(rmj_engine_step(eng, 1.0f / 60.0f));
+    st = rmj_engine_get_stats(eng);
+    TEST_ASSERT(!st.profiler.over_budget);
+    rmj_engine_destroy(eng);
+
+    /* 3. inotify shader hot-reload on Vulkan & OpenGL */
+    const char* test_dir = "/tmp/rmj_shader_watch_test";
+    const char* frag_path = "/tmp/rmj_shader_watch_test/raster.frag";
+    mkdir(test_dir, 0755);
+    TEST_ASSERT(verify_shader_reload_backend(RMJ_BACKEND_VULKAN, test_dir, frag_path) == 0);
+    TEST_ASSERT(verify_shader_reload_backend(RMJ_BACKEND_OPENGL, test_dir, frag_path) == 0);
+    unlink(frag_path);
+    rmdir(test_dir);
+    return 0;
+}
+
 int main(void) {
     rmj_log_set_level(RMJ_LOG_INFO);
     printf("=== Ramanuj Engine C11 Test Suite ===\n");
@@ -379,6 +541,9 @@ int main(void) {
 
     TEST_ASSERT(test_rhi_v2_conformance() == 0);
     printf("[PASS] RHI v2 handle lifecycle & Vulkan/OpenGL conformance\n");
+
+    TEST_ASSERT(test_alloc_profiler_and_shader_hot_reload() == 0);
+    printf("[PASS] Tagged allocator, frame profiler & inotify shader hot-reload\n");
 
     printf("All tests passed!\n");
     return 0;

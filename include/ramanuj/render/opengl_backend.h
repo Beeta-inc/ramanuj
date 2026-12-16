@@ -36,6 +36,7 @@ bool rmj_gl_backend_render(
     const u8* pt_rgba8_if_fallback
 );
 bool rmj_gl_backend_readback_rgba8(rmj_gl_backend* gl, u8* out_rgba8, u32 width, u32 height);
+bool rmj_gl_backend_reload_frag_glsl(rmj_gl_backend* gl, const char* frag_glsl_src);
 
 #ifdef __cplusplus
 }

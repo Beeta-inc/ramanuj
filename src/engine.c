@@ -1,7 +1,9 @@
 #include "ramanuj/engine.h"
+#include "ramanuj/core/alloc.h"
+#include "ramanuj/core/profiler.h"
 #include "ramanuj/core/log.h"
+#include "ramanuj/render/shader_watch.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 #define MAX_RENDER_INSTANCES 2048
@@ -14,6 +16,7 @@ struct rmj_engine {
     rmj_physics_world* phys;
     rmj_map* map;
     rmj_npc_world* npcs;
+    rmj_shader_watch* shader_watch;
 
     rmj_vec3 cam_pos;
     f32 cam_yaw;
@@ -35,7 +38,7 @@ struct rmj_engine {
 
 rmj_engine* rmj_engine_create(const rmj_engine_config* cfg) {
     if (!cfg) return NULL;
-    rmj_engine* e = (rmj_engine*)calloc(1, sizeof(rmj_engine));
+    rmj_engine* e = (rmj_engine*)rmj_calloc(RMJ_MEM_ENGINE, 1, sizeof(rmj_engine));
     if (!e) return NULL;
 
     e->cfg = *cfg;
@@ -105,8 +108,9 @@ rmj_engine* rmj_engine_create(const rmj_engine_config* cfg) {
     }
     rmj_npc_populate_from_map(e->npcs, e->map, e->phys);
 
-    e->inst_buf = (rmj_render_instance*)calloc(MAX_RENDER_INSTANCES, sizeof(rmj_render_instance));
-    e->line_buf = (rmj_debug_line*)calloc(MAX_DEBUG_LINES, sizeof(rmj_debug_line));
+    e->inst_buf = (rmj_render_instance*)rmj_calloc(RMJ_MEM_ENGINE, MAX_RENDER_INSTANCES, sizeof(rmj_render_instance));
+    e->line_buf = (rmj_debug_line*)rmj_calloc(RMJ_MEM_ENGINE, MAX_DEBUG_LINES, sizeof(rmj_debug_line));
+    e->shader_watch = rmj_shader_watch_create("shaders");
 
     e->cam_pos = rmj_v3(0.0f, 3.2f, 9.5f);
     e->cam_yaw = 0.0f;
@@ -123,14 +127,15 @@ rmj_engine* rmj_engine_create(const rmj_engine_config* cfg) {
 
 void rmj_engine_destroy(rmj_engine* e) {
     if (!e) return;
-    free(e->inst_buf);
-    free(e->line_buf);
+    rmj_shader_watch_destroy(e->shader_watch);
+    rmj_free(RMJ_MEM_ENGINE, e->inst_buf);
+    rmj_free(RMJ_MEM_ENGINE, e->line_buf);
     rmj_npc_world_destroy(e->npcs);
     rmj_map_destroy(e->map);
     rmj_physics_destroy(e->phys);
     rmj_rhi_destroy(e->rhi);
     rmj_window_destroy(e->window);
-    free(e);
+    rmj_free(RMJ_MEM_ENGINE, e);
 }
 
 static void handle_camera_input(rmj_engine* e, const rmj_input_state* in, f32 dt) {
@@ -171,6 +176,9 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
     if (!rmj_window_poll(e->window, &input)) {
         return false;
     }
+
+    rmj_prof_frame_begin();
+
     if (e->has_injected_input) {
         for (int k = 0; k < RMJ_KEY_COUNT; ++k) {
             if (e->injected_input.keys[k]) input.keys[k] = true;
@@ -191,19 +199,30 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
         rmj_rhi_resize(e->rhi, w, h);
     }
 
+    if (e->shader_watch && rmj_shader_watch_poll(e->shader_watch)) {
+        u32 z_sh = rmj_prof_zone_begin("ShaderReload");
+        rmj_engine_reload_shaders(e);
+        rmj_prof_zone_end(z_sh);
+    }
+
     handle_camera_input(e, &input, dt);
 
     if (!e->paused || e->force_sim_once) {
         e->force_sim_once = false;
         /* 1. Multi-layer NPC update */
+        u32 z_npc = rmj_prof_zone_begin("NPCUpdate");
         rmj_npc_world_update(e->npcs, dt, e->cam_pos, e->map, e->phys);
+        rmj_prof_zone_end(z_npc);
 
         /* 2. High-fidelity fixed-substep physics step */
+        u32 z_phys = rmj_prof_zone_begin("PhysicsStep");
         rmj_physics_step(e->phys, dt);
         rmj_map_sync_from_physics(e->map, e->phys);
+        rmj_prof_zone_end(z_phys);
     }
 
     /* 3. Build render scene */
+    u32 z_scene = rmj_prof_zone_begin("SceneCollect");
     rmj_vec3 fwd = rmj_v3_norm((rmj_vec3){
         -sinf(e->cam_yaw) * cosf(e->cam_pitch),
         sinf(e->cam_pitch),
@@ -250,8 +269,13 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
         .scene_dirty = e->scene_dirty
     };
     e->scene_dirty = false;
+    rmj_prof_zone_end(z_scene);
 
+    u32 z_rhi = rmj_prof_zone_begin("RHIRender");
     rmj_rhi_render_frame(e->rhi, &scene);
+    rmj_prof_zone_end(z_rhi);
+
+    rmj_prof_frame_end();
 
     u64 end_ns = rmj_time_ns();
     f64 ms = (f64)(end_ns - now) * 1e-6;
@@ -267,6 +291,8 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
     if (caps) e->stats.gpu = *caps;
     e->stats.active_backend = rmj_rhi_get_backend(e->rhi);
     e->stats.active_mode = rmj_rhi_get_mode(e->rhi);
+    e->stats.profiler = rmj_prof_get_snapshot();
+    e->stats.memory = rmj_alloc_get_stats();
 
     return true;
 }
@@ -346,6 +372,18 @@ bool rmj_engine_reload_world(rmj_engine* e, rmj_map* new_map) {
     rmj_npc_populate_from_map(e->npcs, e->map, e->phys);
     e->scene_dirty = true;
     return true;
+}
+
+void rmj_engine_set_frame_budget_ms(rmj_engine* e, f64 budget_ms) {
+    (void)e;
+    rmj_prof_set_budget_ms(budget_ms);
+}
+
+bool rmj_engine_reload_shaders(rmj_engine* e) {
+    if (!e || !e->rhi) return false;
+    bool ok = rmj_rhi_hot_reload_shaders(e->rhi, "shaders");
+    if (ok) e->scene_dirty = true;
+    return ok;
 }
 
 rmj_engine_stats rmj_engine_get_stats(const rmj_engine* e) {

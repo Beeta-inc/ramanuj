@@ -9,7 +9,7 @@
     "editor_tooling": { "current": 2, "target": 5, "note": "Qt6 viewport + 4 dock panels; needs Undo/Redo, Transform Gizmos, PIE rollback" },
     "asset_pipeline": { "current": 1, "target": 5, "note": "Binary .rmjmap + 5 built-ins; needs cgltf, KTX2, meshoptimizer, asset DB" },
     "scripting_gameplay": { "current": 2, "target": 5, "note": "C ABI + 4-layer NPC GOAP; needs ECS with reflection + hot-reload script VM" },
-    "cross_cutting": { "current": 2, "target": 5, "note": "CI, sanitizers, -Werror, portable build, 6 tests & Qt smoke test DONE; frame budget & profiler pending Q4 for Level 3" }
+    "cross_cutting": { "current": 3, "target": 5, "note": "CI, sanitizers (ASan/TSan), -Werror, tagged host allocator, hierarchical frame profiler & live shader hot-reload DONE (Gate 0.1)" }
   },
   "milestones": [
     {
@@ -26,9 +26,9 @@
         { "id": "Y1-Q2-2", "quarter": "Q2", "title": "Adopt GPU memory suballocator (VMA) replacing raw vkAllocateMemory", "hours": 60, "status": "DONE" },
         { "id": "Y1-Q3-1", "quarter": "Q3", "title": "RHI v2 handle-based resources (buffers, textures, pipelines, materials, command lists)", "hours": 130, "status": "DONE" },
         { "id": "Y1-Q3-2", "quarter": "Q3", "title": "Vulkan vs OpenGL conformance test suite", "hours": 50, "status": "DONE" },
-        { "id": "Y1-Q4-1", "quarter": "Q4", "title": "Runtime GLSL shader compilation & live hot-reload watcher on shaders/", "hours": 120, "status": "TODO" },
-        { "id": "Y1-Q4-2", "quarter": "Q4", "title": "Frame profiler (Tracy / built-in zones) & frame-budget accounting", "hours": 70, "status": "TODO" },
-        { "id": "Y1-Q4-3", "quarter": "Q4", "title": "Unified tagged host allocator (src/core/alloc.c / mimalloc)", "hours": 60, "status": "TODO" },
+        { "id": "Y1-Q4-1", "quarter": "Q4", "title": "Runtime GLSL shader compilation & live hot-reload watcher on shaders/", "hours": 120, "status": "DONE" },
+        { "id": "Y1-Q4-2", "quarter": "Q4", "title": "Frame profiler (Tracy / built-in zones) & frame-budget accounting", "hours": 70, "status": "DONE" },
+        { "id": "Y1-Q4-3", "quarter": "Q4", "title": "Unified tagged host allocator (src/core/alloc.c / mimalloc)", "hours": 60, "status": "DONE" },
         { "id": "Y1-BUF",  "quarter": "Buffer", "title": "Year 1 regression & profiling buffer", "hours": 250, "status": "TODO" }
       ]
     },
