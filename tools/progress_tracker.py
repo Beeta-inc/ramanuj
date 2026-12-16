@@ -40,6 +40,11 @@ def check_gate_01():
     has_ci = (ROOT / ".github" / "workflows" / "ci.yml").exists()
     split_vulkan = (ROOT / "src" / "render" / "vulkan").is_dir()
 
+    has_rhi_v2 = (
+        "rmj_rhi_create_buffer" in (ROOT / "include" / "ramanuj" / "render" / "rhi.h").read_text(errors="ignore")
+        and "test_rhi_v2_conformance" in (ROOT / "tests" / "test_engine.c").read_text(errors="ignore")
+    )
+
     bare_allocs = 0
     for f in (ROOT / "src").rglob("*.c"):
         if f.name == "alloc.c":
@@ -52,6 +57,7 @@ def check_gate_01():
         "Strict -Werror + ASan/TSan targets": has_werror and has_sanitizers,
         "GitHub Actions CI (.github/workflows/ci.yml)": has_ci,
         "Split Vulkan backend (src/render/vulkan/)": split_vulkan,
+        "RHI v2 handles & Vulkan/GL conformance test": has_rhi_v2,
         "Zero bare malloc/calloc outside alloc.c": (ROOT / "src" / "core" / "alloc.c").exists() and bare_allocs == 0,
         "Live shader watcher in src/": any("inotify" in f.read_text(errors="ignore") for f in (ROOT / "src").rglob("*.c")),
     }, bare_allocs

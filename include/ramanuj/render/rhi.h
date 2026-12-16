@@ -76,8 +76,71 @@ typedef struct rmj_render_scene {
     u32 light_count;
     const rmj_debug_line* debug_lines;
     u32 debug_line_count;
-    bool scene_dirty; /* Triggers BVH / TLAS rebuild & PT accumulation reset */
+    bool scene_dirty;
 } rmj_render_scene;
+
+/* ============================================================================
+ * RHI v2 — Handle-Based Persistent Resources & Command Encoding
+ * ============================================================================ */
+
+typedef struct rmj_rhi_buffer_h   { u32 id; } rmj_rhi_buffer_h;
+typedef struct rmj_rhi_texture_h  { u32 id; } rmj_rhi_texture_h;
+typedef struct rmj_rhi_material_h { u32 id; } rmj_rhi_material_h;
+typedef struct rmj_rhi_pipeline_h { u32 id; } rmj_rhi_pipeline_h;
+
+#define RMJ_RHI_HANDLE_VALID(h) ((h).id != 0)
+
+typedef enum rmj_rhi_buffer_usage {
+    RMJ_RHI_BUFFER_VERTEX = 1 << 0,
+    RMJ_RHI_BUFFER_INDEX  = 1 << 1,
+    RMJ_RHI_BUFFER_UNIFORM = 1 << 2,
+    RMJ_RHI_BUFFER_STORAGE = 1 << 3
+} rmj_rhi_buffer_usage;
+
+typedef struct rmj_rhi_buffer_desc {
+    size_t size;
+    u32 usage;
+    const void* initial_data;
+} rmj_rhi_buffer_desc;
+
+typedef enum rmj_rhi_tex_format {
+    RMJ_RHI_TEX_RGBA8 = 0,
+    RMJ_RHI_TEX_RGBA16F,
+    RMJ_RHI_TEX_D32F
+} rmj_rhi_tex_format;
+
+typedef struct rmj_rhi_texture_desc {
+    u32 width;
+    u32 height;
+    rmj_rhi_tex_format format;
+    const void* initial_data;
+} rmj_rhi_texture_desc;
+
+typedef struct rmj_rhi_material_desc {
+    rmj_vec3 albedo;
+    f32 roughness;
+    rmj_vec3 emission;
+    f32 metallic;
+    rmj_rhi_texture_h albedo_tex;
+} rmj_rhi_material_desc;
+
+typedef struct rmj_rhi_pipeline_desc {
+    bool depth_test;
+    bool depth_write;
+    bool cull_backface;
+} rmj_rhi_pipeline_desc;
+
+typedef struct rmj_rhi_draw_cmd {
+    rmj_rhi_pipeline_h pipeline;
+    rmj_rhi_buffer_h vbo;
+    rmj_rhi_buffer_h ibo;
+    u32 index_count;
+    u32 first_index;
+    i32 vertex_offset;
+    rmj_mat4 model;
+    rmj_rhi_material_h material;
+    rmj_vec4 tint;
+} rmj_rhi_draw_cmd;
 
 typedef struct rmj_rhi_desc {
     rmj_backend_type backend;
@@ -100,6 +163,28 @@ rmj_backend_type rmj_rhi_get_backend(const rmj_rhi* rhi);
 const rmj_gpu_caps* rmj_rhi_get_caps(const rmj_rhi* rhi);
 u32 rmj_rhi_get_pt_samples(const rmj_rhi* rhi);
 
+/* RHI v2 Resource Management */
+rmj_rhi_buffer_h   rmj_rhi_create_buffer(rmj_rhi* rhi, const rmj_rhi_buffer_desc* desc);
+bool               rmj_rhi_update_buffer(rmj_rhi* rhi, rmj_rhi_buffer_h h, size_t offset, const void* data, size_t size);
+void               rmj_rhi_destroy_buffer(rmj_rhi* rhi, rmj_rhi_buffer_h h);
+
+rmj_rhi_texture_h  rmj_rhi_create_texture(rmj_rhi* rhi, const rmj_rhi_texture_desc* desc);
+void               rmj_rhi_destroy_texture(rmj_rhi* rhi, rmj_rhi_texture_h h);
+
+rmj_rhi_material_h rmj_rhi_create_material(rmj_rhi* rhi, const rmj_rhi_material_desc* desc);
+bool               rmj_rhi_update_material(rmj_rhi* rhi, rmj_rhi_material_h h, const rmj_rhi_material_desc* desc);
+void               rmj_rhi_destroy_material(rmj_rhi* rhi, rmj_rhi_material_h h);
+
+rmj_rhi_pipeline_h rmj_rhi_create_pipeline(rmj_rhi* rhi, const rmj_rhi_pipeline_desc* desc);
+void               rmj_rhi_destroy_pipeline(rmj_rhi* rhi, rmj_rhi_pipeline_h h);
+
+/* RHI v2 Command Encoding */
+bool rmj_rhi_begin_frame(rmj_rhi* rhi, rmj_vec4 clear_color);
+void rmj_rhi_cmd_set_camera(rmj_rhi* rhi, rmj_mat4 view, rmj_mat4 proj);
+void rmj_rhi_cmd_draw_indexed(rmj_rhi* rhi, const rmj_rhi_draw_cmd* cmd);
+bool rmj_rhi_end_frame(rmj_rhi* rhi);
+
+/* High-level scene helper (caches scene meshes into RHI v2 buffers & encodes draw commands) */
 bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene);
 const u8* rmj_rhi_get_framebuffer_rgba8(const rmj_rhi* rhi, u32* out_w, u32* out_h);
 

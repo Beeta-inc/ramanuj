@@ -247,7 +247,7 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
         .light_count = e->map->light_count,
         .debug_lines = e->line_buf,
         .debug_line_count = line_count,
-        .scene_dirty = e->scene_dirty || (rmj_rhi_get_mode(e->rhi) == RMJ_RENDER_RASTER)
+        .scene_dirty = e->scene_dirty
     };
     e->scene_dirty = false;
 
