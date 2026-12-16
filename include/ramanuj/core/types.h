@@ -163,7 +163,9 @@ rmj_mat4 rmj_mat4_scale(rmj_vec3 s);
 rmj_mat4 rmj_mat4_from_quat(rmj_quat q);
 rmj_mat4 rmj_mat4_trs(rmj_vec3 t, rmj_quat r, rmj_vec3 s);
 rmj_mat4 rmj_mat4_perspective(f32 fov_rad, f32 aspect, f32 z_near, f32 z_far);
+rmj_mat4 rmj_mat4_ortho_zo(f32 left, f32 right, f32 bottom, f32 top, f32 z_near, f32 z_far);
 rmj_mat4 rmj_mat4_look_at(rmj_vec3 eye, rmj_vec3 target, rmj_vec3 up);
+rmj_mat4 rmj_mat4_inverse(rmj_mat4 m);
 rmj_vec4 rmj_mat4_mul_v4(rmj_mat4 m, rmj_vec4 v);
 
 /* Deterministic fast PRNG (xorshift32 / PCG-like) for path tracing & NPC variance */

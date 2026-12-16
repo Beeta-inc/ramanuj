@@ -293,6 +293,7 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
     e->stats.active_mode = rmj_rhi_get_mode(e->rhi);
     e->stats.profiler = rmj_prof_get_snapshot();
     e->stats.memory = rmj_alloc_get_stats();
+    e->stats.cull = rmj_rhi_get_cull_stats(e->rhi);
 
     return true;
 }

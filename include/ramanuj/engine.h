@@ -38,6 +38,7 @@ typedef struct rmj_engine_stats {
     rmj_render_mode active_mode;
     rmj_prof_frame_snap profiler;
     rmj_alloc_stats memory;
+    rmj_cull_stats cull;
 } rmj_engine_stats;
 
 typedef struct rmj_engine rmj_engine;

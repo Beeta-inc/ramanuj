@@ -17,7 +17,46 @@ typedef struct rmj_vk_draw_item {
     i32 vertex_offset;
     rmj_mat4 model;
     rmj_vec4 eff_tint;
+    f32 roughness;
+    f32 metallic;
+    f32 ao;
+    rmj_vec3 emission;
+    u32 tex_albedo_id;
+    u32 tex_normal_id;
+    u32 tex_mr_id;
+    u32 tex_ao_id;
+    u32 tex_emissive_id;
 } rmj_vk_draw_item;
+
+typedef struct rmj_backend_tex_ref {
+    u32 id;
+    u32 width;
+    u32 height;
+    const u8* rgba8;
+    u64 version;
+} rmj_backend_tex_ref;
+
+typedef struct rmj_backend_frame_params {
+    rmj_vec4 clear_color;
+    rmj_mat4 view;
+    rmj_mat4 proj;
+    rmj_vec3 cam_pos;
+    f32 near_z;
+    f32 far_z;
+    const rmj_vk_draw_item* visible_items;
+    u32 visible_count;
+    const rmj_vk_draw_item* shadow_items;
+    u32 shadow_count;
+    const rmj_csm_data* csm;
+    const rmj_cluster_ssbo_data* clusters;
+    const rmj_backend_tex_ref* textures;
+    u32 texture_count;
+    rmj_tonemap_op tonemap_op;
+    f32 exposure;
+    rmj_render_mode mode;
+    const u8* pt_rgba8_if_fallback;
+    bool use_legacy_raster_override;
+} rmj_backend_frame_params;
 
 rmj_vk_backend* rmj_vk_backend_create(const rmj_rhi_desc* desc, rmj_gpu_caps* out_caps);
 void rmj_vk_backend_destroy(rmj_vk_backend* vk);
@@ -27,6 +66,7 @@ void* rmj_vk_backend_create_buffer(rmj_vk_backend* vk, size_t size, u32 usage, c
 bool  rmj_vk_backend_update_buffer(rmj_vk_backend* vk, void* buf_handle, size_t offset, const void* data, size_t size);
 void  rmj_vk_backend_destroy_buffer(rmj_vk_backend* vk, void* buf_handle);
 
+bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_params* frame);
 bool rmj_vk_backend_execute_cmds(
     rmj_vk_backend* vk,
     rmj_vec4 clear_color,
@@ -45,6 +85,7 @@ bool rmj_vk_backend_render(
     const u8* pt_rgba8_if_fallback
 );
 bool rmj_vk_backend_readback_rgba8(rmj_vk_backend* vk, u8* out_rgba8, u32 width, u32 height);
+rmj_hdr_stats rmj_vk_backend_get_hdr_stats(const rmj_vk_backend* vk);
 bool rmj_vk_backend_reload_frag_spv(rmj_vk_backend* vk, const u32* frag_words, size_t frag_bytes);
 
 #ifdef __cplusplus

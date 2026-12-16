@@ -4,6 +4,9 @@
 #include "../core/types.h"
 #include "../core/platform.h"
 #include "bvh.h"
+#include "culling.h"
+#include "csm.h"
+#include "clustered.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -121,7 +124,12 @@ typedef struct rmj_rhi_material_desc {
     f32 roughness;
     rmj_vec3 emission;
     f32 metallic;
+    f32 ao; /* <= 0 defaults to 1.0 */
     rmj_rhi_texture_h albedo_tex;
+    rmj_rhi_texture_h normal_tex;
+    rmj_rhi_texture_h metallic_roughness_tex;
+    rmj_rhi_texture_h ao_tex;
+    rmj_rhi_texture_h emissive_tex;
 } rmj_rhi_material_desc;
 
 typedef struct rmj_rhi_pipeline_desc {
@@ -150,6 +158,9 @@ typedef struct rmj_rhi_desc {
     u32 height;
     bool enable_validation;
     u32 pt_max_bounces;
+    rmj_tonemap_op tonemap;
+    f32 exposure;
+    u32 shadow_res;
 } rmj_rhi_desc;
 
 typedef struct rmj_rhi rmj_rhi;
@@ -162,6 +173,12 @@ rmj_render_mode rmj_rhi_get_mode(const rmj_rhi* rhi);
 rmj_backend_type rmj_rhi_get_backend(const rmj_rhi* rhi);
 const rmj_gpu_caps* rmj_rhi_get_caps(const rmj_rhi* rhi);
 u32 rmj_rhi_get_pt_samples(const rmj_rhi* rhi);
+
+void rmj_rhi_set_tonemap(rmj_rhi* rhi, rmj_tonemap_op op, f32 exposure);
+void rmj_rhi_set_sun(rmj_rhi* rhi, rmj_vec3 dir_to_sun, rmj_vec3 color, f32 intensity);
+rmj_cull_stats rmj_rhi_get_cull_stats(const rmj_rhi* rhi);
+rmj_hdr_stats rmj_rhi_get_hdr_stats(const rmj_rhi* rhi);
+const rmj_csm_data* rmj_rhi_get_csm(const rmj_rhi* rhi);
 
 /* RHI v2 Resource Management */
 rmj_rhi_buffer_h   rmj_rhi_create_buffer(rmj_rhi* rhi, const rmj_rhi_buffer_desc* desc);

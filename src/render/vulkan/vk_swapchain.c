@@ -26,12 +26,50 @@ bool rmj_vk_swapchain_choose_format(rmj_vk_backend* vk) {
 }
 
 bool rmj_vk_targets_create(rmj_vk_backend* vk) {
+    u32 sres = vk->shadow_res ? vk->shadow_res : RMJ_CSM_DEFAULT_RES;
+    vk->shadow_res = sres;
+
     if (!rmj_vk_image_create(
             vk, vk->width, vk->height, VK_FORMAT_D32_SFLOAT,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT,
             &vk->depth_img)) {
         return false;
     }
+
+    if (!rmj_vk_image_create(
+            vk, sres * 2U, sres * 2U, VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT, &vk->shadow_atlas)) {
+        return false;
+    }
+    VkFramebufferCreateInfo sfbci = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = vk->shadow_render_pass,
+        .attachmentCount = 1,
+        .pAttachments = &vk->shadow_atlas.view,
+        .width = sres * 2U,
+        .height = sres * 2U,
+        .layers = 1
+    };
+    if (vkCreateFramebuffer(vk->device, &sfbci, NULL, &vk->shadow_fb) != VK_SUCCESS) return false;
+
+    if (!rmj_vk_image_create(
+            vk, vk->width, vk->height, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, &vk->hdr_color)) {
+        return false;
+    }
+    VkImageView hdr_atts[2] = {vk->hdr_color.view, vk->depth_img.view};
+    VkFramebufferCreateInfo hfbci = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = vk->hdr_render_pass,
+        .attachmentCount = 2,
+        .pAttachments = hdr_atts,
+        .width = vk->width,
+        .height = vk->height,
+        .layers = 1
+    };
+    if (vkCreateFramebuffer(vk->device, &hfbci, NULL, &vk->hdr_fb) != VK_SUCCESS) return false;
 
     if (vk->headless) {
         if (!rmj_vk_image_create(
@@ -115,6 +153,16 @@ bool rmj_vk_targets_create(rmj_vk_backend* vk) {
 }
 
 void rmj_vk_targets_destroy(rmj_vk_backend* vk) {
+    if (vk->hdr_fb) {
+        vkDestroyFramebuffer(vk->device, vk->hdr_fb, NULL);
+        vk->hdr_fb = VK_NULL_HANDLE;
+    }
+    rmj_vk_image_destroy(vk, &vk->hdr_color);
+    if (vk->shadow_fb) {
+        vkDestroyFramebuffer(vk->device, vk->shadow_fb, NULL);
+        vk->shadow_fb = VK_NULL_HANDLE;
+    }
+    rmj_vk_image_destroy(vk, &vk->shadow_atlas);
     rmj_vk_image_destroy(vk, &vk->depth_img);
     if (vk->offscreen_fb) {
         vkDestroyFramebuffer(vk->device, vk->offscreen_fb, NULL);
@@ -139,6 +187,113 @@ void rmj_vk_targets_destroy(rmj_vk_backend* vk) {
         vkDestroySwapchainKHR(vk->device, vk->swapchain, NULL);
         vk->swapchain = VK_NULL_HANDLE;
     }
+}
+
+static f32 half_to_f32(u16 h) {
+    u32 sign = (u32)(h & 0x8000u) << 16;
+    u32 exp = (h >> 10) & 0x1Fu;
+    u32 mant = h & 0x03FFu;
+    u32 bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    f32 out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+rmj_hdr_stats rmj_vk_backend_get_hdr_stats(const rmj_vk_backend* c_vk) {
+    rmj_vk_backend* vk = (rmj_vk_backend*)c_vk;
+    if (!vk) return (rmj_hdr_stats){0};
+    rmj_hdr_stats st = vk->last_hdr_stats;
+    if (!vk->headless || !vk->hdr_color.handle || !vk->hdr_readback.handle) return st;
+
+    vkWaitForFences(vk->device, 1, &vk->fence_frame, VK_TRUE, UINT64_MAX);
+    vkResetCommandBuffer(vk->cmd_buf, 0);
+
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    vkBeginCommandBuffer(vk->cmd_buf, &cbbi);
+
+    VkImageMemoryBarrier to_src = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = vk->hdr_color.handle,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT
+    };
+    vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_src);
+
+    VkBufferImageCopy reg = {
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .imageExtent = {vk->width, vk->height, 1}
+    };
+    vkCmdCopyImageToBuffer(vk->cmd_buf, vk->hdr_color.handle, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           vk->hdr_readback.handle, 1, &reg);
+
+    VkImageMemoryBarrier back_ro = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = vk->hdr_color.handle,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT
+    };
+    vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &back_ro);
+
+    vkEndCommandBuffer(vk->cmd_buf);
+
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &vk->cmd_buf
+    };
+    if (vkQueueSubmit(vk->graphics_queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return st;
+    vkQueueWaitIdle(vk->graphics_queue);
+
+    const u16* hpx = (const u16*)vk->hdr_readback.alloc.mapped;
+    if (!hpx) return st;
+
+    size_t count = (size_t)vk->width * vk->height;
+    f64 sum_lum = 0.0;
+    f32 max_lum = 0.0f;
+    u64 above1 = 0;
+    for (size_t i = 0; i < count; ++i) {
+        f32 r = half_to_f32(hpx[i * 4 + 0]);
+        f32 g = half_to_f32(hpx[i * 4 + 1]);
+        f32 b = half_to_f32(hpx[i * 4 + 2]);
+        f32 lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        if (lum > max_lum) max_lum = lum;
+        if (lum > 1.0f) above1++;
+        sum_lum += (f64)lum;
+    }
+    st.max_luminance = max_lum;
+    st.avg_luminance = count > 0 ? (f32)(sum_lum / (f64)count) : 0.0f;
+    st.hdr_pixels_above_1 = above1;
+    vk->last_hdr_stats = st;
+    return st;
 }
 
 bool rmj_vk_backend_readback_rgba8(rmj_vk_backend* vk, u8* out_rgba8, u32 width, u32 height) {

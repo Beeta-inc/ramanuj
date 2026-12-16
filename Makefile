@@ -45,6 +45,9 @@ CORE_SRCS := \
 
 RENDER_SRCS := \
 	src/render/shader_watch.c \
+	src/render/culling.c \
+	src/render/csm.c \
+	src/render/clustered.c \
 	src/render/bvh.c \
 	src/render/spirv_embed.c \
 	src/render/vulkan/vk_alloc.c \

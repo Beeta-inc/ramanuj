@@ -266,6 +266,7 @@ static int render_rhi_v2_test_scene(rmj_backend_type backend, u32 w, u32 h, u8* 
         .backend = backend, .mode = RMJ_RENDER_RASTER, .window = win, .width = w, .height = h
     });
     TEST_ASSERT(rhi != NULL);
+    rmj_rhi_set_tonemap(rhi, RMJ_TONEMAP_NONE, 1.0f);
 
     static const rmj_vertex quad_verts[4] = {
         {{-0.75f, -0.75f, 0.0f}, {0, 0, 1}, {0, 0}, {1, 1, 1, 1}},
@@ -517,6 +518,201 @@ static int test_alloc_profiler_and_shader_hot_reload(void) {
     return 0;
 }
 
+static int verify_y2_h1_backend(rmj_backend_type backend, u8* out_pbr_fb) {
+    const u32 w = 64, h = 64;
+    rmj_window* win = rmj_window_create(&(rmj_window_desc){
+        .title = "Y2H1Test", .width = w, .height = h, .headless = true
+    });
+    TEST_ASSERT(win != NULL);
+    rmj_rhi* rhi = rmj_rhi_create(&(rmj_rhi_desc){
+        .backend = backend, .mode = RMJ_RENDER_RASTER, .window = win, .width = w, .height = h,
+        .tonemap = RMJ_TONEMAP_ACES_FILMIC, .exposure = 1.0f, .shadow_res = 256
+    });
+    TEST_ASSERT(rhi != NULL);
+
+    /* 1. CSM split curve monotonicity */
+    rmj_map* map = rmj_map_create("y2_h1");
+    rmj_vec3 cam_pos = rmj_v3(0.0f, 3.0f, 7.0f);
+    rmj_vec3 cam_fwd = rmj_v3_norm(rmj_v3(0.0f, -0.25f, -1.0f));
+    rmj_mat4 view = rmj_mat4_look_at(cam_pos, rmj_v3_add(cam_pos, cam_fwd), rmj_v3(0, 1, 0));
+    rmj_mat4 proj = rmj_mat4_perspective(60.0f * (RMJ_PI / 180.0f), 1.0f, 0.1f, 200.0f);
+
+    /* Build scene: floor + big occluder wall + hidden box behind wall + off-frustum cube + roof shadow caster */
+    rmj_material floor_mat = {.albedo = {0.75f, 0.75f, 0.75f}, .roughness = 0.65f, .ior = 1.5f};
+    rmj_material glow_mat  = {.albedo = {0.9f, 0.6f, 0.2f}, .roughness = 0.2f, .metallic = 0.8f, .emission = {10.0f, 6.0f, 2.0f}, .ior = 1.5f};
+    rmj_map_add_material(map, &floor_mat);
+    rmj_map_add_material(map, &glow_mat);
+
+    rmj_map_entity e_floor = {.mesh_kind = RMJ_MESH_PLANE, .material_id = 0, .pos = {0, 0, 0}, .rot = rmj_quat_identity(), .scale = {24, 1, 24}, .is_static = true};
+    rmj_map_entity e_wall  = {.mesh_kind = RMJ_MESH_CUBE,  .material_id = 0, .pos = {0, 2.5f, -2.5f}, .rot = rmj_quat_identity(), .scale = {8.0f, 5.0f, 1.0f}, .is_static = true};
+    rmj_map_entity e_hid   = {.mesh_kind = RMJ_MESH_CUBE,  .material_id = 1, .pos = {0, 1.2f, -6.5f}, .rot = rmj_quat_identity(), .scale = {1.0f, 1.0f, 1.0f}};
+    rmj_map_entity e_far   = {.mesh_kind = RMJ_MESH_CUBE,  .material_id = 1, .pos = {-40.0f, 1.0f, -2.0f}, .rot = rmj_quat_identity(), .scale = {1.0f, 1.0f, 1.0f}};
+    rmj_map_entity e_vis   = {.mesh_kind = RMJ_MESH_CUBE,  .material_id = 1, .pos = {-2.2f, 1.2f, 1.5f}, .rot = rmj_quat_identity(), .scale = {1.0f, 1.0f, 1.0f}};
+    rmj_map_add_entity(map, &e_floor);
+    rmj_map_add_entity(map, &e_wall);
+    rmj_map_add_entity(map, &e_hid);
+    rmj_map_add_entity(map, &e_far);
+    rmj_map_add_entity(map, &e_vis);
+
+    rmj_pt_light pt1 = {.pos = {-2.0f, 2.8f, 2.5f}, .radius = 0.6f, .color = {1.0f, 0.7f, 0.3f}, .intensity = 24.0f};
+    rmj_pt_light pt2 = {.pos = {2.5f, 2.8f, 2.5f}, .radius = 0.6f, .color = {0.2f, 0.6f, 1.0f}, .intensity = 24.0f};
+    rmj_map_add_light(map, &pt1);
+    rmj_map_add_light(map, &pt2);
+
+    rmj_render_instance insts[16];
+    u32 icount = rmj_map_collect_render_instances(map, insts, 16);
+    rmj_render_scene sc = {
+        .camera = {.pos = cam_pos, .forward = cam_fwd, .right = {1, 0, 0}, .up = {0, 1, 0}, .fov_y_rad = 60.0f * (RMJ_PI / 180.0f), .aspect = 1.0f},
+        .view = view, .proj = proj,
+        .meshes = map->builtin_meshes, .mesh_count = 5,
+        .instances = insts, .instance_count = icount,
+        .materials = map->materials, .material_count = map->material_count,
+        .lights = map->lights, .light_count = map->light_count,
+        .scene_dirty = true
+    };
+    rmj_rhi_set_sun(rhi, rmj_v3(0.15f, 0.98f, 0.15f), rmj_v3(1.0f, 0.96f, 0.90f), 3.2f);
+    TEST_ASSERT(rmj_rhi_render_frame(rhi, &sc));
+
+    /* Verify Frustum + Hi-Z occlusion culling counts */
+    rmj_cull_stats cs = rmj_rhi_get_cull_stats(rhi);
+    TEST_ASSERT(cs.total_instances == 5);
+    TEST_ASSERT(cs.frustum_culled >= 1);
+    TEST_ASSERT(cs.occlusion_culled >= 1);
+    TEST_ASSERT(cs.visible_instances >= 2 && cs.visible_instances <= 3);
+
+    /* Verify CSM practical split ordering */
+    const rmj_csm_data* csm = rmj_rhi_get_csm(rhi);
+    TEST_ASSERT(csm != NULL && csm->cascade_count == 4);
+    TEST_ASSERT(csm->split_depths[0] > 0.1f &&
+                csm->split_depths[0] < csm->split_depths[1] &&
+                csm->split_depths[1] < csm->split_depths[2] &&
+                csm->split_depths[2] < csm->split_depths[3]);
+
+    /* Verify HDR RGBA16F preserves >1.0 bright emission before ACES tonemapping */
+    rmj_hdr_stats hdr_st = rmj_rhi_get_hdr_stats(rhi);
+    TEST_ASSERT(hdr_st.max_luminance > 5.0f);
+    TEST_ASSERT(hdr_st.hdr_pixels_above_1 > 0);
+    rmj_map_destroy(map);
+
+    /* 2. Verify Multi-Texture PBR + Shadow Casting directly on RHI v2 */
+    u8 alb_px[2 * 2 * 4] = {
+        255, 200, 80, 255,   220, 170, 60, 255,
+        220, 170, 60, 255,   255, 200, 80, 255
+    };
+    u8 nrm_px[2 * 2 * 4] = {
+        128, 128, 255, 255,  140, 128, 252, 255,
+        128, 140, 252, 255,  128, 128, 255, 255
+    };
+    u8 mr_px[2 * 2 * 4] = {
+        255, 90, 200, 255,   255, 90, 200, 255,
+        255, 90, 200, 255,   255, 90, 200, 255
+    };
+    rmj_rhi_texture_h t_alb = rmj_rhi_create_texture(rhi, &(rmj_rhi_texture_desc){.width = 2, .height = 2, .format = RMJ_RHI_TEX_RGBA8, .initial_data = alb_px});
+    rmj_rhi_texture_h t_nrm = rmj_rhi_create_texture(rhi, &(rmj_rhi_texture_desc){.width = 2, .height = 2, .format = RMJ_RHI_TEX_RGBA8, .initial_data = nrm_px});
+    rmj_rhi_texture_h t_mr  = rmj_rhi_create_texture(rhi, &(rmj_rhi_texture_desc){.width = 2, .height = 2, .format = RMJ_RHI_TEX_RGBA8, .initial_data = mr_px});
+    TEST_ASSERT(RMJ_RHI_HANDLE_VALID(t_alb) && RMJ_RHI_HANDLE_VALID(t_nrm) && RMJ_RHI_HANDLE_VALID(t_mr));
+
+    static const rmj_vertex floor_v[4] = {
+        {{-4.0f, 0.0f,  4.0f}, {0, 1, 0}, {0, 0}, {1, 1, 1, 1}},
+        {{ 4.0f, 0.0f,  4.0f}, {0, 1, 0}, {2, 0}, {1, 1, 1, 1}},
+        {{ 4.0f, 0.0f, -4.0f}, {0, 1, 0}, {2, 2}, {1, 1, 1, 1}},
+        {{-4.0f, 0.0f, -4.0f}, {0, 1, 0}, {0, 2}, {1, 1, 1, 1}}
+    };
+    static const rmj_vertex roof_v[4] = {
+        {{-1.2f, 2.2f,  1.2f}, {0, 1, 0}, {0, 0}, {1, 1, 1, 1}},
+        {{ 1.2f, 2.2f,  1.2f}, {0, 1, 0}, {1, 0}, {1, 1, 1, 1}},
+        {{ 1.2f, 2.2f, -1.2f}, {0, 1, 0}, {1, 1}, {1, 1, 1, 1}},
+        {{-1.2f, 2.2f, -1.2f}, {0, 1, 0}, {0, 1}, {1, 1, 1, 1}}
+    };
+    static const u32 q_idx[6] = {0, 1, 2, 0, 2, 3};
+
+    rmj_rhi_buffer_h fv = rmj_rhi_create_buffer(rhi, &(rmj_rhi_buffer_desc){sizeof(floor_v), RMJ_RHI_BUFFER_VERTEX, floor_v});
+    rmj_rhi_buffer_h rv = rmj_rhi_create_buffer(rhi, &(rmj_rhi_buffer_desc){sizeof(roof_v), RMJ_RHI_BUFFER_VERTEX, roof_v});
+    rmj_rhi_buffer_h qi = rmj_rhi_create_buffer(rhi, &(rmj_rhi_buffer_desc){sizeof(q_idx), RMJ_RHI_BUFFER_INDEX, q_idx});
+    rmj_rhi_material_h pbr_mat = rmj_rhi_create_material(rhi, &(rmj_rhi_material_desc){
+        .albedo = {1, 1, 1}, .roughness = 0.45f, .metallic = 0.8f, .ao = 1.0f,
+        .albedo_tex = t_alb, .normal_tex = t_nrm, .metallic_roughness_tex = t_mr
+    });
+    rmj_rhi_pipeline_h pip = rmj_rhi_create_pipeline(rhi, &(rmj_rhi_pipeline_desc){true, true, true});
+
+    rmj_mat4 look_down = rmj_mat4_look_at(rmj_v3(0.0f, 3.6f, 5.2f), rmj_v3(0.0f, 0.0f, 0.0f), rmj_v3(0, 1, 0));
+    rmj_mat4 persp = rmj_mat4_perspective(60.0f * (RMJ_PI / 180.0f), 1.0f, 0.1f, 60.0f);
+    rmj_rhi_set_sun(rhi, rmj_v3(0.0f, 1.0f, 0.0f), rmj_v3(1.0f, 1.0f, 1.0f), 3.0f);
+
+    TEST_ASSERT(rmj_rhi_begin_frame(rhi, rmj_v4(0.05f, 0.07f, 0.10f, 1.0f)));
+    rmj_rhi_cmd_set_camera(rhi, look_down, persp);
+    rmj_rhi_cmd_draw_indexed(rhi, &(rmj_rhi_draw_cmd){
+        .pipeline = pip, .vbo = fv, .ibo = qi, .index_count = 6,
+        .model = rmj_mat4_identity(), .material = pbr_mat, .tint = rmj_v4(1, 1, 1, 1)
+    });
+    rmj_rhi_cmd_draw_indexed(rhi, &(rmj_rhi_draw_cmd){
+        .pipeline = pip, .vbo = rv, .ibo = qi, .index_count = 6,
+        .model = rmj_mat4_identity(), .material = pbr_mat, .tint = rmj_v4(1, 1, 1, 1)
+    });
+    TEST_ASSERT(rmj_rhi_end_frame(rhi));
+
+    u32 fw = 0, fh = 0;
+    const u8* fb = rmj_rhi_get_framebuffer_rgba8(rhi, &fw, &fh);
+    TEST_ASSERT(fb != NULL && fw == w && fh == h);
+    memcpy(out_pbr_fb, fb, (size_t)w * h * 4);
+
+    /* Roof at y=2.2 casts a crisp shadow onto floor origin (0,0,0) at screen center vs sunlit foreground floor */
+    size_t shadow_px = ((size_t)(h / 2) * w + (w / 2)) * 4;
+    size_t sunlit_px = ((size_t)(h * 82 / 100) * w + (w * 18 / 100)) * 4;
+    int sh_lum = (int)fb[shadow_px + 0] + (int)fb[shadow_px + 1] + (int)fb[shadow_px + 2];
+    int lt_lum = (int)fb[sunlit_px + 0] + (int)fb[sunlit_px + 1] + (int)fb[sunlit_px + 2];
+    TEST_ASSERT(lt_lum > sh_lum + 30);
+
+    rmj_rhi_destroy_pipeline(rhi, pip);
+    rmj_rhi_destroy_material(rhi, pbr_mat);
+    rmj_rhi_destroy_buffer(rhi, fv);
+    rmj_rhi_destroy_buffer(rhi, rv);
+    rmj_rhi_destroy_buffer(rhi, qi);
+    rmj_rhi_destroy_texture(rhi, t_alb);
+    rmj_rhi_destroy_texture(rhi, t_nrm);
+    rmj_rhi_destroy_texture(rhi, t_mr);
+    rmj_rhi_destroy(rhi);
+    rmj_window_destroy(win);
+    return 0;
+}
+
+static int test_y2_h1_hdr_csm_culling_pbr(void) {
+    /* Verify Clustered light assignment directly */
+    rmj_cluster_ssbo_data* cl = (rmj_cluster_ssbo_data*)rmj_calloc(RMJ_MEM_RENDER, 1, sizeof(rmj_cluster_ssbo_data));
+    TEST_ASSERT(cl != NULL);
+    rmj_pt_light pts[2] = {
+        {.pos = {0.0f, 1.5f, -4.0f}, .radius = 0.6f, .color = {1.0f, 0.4f, 0.2f}, .intensity = 20.0f},
+        {.pos = {2.0f, 1.5f, -12.0f}, .radius = 0.8f, .color = {0.2f, 0.7f, 1.0f}, .intensity = 30.0f}
+    };
+    rmj_mat4 v = rmj_mat4_look_at(rmj_v3(0, 2, 4), rmj_v3(0, 1, -4), rmj_v3(0, 1, 0));
+    rmj_cluster_assign_lights(cl, v, 60.0f * (RMJ_PI / 180.0f), 1.0f, 0.1f, 200.0f, pts, 2);
+    TEST_ASSERT(cl->light_count == 2 && cl->total_assigned_indices > 0);
+    rmj_free(RMJ_MEM_RENDER, cl);
+
+    const u32 w = 64, h = 64;
+    u8* vk_fb = (u8*)malloc((size_t)w * h * 4);
+    u8* gl_fb = (u8*)malloc((size_t)w * h * 4);
+    TEST_ASSERT(vk_fb && gl_fb);
+
+    TEST_ASSERT(verify_y2_h1_backend(RMJ_BACKEND_VULKAN, vk_fb) == 0);
+    TEST_ASSERT(verify_y2_h1_backend(RMJ_BACKEND_OPENGL, gl_fb) == 0);
+
+    u64 diff_sum = 0;
+    size_t px = (size_t)w * h;
+    for (size_t i = 0; i < px; ++i) {
+        diff_sum += (u64)abs((int)vk_fb[i * 4 + 0] - (int)gl_fb[i * 4 + 0]);
+        diff_sum += (u64)abs((int)vk_fb[i * 4 + 1] - (int)gl_fb[i * 4 + 1]);
+        diff_sum += (u64)abs((int)vk_fb[i * 4 + 2] - (int)gl_fb[i * 4 + 2]);
+    }
+    f64 mean_diff = (f64)diff_sum / (f64)(px * 3);
+    printf("  [INFO] Y2-H1 HDR+CSM+PBR Vulkan vs OpenGL mean diff: %.3f / 255\n", mean_diff);
+    TEST_ASSERT(mean_diff < 12.0);
+
+    free(vk_fb);
+    free(gl_fb);
+    return 0;
+}
+
 int main(void) {
     rmj_log_set_level(RMJ_LOG_INFO);
     printf("=== Ramanuj Engine C11 Test Suite ===\n");
@@ -544,6 +740,9 @@ int main(void) {
 
     TEST_ASSERT(test_alloc_profiler_and_shader_hot_reload() == 0);
     printf("[PASS] Tagged allocator, frame profiler & inotify shader hot-reload\n");
+
+    TEST_ASSERT(test_y2_h1_hdr_csm_culling_pbr() == 0);
+    printf("[PASS] Year 2 H1: HDR ACES, CSM shadows, Frustum/Hi-Z culling & Clustered PBR\n");
 
     printf("All tests passed!\n");
     return 0;

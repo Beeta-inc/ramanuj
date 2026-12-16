@@ -18,6 +18,7 @@ void* rmj_gl_backend_create_buffer(rmj_gl_backend* gl, size_t size, u32 usage, c
 bool  rmj_gl_backend_update_buffer(rmj_gl_backend* gl, void* buf_handle, size_t offset, const void* data, size_t size);
 void  rmj_gl_backend_destroy_buffer(rmj_gl_backend* gl, void* buf_handle);
 
+bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_params* frame);
 bool rmj_gl_backend_execute_cmds(
     rmj_gl_backend* gl,
     rmj_vec4 clear_color,
@@ -36,6 +37,7 @@ bool rmj_gl_backend_render(
     const u8* pt_rgba8_if_fallback
 );
 bool rmj_gl_backend_readback_rgba8(rmj_gl_backend* gl, u8* out_rgba8, u32 width, u32 height);
+rmj_hdr_stats rmj_gl_backend_get_hdr_stats(const rmj_gl_backend* gl);
 bool rmj_gl_backend_reload_frag_glsl(rmj_gl_backend* gl, const char* frag_glsl_src);
 
 #ifdef __cplusplus

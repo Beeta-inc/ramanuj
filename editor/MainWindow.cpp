@@ -426,8 +426,8 @@ void MainWindow::refreshGpuCaps() {
     }
 
     m_gpuCapsLabel->setText(
-        QString("Device: %1 (Vulkan %2.%3 | SW:%4 | AS:%5 | RT:%6)\n"
-                "Profiler: Frame %7 / %8 ms (%9) | Heap: %10 / peak %11 MB | Zones: [%12]")
+        QString("Device: %1 (Vulkan %2.%3 | SW:%4 | AS:%5 | RT:%6 | HDR:ACES+CSM)\n"
+                "Profiler: Frame %7 / %8 ms (%9) | Cull: %10/%11 vis (F:%12 O:%13) | Heap: %14 / %15 MB | [%16]")
             .arg(QString::fromUtf8(st.gpu.device_name))
             .arg(st.gpu.api_version_major)
             .arg(st.gpu.api_version_minor)
@@ -437,6 +437,10 @@ void MainWindow::refreshGpuCaps() {
             .arg(st.profiler.frame_ms, 0, 'f', 2)
             .arg(st.profiler.budget_ms, 0, 'f', 2)
             .arg(st.profiler.over_budget ? "OVER BUDGET" : "ON BUDGET")
+            .arg(st.cull.visible_instances)
+            .arg(st.cull.total_instances)
+            .arg(st.cull.frustum_culled)
+            .arg(st.cull.occlusion_culled)
             .arg(live_mb, 0, 'f', 2)
             .arg(peak_mb, 0, 'f', 2)
             .arg(zonesStr.isEmpty() ? "idle" : zonesStr)

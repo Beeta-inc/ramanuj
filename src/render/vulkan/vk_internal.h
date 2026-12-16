@@ -68,11 +68,50 @@ typedef struct rmj_vk_blas_entry {
     u32 tri_count;
 } rmj_vk_blas_entry;
 
+#define RMJ_VK_TEX_CACHE_CAP 32U
+#define RMJ_VK_PBR_SETS_CAP  64U
+
+typedef struct rmj_vk_cached_tex {
+    bool used;
+    u32 id;
+    u64 version;
+    u32 width;
+    u32 height;
+    rmj_vk_image img;
+} rmj_vk_cached_tex;
+
+typedef struct rmj_vk_pbr_pc {
+    rmj_mat4 model;
+    rmj_vec4 albedo_rough;
+    rmj_vec4 emit_metal;
+    f32 ao;
+    u32 has_normal_map;
+    f32 _pad0;
+    f32 _pad1;
+} rmj_vk_pbr_pc;
+
+typedef struct rmj_vk_frame_ubo {
+    rmj_mat4 view;
+    rmj_mat4 proj;
+    rmj_vec4 cam_pos_near;
+    rmj_vec4 sun_dir_int;
+    rmj_vec4 sun_col_far;
+    rmj_vec4 csm_meta;
+    rmj_vec4 csm_splits;
+    rmj_mat4 csm_vp[4];
+} rmj_vk_frame_ubo;
+
+typedef struct rmj_vk_tonemap_pc {
+    f32 exposure;
+    i32 op;
+} rmj_vk_tonemap_pc;
+
 struct rmj_vk_backend {
     rmj_window* window;
     bool headless;
     u32 width;
     u32 height;
+    u32 shadow_res;
 
     VkInstance instance;
     VkPhysicalDevice phys_dev;
@@ -93,14 +132,38 @@ struct rmj_vk_backend {
     VkRenderPass render_pass;
     VkFramebuffer* framebuffers;
 
-    /* Headless offscreen target when no surface */
+    /* Headless offscreen LDR target when no surface */
     rmj_vk_image offscreen_color;
     VkFramebuffer offscreen_fb;
     rmj_vk_image depth_img;
 
-    /* Raster & fullscreen pipelines */
+    /* Y2-H1 CSM Shadow Atlas (2x2 quadrants of shadow_res^2) & HDR RGBA16F Target */
+    rmj_vk_image shadow_atlas;
+    VkRenderPass shadow_render_pass;
+    VkFramebuffer shadow_fb;
+    VkPipeline shadow_pipeline;
+    VkSampler shadow_sampler;
+
+    rmj_vk_image hdr_color;
+    VkRenderPass hdr_render_pass;
+    VkFramebuffer hdr_fb;
+    rmj_vk_buffer hdr_readback;
+    rmj_hdr_stats last_hdr_stats;
+
+    /* Legacy / Hot-reload raster & HDR PBR & Tonemap pipelines */
     VkPipelineLayout raster_layout;
     VkPipeline raster_pipeline;
+    VkPipeline hdr_legacy_pipeline;
+
+    VkDescriptorSetLayout pbr_desc_layout;
+    VkDescriptorPool pbr_desc_pool;
+    VkDescriptorSet pbr_sets[RMJ_VK_PBR_SETS_CAP];
+    VkPipelineLayout pbr_layout;
+    VkPipeline pbr_pipeline;
+
+    VkPipelineLayout tonemap_layout;
+    VkPipeline tonemap_pipeline;
+    VkDescriptorSet tonemap_desc_set;
 
     VkDescriptorSetLayout fs_desc_layout;
     VkDescriptorPool desc_pool;
@@ -108,13 +171,21 @@ struct rmj_vk_backend {
     VkPipelineLayout fs_layout;
     VkPipeline fs_pipeline;
     VkSampler fs_sampler;
+    VkSampler pbr_sampler;
     rmj_vk_image pt_image;
     rmj_vk_buffer pt_staging;
     rmj_vk_buffer readback;
 
+    rmj_vk_buffer frame_ubo;
+    rmj_vk_buffer cluster_ssbo;
+    rmj_vk_buffer tex_staging;
+    rmj_vk_image tex_default_white;
+    rmj_vk_image tex_default_normal;
+    rmj_vk_cached_tex tex_cache[RMJ_VK_TEX_CACHE_CAP];
+
     VkShaderModule comp_clear_mod;
 
-    /* Dynamic geometry buffers (grow on demand, no hardcoded mesh count cap) */
+    /* Dynamic geometry buffers */
     rmj_vk_buffer vbo;
     rmj_vk_buffer ibo;
     u32* mesh_v_offsets;
@@ -174,6 +245,13 @@ void rmj_vk_pipelines_destroy(rmj_vk_backend* vk);
 bool rmj_vk_pt_resources_create(rmj_vk_backend* vk);
 void rmj_vk_pt_resources_destroy(rmj_vk_backend* vk);
 void rmj_vk_record_pt_upload(rmj_vk_backend* vk, const u8* rgba8);
+void rmj_vk_descriptors_update_hdr_target(rmj_vk_backend* vk);
+void rmj_vk_sync_frame_textures(rmj_vk_backend* vk, const rmj_backend_tex_ref* textures, u32 tex_count);
+VkDescriptorSet rmj_vk_bind_pbr_material_set(
+    rmj_vk_backend* vk,
+    u32 set_slot,
+    u32 alb_id, u32 nrm_id, u32 mr_id, u32 ao_id, u32 em_id
+);
 
 /* vk_raytracing.c */
 void rmj_vk_rt_build_scene_as(rmj_vk_backend* vk, const rmj_render_scene* scene);
