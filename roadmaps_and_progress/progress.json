@@ -1,0 +1,95 @@
+{
+  "project": "Ramanuj Engine",
+  "baseline_commit": "442d502",
+  "baseline_loc": 8750,
+  "target_version": "v1.0",
+  "total_capacity_hours_planned": 5400,
+  "scorecard": {
+    "renderer_fidelity": { "current": 1, "target": 5, "note": "Vulkan/OpenGL raster + CPU SAH-BVH path tracer; needs RHI v2, HDR, CSM, culling" },
+    "editor_tooling": { "current": 2, "target": 5, "note": "Qt6 viewport + 4 dock panels; needs Undo/Redo, Transform Gizmos, PIE rollback" },
+    "asset_pipeline": { "current": 1, "target": 5, "note": "Binary .rmjmap + 5 built-ins; needs cgltf, KTX2, meshoptimizer, asset DB" },
+    "scripting_gameplay": { "current": 2, "target": 5, "note": "C ABI + 4-layer NPC GOAP; needs ECS with reflection + hot-reload script VM" },
+    "cross_cutting": { "current": 2, "target": 5, "note": "Warnings, 6 tests, Qt smoke test, .rmjmap versioning; adding CI, sanitizers, frame budget" }
+  },
+  "milestones": [
+    {
+      "id": "Y1",
+      "release": "0.1",
+      "title": "Platform & Iteration Loop",
+      "hours": 1000,
+      "items": [
+        { "id": "Y1-Q1-1", "quarter": "Q1", "title": "Portable Makefile (pkg-config Qt6 libexecdir, PATH python3)", "hours": 10, "status": "TODO" },
+        { "id": "Y1-Q1-2", "quarter": "Q1", "title": "Strict compiler flags (-Werror), debug/release/asan/tsan targets", "hours": 30, "status": "TODO" },
+        { "id": "Y1-Q1-3", "quarter": "Q1", "title": "GitHub Actions CI (.github/workflows/ci.yml) under Xvfb", "hours": 40, "status": "TODO" },
+        { "id": "Y1-Q1-4", "quarter": "Q1", "title": "README reality alignment & progress tracking infrastructure", "hours": 40, "status": "TODO" },
+        { "id": "Y1-Q2-1", "quarter": "Q2", "title": "Split vulkan_backend.c into src/render/vulkan/ (device, swapchain, pipeline, descriptor, raytracing)", "hours": 140, "status": "TODO" },
+        { "id": "Y1-Q2-2", "quarter": "Q2", "title": "Adopt GPU memory suballocator (VMA) replacing raw vkAllocateMemory", "hours": 60, "status": "TODO" },
+        { "id": "Y1-Q3-1", "quarter": "Q3", "title": "RHI v2 handle-based resources (buffers, textures, pipelines, materials, command lists)", "hours": 130, "status": "TODO" },
+        { "id": "Y1-Q3-2", "quarter": "Q3", "title": "Vulkan vs OpenGL conformance test suite", "hours": 50, "status": "TODO" },
+        { "id": "Y1-Q4-1", "quarter": "Q4", "title": "Runtime GLSL shader compilation & live hot-reload watcher on shaders/", "hours": 120, "status": "TODO" },
+        { "id": "Y1-Q4-2", "quarter": "Q4", "title": "Frame profiler (Tracy / built-in zones) & frame-budget accounting", "hours": 70, "status": "TODO" },
+        { "id": "Y1-Q4-3", "quarter": "Q4", "title": "Unified tagged host allocator (src/core/alloc.c / mimalloc)", "hours": 60, "status": "TODO" },
+        { "id": "Y1-BUF",  "quarter": "Buffer", "title": "Year 1 regression & profiling buffer", "hours": 250, "status": "TODO" }
+      ]
+    },
+    {
+      "id": "Y2",
+      "release": "0.3",
+      "title": "Render Targets, Lighting & External Content",
+      "hours": 1100,
+      "items": [
+        { "id": "Y2-H1-1", "quarter": "H1", "title": "HDR framebuffer & tonemapping in raster path", "hours": 120, "status": "TODO" },
+        { "id": "Y2-H1-2", "quarter": "H1", "title": "Cascaded Shadow Maps (CSM)", "hours": 150, "status": "TODO" },
+        { "id": "Y2-H1-3", "quarter": "H1", "title": "Frustum & occlusion culling", "hours": 120, "status": "TODO" },
+        { "id": "Y2-H1-4", "quarter": "H1", "title": "Clustered forward shading & multi-texture PBR material system", "hours": 160, "status": "TODO" },
+        { "id": "Y2-H2-1", "quarter": "H2", "title": "glTF mesh/scene import (cgltf) & LOD/vertex opt (meshoptimizer)", "hours": 180, "status": "TODO" },
+        { "id": "Y2-H2-2", "quarter": "H2", "title": "GPU compressed textures (KTX2 / Basis Universal) & stable Asset IDs", "hours": 180, "status": "TODO" },
+        { "id": "Y2-H2-3", "quarter": "H2", "title": "Async asset loading & GPU skinning (rmj_vertex bone weights for NPCs)", "hours": 190, "status": "TODO" }
+      ]
+    },
+    {
+      "id": "Y3",
+      "release": "0.5",
+      "title": "Buildable Game Framework & Editor Level 3",
+      "hours": 1100,
+      "items": [
+        { "id": "Y3-H1-1", "quarter": "H1", "title": "ECS with reflection (flecs) + migrate map entities & NPC layers", "hours": 300, "status": "TODO" },
+        { "id": "Y3-H1-2", "quarter": "H1", "title": "Event system & hot-reload embedded scripting (Angelscript / WAMR)", "hours": 250, "status": "TODO" },
+        { "id": "Y3-H2-1", "quarter": "H2", "title": "Jolt Physics behind rmj_physics_* + spatial broadphase", "hours": 200, "status": "TODO" },
+        { "id": "Y3-H2-2", "quarter": "H2", "title": "Audio (miniaudio) & animation state machine", "hours": 150, "status": "TODO" },
+        { "id": "Y3-H2-3", "quarter": "H2", "title": "Editor Level 3: Undo/Redo stack, 3D Transform Gizmos, PIE rollback", "hours": 200, "status": "TODO" }
+      ]
+    },
+    {
+      "id": "Y4",
+      "release": "0.7",
+      "title": "Modern Visuals, Dynamic GI & Advanced VFX",
+      "hours": 1000,
+      "items": [
+        { "id": "Y4-H1-1", "quarter": "H1", "title": "Virtualized geometry (Cluster LOD on meshoptimizer + GPU indirect draw)", "hours": 500, "status": "TODO" },
+        { "id": "Y4-H2-1", "quarter": "H2", "title": "DDGI dynamic global illumination & reflections", "hours": 250, "status": "TODO" },
+        { "id": "Y4-H2-2", "quarter": "H2", "title": "Hardware RT shaders consuming BLAS/TLAS + Virtual Shadow Maps + Async Compute", "hours": 250, "status": "TODO" }
+      ]
+    },
+    {
+      "id": "Y5",
+      "release": "0.9",
+      "title": "Content at Scale, Material Graphs & Streaming",
+      "hours": 800,
+      "items": [
+        { "id": "Y5-H1-1", "quarter": "H1", "title": "Content browser, drag-and-drop import, node material graph, GPU VFX/particles, plugin API", "hours": 400, "status": "TODO" },
+        { "id": "Y5-H2-1", "quarter": "H2", "title": "Cooked binary asset format, dependency graph, world streaming cells, CI memory/perf budgets", "hours": 400, "status": "TODO" }
+      ]
+    },
+    {
+      "id": "Y6",
+      "release": "1.0",
+      "title": "Release, Hardware Matrix & Documentation",
+      "hours": 400,
+      "items": [
+        { "id": "Y6-S1", "quarter": "H1", "title": "Public API freeze, header docs, 3 sample projects, 3-vendor GPU matrix, packaging, crash reporting", "hours": 250, "status": "TODO" },
+        { "id": "Y6-BUF", "quarter": "H2", "title": "Stabilisation & cross-driver QA buffer", "hours": 150, "status": "TODO" }
+      ]
+    }
+  ]
+}

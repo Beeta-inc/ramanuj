@@ -2,14 +2,36 @@
 CC      := gcc
 CXX     := g++
 AR      := ar
-MOC     := /usr/lib/qt6/libexec/moc
+PYTHON  ?= python3
 
-CFLAGS   := -std=c11 -O2 -g -Wall -Wextra -Wshadow -D_POSIX_C_SOURCE=200809L -Iinclude
-CXXFLAGS := -std=c++17 -O2 -g -Wall -Wextra -Iinclude -Ieditor $(shell pkg-config --cflags Qt6Widgets Qt6Gui Qt6Core)
-LDFLAGS  := -lvulkan -lGL -lX11 -lm -lpthread
+QT_LIBEXEC := $(shell pkg-config --variable=libexecdir Qt6Core 2>/dev/null)
+MOC        := $(if $(QT_LIBEXEC),$(QT_LIBEXEC)/moc,$(shell command -v moc 2>/dev/null || command -v moc-qt6 2>/dev/null))
+
+BUILD_TYPE ?= debug
+ifeq ($(BUILD_TYPE),release)
+    OPT_FLAGS := -O3 -DNDEBUG
+    SAN_FLAGS :=
+    OUT_SUB   := release
+else ifeq ($(BUILD_TYPE),asan)
+    OPT_FLAGS := -O1 -g -fno-omit-frame-pointer
+    SAN_FLAGS := -fsanitize=address,undefined
+    OUT_SUB   := asan
+else ifeq ($(BUILD_TYPE),tsan)
+    OPT_FLAGS := -O1 -g -fno-omit-frame-pointer
+    SAN_FLAGS := -fsanitize=thread
+    OUT_SUB   := tsan
+else
+    OPT_FLAGS := -O2 -g
+    SAN_FLAGS :=
+    OUT_SUB   :=
+endif
+
+CFLAGS   := -std=c11 $(OPT_FLAGS) $(SAN_FLAGS) -Wall -Wextra -Werror -Wshadow -D_POSIX_C_SOURCE=200809L -Iinclude
+CXXFLAGS := -std=c++17 $(OPT_FLAGS) $(SAN_FLAGS) -Wall -Wextra -Werror -Iinclude -Ieditor $(shell pkg-config --cflags Qt6Widgets Qt6Gui Qt6Core)
+LDFLAGS  := $(SAN_FLAGS) -lvulkan -lGL -lX11 -lm -lpthread
 QTLIBS   := $(shell pkg-config --libs Qt6Widgets Qt6Gui Qt6Core)
 
-BUILD_DIR := build
+BUILD_DIR := $(if $(OUT_SUB),build/$(OUT_SUB),build)
 OBJ_DIR   := $(BUILD_DIR)/obj
 MOC_DIR   := $(BUILD_DIR)/moc
 
@@ -66,7 +88,7 @@ DESIGNER_TARGET := $(BUILD_DIR)/ramanuj_designer
 
 DEPS := $(ENGINE_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) $(TEST_OBJ:.o=.d) $(EDITOR_OBJS:.o=.d) $(EDITOR_MOC_OBJS:.o=.d)
 
-.PHONY: all runtime designer test smoke-designer run-pt clean shaders
+.PHONY: all runtime designer test smoke-designer release asan tsan run-pt shaders progress clean
 
 all: $(LIB_TARGET) $(APP_TARGET) $(TEST_TARGET) $(DESIGNER_TARGET)
 
@@ -113,13 +135,27 @@ test: $(TEST_TARGET) $(DESIGNER_TARGET)
 smoke-designer: $(DESIGNER_TARGET)
 	QT_QPA_PLATFORM=offscreen ./$(DESIGNER_TARGET) --smoke-test
 
+release:
+	$(MAKE) BUILD_TYPE=release all
+
+asan:
+	$(MAKE) BUILD_TYPE=asan $(TEST_TARGET)
+	./build/asan/ramanuj_tests
+
+tsan:
+	$(MAKE) BUILD_TYPE=tsan $(TEST_TARGET)
+	./build/tsan/ramanuj_tests
+
 run-pt: $(APP_TARGET)
 	./$(APP_TARGET) --headless --mode=pathtrace --width=320 --height=180 --frames=8 --save-ppm=$(BUILD_DIR)/pathtrace_preview.ppm
 
 shaders:
-	/home/noywrit/.venv/bin/python3 tools/gen_spirv.py
+	$(PYTHON) tools/gen_spirv.py
+
+progress:
+	$(PYTHON) tools/progress_tracker.py
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf build
 
 -include $(DEPS)
