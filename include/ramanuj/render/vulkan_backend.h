@@ -87,6 +87,7 @@ bool rmj_vk_backend_render(
 bool rmj_vk_backend_readback_rgba8(rmj_vk_backend* vk, u8* out_rgba8, u32 width, u32 height);
 rmj_hdr_stats rmj_vk_backend_get_hdr_stats(const rmj_vk_backend* vk);
 bool rmj_vk_backend_reload_frag_spv(rmj_vk_backend* vk, const u32* frag_words, size_t frag_bytes);
+void rmj_vk_backend_invalidate_as(rmj_vk_backend* vk);
 
 #ifdef __cplusplus
 }

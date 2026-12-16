@@ -165,29 +165,35 @@ static int find_body_index(const rmj_physics_world* world, u32 body_id) {
     return -1;
 }
 
+static void refresh_body_mass_and_bounds(rmj_rigid_body* b) {
+    b->rot = rmj_quat_norm(b->rot);
+    if (b->layer_mask == 0) b->layer_mask = 1;
+    if (b->collide_mask == 0) b->collide_mask = 0xFFFFFFFFu;
+
+    if (b->flags & (RMJ_BODY_STATIC | RMJ_BODY_KINEMATIC)) {
+        b->mass = 0.0f;
+        b->inv_mass = 0.0f;
+        b->inv_inertia_local = rmj_v3(0.0f, 0.0f, 0.0f);
+        b->vel = rmj_v3(0.0f, 0.0f, 0.0f);
+        b->ang_vel = rmj_v3(0.0f, 0.0f, 0.0f);
+    } else {
+        if (b->mass <= 0.0f) b->mass = 1.0f;
+        b->inv_mass = 1.0f / b->mass;
+        b->inv_inertia_local = compute_inv_inertia(b->collider, b->mass);
+        b->flags &= ~RMJ_BODY_SLEEPING;
+    }
+
+    if (b->linear_damping <= 0.0f) b->linear_damping = 0.02f;
+    if (b->angular_damping <= 0.0f) b->angular_damping = 0.04f;
+    if (b->friction <= 0.0f) b->friction = 0.55f;
+    update_body_aabb(b);
+}
+
 u32 rmj_physics_add_body(rmj_physics_world* world, const rmj_rigid_body* body_desc) {
     if (!world || !body_desc || world->body_count >= world->max_bodies) return 0;
     rmj_rigid_body b = *body_desc;
     b.id = world->next_body_id++;
-    b.rot = rmj_quat_norm(b.rot);
-    if (b.layer_mask == 0) b.layer_mask = 1;
-    if (b.collide_mask == 0) b.collide_mask = 0xFFFFFFFFu;
-
-    if (b.flags & (RMJ_BODY_STATIC | RMJ_BODY_KINEMATIC)) {
-        b.mass = 0.0f;
-        b.inv_mass = 0.0f;
-        b.inv_inertia_local = rmj_v3(0.0f, 0.0f, 0.0f);
-    } else {
-        if (b.mass <= 0.0f) b.mass = 1.0f;
-        b.inv_mass = 1.0f / b.mass;
-        b.inv_inertia_local = compute_inv_inertia(b.collider, b.mass);
-    }
-
-    if (b.linear_damping <= 0.0f) b.linear_damping = 0.02f;
-    if (b.angular_damping <= 0.0f) b.angular_damping = 0.04f;
-    if (b.friction <= 0.0f) b.friction = 0.55f;
-    update_body_aabb(&b);
-
+    refresh_body_mass_and_bounds(&b);
     world->bodies[world->body_count++] = b;
     return b.id;
 }
@@ -197,7 +203,20 @@ bool rmj_physics_remove_body(rmj_physics_world* world, u32 body_id) {
     int idx = find_body_index(world, body_id);
     if (idx < 0) return false;
     world->bodies[idx] = world->bodies[--world->body_count];
+    for (u32 j = 0; j < world->joint_count;) {
+        if (world->joints[j].body_a == body_id || world->joints[j].body_b == body_id) {
+            world->joints[j] = world->joints[--world->joint_count];
+        } else {
+            j++;
+        }
+    }
+    world->contact_count = 0;
     return true;
+}
+
+void rmj_physics_update_body(rmj_physics_world* world, u32 body_id) {
+    rmj_rigid_body* b = rmj_physics_get_body(world, body_id);
+    if (b) refresh_body_mass_and_bounds(b);
 }
 
 rmj_rigid_body* rmj_physics_get_body(rmj_physics_world* world, u32 body_id) {

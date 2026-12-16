@@ -121,6 +121,7 @@ void rmj_physics_clear(rmj_physics_world* world);
 
 u32 rmj_physics_add_body(rmj_physics_world* world, const rmj_rigid_body* body_desc);
 bool rmj_physics_remove_body(rmj_physics_world* world, u32 body_id);
+void rmj_physics_update_body(rmj_physics_world* world, u32 body_id);
 rmj_rigid_body* rmj_physics_get_body(rmj_physics_world* world, u32 body_id);
 const rmj_rigid_body* rmj_physics_get_body_const(const rmj_physics_world* world, u32 body_id);
 u32 rmj_physics_body_count(const rmj_physics_world* world);

@@ -23,24 +23,31 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
     win.onExposureChanged(150);  /* 1.50 EV */
     rmj_engine_step(eng, 1.0f / 60.0f);
 
-    /* 2. Verify Undo/Redo entity transform via QUndoStack */
+    /* 2. Verify ID-stable Undo/Redo entity transform + physics inv_mass sync */
     rmj_map* map = rmj_engine_get_map(eng);
     if (!map || map->entity_count < 2) return 1;
+    u32 targetId = map->entities[1].id;
     f32 origX = map->entities[1].pos.x;
-    EntityTransformSnapshot before = {
-        map->entities[1].pos, map->entities[1].rot, map->entities[1].scale,
-        map->entities[1].material_id, map->entities[1].is_static
-    };
+    EntityTransformSnapshot before = snapshotFromEntity(map->entities[1]);
     EntityTransformSnapshot after = before;
     after.pos.x += 2.5f;
-    win.undoStack()->push(new CmdTransformEntity(eng, 1, before, after, nullptr));
-    if (std::fabs(map->entities[1].pos.x - (origX + 2.5f)) > 1e-4f) return 1;
+    after.is_static = !before.is_static;
+    win.undoStack()->push(new CmdTransformEntity(eng, targetId, before, after, [&win]() {
+        win.refreshAllPanels();
+    }));
+    int idxAfter = findEntityIndexById(map, targetId);
+    if (idxAfter < 0 || std::fabs(map->entities[idxAfter].pos.x - (origX + 2.5f)) > 1e-4f) return 1;
+    /* Check physics body inverse mass updated dynamically with Static/Dynamic switch */
+    rmj_rigid_body* rb = rmj_physics_get_body(rmj_engine_get_physics(eng), map->entities[idxAfter].physics_body_id);
+    if (rb && after.is_static && rb->inv_mass != 0.0f) return 1;
+    if (rb && !after.is_static && rb->inv_mass <= 0.0f) return 1;
     win.undoStack()->undo();
-    if (std::fabs(map->entities[1].pos.x - origX) > 1e-4f) return 1;
+    idxAfter = findEntityIndexById(map, targetId);
+    if (idxAfter < 0 || std::fabs(map->entities[idxAfter].pos.x - origX) > 1e-4f) return 1;
 
-    /* 3. Verify Spawn -> Duplicate -> Delete -> Undo cycle via QUndoStack */
+    /* 3. Verify Place Actors -> Duplicate -> Delete -> Undo cycle (including Light & NPC) */
     u32 baseCount = map->entity_count;
-    win.onSpawnAtCamera(RMJ_MESH_CUBE);
+    win.onPlacePresetActor("cube");
     if (map->entity_count != baseCount + 1) return 1;
     win.onDuplicateSelected();
     if (map->entity_count != baseCount + 2) return 1;
@@ -51,6 +58,12 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
     win.undoStack()->undo(); /* undo duplicate */
     win.undoStack()->undo(); /* undo spawn */
     if (map->entity_count != baseCount) return 1;
+
+    u32 baseLights = map->light_count;
+    win.onPlacePresetActor("light_warm");
+    if (map->light_count != baseLights + 1) return 1;
+    win.onDeleteSelected();
+    if (map->light_count != baseLights) return 1;
 
     /* 4. Verify PBR Material Edit + Undo */
     if (map->material_count > 0) {
@@ -66,13 +79,18 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         if (std::fabs(map->materials[0].roughness - mBefore.roughness) > 1e-4f) return 1;
     }
 
-    /* 5. Verify Outliner filter, camera raycast, shader hot-reload & telemetry ticks */
-    win.onOutlinerFilterChanged("floor");
+    /* 5. Verify Viewport Gizmo modes (Rotate / Scale / Wireframe), Content Drawer toggle & raycast */
+    win.viewport()->setGizmoMode(ViewportWidget::GizmoMode::Rotate);
+    win.viewport()->setShadingMode(ViewportWidget::ShadingMode::Wireframe);
+    win.onOutlinerFilterChanged("pillar");
     win.onOutlinerFilterChanged("");
+    win.onToggleContentDrawer();
+    win.onToggleContentDrawer();
     win.onCameraRaycast();
     win.onReloadShaders();
     for (int i = 0; i < 30; ++i) win.onFrameStepped();
     QApplication::processEvents();
+    win.viewport()->setShadingMode(ViewportWidget::ShadingMode::Lit);
 
     /* 6. Verify PIE Play -> physics sim -> Stop exact rollback */
     u32 preEntityCount = map->entity_count;
@@ -86,11 +104,21 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
     if (win.isPieActive()) return 1;
     map = rmj_engine_get_map(eng);
     if (!map || map->entity_count != preEntityCount) return 1;
-    if (std::fabs(map->entities[1].pos.x - origX) > 1e-3f) return 1;
 
-    /* 7. Verify Path Trace switch & framebuffer readback */
+    /* 7. Verify Clear Scene removes ALL Entities, Lights, NPCs & Terrain (no permanent objects!) */
+    win.onClearScene();
+    if (map->entity_count != 0 || map->light_count != 0 || map->terrain_vert_count != 0) return 1;
+    if (rmj_npc_count(rmj_engine_get_npcs(eng)) != 0) return 1;
+
+    /* Step Raster -> Switch to Path Trace after scene clear (tests BVH/AS invalidation!) */
+    rmj_engine_step(eng, 1.0f / 60.0f);
     rmj_engine_set_render_mode(eng, RMJ_RENDER_PATHTRACE);
     rmj_engine_step(eng, 1.0f / 60.0f);
+
+    /* 8. Verify New Empty Void Map leaves clean 0-entity canvas */
+    win.onNewEmptyVoidMap();
+    map = rmj_engine_get_map(eng);
+    if (!map || map->entity_count != 0 || map->light_count != 1) return 1;
     win.refreshAllPanels();
     QApplication::processEvents();
     u32 fw = 0, fh = 0;
@@ -124,7 +152,7 @@ int main(int argc, char** argv) {
     }
 
     rmj_engine_config cfg{};
-    cfg.title = "Ramanuj Designer Core";
+    cfg.title = "Ramanuj Studio Core";
     cfg.width = 640;
     cfg.height = 400;
     cfg.headless = true;

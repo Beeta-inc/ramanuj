@@ -633,7 +633,14 @@ void rmj_map_populate_physics(rmj_map* map, rmj_physics_world* phys) {
 }
 
 void rmj_map_sync_entity_to_physics(rmj_map_entity* ent, rmj_physics_world* phys) {
-    if (!ent || !phys || !ent->has_physics) return;
+    if (!ent || !phys) return;
+    if (!ent->has_physics) {
+        if (ent->physics_body_id != 0) {
+            rmj_physics_remove_body(phys, ent->physics_body_id);
+            ent->physics_body_id = 0;
+        }
+        return;
+    }
     if (ent->physics_body_id == 0) {
         rmj_rigid_body rb;
         memset(&rb, 0, sizeof(rb));
@@ -646,6 +653,7 @@ void rmj_map_sync_entity_to_physics(rmj_map_entity* ent, rmj_physics_world* phys
     configure_body_from_entity(rb, ent);
     rb->vel = rmj_v3(0.0f, 0.0f, 0.0f);
     rb->ang_vel = rmj_v3(0.0f, 0.0f, 0.0f);
+    rmj_physics_update_body(phys, ent->physics_body_id);
 }
 
 rmj_map* rmj_map_clone(const rmj_map* src) {
@@ -699,6 +707,30 @@ bool rmj_map_remove_light(rmj_map* map, u32 idx) {
     }
     map->light_count--;
     return true;
+}
+
+bool rmj_map_remove_npc_spawn(rmj_map* map, u32 idx) {
+    if (!map || idx >= map->npc_spawn_count) return false;
+    for (u32 i = idx; i + 1 < map->npc_spawn_count; ++i) {
+        map->npc_spawns[i] = map->npc_spawns[i + 1];
+    }
+    map->npc_spawn_count--;
+    return true;
+}
+
+void rmj_map_clear_terrain(rmj_map* map) {
+    if (!map) return;
+    rmj_free(RMJ_MEM_WORLD, map->terrain.heights);
+    map->terrain.heights = NULL;
+    map->terrain.grid_x = 0;
+    map->terrain.grid_z = 0;
+    rmj_free(RMJ_MEM_WORLD, map->terrain_verts);
+    rmj_free(RMJ_MEM_WORLD, map->terrain_indices);
+    map->terrain_verts = NULL;
+    map->terrain_indices = NULL;
+    map->terrain_vert_count = 0;
+    map->terrain_index_count = 0;
+    map->builtin_meshes[RMJ_MESH_TERRAIN] = (rmj_render_mesh){NULL, 0, NULL, 0};
 }
 
 void rmj_map_sync_from_physics(rmj_map* map, const rmj_physics_world* phys) {

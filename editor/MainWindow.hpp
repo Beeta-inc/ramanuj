@@ -11,7 +11,10 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSlider>
+#include <QStackedWidget>
+#include <QTabWidget>
 #include <QTableWidget>
+#include <QTreeWidget>
 #include <QUndoStack>
 
 #include "EditorCommands.hpp"
@@ -27,26 +30,32 @@ public:
     void refreshAllPanels();
     void logMessage(const QString& msg);
 
-    /* Exposed for headless UI verification in --smoke-test */
+    /* Exposed for headless / automated verification in --smoke-test */
     void togglePiePlay(bool play);
     bool isPieActive() const { return m_pieSnapshot != nullptr; }
     QUndoStack* undoStack() const { return m_undoStack; }
+    EditorSelection currentSelection() const { return m_selection; }
+    void selectActor(EditorSelection sel);
 
 public slots:
     void onTimeOfDayChanged(int value);
     void onTonemapChanged(int idx);
     void onExposureChanged(int value);
     void onOutlinerFilterChanged(const QString& text);
-    void onSpawnAtCamera(int meshKind);
+    void onPlacePresetActor(const QString& presetId);
     void onDuplicateSelected();
     void onDeleteSelected();
+    void onClearScene();
+    void onNewEmptyVoidMap();
+    void onClearTerrain();
     void onReloadShaders();
     void onCameraRaycast();
     void onFrameStepped();
     void onShowAbout();
+    void onToggleContentDrawer();
 
 private slots:
-    void onNewMap();
+    void onNewStudioFloorMap();
     void onOpenMap();
     void onSaveMap();
     void onExportPpm();
@@ -59,24 +68,29 @@ private slots:
     void onStepFrame();
     void onBudgetChanged(double ms);
 
-    void onGizmoModeSelected(ViewportWidget::GizmoMode mode);
-    void onGridSnapToggled(bool checked);
-
-    void onEntitySelected(int row);
-    void onViewportEntityPicked(int entityIdx);
-    void onViewportGizmoDragging(int entityIdx);
-    void onViewportTransformCommitted(int entityIdx, EntityTransformSnapshot before, EntityTransformSnapshot after);
+    void onOutlinerItemSelected();
+    void onOutlinerDoubleClicked(QTreeWidgetItem* item, int column);
+    void onOutlinerContextMenu(const QPoint& pos);
+    void onViewportSelectionPicked(EditorSelection sel);
+    void onViewportActorDragging(EditorSelection sel);
+    void onEntityTransformCommitted(u32 entityId, EntityTransformSnapshot before, EntityTransformSnapshot after);
+    void onLightMovedCommitted(u32 lightIdx, rmj_pt_light before, rmj_pt_light after);
+    void onNpcMovedCommitted(u32 npcId, rmj_vec3 beforePos, f32 beforeYaw, rmj_vec3 afterPos, f32 afterYaw);
 
     void onApplyEntityInspector();
     void onPickMaterialColor();
     void onApplyMaterialEdits();
+    void onMakeMaterialUnique();
 
-    void onSpawnEntity();
-    void onSpawnLight();
-    void onSpawnNpc();
+    void onPickLightColor();
+    void onApplyLightEdits();
+
+    void onApplyNpcEdits();
+    void onDeleteNpcDirect();
+
     void onFocusSelected();
-
     void onSunIntensityChanged(int value);
+    void onRebuildTerrain();
 
     void onDamageSelectedNpc();
     void onRagdollSelectedNpc();
@@ -87,20 +101,30 @@ private slots:
     void onDropCrate();
     void onLaunchSphere();
 
+    void onContentCategoryChanged(int row);
+    void onContentItemActivated(QListWidgetItem* item);
+
 private:
     void setupMenusAndToolbar();
+    void setupPlaceActorsDock();
     void setupOutlinerDock();
     void setupDetailsAndSystemsDock();
-    void setupProfilerConsoleDock();
+    void setupBottomDrawerDock();
 
     void refreshOutliner();
-    void populateEntityInspector();
-    void populateMaterialInspector();
+    void populateInspectorForSelection();
+    void populateEntityInspector(u32 entityId);
+    void populateMaterialInspector(u32 matId);
+    void populateLightInspector(u32 lightIdx);
+    void populateNpcInspector(u32 npcId);
     void refreshNpcTable();
     void refreshPhysicsStats();
     void refreshLightingAndHdrStats();
     void refreshProfilerAndConsole();
+    void refreshContentBrowser();
     void updateMaterialSwatchStyle(rmj_vec3 albedo);
+    void updateLightSwatchStyle(rmj_vec3 color);
+    void resetLayout();
 
     rmj_engine* m_engine;
     ViewportWidget* m_viewport = nullptr;
@@ -110,34 +134,34 @@ private:
     f32 m_pieSavedCamYaw = 0.0f;
     f32 m_pieSavedCamPitch = 0.0f;
 
-    /* Docks (for Reset Layout) */
+    /* UE5 5-Dock Topology */
+    QDockWidget* m_placeDock = nullptr;
     QDockWidget* m_outlinerDock = nullptr;
     QDockWidget* m_detailsDock = nullptr;
-    QDockWidget* m_profilerDock = nullptr;
+    QDockWidget* m_bottomDock = nullptr;
 
-    /* Toolbar controls */
-    QPushButton* m_toolSelectBtn = nullptr;
-    QPushButton* m_toolMoveBtn = nullptr;
-    QPushButton* m_toolScaleBtn = nullptr;
-    QCheckBox* m_snapCheck = nullptr;
+    /* Main Toolbar */
     QPushButton* m_pieBtn = nullptr;
     QPushButton* m_playPauseBtn = nullptr;
     QComboBox* m_modeCombo = nullptr;
     QComboBox* m_scaleCombo = nullptr;
 
-    /* Left Outliner & Placer */
-    QLineEdit* m_outlinerFilter = nullptr;
-    QListWidget* m_entityList = nullptr;
-    QComboBox* m_spawnMeshCombo = nullptr;
-    QComboBox* m_spawnMatCombo = nullptr;
-    QDoubleSpinBox* m_spawnX = nullptr;
-    QDoubleSpinBox* m_spawnY = nullptr;
-    QDoubleSpinBox* m_spawnZ = nullptr;
-    QCheckBox* m_spawnDynamic = nullptr;
-    QComboBox* m_spawnFactionCombo = nullptr;
+    /* Left Dock: Place Actors Palette */
+    QLineEdit* m_placeFilter = nullptr;
+    QComboBox* m_placeCategoryCombo = nullptr;
+    QListWidget* m_placeList = nullptr;
 
-    /* Details & PBR Material Tab */
-    QLabel* m_selTitleLabel = nullptr;
+    /* Right Top Dock: Hierarchical World Outliner */
+    QLineEdit* m_outlinerFilter = nullptr;
+    QTreeWidget* m_outlinerTree = nullptr;
+
+    /* Right Bottom Dock: Details Stack + World Settings + Systems */
+    QTabWidget* m_rightTabs = nullptr;
+    QStackedWidget* m_detailsStack = nullptr; /* 0=None, 1=Entity, 2=Light, 3=NPC, 4=Terrain */
+
+    /* Details Page 1: Entity */
+    QLineEdit* m_entNameEdit = nullptr;
+    QLabel* m_entMetaLabel = nullptr;
     QDoubleSpinBox* m_selPosX = nullptr;
     QDoubleSpinBox* m_selPosY = nullptr;
     QDoubleSpinBox* m_selPosZ = nullptr;
@@ -147,9 +171,10 @@ private:
     QDoubleSpinBox* m_selScaleX = nullptr;
     QDoubleSpinBox* m_selScaleY = nullptr;
     QDoubleSpinBox* m_selScaleZ = nullptr;
+    QCheckBox* m_selHasPhysCheck = nullptr;
     QCheckBox* m_selStaticCheck = nullptr;
+    QDoubleSpinBox* m_selMassSpin = nullptr;
     QComboBox* m_selMatCombo = nullptr;
-
     QPushButton* m_matColorBtn = nullptr;
     QSlider* m_matRoughSlider = nullptr;
     QLabel* m_matRoughLabel = nullptr;
@@ -160,7 +185,27 @@ private:
     QDoubleSpinBox* m_matEmitB = nullptr;
     QDoubleSpinBox* m_matIorSpin = nullptr;
 
-    /* World, Sun & HDR Tab */
+    /* Details Page 2: Point Light */
+    QLabel* m_lightTitleLabel = nullptr;
+    QDoubleSpinBox* m_lightPosX = nullptr;
+    QDoubleSpinBox* m_lightPosY = nullptr;
+    QDoubleSpinBox* m_lightPosZ = nullptr;
+    QPushButton* m_lightColorBtn = nullptr;
+    QDoubleSpinBox* m_lightIntensitySpin = nullptr;
+    QDoubleSpinBox* m_lightRadiusSpin = nullptr;
+
+    /* Details Page 3: AI NPC */
+    QLabel* m_npcTitleLabel = nullptr;
+    QDoubleSpinBox* m_npcPosX = nullptr;
+    QDoubleSpinBox* m_npcPosY = nullptr;
+    QDoubleSpinBox* m_npcPosZ = nullptr;
+    QDoubleSpinBox* m_npcYawSpin = nullptr;
+    QLabel* m_npcLiveStatsLabel = nullptr;
+
+    /* Details Page 4: Terrain */
+    QLabel* m_terrainInfoLabel = nullptr;
+
+    /* World Settings Tab */
     QSlider* m_todSlider = nullptr;
     QLabel* m_todLabel = nullptr;
     QSlider* m_sunIntSlider = nullptr;
@@ -170,24 +215,28 @@ private:
     QLabel* m_exposureLabel = nullptr;
     QLabel* m_hdrTelemetryLabel = nullptr;
     QLabel* m_csmTelemetryLabel = nullptr;
+    QSlider* m_gravSlider = nullptr;
+    QLabel* m_gravLabel = nullptr;
 
-    /* NPC & Physics Tabs */
+    /* Systems Tab (NPC & Physics) */
     QTableWidget* m_npcTable = nullptr;
     QLabel* m_physStatsLabel = nullptr;
     QLabel* m_rayResultLabel = nullptr;
-    QSlider* m_gravSlider = nullptr;
-    QLabel* m_gravLabel = nullptr;
     QCheckBox* m_debugDrawCheck = nullptr;
 
-    /* Bottom Profiler, Memory & Console */
+    /* Bottom Dock: Content Drawer + Log + Profiler */
+    QTabWidget* m_bottomTabs = nullptr;
+    QListWidget* m_contentCategories = nullptr;
+    QListWidget* m_contentItems = nullptr;
+    QLineEdit* m_contentFilter = nullptr;
+    QPlainTextEdit* m_console = nullptr;
     QProgressBar* m_budgetBar = nullptr;
     QDoubleSpinBox* m_budgetSpin = nullptr;
     QLabel* m_profZonesLabel = nullptr;
     QLabel* m_memoryStatsLabel = nullptr;
     QLabel* m_gpuCapsLabel = nullptr;
-    QPlainTextEdit* m_console = nullptr;
 
-    int m_selectedEntityIdx = -1;
+    EditorSelection m_selection{};
     int m_uiUpdateDepth = 0;
     u64 m_uiRefreshCounter = 0;
 };

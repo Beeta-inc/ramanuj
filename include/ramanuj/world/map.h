@@ -118,6 +118,8 @@ rmj_map* rmj_map_load(const char* filepath);
 rmj_map* rmj_map_clone(const rmj_map* src);
 bool rmj_map_remove_entity(rmj_map* map, u32 idx, rmj_physics_world* phys);
 bool rmj_map_remove_light(rmj_map* map, u32 idx);
+bool rmj_map_remove_npc_spawn(rmj_map* map, u32 idx);
+void rmj_map_clear_terrain(rmj_map* map);
 
 /* Populate physics world from map entities & terrain, and sync dynamic transforms back */
 void rmj_map_populate_physics(rmj_map* map, rmj_physics_world* phys);

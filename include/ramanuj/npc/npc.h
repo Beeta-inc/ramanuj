@@ -157,6 +157,9 @@ f32 rmj_npc_get_faction_relation(const rmj_npc_world* nw, rmj_npc_faction a, rmj
 
 u32 rmj_npc_spawn(rmj_npc_world* nw, const rmj_map_npc_spawn* spawn, rmj_physics_world* phys);
 void rmj_npc_populate_from_map(rmj_npc_world* nw, const rmj_map* map, rmj_physics_world* phys);
+bool rmj_npc_remove(rmj_npc_world* nw, u32 npc_id, rmj_physics_world* phys);
+void rmj_npc_clear(rmj_npc_world* nw, rmj_physics_world* phys);
+void rmj_npc_sync_pose(rmj_npc* npc, rmj_physics_world* phys);
 
 rmj_npc* rmj_npc_get(rmj_npc_world* nw, u32 npc_id);
 u32 rmj_npc_count(const rmj_npc_world* nw);

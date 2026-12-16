@@ -687,3 +687,7 @@ bool rmj_vk_backend_execute_cmds(
     fp.pt_rgba8_if_fallback = pt_rgba8_if_fallback;
     return rmj_vk_backend_execute_frame(vk, &fp);
 }
+
+void rmj_vk_backend_invalidate_as(rmj_vk_backend* vk) {
+    if (vk) vk->as_built = false;
+}

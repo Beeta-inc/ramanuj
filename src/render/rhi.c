@@ -770,6 +770,12 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
         return rmj_rhi_end_frame(rhi);
     }
 
+    if (scene->scene_dirty) {
+        rhi->bvh_ready = false;
+        rmj_pathtracer_reset(&rhi->pt);
+        if (rhi->vk) rmj_vk_backend_invalidate_as(rhi->vk);
+    }
+
     sync_scene_cache(rhi, scene);
     if (!rmj_rhi_begin_frame(rhi, rmj_v4(0.08f, 0.11f, 0.16f, 1.0f))) return false;
     rhi->has_scene_frame = true;

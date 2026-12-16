@@ -194,6 +194,57 @@ void rmj_npc_populate_from_map(rmj_npc_world* nw, const rmj_map* map, rmj_physic
     }
 }
 
+static void cleanup_npc_physics_bodies(rmj_npc* npc, rmj_physics_world* phys) {
+    if (!npc || !phys) return;
+    if (npc->capsule_body_id) {
+        rmj_physics_remove_body(phys, npc->capsule_body_id);
+        npc->capsule_body_id = 0;
+    }
+    for (u32 b = 0; b < RMJ_BONE_COUNT; ++b) {
+        if (npc->bones[b].ragdoll_body_id) {
+            rmj_physics_remove_body(phys, npc->bones[b].ragdoll_body_id);
+            npc->bones[b].ragdoll_body_id = 0;
+        }
+    }
+}
+
+bool rmj_npc_remove(rmj_npc_world* nw, u32 npc_id, rmj_physics_world* phys) {
+    if (!nw) return false;
+    for (u32 i = 0; i < nw->count; ++i) {
+        if (nw->npcs[i].id == npc_id) {
+            cleanup_npc_physics_bodies(&nw->npcs[i], phys);
+            for (u32 j = i; j + 1 < nw->count; ++j) {
+                nw->npcs[j] = nw->npcs[j + 1];
+            }
+            nw->count--;
+            return true;
+        }
+    }
+    return false;
+}
+
+void rmj_npc_clear(rmj_npc_world* nw, rmj_physics_world* phys) {
+    if (!nw) return;
+    for (u32 i = 0; i < nw->count; ++i) {
+        cleanup_npc_physics_bodies(&nw->npcs[i], phys);
+    }
+    nw->count = 0;
+}
+
+void rmj_npc_sync_pose(rmj_npc* npc, rmj_physics_world* phys) {
+    if (!npc) return;
+    if (phys && npc->capsule_body_id) {
+        rmj_rigid_body* rb = rmj_physics_get_body(phys, npc->capsule_body_id);
+        if (rb) {
+            rb->pos = npc->pos;
+            rb->rot = rmj_quat_from_axis_angle(rmj_v3(0.0f, 1.0f, 0.0f), npc->yaw_rad);
+            rb->vel = rmj_v3(0.0f, 0.0f, 0.0f);
+            rmj_physics_update_body(phys, npc->capsule_body_id);
+        }
+    }
+    update_procedural_skeleton(npc, 0.0f);
+}
+
 rmj_npc* rmj_npc_get(rmj_npc_world* nw, u32 npc_id) {
     if (!nw) return NULL;
     for (u32 i = 0; i < nw->count; ++i) {
