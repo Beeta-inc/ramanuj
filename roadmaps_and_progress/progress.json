@@ -6,7 +6,7 @@
   "total_capacity_hours_planned": 5400,
   "scorecard": {
     "renderer_fidelity": { "current": 3, "target": 5, "note": "Vulkan/OpenGL RHI v2, HDR RGBA16F + ACES tonemap, 4-cascade CSM PCF, Frustum+HiZ culling, Clustered Forward PBR & SAH-BVH PT" },
-    "editor_tooling": { "current": 2, "target": 5, "note": "Qt6 viewport + 4 dock panels; needs Undo/Redo, Transform Gizmos, PIE rollback" },
+    "editor_tooling": { "current": 3, "target": 5, "note": "Qt6 Pro Studio Designer: Undo/Redo stack, OBB ray picking, 3D Move/Scale gizmos, PIE rollback, live PBR Material Editor, Time-of-Day/HDR & CSM telemetry" },
     "asset_pipeline": { "current": 1, "target": 5, "note": "Binary .rmjmap + 5 built-ins; needs cgltf, KTX2, meshoptimizer, asset DB" },
     "scripting_gameplay": { "current": 2, "target": 5, "note": "C ABI + 4-layer NPC GOAP; needs ECS with reflection + hot-reload script VM" },
     "cross_cutting": { "current": 3, "target": 5, "note": "CI, sanitizers (ASan/TSan), -Werror, tagged host allocator, hierarchical frame profiler & live shader hot-reload DONE (Gate 0.1)" }
@@ -57,7 +57,7 @@
         { "id": "Y3-H1-2", "quarter": "H1", "title": "Event system & hot-reload embedded scripting (Angelscript / WAMR)", "hours": 250, "status": "TODO" },
         { "id": "Y3-H2-1", "quarter": "H2", "title": "Jolt Physics behind rmj_physics_* + spatial broadphase", "hours": 200, "status": "TODO" },
         { "id": "Y3-H2-2", "quarter": "H2", "title": "Audio (miniaudio) & animation state machine", "hours": 150, "status": "TODO" },
-        { "id": "Y3-H2-3", "quarter": "H2", "title": "Editor Level 3: Undo/Redo stack, 3D Transform Gizmos, PIE rollback", "hours": 200, "status": "TODO" }
+        { "id": "Y3-H2-3", "quarter": "H2", "title": "Editor Level 3: Undo/Redo stack, 3D Transform Gizmos, PIE rollback", "hours": 200, "status": "DONE" }
       ]
     },
     {

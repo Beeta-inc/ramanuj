@@ -595,38 +595,110 @@ rmj_map* rmj_map_load(const char* filepath) {
     return map;
 }
 
+static void configure_body_from_entity(rmj_rigid_body* rb, const rmj_map_entity* ent) {
+    rb->pos = ent->pos;
+    rb->rot = ent->rot;
+    rb->flags = ent->is_static ? RMJ_BODY_STATIC : RMJ_BODY_DYNAMIC;
+    rb->mass = ent->mass > 0.0f ? ent->mass : 1.0f;
+    rb->restitution = ent->restitution;
+    rb->friction = ent->friction > 0.0f ? ent->friction : 0.6f;
+
+    if (ent->mesh_kind == RMJ_MESH_PLANE) {
+        rb->collider.type = RMJ_SHAPE_PLANE;
+        rb->collider.data.plane.normal = rmj_quat_rotate(ent->rot, rmj_v3(0, 1, 0));
+        rb->collider.data.plane.distance = rmj_v3_dot(ent->pos, rb->collider.data.plane.normal);
+    } else if (ent->mesh_kind == RMJ_MESH_SPHERE) {
+        rb->collider.type = RMJ_SHAPE_SPHERE;
+        rb->collider.data.sphere.radius = 0.5f * RMJ_MAX(ent->scale.x, RMJ_MAX(ent->scale.y, ent->scale.z));
+    } else if (ent->mesh_kind == RMJ_MESH_CAPSULE) {
+        rb->collider.type = RMJ_SHAPE_CAPSULE;
+        rb->collider.data.capsule.radius = 0.25f * ent->scale.x;
+        rb->collider.data.capsule.half_height = 0.25f * ent->scale.y;
+    } else {
+        rb->collider.type = RMJ_SHAPE_BOX;
+        rb->collider.data.box.half_extents = rmj_v3_scale(ent->scale, 0.5f);
+    }
+}
+
 void rmj_map_populate_physics(rmj_map* map, rmj_physics_world* phys) {
     if (!map || !phys) return;
     for (u32 i = 0; i < map->entity_count; ++i) {
         rmj_map_entity* ent = &map->entities[i];
         if (!ent->has_physics) continue;
-
         rmj_rigid_body rb;
         memset(&rb, 0, sizeof(rb));
-        rb.pos = ent->pos;
-        rb.rot = ent->rot;
-        rb.flags = ent->is_static ? RMJ_BODY_STATIC : RMJ_BODY_DYNAMIC;
-        rb.mass = ent->mass > 0.0f ? ent->mass : 1.0f;
-        rb.restitution = ent->restitution;
-        rb.friction = ent->friction > 0.0f ? ent->friction : 0.6f;
-
-        if (ent->mesh_kind == RMJ_MESH_PLANE) {
-            rb.collider.type = RMJ_SHAPE_PLANE;
-            rb.collider.data.plane.normal = rmj_quat_rotate(ent->rot, rmj_v3(0, 1, 0));
-            rb.collider.data.plane.distance = rmj_v3_dot(ent->pos, rb.collider.data.plane.normal);
-        } else if (ent->mesh_kind == RMJ_MESH_SPHERE) {
-            rb.collider.type = RMJ_SHAPE_SPHERE;
-            rb.collider.data.sphere.radius = 0.5f * RMJ_MAX(ent->scale.x, RMJ_MAX(ent->scale.y, ent->scale.z));
-        } else if (ent->mesh_kind == RMJ_MESH_CAPSULE) {
-            rb.collider.type = RMJ_SHAPE_CAPSULE;
-            rb.collider.data.capsule.radius = 0.25f * ent->scale.x;
-            rb.collider.data.capsule.half_height = 0.25f * ent->scale.y;
-        } else {
-            rb.collider.type = RMJ_SHAPE_BOX;
-            rb.collider.data.box.half_extents = rmj_v3_scale(ent->scale, 0.5f);
-        }
+        configure_body_from_entity(&rb, ent);
         ent->physics_body_id = rmj_physics_add_body(phys, &rb);
     }
+}
+
+void rmj_map_sync_entity_to_physics(rmj_map_entity* ent, rmj_physics_world* phys) {
+    if (!ent || !phys || !ent->has_physics) return;
+    if (ent->physics_body_id == 0) {
+        rmj_rigid_body rb;
+        memset(&rb, 0, sizeof(rb));
+        configure_body_from_entity(&rb, ent);
+        ent->physics_body_id = rmj_physics_add_body(phys, &rb);
+        return;
+    }
+    rmj_rigid_body* rb = rmj_physics_get_body(phys, ent->physics_body_id);
+    if (!rb) return;
+    configure_body_from_entity(rb, ent);
+    rb->vel = rmj_v3(0.0f, 0.0f, 0.0f);
+    rb->ang_vel = rmj_v3(0.0f, 0.0f, 0.0f);
+}
+
+rmj_map* rmj_map_clone(const rmj_map* src) {
+    if (!src) return NULL;
+    rmj_map* dst = rmj_map_create(src->name);
+    if (!dst) return NULL;
+    dst->time_of_day_hours = src->time_of_day_hours;
+    dst->world_bounds = src->world_bounds;
+
+    if (src->terrain.heights && src->terrain.grid_x > 0 && src->terrain.grid_z > 0) {
+        rmj_map_init_terrain(dst, src->terrain.grid_x, src->terrain.grid_z,
+                             src->terrain.cell_size, src->terrain.origin);
+        if (dst->terrain.heights) {
+            memcpy(dst->terrain.heights, src->terrain.heights,
+                   (size_t)src->terrain.grid_x * src->terrain.grid_z * sizeof(f32));
+            rebuild_terrain_mesh(dst);
+        }
+    }
+    for (u32 l = 0; l < RMJ_MAX_NAV_LAYERS; ++l) {
+        if (src->nav_layers[l].cost && src->nav_layers[l].width > 0 && src->nav_layers[l].height > 0) {
+            dst->nav_layers[l] = src->nav_layers[l];
+            size_t n = (size_t)src->nav_layers[l].width * src->nav_layers[l].height;
+            dst->nav_layers[l].cost = (u8*)rmj_alloc(RMJ_MEM_WORLD, n);
+            if (dst->nav_layers[l].cost) memcpy(dst->nav_layers[l].cost, src->nav_layers[l].cost, n);
+        }
+    }
+    for (u32 i = 0; i < src->material_count; ++i) rmj_map_add_material(dst, &src->materials[i]);
+    for (u32 i = 0; i < src->entity_count; ++i) rmj_map_add_entity(dst, &src->entities[i]);
+    for (u32 i = 0; i < src->light_count; ++i) rmj_map_add_light(dst, &src->lights[i]);
+    for (u32 i = 0; i < src->npc_spawn_count; ++i) rmj_map_add_npc_spawn(dst, &src->npc_spawns[i]);
+    return dst;
+}
+
+bool rmj_map_remove_entity(rmj_map* map, u32 idx, rmj_physics_world* phys) {
+    if (!map || idx >= map->entity_count) return false;
+    rmj_map_entity* ent = &map->entities[idx];
+    if (phys && ent->physics_body_id) {
+        rmj_physics_remove_body(phys, ent->physics_body_id);
+    }
+    for (u32 i = idx; i + 1 < map->entity_count; ++i) {
+        map->entities[i] = map->entities[i + 1];
+    }
+    map->entity_count--;
+    return true;
+}
+
+bool rmj_map_remove_light(rmj_map* map, u32 idx) {
+    if (!map || idx >= map->light_count) return false;
+    for (u32 i = idx; i + 1 < map->light_count; ++i) {
+        map->lights[i] = map->lights[i + 1];
+    }
+    map->light_count--;
+    return true;
 }
 
 void rmj_map_sync_from_physics(rmj_map* map, const rmj_physics_world* phys) {

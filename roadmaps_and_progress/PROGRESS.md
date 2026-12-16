@@ -5,7 +5,7 @@
 ## Live Codebase Telemetry
 
 - **Baseline (commit `442d502`)**: 8,750 LOC across 31 files
-- **Current Workspace**: 14,656 LOC across 52 C/C++ source & header files
+- **Current Workspace**: 16,662 LOC across 55 C/C++ source & header files
 - **Bare `malloc`/`calloc`/`realloc` calls outside `src/core/alloc.c`**: `0`
 
 ## Capability Scorecard (0–5 Rubric)
@@ -13,7 +13,7 @@
 | Strip | Current | Target | Notes |
 |---|---|---|---|
 | Renderer Fidelity | 3 / 5 | 5 / 5 | Vulkan/OpenGL RHI v2, HDR RGBA16F + ACES tonemap, 4-cascade CSM PCF, Frustum+HiZ culling, Clustered Forward PBR & SAH-BVH PT |
-| Editor Tooling | 2 / 5 | 5 / 5 | Qt6 viewport + 4 dock panels; needs Undo/Redo, Transform Gizmos, PIE rollback |
+| Editor Tooling | 3 / 5 | 5 / 5 | Qt6 Pro Studio Designer: Undo/Redo stack, OBB ray picking, 3D Move/Scale gizmos, PIE rollback, live PBR Material Editor, Time-of-Day/HDR & CSM telemetry |
 | Asset Pipeline | 1 / 5 | 5 / 5 | Binary .rmjmap + 5 built-ins; needs cgltf, KTX2, meshoptimizer, asset DB |
 | Scripting Gameplay | 2 / 5 | 5 / 5 | C ABI + 4-layer NPC GOAP; needs ECS with reflection + hot-reload script VM |
 | Cross Cutting | 3 / 5 | 5 / 5 | CI, sanitizers (ASan/TSan), -Werror, tagged host allocator, hierarchical frame profiler & live shader hot-reload DONE (Gate 0.1) |
@@ -34,12 +34,12 @@
 |---|---|---|---|---|
 | Y1 | `0.1` | Platform & Iteration Loop | 750 / 1000 h | 75.0% |
 | Y2 | `0.3` | Render Targets, Lighting & External Content | 550 / 1100 h | 50.0% |
-| Y3 | `0.5` | Buildable Game Framework & Editor Level 3 | 0 / 1100 h | 0.0% |
+| Y3 | `0.5` | Buildable Game Framework & Editor Level 3 | 200 / 1100 h | 18.2% |
 | Y4 | `0.7` | Modern Visuals, Dynamic GI & Advanced VFX | 0 / 1000 h | 0.0% |
 | Y5 | `0.9` | Content at Scale, Material Graphs & Streaming | 0 / 800 h | 0.0% |
 | Y6 | `1.0` | Release, Hardware Matrix & Documentation | 0 / 400 h | 0.0% |
 
-**Overall Program Completion**: **1300 / 5400 h (24.1%)** | In Progress: 0 h
+**Overall Program Completion**: **1500 / 5400 h (27.8%)** | In Progress: 0 h
 
 ## Detailed Breakdown
 
@@ -72,7 +72,7 @@
 | `Y2-H2-2` | H2 | GPU compressed textures (KTX2 / Basis Universal) & stable Asset IDs | 180 h | ⬜ TODO |
 | `Y2-H2-3` | H2 | Async asset loading & GPU skinning (rmj_vertex bone weights for NPCs) | 190 h | ⬜ TODO |
 
-### Y3 — `v0.5`: Buildable Game Framework & Editor Level 3 (0/1100 h)
+### Y3 — `v0.5`: Buildable Game Framework & Editor Level 3 (200/1100 h)
 
 | ID | Phase | Deliverable | Est. Hours | Status |
 |---|---|---|---|---|
@@ -80,7 +80,7 @@
 | `Y3-H1-2` | H1 | Event system & hot-reload embedded scripting (Angelscript / WAMR) | 250 h | ⬜ TODO |
 | `Y3-H2-1` | H2 | Jolt Physics behind rmj_physics_* + spatial broadphase | 200 h | ⬜ TODO |
 | `Y3-H2-2` | H2 | Audio (miniaudio) & animation state machine | 150 h | ⬜ TODO |
-| `Y3-H2-3` | H2 | Editor Level 3: Undo/Redo stack, 3D Transform Gizmos, PIE rollback | 200 h | ⬜ TODO |
+| `Y3-H2-3` | H2 | Editor Level 3: Undo/Redo stack, 3D Transform Gizmos, PIE rollback | 200 h | ✅ DONE |
 
 ### Y4 — `v0.7`: Modern Visuals, Dynamic GI & Advanced VFX (0/1000 h)
 
