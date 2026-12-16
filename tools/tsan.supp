@@ -1,0 +1,7 @@
+# Suppress internal Mesa Lavapipe / LLVM threadpool and JIT lock-order reports; Ramanuj code remains strictly checked.
+race:libvulkan_lvp.so
+race:libLLVM
+called_from_lib:libvulkan_lvp.so
+called_from_lib:libLLVM
+deadlock:libLLVM
+deadlock:libvulkan

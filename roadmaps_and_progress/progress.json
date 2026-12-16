@@ -9,7 +9,7 @@
     "editor_tooling": { "current": 2, "target": 5, "note": "Qt6 viewport + 4 dock panels; needs Undo/Redo, Transform Gizmos, PIE rollback" },
     "asset_pipeline": { "current": 1, "target": 5, "note": "Binary .rmjmap + 5 built-ins; needs cgltf, KTX2, meshoptimizer, asset DB" },
     "scripting_gameplay": { "current": 2, "target": 5, "note": "C ABI + 4-layer NPC GOAP; needs ECS with reflection + hot-reload script VM" },
-    "cross_cutting": { "current": 2, "target": 5, "note": "Warnings, 6 tests, Qt smoke test, .rmjmap versioning; adding CI, sanitizers, frame budget" }
+    "cross_cutting": { "current": 2, "target": 5, "note": "CI, sanitizers, -Werror, portable build, 6 tests & Qt smoke test DONE; frame budget & profiler pending Q4 for Level 3" }
   },
   "milestones": [
     {
@@ -18,10 +18,10 @@
       "title": "Platform & Iteration Loop",
       "hours": 1000,
       "items": [
-        { "id": "Y1-Q1-1", "quarter": "Q1", "title": "Portable Makefile (pkg-config Qt6 libexecdir, PATH python3)", "hours": 10, "status": "TODO" },
-        { "id": "Y1-Q1-2", "quarter": "Q1", "title": "Strict compiler flags (-Werror), debug/release/asan/tsan targets", "hours": 30, "status": "TODO" },
-        { "id": "Y1-Q1-3", "quarter": "Q1", "title": "GitHub Actions CI (.github/workflows/ci.yml) under Xvfb", "hours": 40, "status": "TODO" },
-        { "id": "Y1-Q1-4", "quarter": "Q1", "title": "README reality alignment & progress tracking infrastructure", "hours": 40, "status": "TODO" },
+        { "id": "Y1-Q1-1", "quarter": "Q1", "title": "Portable Makefile (pkg-config Qt6 libexecdir, PATH python3)", "hours": 10, "status": "DONE" },
+        { "id": "Y1-Q1-2", "quarter": "Q1", "title": "Strict compiler flags (-Werror), debug/release/asan/tsan targets", "hours": 30, "status": "DONE" },
+        { "id": "Y1-Q1-3", "quarter": "Q1", "title": "GitHub Actions CI (.github/workflows/ci.yml) under Xvfb", "hours": 40, "status": "DONE" },
+        { "id": "Y1-Q1-4", "quarter": "Q1", "title": "README reality alignment & progress tracking infrastructure", "hours": 40, "status": "DONE" },
         { "id": "Y1-Q2-1", "quarter": "Q2", "title": "Split vulkan_backend.c into src/render/vulkan/ (device, swapchain, pipeline, descriptor, raytracing)", "hours": 140, "status": "TODO" },
         { "id": "Y1-Q2-2", "quarter": "Q2", "title": "Adopt GPU memory suballocator (VMA) replacing raw vkAllocateMemory", "hours": 60, "status": "TODO" },
         { "id": "Y1-Q3-1", "quarter": "Q3", "title": "RHI v2 handle-based resources (buffers, textures, pipelines, materials, command lists)", "hours": 130, "status": "TODO" },

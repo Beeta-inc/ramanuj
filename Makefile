@@ -88,13 +88,15 @@ DESIGNER_TARGET := $(BUILD_DIR)/ramanuj_designer
 
 DEPS := $(ENGINE_OBJS:.o=.d) $(MAIN_OBJ:.o=.d) $(TEST_OBJ:.o=.d) $(EDITOR_OBJS:.o=.d) $(EDITOR_MOC_OBJS:.o=.d)
 
-.PHONY: all runtime designer test smoke-designer release asan tsan run-pt shaders progress clean
+.PHONY: all runtime designer test test-bin smoke-designer release asan tsan run-pt shaders progress clean
 
 all: $(LIB_TARGET) $(APP_TARGET) $(TEST_TARGET) $(DESIGNER_TARGET)
 
 runtime: $(APP_TARGET)
 
 designer: $(DESIGNER_TARGET)
+
+test-bin: $(TEST_TARGET)
 
 $(LIB_TARGET): $(ENGINE_OBJS)
 	@mkdir -p $(dir $@)
@@ -139,12 +141,12 @@ release:
 	$(MAKE) BUILD_TYPE=release all
 
 asan:
-	$(MAKE) BUILD_TYPE=asan $(TEST_TARGET)
-	./build/asan/ramanuj_tests
+	$(MAKE) BUILD_TYPE=asan test-bin
+	LSAN_OPTIONS=suppressions=tools/lsan.supp ./build/asan/ramanuj_tests
 
 tsan:
-	$(MAKE) BUILD_TYPE=tsan $(TEST_TARGET)
-	./build/tsan/ramanuj_tests
+	$(MAKE) BUILD_TYPE=tsan test-bin
+	TSAN_OPTIONS=suppressions=tools/tsan.supp ./build/tsan/ramanuj_tests
 
 run-pt: $(APP_TARGET)
 	./$(APP_TARGET) --headless --mode=pathtrace --width=320 --height=180 --frames=8 --save-ppm=$(BUILD_DIR)/pathtrace_preview.ppm
