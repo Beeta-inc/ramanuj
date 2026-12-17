@@ -28,7 +28,7 @@ endif
 
 CFLAGS   := -std=c11 $(OPT_FLAGS) $(SAN_FLAGS) -Wall -Wextra -Werror -Wshadow -D_POSIX_C_SOURCE=200809L -Iinclude
 CXXFLAGS := -std=c++17 $(OPT_FLAGS) $(SAN_FLAGS) -Wall -Wextra -Werror -Iinclude -Ieditor $(shell pkg-config --cflags Qt6Widgets Qt6Gui Qt6Core)
-LDFLAGS  := $(SAN_FLAGS) -lvulkan -lGL -lX11 -lm -lpthread
+LDFLAGS  := $(SAN_FLAGS) -lvulkan -lGL -lX11 -lm -lpthread -lz
 QTLIBS   := $(shell pkg-config --libs Qt6Widgets Qt6Gui Qt6Core)
 
 BUILD_DIR := $(if $(OUT_SUB),build/$(OUT_SUB),build)
@@ -48,6 +48,8 @@ RENDER_SRCS := \
 	src/render/culling.c \
 	src/render/csm.c \
 	src/render/clustered.c \
+	src/render/texture.c \
+	src/render/mesh.c \
 	src/render/bvh.c \
 	src/render/spirv_embed.c \
 	src/render/vulkan/vk_alloc.c \

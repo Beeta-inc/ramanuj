@@ -4,6 +4,7 @@
 #include "ramanuj/core/arena.h"
 #include "ramanuj/core/log.h"
 #include "ramanuj/render/bvh.h"
+#include "ramanuj/render/texture.h"
 #include "ramanuj/render/spirv_embed.h"
 #include "ramanuj/render/shader_watch.h"
 
@@ -13,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <zlib.h>
 #include <unistd.h>
 
 #define TEST_ASSERT(cond) do { \
@@ -153,6 +155,51 @@ static int test_bvh_and_pathtracer(void) {
     }
     TEST_ASSERT(sum_rgb > 1000);
 
+    /* Verify texture sampling + dielectric transmission in Monte Carlo path tracer */
+    u8* brick_alb = NULL;
+    TEST_ASSERT(rmj_tex_synthesize_preset(RMJ_TEX_PRESET_RED_BRICK, RMJ_TEX_CHAN_ALBEDO, 32, 32, &brick_alb));
+    rmj_texture_asset pt_tex = {
+        .id = 1, .name = "pt_brick", .channel = RMJ_TEX_CHAN_ALBEDO,
+        .preset = RMJ_TEX_PRESET_RED_BRICK, .width = 32, .height = 32, .rgba8 = brick_alb
+    };
+    rmj_rt_triangle glass_scene[4] = {
+        /* Emissive green backdrop at z=-2 */
+        {.v0 = {-2, -2, -2}, .v1 = {2, -2, -2}, .v2 = {2, 2, -2},
+         .n0 = {0, 0, 1}, .n1 = {0, 0, 1}, .n2 = {0, 0, 1},
+         .uv0 = {0, 0}, .uv1 = {1, 0}, .uv2 = {1, 1}, .material_id = 0},
+        {.v0 = {-2, -2, -2}, .v1 = {2, 2, -2}, .v2 = {-2, 2, -2},
+         .n0 = {0, 0, 1}, .n1 = {0, 0, 1}, .n2 = {0, 0, 1},
+         .uv0 = {0, 0}, .uv1 = {1, 1}, .uv2 = {0, 1}, .material_id = 0},
+        /* Clear refractive glass pane at z=0 in front of backdrop */
+        {.v0 = {-2, -2, 0}, .v1 = {2, -2, 0}, .v2 = {2, 2, 0},
+         .n0 = {0, 0, 1}, .n1 = {0, 0, 1}, .n2 = {0, 0, 1},
+         .uv0 = {0, 0}, .uv1 = {1, 0}, .uv2 = {1, 1}, .material_id = 1},
+        {.v0 = {-2, -2, 0}, .v1 = {2, 2, 0}, .v2 = {-2, 2, 0},
+         .n0 = {0, 0, 1}, .n1 = {0, 0, 1}, .n2 = {0, 0, 1},
+         .uv0 = {0, 0}, .uv1 = {1, 1}, .uv2 = {0, 1}, .material_id = 1}
+    };
+    rmj_material glass_mats[2] = {
+        {.albedo = {1, 1, 1}, .roughness = 0.7f, .emission = {0.2f, 5.0f, 0.4f}, .albedo_tex_id = 1, .uv_scale = {2, 2}},
+        {.albedo = {0.98f, 0.99f, 1.0f}, .roughness = 0.04f, .ior = 1.50f, .transmission = 0.96f}
+    };
+    rmj_bvh gbvh;
+    TEST_ASSERT(rmj_bvh_build(&gbvh, glass_scene, 4));
+    rmj_pt_camera gcam = {
+        .pos = {0, 0, 2.5f}, .forward = {0, 0, -1}, .right = {1, 0, 0}, .up = {0, 1, 0},
+        .fov_y_rad = 0.8f, .aspect = 32.0f / 24.0f
+    };
+    rmj_pathtracer_reset(&pt);
+    rmj_pathtracer_set_textures(&pt, &pt_tex, 1);
+    rmj_pathtracer_set_sun(&pt, rmj_v3(0, 1, 0), rmj_v3(1, 1, 1), 2.5f);
+    for (int s = 0; s < 12; ++s) {
+        rmj_pathtracer_render_sample(&pt, &gbvh, glass_mats, 2, NULL, 0, &gcam, false);
+    }
+    /* Center pixel looks straight through refractive glass onto green-glowing backdrop */
+    size_t mid_px = ((size_t)12 * 32U + 16U) * 4U;
+    TEST_ASSERT(pt.rgba8_out[mid_px + 1] > 140 && pt.rgba8_out[mid_px + 1] > pt.rgba8_out[mid_px + 0] + 40);
+
+    rmj_bvh_destroy(&gbvh);
+    rmj_free(RMJ_MEM_RENDER, brick_alb);
     rmj_pathtracer_destroy(&pt);
     rmj_bvh_destroy(&bvh);
     return 0;
@@ -269,10 +316,10 @@ static int render_rhi_v2_test_scene(rmj_backend_type backend, u32 w, u32 h, u8* 
     rmj_rhi_set_tonemap(rhi, RMJ_TONEMAP_NONE, 1.0f);
 
     static const rmj_vertex quad_verts[4] = {
-        {{-0.75f, -0.75f, 0.0f}, {0, 0, 1}, {0, 0}, {1, 1, 1, 1}},
-        {{ 0.75f, -0.75f, 0.0f}, {0, 0, 1}, {1, 0}, {1, 1, 1, 1}},
-        {{ 0.75f,  0.75f, 0.0f}, {0, 0, 1}, {1, 1}, {1, 1, 1, 1}},
-        {{-0.75f,  0.75f, 0.0f}, {0, 0, 1}, {0, 1}, {1, 1, 1, 1}}
+        {.pos = {-0.75f, -0.75f, 0.0f}, .normal = {0, 0, 1}, .uv = {0, 0}, .color = {1, 1, 1, 1}},
+        {.pos = { 0.75f, -0.75f, 0.0f}, .normal = {0, 0, 1}, .uv = {1, 0}, .color = {1, 1, 1, 1}},
+        {.pos = { 0.75f,  0.75f, 0.0f}, .normal = {0, 0, 1}, .uv = {1, 1}, .color = {1, 1, 1, 1}},
+        {.pos = {-0.75f,  0.75f, 0.0f}, .normal = {0, 0, 1}, .uv = {0, 1}, .color = {1, 1, 1, 1}}
     };
     static const u32 quad_idx[6] = {0, 1, 2, 0, 2, 3};
 
@@ -408,10 +455,10 @@ static int verify_shader_reload_backend(rmj_backend_type backend, const char* di
     TEST_ASSERT(rhi != NULL);
 
     static const rmj_vertex qv[4] = {
-        {{-0.75f, -0.75f, 0.0f}, {0, 0, 1}, {0, 0}, {1, 1, 1, 1}},
-        {{ 0.75f, -0.75f, 0.0f}, {0, 0, 1}, {1, 0}, {1, 1, 1, 1}},
-        {{ 0.75f,  0.75f, 0.0f}, {0, 0, 1}, {1, 1}, {1, 1, 1, 1}},
-        {{-0.75f,  0.75f, 0.0f}, {0, 0, 1}, {0, 1}, {1, 1, 1, 1}}
+        {.pos = {-0.75f, -0.75f, 0.0f}, .normal = {0, 0, 1}, .uv = {0, 0}, .color = {1, 1, 1, 1}},
+        {.pos = { 0.75f, -0.75f, 0.0f}, .normal = {0, 0, 1}, .uv = {1, 0}, .color = {1, 1, 1, 1}},
+        {.pos = { 0.75f,  0.75f, 0.0f}, .normal = {0, 0, 1}, .uv = {1, 1}, .color = {1, 1, 1, 1}},
+        {.pos = {-0.75f,  0.75f, 0.0f}, .normal = {0, 0, 1}, .uv = {0, 1}, .color = {1, 1, 1, 1}}
     };
     static const u32 qi[6] = {0, 1, 2, 0, 2, 3};
     rmj_rhi_buffer_h vbo = rmj_rhi_create_buffer(rhi, &(rmj_rhi_buffer_desc){
@@ -613,16 +660,16 @@ static int verify_y2_h1_backend(rmj_backend_type backend, u8* out_pbr_fb) {
     TEST_ASSERT(RMJ_RHI_HANDLE_VALID(t_alb) && RMJ_RHI_HANDLE_VALID(t_nrm) && RMJ_RHI_HANDLE_VALID(t_mr));
 
     static const rmj_vertex floor_v[4] = {
-        {{-4.0f, 0.0f,  4.0f}, {0, 1, 0}, {0, 0}, {1, 1, 1, 1}},
-        {{ 4.0f, 0.0f,  4.0f}, {0, 1, 0}, {2, 0}, {1, 1, 1, 1}},
-        {{ 4.0f, 0.0f, -4.0f}, {0, 1, 0}, {2, 2}, {1, 1, 1, 1}},
-        {{-4.0f, 0.0f, -4.0f}, {0, 1, 0}, {0, 2}, {1, 1, 1, 1}}
+        {.pos = {-4.0f, 0.0f,  4.0f}, .normal = {0, 1, 0}, .uv = {0, 0}, .color = {1, 1, 1, 1}},
+        {.pos = { 4.0f, 0.0f,  4.0f}, .normal = {0, 1, 0}, .uv = {2, 0}, .color = {1, 1, 1, 1}},
+        {.pos = { 4.0f, 0.0f, -4.0f}, .normal = {0, 1, 0}, .uv = {2, 2}, .color = {1, 1, 1, 1}},
+        {.pos = {-4.0f, 0.0f, -4.0f}, .normal = {0, 1, 0}, .uv = {0, 2}, .color = {1, 1, 1, 1}}
     };
     static const rmj_vertex roof_v[4] = {
-        {{-1.2f, 2.2f,  1.2f}, {0, 1, 0}, {0, 0}, {1, 1, 1, 1}},
-        {{ 1.2f, 2.2f,  1.2f}, {0, 1, 0}, {1, 0}, {1, 1, 1, 1}},
-        {{ 1.2f, 2.2f, -1.2f}, {0, 1, 0}, {1, 1}, {1, 1, 1, 1}},
-        {{-1.2f, 2.2f, -1.2f}, {0, 1, 0}, {0, 1}, {1, 1, 1, 1}}
+        {.pos = {-1.2f, 2.2f,  1.2f}, .normal = {0, 1, 0}, .uv = {0, 0}, .color = {1, 1, 1, 1}},
+        {.pos = { 1.2f, 2.2f,  1.2f}, .normal = {0, 1, 0}, .uv = {1, 0}, .color = {1, 1, 1, 1}},
+        {.pos = { 1.2f, 2.2f, -1.2f}, .normal = {0, 1, 0}, .uv = {1, 1}, .color = {1, 1, 1, 1}},
+        {.pos = {-1.2f, 2.2f, -1.2f}, .normal = {0, 1, 0}, .uv = {0, 1}, .color = {1, 1, 1, 1}}
     };
     static const u32 q_idx[6] = {0, 1, 2, 0, 2, 3};
 
@@ -713,6 +760,597 @@ static int test_y2_h1_hdr_csm_culling_pbr(void) {
     return 0;
 }
 
+static int verify_pt_shadow_backend(
+    rmj_backend_type kind,
+    bool enable_shadows,
+    u8* out_fb,
+    int* out_center_lum,
+    int* out_lit_lum
+) {
+    const u32 w = 64, h = 64;
+    rmj_window_desc wdesc = {.title = "pt_shadow_test", .width = w, .height = h, .headless = true};
+    rmj_window* win = rmj_window_create(&wdesc);
+    TEST_ASSERT(win != NULL);
+    rmj_rhi* rhi = rmj_rhi_create(&(rmj_rhi_desc){
+        .backend = kind, .mode = RMJ_RENDER_RASTER, .window = win, .width = w, .height = h,
+        .tonemap = RMJ_TONEMAP_ACES_FILMIC, .exposure = 1.0f, .shadow_res = 256
+    });
+    TEST_ASSERT(rhi != NULL);
+
+    rmj_map* map = rmj_map_create("pt_shadow_test");
+    rmj_material m_floor = {.albedo = {0.85f, 0.85f, 0.85f}, .roughness = 0.7f, .metallic = 0.0f, .ior = 1.5f};
+    rmj_map_add_material(map, &m_floor);
+
+    /* Large floor y=0, overhead blocker at y=1.6 in z=[-0.4,1.4], tilted non-uniform wall on right */
+    rmj_map_entity e_floor = {.mesh_kind = RMJ_MESH_PLANE, .material_id = 0, .pos = {0, 0, 0}, .rot = rmj_quat_identity(), .scale = {14.0f, 1.0f, 14.0f}, .is_static = true};
+    rmj_map_entity e_block = {.mesh_kind = RMJ_MESH_CUBE,  .material_id = 0, .pos = {0.0f, 1.6f, 0.5f}, .rot = rmj_quat_identity(), .scale = {1.5f, 0.25f, 1.8f}, .is_static = true};
+    rmj_map_entity e_wall  = {
+        .mesh_kind = RMJ_MESH_CUBE, .material_id = 0,
+        .pos = {2.5f, 0.9f, 1.2f},
+        .rot = rmj_quat_from_axis_angle(rmj_v3(0, 1, 0), -0.55f),
+        .scale = {0.35f, 2.2f, 1.0f}, .is_static = true
+    };
+    rmj_map_add_entity(map, &e_floor);
+    rmj_map_add_entity(map, &e_block);
+    rmj_map_add_entity(map, &e_wall);
+
+    rmj_pt_light pt = {
+        .pos = {0.0f, 3.2f, 2.2f}, .radius = 0.8f, .color = {1.0f, 0.95f, 0.88f},
+        .intensity = 65.0f, .disable_shadows = !enable_shadows
+    };
+    rmj_map_add_light(map, &pt);
+
+    rmj_vec3 cam_pos = {0.0f, 3.8f, 5.2f};
+    rmj_vec3 cam_tgt = {0.0f, 0.0f, 0.0f};
+    rmj_mat4 view = rmj_mat4_look_at(cam_pos, cam_tgt, rmj_v3(0, 1, 0));
+    rmj_mat4 proj = rmj_mat4_perspective(60.0f * (RMJ_PI / 180.0f), 1.0f, 0.1f, 60.0f);
+    rmj_render_instance insts[8];
+    u32 icount = rmj_map_collect_render_instances(map, insts, 8);
+    rmj_render_scene sc = {
+        .camera = {.pos = cam_pos, .forward = rmj_v3_norm(rmj_v3_sub(cam_tgt, cam_pos)), .right = {1, 0, 0}, .up = {0, 1, 0}, .fov_y_rad = 60.0f * (RMJ_PI / 180.0f), .aspect = 1.0f},
+        .view = view, .proj = proj,
+        .meshes = map->builtin_meshes, .mesh_count = 5,
+        .instances = insts, .instance_count = icount,
+        .materials = map->materials, .material_count = map->material_count,
+        .lights = map->lights, .light_count = map->light_count,
+        .scene_dirty = true
+    };
+    /* Sun disabled completely so only the point light illuminates the scene */
+    rmj_rhi_set_sun(rhi, rmj_v3(0.0f, 1.0f, 0.0f), rmj_v3(1.0f, 1.0f, 1.0f), 0.0f);
+    TEST_ASSERT(rmj_rhi_render_frame(rhi, &sc));
+
+    u32 fw = 0, fh = 0;
+    const u8* fb = rmj_rhi_get_framebuffer_rgba8(rhi, &fw, &fh);
+    TEST_ASSERT(fb != NULL && fw == w && fh == h);
+    if (out_fb) memcpy(out_fb, fb, (size_t)w * h * 4);
+
+    size_t shadow_px = ((size_t)(h / 2) * w + (w / 2)) * 4;
+    size_t lit_px = ((size_t)(h * 80 / 100) * w + (w * 20 / 100)) * 4;
+    *out_center_lum = (int)fb[shadow_px + 0] + (int)fb[shadow_px + 1] + (int)fb[shadow_px + 2];
+    *out_lit_lum = (int)fb[lit_px + 0] + (int)fb[lit_px + 1] + (int)fb[lit_px + 2];
+
+    rmj_map_destroy(map);
+    rmj_rhi_destroy(rhi);
+    rmj_window_destroy(win);
+    return 0;
+}
+
+static int test_point_light_shadows_and_cofactor_normals(void) {
+    const u32 w = 64, h = 64;
+    u8* vk_fb = (u8*)malloc((size_t)w * h * 4);
+    u8* gl_fb = (u8*)malloc((size_t)w * h * 4);
+    TEST_ASSERT(vk_fb && gl_fb);
+
+    int vk_sh = 0, vk_lit = 0, vk_unsh = 0, vk_lit2 = 0;
+    int gl_sh = 0, gl_lit = 0, gl_unsh = 0, gl_lit2 = 0;
+    TEST_ASSERT(verify_pt_shadow_backend(RMJ_BACKEND_VULKAN, true, vk_fb, &vk_sh, &vk_lit) == 0);
+    TEST_ASSERT(verify_pt_shadow_backend(RMJ_BACKEND_OPENGL, true, gl_fb, &gl_sh, &gl_lit) == 0);
+    TEST_ASSERT(verify_pt_shadow_backend(RMJ_BACKEND_VULKAN, false, NULL, &vk_unsh, &vk_lit2) == 0);
+    TEST_ASSERT(verify_pt_shadow_backend(RMJ_BACKEND_OPENGL, false, NULL, &gl_unsh, &gl_lit2) == 0);
+
+    printf("  [INFO] PtShadow lum: VK(sh=%d, lit=%d, nosh=%d) GL(sh=%d, lit=%d, nosh=%d)\n",
+           vk_sh, vk_lit, vk_unsh, gl_sh, gl_lit, gl_unsh);
+
+    /* Center floor must be deeply shadowed vs lit foreground AND much darker than when shadows disabled */
+    TEST_ASSERT(vk_lit > vk_sh + 35);
+    TEST_ASSERT(gl_lit > gl_sh + 35);
+    TEST_ASSERT(vk_unsh > vk_sh + 35);
+    TEST_ASSERT(gl_unsh > gl_sh + 35);
+
+    u64 diff_sum = 0;
+    size_t px = (size_t)w * h;
+    for (size_t i = 0; i < px; ++i) {
+        diff_sum += (u64)abs((int)vk_fb[i * 4 + 0] - (int)gl_fb[i * 4 + 0]);
+        diff_sum += (u64)abs((int)vk_fb[i * 4 + 1] - (int)gl_fb[i * 4 + 1]);
+        diff_sum += (u64)abs((int)vk_fb[i * 4 + 2] - (int)gl_fb[i * 4 + 2]);
+    }
+    f64 mean_diff = (f64)diff_sum / (f64)(px * 3);
+    printf("  [INFO] PtShadow+Cofactor Vulkan vs OpenGL mean diff: %.3f / 255\n", mean_diff);
+    TEST_ASSERT(mean_diff < 12.0);
+
+    free(vk_fb);
+    free(gl_fb);
+    return 0;
+}
+
+static void write_be32_buf(u8* p, u32 v) {
+    p[0] = (u8)((v >> 24) & 0xFFU);
+    p[1] = (u8)((v >> 16) & 0xFFU);
+    p[2] = (u8)((v >> 8) & 0xFFU);
+    p[3] = (u8)(v & 0xFFU);
+}
+
+static int test_textures_and_map_v2_security(void) {
+    /* 1. All procedural PBR presets & channels synthesize non-uniform tileable maps */
+    for (u32 pr = RMJ_TEX_PRESET_CHECKER_STUDIO; pr < RMJ_TEX_PRESET_COUNT; ++pr) {
+        u8* alb = NULL;
+        u8* nrm = NULL;
+        u8* mr  = NULL;
+        u8* ao  = NULL;
+        TEST_ASSERT(rmj_tex_synthesize_preset((rmj_tex_preset)pr, RMJ_TEX_CHAN_ALBEDO, 32, 32, &alb));
+        TEST_ASSERT(rmj_tex_synthesize_preset((rmj_tex_preset)pr, RMJ_TEX_CHAN_NORMAL, 32, 32, &nrm));
+        TEST_ASSERT(rmj_tex_synthesize_preset((rmj_tex_preset)pr, RMJ_TEX_CHAN_MR,     32, 32, &mr));
+        TEST_ASSERT(rmj_tex_synthesize_preset((rmj_tex_preset)pr, RMJ_TEX_CHAN_AO,     32, 32, &ao));
+
+        u32 min_r = 255, max_r = 0;
+        for (u32 i = 0; i < 32U * 32U; ++i) {
+            u32 r = alb[i * 4 + 0];
+            if (r < min_r) min_r = r;
+            if (r > max_r) max_r = r;
+        }
+        TEST_ASSERT(max_r > min_r + 10U);
+        /* Verify Sobel normal map Z points outward (+Z > 128) */
+        TEST_ASSERT(nrm[2] >= 128 && mr[3] == 255 && ao[3] == 255);
+        rmj_free(RMJ_MEM_RENDER, alb);
+        rmj_free(RMJ_MEM_RENDER, nrm);
+        rmj_free(RMJ_MEM_RENDER, mr);
+        rmj_free(RMJ_MEM_RENDER, ao);
+    }
+
+    /* 2. Disk image decode tests: PPM, TGA (24-bit), BMP (24-bit), PNG (zlib RGBA8 + Sub filter) */
+    const u8 ref_px[2 * 2 * 4] = {
+        240,  40,  20, 255,    20, 200,  60, 255,
+         30,  70, 230, 255,   220, 190,  50, 255
+    };
+    const char* ppm_path = "/tmp/rmj_test_tex.ppm";
+    TEST_ASSERT(rmj_tex_save_ppm(ppm_path, 2, 2, ref_px));
+    u32 lw = 0, lh = 0;
+    u8* lpx = NULL;
+    TEST_ASSERT(rmj_tex_load_file(ppm_path, &lw, &lh, &lpx) && lw == 2 && lh == 2);
+    TEST_ASSERT(memcmp(lpx, ref_px, sizeof(ref_px)) == 0);
+    rmj_free(RMJ_MEM_RENDER, lpx);
+    remove(ppm_path);
+
+    /* Uncompressed top-down 24-bit TGA */
+    const char* tga_path = "/tmp/rmj_test_tex.tga";
+    {
+        u8 tga[18 + 2 * 2 * 3];
+        memset(tga, 0, sizeof(tga));
+        tga[2] = 2; /* uncompressed RGB */
+        tga[12] = 2; tga[14] = 2; tga[16] = 24; tga[17] = 0x20; /* top-down */
+        for (int i = 0; i < 4; ++i) {
+            tga[18 + i * 3 + 0] = ref_px[i * 4 + 2];
+            tga[18 + i * 3 + 1] = ref_px[i * 4 + 1];
+            tga[18 + i * 3 + 2] = ref_px[i * 4 + 0];
+        }
+        FILE* f = fopen(tga_path, "wb");
+        TEST_ASSERT(f != NULL && fwrite(tga, 1, sizeof(tga), f) == sizeof(tga));
+        fclose(f);
+        TEST_ASSERT(rmj_tex_load_file(tga_path, &lw, &lh, &lpx) && lw == 2 && lh == 2);
+        TEST_ASSERT(memcmp(lpx, ref_px, sizeof(ref_px)) == 0);
+        rmj_free(RMJ_MEM_RENDER, lpx);
+        remove(tga_path);
+    }
+
+    /* Valid zlib-compressed PNG (2x2 RGBA8 with Sub filter row 1) */
+    const char* png_path = "/tmp/rmj_test_tex.png";
+    {
+        u8 raw[2 * (1 + 2 * 4)];
+        raw[0] = 0; /* None filter row 0 */
+        memcpy(&raw[1], &ref_px[0], 8);
+        raw[9] = 1; /* Sub filter row 1 */
+        memcpy(&raw[10], &ref_px[8], 4);
+        for (int c = 0; c < 4; ++c) raw[14 + c] = (u8)(ref_px[12 + c] - ref_px[8 + c]);
+
+        u8 zbuf[128];
+        uLongf zlen = sizeof(zbuf);
+        TEST_ASSERT(compress2(zbuf, &zlen, raw, sizeof(raw), Z_BEST_SPEED) == Z_OK);
+
+        u8 ihdr[13] = {0};
+        write_be32_buf(ihdr + 0, 2);
+        write_be32_buf(ihdr + 4, 2);
+        ihdr[8] = 8; ihdr[9] = 6; /* 8-bit RGBA */
+
+        FILE* f = fopen(png_path, "wb");
+        TEST_ASSERT(f != NULL);
+        static const u8 sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+        fwrite(sig, 1, 8, f);
+
+        u8 len_be[4], crc_be[4];
+        write_be32_buf(len_be, 13);
+        fwrite(len_be, 1, 4, f); fwrite("IHDR", 1, 4, f); fwrite(ihdr, 1, 13, f);
+        uLong crc1 = crc32(0, (const Bytef*)"IHDR", 4);
+        crc1 = crc32(crc1, ihdr, 13);
+        write_be32_buf(crc_be, (u32)crc1); fwrite(crc_be, 1, 4, f);
+
+        write_be32_buf(len_be, (u32)zlen);
+        fwrite(len_be, 1, 4, f); fwrite("IDAT", 1, 4, f); fwrite(zbuf, 1, (size_t)zlen, f);
+        uLong crc2 = crc32(0, (const Bytef*)"IDAT", 4);
+        crc2 = crc32(crc2, zbuf, (uInt)zlen);
+        write_be32_buf(crc_be, (u32)crc2); fwrite(crc_be, 1, 4, f);
+
+        write_be32_buf(len_be, 0);
+        fwrite(len_be, 1, 4, f); fwrite("IEND", 1, 4, f);
+        write_be32_buf(crc_be, (u32)crc32(0, (const Bytef*)"IEND", 4)); fwrite(crc_be, 1, 4, f);
+        fclose(f);
+
+        TEST_ASSERT(rmj_tex_load_file(png_path, &lw, &lh, &lpx) && lw == 2 && lh == 2);
+        TEST_ASSERT(memcmp(lpx, ref_px, sizeof(ref_px)) == 0);
+        rmj_free(RMJ_MEM_RENDER, lpx);
+        remove(png_path);
+    }
+
+    /* 3. .rmjmap v2 texture roundtrip + Section P3 malicious header bounds rejection */
+    rmj_map* demo = rmj_map_build_default_demo();
+    TEST_ASSERT(demo != NULL && demo->texture_count >= 16);
+    const char* v2_path = "/tmp/rmj_v2_roundtrip.rmjmap";
+    TEST_ASSERT(rmj_map_save(demo, v2_path));
+    rmj_map* loaded = rmj_map_load(v2_path);
+    TEST_ASSERT(loaded != NULL);
+    TEST_ASSERT(loaded->texture_count == demo->texture_count);
+    TEST_ASSERT(loaded->material_count == demo->material_count);
+    TEST_ASSERT(loaded->materials[0].albedo_tex_id == demo->materials[0].albedo_tex_id);
+    TEST_ASSERT(fabsf(loaded->materials[0].uv_scale.x - demo->materials[0].uv_scale.x) < 1e-4f);
+    const rmj_texture_asset* ta0 = rmj_map_find_texture(demo, demo->materials[0].albedo_tex_id);
+    const rmj_texture_asset* tb0 = rmj_map_find_texture(loaded, loaded->materials[0].albedo_tex_id);
+    TEST_ASSERT(ta0 && tb0 && ta0->width == tb0->width && ta0->height == tb0->height);
+    TEST_ASSERT(memcmp(ta0->rgba8, tb0->rgba8, (size_t)ta0->width * ta0->height * 4U) == 0);
+    remove(v2_path);
+    rmj_map_destroy(loaded);
+    rmj_map_destroy(demo);
+
+    /* Corrupt/malicious .rmjmap with absurd terrain dimensions must return NULL cleanly */
+    const char* bad_path = "/tmp/rmj_malicious.rmjmap";
+    {
+        FILE* f = fopen(bad_path, "wb");
+        TEST_ASSERT(f != NULL);
+        u32 magic = RMJ_MAP_MAGIC, ver = RMJ_MAP_VERSION;
+        char nm[RMJ_MAX_MAP_NAME] = "evil";
+        rmj_aabb wb = {{-10, -10, -10}, {10, 10, 10}};
+        f32 tod = 12.0f;
+        u32 bad_gx = 0x100000U, bad_gz = 0x100000U;
+        fwrite(&magic, 4, 1, f); fwrite(&ver, 4, 1, f);
+        fwrite(nm, sizeof(nm), 1, f); fwrite(&wb, sizeof(wb), 1, f); fwrite(&tod, 4, 1, f);
+        fwrite(&bad_gx, 4, 1, f); fwrite(&bad_gz, 4, 1, f);
+        fclose(f);
+        TEST_ASSERT(rmj_map_load(bad_path) == NULL);
+        remove(bad_path);
+    }
+
+    /* 4. Textured Demo World Vulkan vs OpenGL Raster Parity + Time-of-Day Sun Sync */
+    const u32 w = 64, h = 64;
+    u8* vk_fb = (u8*)malloc((size_t)w * h * 4);
+    u8* gl_fb = (u8*)malloc((size_t)w * h * 4);
+    TEST_ASSERT(vk_fb && gl_fb);
+    for (int b = 0; b < 2; ++b) {
+        rmj_engine_config cfg = {
+            .title = "TexWorldParity",
+            .width = w,
+            .height = h,
+            .headless = true,
+            .backend = (b == 0) ? RMJ_BACKEND_VULKAN : RMJ_BACKEND_OPENGL,
+            .render_mode = RMJ_RENDER_RASTER
+        };
+        rmj_engine* eng = rmj_engine_create(&cfg);
+        TEST_ASSERT(eng != NULL);
+        TEST_ASSERT(rmj_engine_step(eng, 1.0f / 60.0f));
+        TEST_ASSERT(rmj_engine_step(eng, 1.0f / 60.0f));
+        u32 fw = 0, fh = 0;
+        const u8* fb = rmj_rhi_get_framebuffer_rgba8(rmj_engine_get_rhi(eng), &fw, &fh);
+        TEST_ASSERT(fb != NULL && fw == w && fh == h);
+        memcpy(b == 0 ? vk_fb : gl_fb, fb, (size_t)w * h * 4);
+        rmj_engine_destroy(eng);
+    }
+    u64 diff_sum = 0;
+    size_t px = (size_t)w * h;
+    for (size_t i = 0; i < px; ++i) {
+        diff_sum += (u64)abs((int)vk_fb[i * 4 + 0] - (int)gl_fb[i * 4 + 0]);
+        diff_sum += (u64)abs((int)vk_fb[i * 4 + 1] - (int)gl_fb[i * 4 + 1]);
+        diff_sum += (u64)abs((int)vk_fb[i * 4 + 2] - (int)gl_fb[i * 4 + 2]);
+    }
+    f64 mean_diff = (f64)diff_sum / (f64)(px * 3);
+    printf("  [INFO] Textured PBR Demo World Vulkan vs OpenGL mean diff: %.3f / 255\n", mean_diff);
+    TEST_ASSERT(mean_diff < 12.0);
+    free(vk_fb);
+    free(gl_fb);
+    return 0;
+}
+
+static int test_y2_h2_mesh_import_and_skinning(void) {
+    /* 1. Wavefront .obj quad+tri parser with negative indices, UVs, and normals */
+    const char* obj_path = "/tmp/rmj_y2_h2_test.obj";
+    {
+        FILE* f = fopen(obj_path, "wb");
+        TEST_ASSERT(f != NULL);
+        fprintf(f,
+            "o QuadAndTri\n"
+            "v -1.0 0.0 0.0\n"
+            "v  1.0 0.0 0.0\n"
+            "v  1.0 2.0 0.0\n"
+            "v -1.0 2.0 0.0\n"
+            "vt 0.0 0.0\n"
+            "vt 1.0 0.0\n"
+            "vt 1.0 1.0\n"
+            "vt 0.0 1.0\n"
+            "vn 0.0 0.0 1.0\n"
+            "f 1/1/1 2/2/1 3/3/1 4/4/1\n"
+            "f -4/-4/-1 -2/-2/-1 -1/-1/-1\n");
+        fclose(f);
+    }
+    rmj_mesh_asset obj_mesh;
+    memset(&obj_mesh, 0, sizeof(obj_mesh));
+    TEST_ASSERT(rmj_mesh_load_file(obj_path, &obj_mesh));
+    TEST_ASSERT(obj_mesh.vertex_count >= 4U && obj_mesh.index_count == 9U);
+    TEST_ASSERT(fabsf(obj_mesh.bounds.max.y - 2.0f) < 1e-4f);
+    TEST_ASSERT(fabsf(obj_mesh.vertices[0].normal.z - 1.0f) < 1e-4f);
+    rmj_mesh_asset_free(&obj_mesh);
+    remove(obj_path);
+
+    /* 2. Binary .glb glTF 2.0 parser including JOINTS_0 and WEIGHTS_0 skinning attributes */
+    const char* glb_path = "/tmp/rmj_y2_h2_test.glb";
+    {
+        const f32 pos[9]  = { 0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,  0.5f, 1.0f, 0.0f };
+        const f32 nrm[9]  = { 0.0f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f };
+        const f32 uv[6]   = { 0.0f, 0.0f,  1.0f, 0.0f,  0.5f, 1.0f };
+        const u8 jnt[12]  = { 0, 1, 0, 0,  1, 2, 0, 0,  2, 0, 0, 0 };
+        const f32 wgt[12] = { 0.8f, 0.2f, 0.0f, 0.0f,  0.7f, 0.3f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f, 0.0f };
+        const u16 idx[4]  = { 0, 1, 2, 0 }; /* padded to multiple of 4 bytes */
+
+        /* Layout offsets in BIN chunk: pos(36) + nrm(36) + uv(24) + jnt(12) + wgt(48) + idx(8) = 164 bytes */
+        const char* json_fmt =
+            "{\"asset\":{\"version\":\"2.0\"},"
+            "\"buffers\":[{\"byteLength\":164}],"
+            "\"bufferViews\":["
+            "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+            "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},"
+            "{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},"
+            "{\"buffer\":0,\"byteOffset\":96,\"byteLength\":12},"
+            "{\"buffer\":0,\"byteOffset\":108,\"byteLength\":48},"
+            "{\"buffer\":0,\"byteOffset\":156,\"byteLength\":6}"
+            "],"
+            "\"accessors\":["
+            "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+            "{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},"
+            "{\"bufferView\":3,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},"
+            "{\"bufferView\":4,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},"
+            "{\"bufferView\":5,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+            "],"
+            "\"meshes\":[{\"name\":\"TriMesh\",\"primitives\":[{\"attributes\":{"
+            "\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"JOINTS_0\":3,\"WEIGHTS_0\":4},\"indices\":5}]}]}";
+
+        char json_buf[2048];
+        int jlen = snprintf(json_buf, sizeof(json_buf), "%s", json_fmt);
+        TEST_ASSERT(jlen > 0 && jlen < (int)sizeof(json_buf) - 8);
+        u32 jpad = ((u32)jlen + 3U) & ~3U;
+        while ((u32)jlen < jpad) json_buf[jlen++] = ' ';
+
+        u32 bin_len = 164U;
+        u32 total_len = 12U + 8U + jpad + 8U + bin_len;
+
+        FILE* f = fopen(glb_path, "wb");
+        TEST_ASSERT(f != NULL);
+        u32 hdr[3] = { 0x46546C67U, 2U, total_len };
+        fwrite(hdr, 4, 3, f);
+        u32 jhdr[2] = { jpad, 0x4E4F534AU };
+        fwrite(jhdr, 4, 2, f);
+        fwrite(json_buf, 1, jpad, f);
+        u32 bhdr[2] = { bin_len, 0x004E4942U };
+        fwrite(bhdr, 4, 2, f);
+        fwrite(pos, 1, sizeof(pos), f);
+        fwrite(nrm, 1, sizeof(nrm), f);
+        fwrite(uv, 1, sizeof(uv), f);
+        fwrite(jnt, 1, sizeof(jnt), f);
+        fwrite(wgt, 1, sizeof(wgt), f);
+        fwrite(idx, 1, sizeof(idx), f);
+        fclose(f);
+    }
+
+    rmj_mesh_asset glb_mesh;
+    memset(&glb_mesh, 0, sizeof(glb_mesh));
+    TEST_ASSERT(rmj_mesh_load_file(glb_path, &glb_mesh));
+    TEST_ASSERT(glb_mesh.vertex_count == 3U && glb_mesh.index_count == 3U);
+    TEST_ASSERT(glb_mesh.vertices[0].joints[0] == 0 && glb_mesh.vertices[0].joints[1] == 1);
+    TEST_ASSERT(fabsf(glb_mesh.vertices[0].weights.x - 0.8f) < 1e-4f);
+    TEST_ASSERT(glb_mesh.vertices[1].joints[0] == 1 && glb_mesh.vertices[1].joints[1] == 2);
+    rmj_mesh_asset_free(&glb_mesh);
+
+    /* 3. Articulated 7-bone biped + vertex-cache optimize + LOD decimation + .rmjmap MSH1 roundtrip */
+    rmj_mesh_asset biped;
+    TEST_ASSERT(rmj_mesh_build_skinned_biped(&biped));
+    TEST_ASSERT(biped.vertex_count > 100U && biped.index_count > 300U);
+    u32 orig_ic = biped.index_count;
+    rmj_mesh_optimize_vertex_cache(&biped);
+    TEST_ASSERT(biped.index_count == orig_ic);
+    for (u32 i = 0; i < biped.index_count; ++i) {
+        TEST_ASSERT(biped.indices[i] < biped.vertex_count);
+    }
+
+    rmj_map* cmap = rmj_map_create("CustomMeshMap");
+    TEST_ASSERT(cmap != NULL);
+    u32 cid = rmj_map_add_mesh_from_file(cmap, glb_path);
+    TEST_ASSERT(cid >= 1U);
+    u32 bid_custom = rmj_map_add_mesh(cmap, &biped);
+    TEST_ASSERT(bid_custom > cid);
+    u32 lod_id = rmj_map_generate_mesh_lod(cmap, bid_custom, 0.30f);
+    TEST_ASSERT(lod_id > bid_custom);
+    const rmj_mesh_asset* lod_ptr = rmj_map_find_mesh(cmap, lod_id);
+    TEST_ASSERT(lod_ptr != NULL && lod_ptr->index_count > 0U && lod_ptr->index_count < biped.index_count);
+
+    rmj_map_add_material(cmap, &(rmj_material){ .name = "SkinMat", .albedo = {0.85f, 0.85f, 0.90f}, .roughness = 0.5f });
+    rmj_map_add_entity(cmap, &(rmj_map_entity){
+        .name = "custom_actor", .mesh_kind = RMJ_MESH_CUBE, .custom_mesh_id = lod_id,
+        .material_id = 0, .pos = {0, 1, 0}, .rot = rmj_quat_identity(), .scale = {1, 1, 1}
+    });
+    const char* cmap_path = "/tmp/rmj_y2_h2_test.rmjmap";
+    TEST_ASSERT(rmj_map_save(cmap, cmap_path));
+    rmj_map_destroy(cmap);
+
+    rmj_map* reloaded = rmj_map_load(cmap_path);
+    TEST_ASSERT(reloaded != NULL);
+    TEST_ASSERT(reloaded->custom_mesh_count == 3U);
+    TEST_ASSERT(reloaded->entity_count == 1U && reloaded->entities[0].custom_mesh_id == lod_id);
+    const rmj_mesh_asset* rglb = rmj_map_find_mesh(reloaded, cid);
+    TEST_ASSERT(rglb != NULL && rglb->vertex_count == 3U && rglb->vertices[0].joints[1] == 1);
+    u32 rmesh_cnt = 0;
+    TEST_ASSERT(rmj_map_get_render_meshes(reloaded, &rmesh_cnt) != NULL && rmesh_cnt == 6U + 3U);
+    rmj_map_destroy(reloaded);
+    remove(cmap_path);
+    remove(glb_path);
+
+    /* 4. 7-Bone GPU Skinning Parity (Vulkan vs OpenGL) + Deformed Pose Shadow + Raytrace BVH Skinning */
+    const u32 w = 64, h = 64;
+    rmj_vertex floor_v[4] = {
+        { .pos = {-4.0f, -1.0f, -4.0f}, .normal = {0, 1, 0}, .uv = {0, 0}, .color = {1, 1, 1, 1} },
+        { .pos = { 4.0f, -1.0f, -4.0f}, .normal = {0, 1, 0}, .uv = {1, 0}, .color = {1, 1, 1, 1} },
+        { .pos = { 4.0f, -1.0f,  4.0f}, .normal = {0, 1, 0}, .uv = {1, 1}, .color = {1, 1, 1, 1} },
+        { .pos = {-4.0f, -1.0f,  4.0f}, .normal = {0, 1, 0}, .uv = {0, 1}, .color = {1, 1, 1, 1} }
+    };
+    u32 floor_i[6] = { 0, 2, 1, 0, 3, 2 };
+
+    rmj_render_mesh meshes[2] = {
+        { .vertices = biped.vertices, .vertex_count = biped.vertex_count, .indices = biped.indices, .index_count = biped.index_count },
+        { .vertices = floor_v, .vertex_count = 4, .indices = floor_i, .index_count = 6 }
+    };
+    rmj_material mats[2] = {
+        { .name = "Biped", .albedo = {0.92f, 0.28f, 0.22f}, .roughness = 0.45f },
+        { .name = "Floor", .albedo = {0.72f, 0.72f, 0.74f}, .roughness = 0.75f }
+    };
+
+    rmj_mat4 bones_bind[7];
+    rmj_mat4 bones_pose[7];
+    for (u32 b = 0; b < 7U; ++b) {
+        bones_bind[b] = rmj_mat4_identity();
+        bones_pose[b] = rmj_mat4_identity();
+    }
+    /* Dramatic pose deformation: bend spine & kick/extend limbs strongly sideways into empty frame region */
+    bones_pose[1] = rmj_mat4_translate(rmj_v3(0.45f, 0.15f, 0.0f));
+    bones_pose[2] = rmj_mat4_translate(rmj_v3(0.75f, 0.35f, 0.0f));
+    bones_pose[3] = rmj_mat4_translate(rmj_v3(-0.75f, 0.45f, 0.0f));
+    bones_pose[4] = rmj_mat4_translate(rmj_v3(0.85f, 0.45f, 0.0f));
+
+    rmj_render_instance insts[2] = {
+        {
+            .mesh_id = 0, .material_id = 0, .transform = rmj_mat4_translate(rmj_v3(0.0f, 0.0f, 0.0f)),
+            .tint = {1, 1, 1, 1}, .skin_offset = 0U, .skin_count = 7U
+        },
+        {
+            .mesh_id = 1, .material_id = 1, .transform = rmj_mat4_identity(),
+            .tint = {1, 1, 1, 1}, .skin_offset = 0U, .skin_count = 0U
+        }
+    };
+
+    rmj_vec3 cam_pos = rmj_v3(0.0f, 0.9f, 3.6f);
+    rmj_vec3 cam_fwd = rmj_v3_norm(rmj_v3_sub(rmj_v3(0.0f, 0.1f, 0.0f), cam_pos));
+    rmj_vec3 cam_r = rmj_v3_norm(rmj_v3_cross(cam_fwd, rmj_v3(0, 1, 0)));
+    rmj_vec3 cam_u = rmj_v3_cross(cam_r, cam_fwd);
+    f32 fov = 55.0f * (RMJ_PI / 180.0f);
+
+    u8* vk_bind = (u8*)malloc((size_t)w * h * 4);
+    u8* vk_pose = (u8*)malloc((size_t)w * h * 4);
+    u8* gl_bind = (u8*)malloc((size_t)w * h * 4);
+    u8* gl_pose = (u8*)malloc((size_t)w * h * 4);
+    u8* rt_bind = (u8*)malloc((size_t)w * h * 4);
+    u8* rt_pose = (u8*)malloc((size_t)w * h * 4);
+    TEST_ASSERT(vk_bind && vk_pose && gl_bind && gl_pose && rt_bind && rt_pose);
+
+    for (int b = 0; b < 2; ++b) {
+        rmj_backend_type bt = (b == 0) ? RMJ_BACKEND_VULKAN : RMJ_BACKEND_OPENGL;
+        rmj_window* win = rmj_window_create(&(rmj_window_desc){
+            .title = "SkinParity", .width = w, .height = h, .headless = true,
+            .prefer_glx = (bt == RMJ_BACKEND_OPENGL)
+        });
+        TEST_ASSERT(win != NULL);
+        rmj_rhi* rhi = rmj_rhi_create(&(rmj_rhi_desc){
+            .backend = bt, .mode = RMJ_RENDER_RASTER, .window = win,
+            .width = w, .height = h, .tonemap = RMJ_TONEMAP_ACES_FILMIC, .exposure = 1.0f, .shadow_res = 256U
+        });
+        TEST_ASSERT(rhi != NULL);
+        rmj_rhi_set_sun(rhi, rmj_v3_norm(rmj_v3(0.45f, 0.85f, 0.35f)), rmj_v3(1.0f, 0.96f, 0.90f), 2.8f);
+
+        rmj_render_scene sc = {
+            .camera = { .pos = cam_pos, .forward = cam_fwd, .right = cam_r, .up = cam_u, .fov_y_rad = fov, .aspect = 1.0f },
+            .view = rmj_mat4_look_at(cam_pos, rmj_v3_add(cam_pos, cam_fwd), cam_u),
+            .proj = rmj_mat4_perspective(fov, 1.0f, 0.1f, 60.0f),
+            .meshes = meshes, .mesh_count = 2,
+            .instances = insts, .instance_count = 2,
+            .skin_matrices = bones_bind, .skin_matrix_count = 7,
+            .materials = mats, .material_count = 2,
+            .scene_dirty = true
+        };
+        TEST_ASSERT(rmj_rhi_render_frame(rhi, &sc));
+        const u8* fb = rmj_rhi_get_framebuffer_rgba8(rhi, NULL, NULL);
+        TEST_ASSERT(fb != NULL);
+        memcpy(b == 0 ? vk_bind : gl_bind, fb, (size_t)w * h * 4);
+
+        sc.skin_matrices = bones_pose;
+        sc.scene_dirty = false;
+        TEST_ASSERT(rmj_rhi_render_frame(rhi, &sc));
+        fb = rmj_rhi_get_framebuffer_rgba8(rhi, NULL, NULL);
+        TEST_ASSERT(fb != NULL);
+        memcpy(b == 0 ? vk_pose : gl_pose, fb, (size_t)w * h * 4);
+
+        if (b == 0) {
+            /* Also verify Raytracer BVH evaluates skinning accurately on bind vs pose */
+            rmj_rhi_set_mode(rhi, RMJ_RENDER_RAYTRACE);
+            sc.skin_matrices = bones_bind;
+            sc.scene_dirty = true;
+            TEST_ASSERT(rmj_rhi_render_frame(rhi, &sc));
+            fb = rmj_rhi_get_framebuffer_rgba8(rhi, NULL, NULL);
+            TEST_ASSERT(fb != NULL);
+            memcpy(rt_bind, fb, (size_t)w * h * 4);
+
+            sc.skin_matrices = bones_pose;
+            sc.scene_dirty = true;
+            TEST_ASSERT(rmj_rhi_render_frame(rhi, &sc));
+            fb = rmj_rhi_get_framebuffer_rgba8(rhi, NULL, NULL);
+            TEST_ASSERT(fb != NULL);
+            memcpy(rt_pose, fb, (size_t)w * h * 4);
+        }
+
+        rmj_rhi_destroy(rhi);
+        rmj_window_destroy(win);
+    }
+
+    size_t px = (size_t)w * h;
+    u64 diff_bind_vk_gl = 0, diff_pose_vk_gl = 0, diff_vk_deform = 0, diff_rt_deform = 0;
+    for (size_t i = 0; i < px; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            diff_bind_vk_gl += (u64)abs((int)vk_bind[i * 4 + c] - (int)gl_bind[i * 4 + c]);
+            diff_pose_vk_gl += (u64)abs((int)vk_pose[i * 4 + c] - (int)gl_pose[i * 4 + c]);
+            diff_vk_deform  += (u64)abs((int)vk_bind[i * 4 + c] - (int)vk_pose[i * 4 + c]);
+            diff_rt_deform  += (u64)abs((int)rt_bind[i * 4 + c] - (int)rt_pose[i * 4 + c]);
+        }
+    }
+    f64 mean_bind_parity = (f64)diff_bind_vk_gl / (f64)(px * 3);
+    f64 mean_pose_parity = (f64)diff_pose_vk_gl / (f64)(px * 3);
+    f64 mean_vk_deform   = (f64)diff_vk_deform / (f64)(px * 3);
+    f64 mean_rt_deform   = (f64)diff_rt_deform / (f64)(px * 3);
+
+    printf("  [INFO] GPU Skinning parity VK vs GL: bind=%.3f pose=%.3f | deform raster=%.3f raytrace=%.3f / 255\n",
+           mean_bind_parity, mean_pose_parity, mean_vk_deform, mean_rt_deform);
+    TEST_ASSERT(mean_bind_parity < 2.0);
+    TEST_ASSERT(mean_pose_parity < 2.0);
+    TEST_ASSERT(mean_vk_deform > 1.0);
+    TEST_ASSERT(mean_rt_deform > 1.0);
+
+    free(vk_bind); free(vk_pose);
+    free(gl_bind); free(gl_pose);
+    free(rt_bind); free(rt_pose);
+    rmj_mesh_asset_free(&biped);
+    return 0;
+}
+
 int main(void) {
     rmj_log_set_level(RMJ_LOG_INFO);
     printf("=== Ramanuj Engine C11 Test Suite ===\n");
@@ -743,6 +1381,15 @@ int main(void) {
 
     TEST_ASSERT(test_y2_h1_hdr_csm_culling_pbr() == 0);
     printf("[PASS] Year 2 H1: HDR ACES, CSM shadows, Frustum/Hi-Z culling & Clustered PBR\n");
+
+    TEST_ASSERT(test_point_light_shadows_and_cofactor_normals() == 0);
+    printf("[PASS] Per-point-light 6-face shadows & cofactor normal parity\n");
+
+    TEST_ASSERT(test_textures_and_map_v2_security() == 0);
+    printf("[PASS] Procedural PBR textures, PNG/TGA/PPM decode, .rmjmap v2 & world parity\n");
+
+    TEST_ASSERT(test_y2_h2_mesh_import_and_skinning() == 0);
+    printf("[PASS] Year 2 H2: OBJ/GLB import, LOD decimation, MSH1 & 7-bone GPU/RT skinning\n");
 
     printf("All tests passed!\n");
     return 0;

@@ -1,8 +1,8 @@
 #include "vk_internal.h"
 #include <string.h>
 
-_Static_assert(sizeof(rmj_vk_pbr_pc) == 112, "PBR push constant size mismatch with SPIR-V");
-_Static_assert(sizeof(rmj_vk_frame_ubo) == 464, "Frame UBO size mismatch with SPIR-V");
+_Static_assert(sizeof(rmj_vk_pbr_pc) == 128, "PBR push constant size mismatch with SPIR-V");
+_Static_assert(sizeof(rmj_vk_frame_ubo) == 10288, "Frame UBO size mismatch with SPIR-V");
 _Static_assert(offsetof(rmj_cluster_ssbo_data, lights) == 16, "Cluster SSBO lights offset mismatch");
 _Static_assert(offsetof(rmj_cluster_ssbo_data, cells) == 4112, "Cluster SSBO cells offset mismatch");
 _Static_assert(offsetof(rmj_cluster_ssbo_data, light_indices) == 20496, "Cluster SSBO indices offset mismatch");
@@ -224,11 +224,11 @@ bool rmj_vk_pt_resources_create(rmj_vk_backend* vk) {
     };
     vkUpdateDescriptorSets(vk->device, 1, &wds, 0, NULL);
 
-    /* PBR clustered descriptor pool (64 sets x (1 UBO + 1 SSBO + 6 samplers)) */
+    /* PBR clustered descriptor pool (64 sets x (1 UBO + 1 SSBO + 7 samplers)) */
     VkDescriptorPoolSize pbr_sizes[3] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, RMJ_VK_PBR_SETS_CAP},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, RMJ_VK_PBR_SETS_CAP},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, RMJ_VK_PBR_SETS_CAP * 6U}
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, RMJ_VK_PBR_SETS_CAP * 7U}
     };
     VkDescriptorPoolCreateInfo pdpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -317,16 +317,17 @@ VkDescriptorSet rmj_vk_bind_pbr_material_set(
 
     VkDescriptorBufferInfo ubo_info = {vk->frame_ubo.handle, 0, sizeof(rmj_vk_frame_ubo)};
     VkDescriptorBufferInfo ssbo_info = {vk->cluster_ssbo.handle, 0, sizeof(rmj_cluster_ssbo_data)};
-    VkDescriptorImageInfo img_infos[6] = {
+    VkDescriptorImageInfo img_infos[7] = {
         {vk->shadow_sampler, vk->shadow_atlas.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {vk->pbr_sampler, resolve_cached_view(vk, alb_id, false), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {vk->pbr_sampler, resolve_cached_view(vk, nrm_id, true),  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {vk->pbr_sampler, resolve_cached_view(vk, mr_id,  false), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {vk->pbr_sampler, resolve_cached_view(vk, ao_id,  false), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {vk->pbr_sampler, resolve_cached_view(vk, em_id,  false), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+        {vk->pbr_sampler, resolve_cached_view(vk, em_id,  false), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {vk->shadow_sampler, vk->pt_shadow_atlas.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
     };
 
-    VkWriteDescriptorSet writes[8];
+    VkWriteDescriptorSet writes[9];
     memset(writes, 0, sizeof(writes));
     writes[0] = (VkWriteDescriptorSet){
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -338,14 +339,14 @@ VkDescriptorSet rmj_vk_bind_pbr_material_set(
         .dstSet = set, .dstBinding = 1, .descriptorCount = 1,
         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &ssbo_info
     };
-    for (u32 i = 0; i < 6; ++i) {
+    for (u32 i = 0; i < 7; ++i) {
         writes[2 + i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = set, .dstBinding = 2 + i, .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &img_infos[i]
         };
     }
-    vkUpdateDescriptorSets(vk->device, 8, writes, 0, NULL);
+    vkUpdateDescriptorSets(vk->device, 9, writes, 0, NULL);
     return set;
 }
 

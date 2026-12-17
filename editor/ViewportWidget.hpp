@@ -15,6 +15,11 @@
 class ViewportWidget : public QWidget {
     Q_OBJECT
 public:
+    enum class GizmoSpace {
+        World = 0,
+        Local = 1
+    };
+
     enum class GizmoMode {
         Select = 0,
         Move = 1,
@@ -47,8 +52,13 @@ public:
     void setGizmoMode(GizmoMode mode);
     GizmoMode gizmoMode() const { return m_gizmoMode; }
 
-    void setGridSnap(bool enabled, float moveStep = 0.25f, float rotStepDeg = 15.0f);
+    void setGizmoSpace(GizmoSpace space);
+    GizmoSpace gizmoSpace() const { return m_gizmoSpace; }
+
+    void setGridSnap(bool enabled, float moveStep = 0.25f, float rotStepDeg = 15.0f, float scaleStep = 0.25f);
     bool isGridSnapEnabled() const { return m_gridSnap; }
+    float snapMoveStep() const { return m_snapMoveStep; }
+    float snapRotStepDeg() const { return m_snapRotStepDeg; }
     void setShowGrid(bool show);
     void setShowBounds(bool show);
     void setShowHud(bool show);
@@ -67,6 +77,7 @@ signals:
     void frameStepped();
     void selectionPicked(EditorSelection sel);
     void gizmoModeRequested(ViewportWidget::GizmoMode mode);
+    void gizmoSpaceChanged(ViewportWidget::GizmoSpace space);
     void shadingModeRequested(ViewportWidget::ShadingMode mode);
     void gridSnapToggled(bool enabled);
     void actorDragging(EditorSelection sel);
@@ -98,6 +109,8 @@ private:
     void computeCameraMatrices(rmj_mat4& outView, rmj_mat4& outProj, rmj_vec3& outPos) const;
     bool projectWorldToScreen(rmj_vec3 wp, const rmj_mat4& vp, QPointF& outPt, float* outW = nullptr) const;
     bool getSelectionOrigin(rmj_vec3& outPos, rmj_quat* outRot = nullptr) const;
+    void computeGizmoAxes(rmj_quat& outRot, rmj_vec3 outDirs[3]) const;
+    static void getEntityLocalBounds(const rmj_map* map, const rmj_map_entity& ent, rmj_vec3& bmin, rmj_vec3& bmax);
     int hitTestGizmoAxis(const QPoint& pt) const;
 
     void drawEditorGrid(QPainter& p, const rmj_mat4& vp, rmj_vec3 camPos);
@@ -112,6 +125,9 @@ private:
     rmj_input_state m_input{};
     QPoint m_lastMouse{};
     bool m_hasLastMouse = false;
+    bool m_orbitDragging = false;
+    bool m_panDragging = false;
+    rmj_vec3 m_orbitPivot{};
     QImage m_frameImage;
     float m_resScale = 0.75f;
     float m_camSpeedMult = 1.0f;
@@ -120,12 +136,14 @@ private:
 
     EditorSelection m_selection{};
     GizmoMode m_gizmoMode = GizmoMode::Move;
+    GizmoSpace m_gizmoSpace = GizmoSpace::World;
     ViewPreset m_viewPreset = ViewPreset::Perspective;
     ShadingMode m_shadingMode = ShadingMode::Lit;
 
     bool m_gridSnap = false;
     float m_snapMoveStep = 0.25f;
     float m_snapRotStepDeg = 15.0f;
+    float m_snapScaleStep = 0.25f;
     bool m_showGrid = true;
     bool m_showBounds = false;
     bool m_showHud = true;
@@ -145,10 +163,12 @@ private:
     QComboBox* m_vpViewCombo = nullptr;
     QComboBox* m_vpShadingCombo = nullptr;
     QComboBox* m_vpSpeedCombo = nullptr;
+    QComboBox* m_vpSnapStepCombo = nullptr;
     QPushButton* m_vpSelectBtn = nullptr;
     QPushButton* m_vpMoveBtn = nullptr;
     QPushButton* m_vpRotateBtn = nullptr;
     QPushButton* m_vpScaleBtn = nullptr;
+    QPushButton* m_vpSpaceBtn = nullptr;
     QPushButton* m_vpSnapBtn = nullptr;
     QPushButton* m_vpGridBtn = nullptr;
     QPushButton* m_vpBoundsBtn = nullptr;

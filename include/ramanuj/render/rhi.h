@@ -4,6 +4,7 @@
 #include "../core/types.h"
 #include "../core/platform.h"
 #include "bvh.h"
+#include "texture.h"
 #include "culling.h"
 #include "csm.h"
 #include "clustered.h"
@@ -38,25 +39,13 @@ typedef struct rmj_gpu_caps {
     u32 max_ray_recursion_depth;
 } rmj_gpu_caps;
 
-typedef struct rmj_vertex {
-    rmj_vec3 pos;
-    rmj_vec3 normal;
-    rmj_vec2 uv;
-    rmj_vec4 color;
-} rmj_vertex;
-
-typedef struct rmj_render_mesh {
-    const rmj_vertex* vertices;
-    u32 vertex_count;
-    const u32* indices;
-    u32 index_count;
-} rmj_render_mesh;
-
 typedef struct rmj_render_instance {
     u32 mesh_id;
     u32 material_id;
     rmj_mat4 transform;
     rmj_vec4 tint;
+    u32 skin_offset; /* offset into rmj_render_scene::skin_matrices */
+    u32 skin_count;  /* 0 = rigid mesh, > 0 = skinned */
 } rmj_render_instance;
 
 typedef struct rmj_debug_line {
@@ -75,6 +64,10 @@ typedef struct rmj_render_scene {
     u32 instance_count;
     const rmj_material* materials;
     u32 material_count;
+    const rmj_texture_asset* textures;
+    u32 texture_count;
+    const rmj_mat4* skin_matrices;
+    u32 skin_matrix_count;
     const rmj_pt_light* lights;
     u32 light_count;
     const rmj_debug_line* debug_lines;
@@ -125,6 +118,7 @@ typedef struct rmj_rhi_material_desc {
     rmj_vec3 emission;
     f32 metallic;
     f32 ao; /* <= 0 defaults to 1.0 */
+    rmj_vec2 uv_scale; /* <= 0 defaults to 1.0 */
     rmj_rhi_texture_h albedo_tex;
     rmj_rhi_texture_h normal_tex;
     rmj_rhi_texture_h metallic_roughness_tex;
@@ -148,6 +142,8 @@ typedef struct rmj_rhi_draw_cmd {
     rmj_mat4 model;
     rmj_rhi_material_h material;
     rmj_vec4 tint;
+    u32 skin_offset;
+    u32 skin_count;
 } rmj_rhi_draw_cmd;
 
 typedef struct rmj_rhi_desc {

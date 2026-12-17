@@ -30,6 +30,7 @@ struct rmj_engine {
 
     rmj_render_instance* inst_buf;
     rmj_debug_line* line_buf;
+    rmj_mat4 skin_buf[RMJ_MAX_SKIN_BONES];
 
     u64 frame_index;
     u64 last_time_ns;
@@ -233,17 +234,46 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
     f32 aspect = (f32)e->cfg.width / (f32)RMJ_MAX(1U, e->cfg.height);
     f32 fov = 60.0f * (RMJ_PI / 180.0f);
 
+    u32 skin_count = 0U;
     u32 inst_count = rmj_map_collect_render_instances(e->map, e->inst_buf, MAX_RENDER_INSTANCES);
     if (inst_count < MAX_RENDER_INSTANCES) {
-        inst_count += rmj_npc_collect_render_instances(
-            e->npcs, RMJ_MESH_CUBE, RMJ_MESH_SPHERE, RMJ_MESH_CAPSULE, 0,
-            e->inst_buf + inst_count, MAX_RENDER_INSTANCES - inst_count
+        inst_count += rmj_npc_collect_skinned_instances(
+            e->npcs, RMJ_MESH_BIPED_SKINNED, RMJ_MESH_CUBE, RMJ_MESH_SPHERE, RMJ_MESH_CAPSULE, 0,
+            e->inst_buf + inst_count, MAX_RENDER_INSTANCES - inst_count,
+            e->skin_buf, RMJ_MAX_SKIN_BONES, &skin_count
         );
     }
 
     u32 line_count = e->debug_draw
         ? rmj_npc_collect_debug_lines(e->npcs, e->line_buf, MAX_DEBUG_LINES)
         : 0;
+
+    /* Sync procedural physical Sun from map time_of_day_hours (0..24) */
+    {
+        f32 hr = fmodf(e->map->time_of_day_hours, 24.0f);
+        if (hr < 0.0f) hr += 24.0f;
+        f32 day_angle = ((hr - 6.0f) / 12.0f) * RMJ_PI;
+        f32 elev = sinf(day_angle);
+        rmj_vec3 sdir = rmj_v3_norm(rmj_v3(cosf(day_angle) * 0.85f, RMJ_MAX(elev, 0.14f), 0.42f));
+        rmj_vec3 scol;
+        f32 sint;
+        if (elev > 0.08f) {
+            f32 horizon_t = RMJ_CLAMP((elev - 0.08f) / 0.35f, 0.0f, 1.0f);
+            scol = rmj_v3_lerp(rmj_v3(1.0f, 0.56f, 0.28f), rmj_v3(1.0f, 0.96f, 0.90f), horizon_t);
+            sint = 1.2f + 2.2f * horizon_t;
+        } else {
+            scol = rmj_v3(0.45f, 0.58f, 0.92f);
+            sint = 0.55f;
+        }
+        rmj_rhi_set_sun(e->rhi, sdir, scol, sint);
+    }
+
+    u32 scene_mesh_count = 0U;
+    const rmj_render_mesh* scene_meshes = rmj_map_get_render_meshes(e->map, &scene_mesh_count);
+    if (!scene_meshes || scene_mesh_count == 0U) {
+        scene_meshes = e->map->builtin_meshes;
+        scene_mesh_count = 6U;
+    }
 
     rmj_render_scene scene = {
         .camera = {
@@ -256,12 +286,16 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
         },
         .view = rmj_mat4_look_at(e->cam_pos, rmj_v3_add(e->cam_pos, fwd), up),
         .proj = rmj_mat4_perspective(fov, aspect, 0.1f, 300.0f),
-        .meshes = e->map->builtin_meshes,
-        .mesh_count = 5,
+        .meshes = scene_meshes,
+        .mesh_count = scene_mesh_count,
         .instances = e->inst_buf,
         .instance_count = inst_count,
+        .skin_matrices = (skin_count > 0U) ? e->skin_buf : NULL,
+        .skin_matrix_count = skin_count,
         .materials = e->map->materials,
         .material_count = e->map->material_count,
+        .textures = e->map->textures,
+        .texture_count = e->map->texture_count,
         .lights = e->map->lights,
         .light_count = e->map->light_count,
         .debug_lines = e->line_buf,

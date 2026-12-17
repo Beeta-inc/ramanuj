@@ -68,7 +68,7 @@ typedef struct rmj_vk_blas_entry {
     u32 tri_count;
 } rmj_vk_blas_entry;
 
-#define RMJ_VK_TEX_CACHE_CAP 32U
+#define RMJ_VK_TEX_CACHE_CAP 128U
 #define RMJ_VK_PBR_SETS_CAP  64U
 
 typedef struct rmj_vk_cached_tex {
@@ -86,8 +86,12 @@ typedef struct rmj_vk_pbr_pc {
     rmj_vec4 emit_metal;
     f32 ao;
     u32 has_normal_map;
-    f32 _pad0;
-    f32 _pad1;
+    f32 uv_scale_x;
+    f32 uv_scale_y;
+    u32 skin_offset;
+    u32 skin_count;
+    u32 _pad0;
+    u32 _pad1;
 } rmj_vk_pbr_pc;
 
 typedef struct rmj_vk_frame_ubo {
@@ -99,6 +103,11 @@ typedef struct rmj_vk_frame_ubo {
     rmj_vec4 csm_meta;
     rmj_vec4 csm_splits;
     rmj_mat4 csm_vp[4];
+    i32 pt_shadow_idx[4];
+    rmj_vec4 pt_shadow_meta;
+    rmj_vec4 pt_shadow_pos_rad[4];
+    rmj_mat4 pt_shadow_vp[24];
+    rmj_mat4 skin_bones[RMJ_MAX_SKIN_BONES];
 } rmj_vk_frame_ubo;
 
 typedef struct rmj_vk_tonemap_pc {
@@ -112,6 +121,7 @@ struct rmj_vk_backend {
     u32 width;
     u32 height;
     u32 shadow_res;
+    u32 pt_shadow_res;
 
     VkInstance instance;
     VkPhysicalDevice phys_dev;
@@ -137,10 +147,12 @@ struct rmj_vk_backend {
     VkFramebuffer offscreen_fb;
     rmj_vk_image depth_img;
 
-    /* Y2-H1 CSM Shadow Atlas (2x2 quadrants of shadow_res^2) & HDR RGBA16F Target */
+    /* Y2-H1 CSM Shadow Atlas (2x2) & Point-Light 6x4 Atlas & HDR RGBA16F Target */
     rmj_vk_image shadow_atlas;
     VkRenderPass shadow_render_pass;
     VkFramebuffer shadow_fb;
+    rmj_vk_image pt_shadow_atlas;
+    VkFramebuffer pt_shadow_fb;
     VkPipeline shadow_pipeline;
     VkSampler shadow_sampler;
 

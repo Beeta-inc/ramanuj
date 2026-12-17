@@ -46,6 +46,41 @@ f32 rmj_csm_sample_pcf(
     f32 view_depth_pos
 );
 
+#define RMJ_PT_SHADOW_MAX_LIGHTS  4U
+#define RMJ_PT_SHADOW_FACES       6U
+#define RMJ_PT_SHADOW_DEFAULT_RES 256U
+
+typedef struct rmj_pt_shadow_data {
+    u32 count;
+    u32 face_res;
+    f32 depth_bias;
+    i32 light_indices[RMJ_PT_SHADOW_MAX_LIGHTS];
+    rmj_vec4 pos_rad[RMJ_PT_SHADOW_MAX_LIGHTS]; /* xyz = pos, w = far radius */
+    rmj_mat4 light_view_proj[RMJ_PT_SHADOW_MAX_LIGHTS * RMJ_PT_SHADOW_FACES];
+} rmj_pt_shadow_data;
+
+struct rmj_cluster_ssbo_data;
+struct rmj_pt_light;
+
+void rmj_pt_shadow_compute(
+    rmj_pt_shadow_data* out,
+    const struct rmj_cluster_ssbo_data* clusters,
+    const struct rmj_pt_light* scene_lights,
+    u32 scene_light_count,
+    rmj_vec3 cam_pos,
+    u32 face_res
+);
+
+f32 rmj_pt_shadow_sample_pcf(
+    const rmj_pt_shadow_data* pt_sh,
+    u32 light_idx,
+    const f32* atlas_depth,
+    u32 atlas_w,
+    u32 atlas_h,
+    rmj_vec3 world_pos,
+    rmj_vec3 world_normal
+);
+
 #ifdef __cplusplus
 }
 #endif

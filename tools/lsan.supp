@@ -1,4 +1,5 @@
 # Mesa / Lavapipe Vulkan ICD dlopen/dlclose pthread_once static allocations
 leak:<unknown module>
 leak:libvulkan_lvp.so
+leak:libgallium
 leak:libLLVM

@@ -198,6 +198,10 @@ rmj_vec3 rmj_pbr_eval_radiance(
     f32 norm_y,
     const rmj_csm_data* csm,
     const f32* const shadow_depths[RMJ_CSM_MAX_CASCADES],
+    const rmj_pt_shadow_data* pt_shadows,
+    const f32* pt_shadow_atlas,
+    u32 pt_atlas_w,
+    u32 pt_atlas_h,
     const rmj_cluster_ssbo_data* clusters
 ) {
     if (!surf) return rmj_v3(0.0f, 0.0f, 0.0f);
@@ -218,7 +222,7 @@ rmj_vec3 rmj_pbr_eval_radiance(
         }
     }
 
-    /* 2. Clustered Point Lights */
+    /* 2. Clustered Point Lights + Per-Point-Light Omnidirectional Shadows */
     if (clusters && clusters->light_count > 0) {
         u32 offset = 0, count = 0;
         rmj_cluster_lookup(clusters, norm_x, norm_y, view_z_pos, &offset, &count);
@@ -238,10 +242,19 @@ rmj_vec3 rmj_pbr_eval_radiance(
             win *= win;
             f32 atten = win / (dist2 + 1.0f);
 
+            f32 pt_vis = 1.0f;
+            if (pt_shadows && pt_shadow_atlas) {
+                pt_vis = rmj_pt_shadow_sample_pcf(
+                    pt_shadows, idx, pt_shadow_atlas, pt_atlas_w, pt_atlas_h,
+                    surf->world_pos, n
+                );
+            }
+            if (pt_vis <= 0.0f) continue;
+
             rmj_vec3 ldir = rmj_v3_scale(delta, 1.0f / dist);
             rmj_vec3 lrad = rmj_v3_scale(
                 rmj_v3(gl->color_intensity.x, gl->color_intensity.y, gl->color_intensity.z),
-                gl->color_intensity.w * atten
+                gl->color_intensity.w * atten * pt_vis
             );
             lo = rmj_v3_add(lo, eval_brdf_light(n, v, ldir, lrad, surf->albedo, rough, metal, f0));
         }

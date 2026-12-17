@@ -36,6 +36,7 @@ public:
     QUndoStack* undoStack() const { return m_undoStack; }
     EditorSelection currentSelection() const { return m_selection; }
     void selectActor(EditorSelection sel);
+    u32 importMeshFile(const QString& path, bool spawnIntoScene = true);
 
 public slots:
     void onTimeOfDayChanged(int value);
@@ -53,11 +54,14 @@ public slots:
     void onFrameStepped();
     void onShowAbout();
     void onToggleContentDrawer();
+    void onGenerateSelectedLod();
+    void onApplyPbrTexturePreset();
 
 private slots:
     void onNewStudioFloorMap();
     void onOpenMap();
     void onSaveMap();
+    void onImportCustomMesh();
     void onExportPpm();
     void onResetDemo();
 
@@ -81,6 +85,8 @@ private slots:
     void onPickMaterialColor();
     void onApplyMaterialEdits();
     void onMakeMaterialUnique();
+    void onPickTextureSlot(rmj_tex_channel_kind chan);
+    void onClearTextureSlot(rmj_tex_channel_kind chan);
 
     void onPickLightColor();
     void onApplyLightEdits();
@@ -154,6 +160,7 @@ private:
     /* Right Top Dock: Hierarchical World Outliner */
     QLineEdit* m_outlinerFilter = nullptr;
     QTreeWidget* m_outlinerTree = nullptr;
+    QString m_lastOutlinerSig;
 
     /* Right Bottom Dock: Details Stack + World Settings + Systems */
     QTabWidget* m_rightTabs = nullptr;
@@ -162,6 +169,8 @@ private:
     /* Details Page 1: Entity */
     QLineEdit* m_entNameEdit = nullptr;
     QLabel* m_entMetaLabel = nullptr;
+    QLabel* m_entMeshAssetLabel = nullptr;
+    QPushButton* m_entGenLodBtn = nullptr;
     QDoubleSpinBox* m_selPosX = nullptr;
     QDoubleSpinBox* m_selPosY = nullptr;
     QDoubleSpinBox* m_selPosZ = nullptr;
@@ -184,6 +193,11 @@ private:
     QDoubleSpinBox* m_matEmitG = nullptr;
     QDoubleSpinBox* m_matEmitB = nullptr;
     QDoubleSpinBox* m_matIorSpin = nullptr;
+    QDoubleSpinBox* m_matTransmissionSpin = nullptr;
+    QDoubleSpinBox* m_matUvScaleX = nullptr;
+    QDoubleSpinBox* m_matUvScaleY = nullptr;
+    QComboBox* m_matPresetCombo = nullptr;
+    QPushButton* m_matTexBtns[5]{};
 
     /* Details Page 2: Point Light */
     QLabel* m_lightTitleLabel = nullptr;
@@ -193,6 +207,7 @@ private:
     QPushButton* m_lightColorBtn = nullptr;
     QDoubleSpinBox* m_lightIntensitySpin = nullptr;
     QDoubleSpinBox* m_lightRadiusSpin = nullptr;
+    QCheckBox* m_lightDisableShadowsCheck = nullptr;
 
     /* Details Page 3: AI NPC */
     QLabel* m_npcTitleLabel = nullptr;

@@ -28,6 +28,8 @@ bool rmj_vk_swapchain_choose_format(rmj_vk_backend* vk) {
 bool rmj_vk_targets_create(rmj_vk_backend* vk) {
     u32 sres = vk->shadow_res ? vk->shadow_res : RMJ_CSM_DEFAULT_RES;
     vk->shadow_res = sres;
+    u32 pt_res = vk->pt_shadow_res ? vk->pt_shadow_res : RMJ_CLAMP(sres / 2U, 64U, RMJ_PT_SHADOW_DEFAULT_RES);
+    vk->pt_shadow_res = pt_res;
 
     if (!rmj_vk_image_create(
             vk, vk->width, vk->height, VK_FORMAT_D32_SFLOAT,
@@ -52,6 +54,25 @@ bool rmj_vk_targets_create(rmj_vk_backend* vk) {
         .layers = 1
     };
     if (vkCreateFramebuffer(vk->device, &sfbci, NULL, &vk->shadow_fb) != VK_SUCCESS) return false;
+
+    u32 pt_w = pt_res * RMJ_PT_SHADOW_FACES;
+    u32 pt_h = pt_res * RMJ_PT_SHADOW_MAX_LIGHTS;
+    if (!rmj_vk_image_create(
+            vk, pt_w, pt_h, VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT, &vk->pt_shadow_atlas)) {
+        return false;
+    }
+    VkFramebufferCreateInfo pfbci = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        .renderPass = vk->shadow_render_pass,
+        .attachmentCount = 1,
+        .pAttachments = &vk->pt_shadow_atlas.view,
+        .width = pt_w,
+        .height = pt_h,
+        .layers = 1
+    };
+    if (vkCreateFramebuffer(vk->device, &pfbci, NULL, &vk->pt_shadow_fb) != VK_SUCCESS) return false;
 
     if (!rmj_vk_image_create(
             vk, vk->width, vk->height, VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -158,6 +179,11 @@ void rmj_vk_targets_destroy(rmj_vk_backend* vk) {
         vk->hdr_fb = VK_NULL_HANDLE;
     }
     rmj_vk_image_destroy(vk, &vk->hdr_color);
+    if (vk->pt_shadow_fb) {
+        vkDestroyFramebuffer(vk->device, vk->pt_shadow_fb, NULL);
+        vk->pt_shadow_fb = VK_NULL_HANDLE;
+    }
+    rmj_vk_image_destroy(vk, &vk->pt_shadow_atlas);
     if (vk->shadow_fb) {
         vkDestroyFramebuffer(vk->device, vk->shadow_fb, NULL);
         vk->shadow_fb = VK_NULL_HANDLE;

@@ -97,6 +97,10 @@ rmj_vec3 rmj_pbr_eval_radiance(
     f32 norm_y,
     const rmj_csm_data* csm,
     const f32* const shadow_depths[RMJ_CSM_MAX_CASCADES],
+    const rmj_pt_shadow_data* pt_shadows,
+    const f32* pt_shadow_atlas,
+    u32 pt_atlas_w,
+    u32 pt_atlas_h,
     const rmj_cluster_ssbo_data* clusters
 );
 

@@ -17,6 +17,33 @@ typedef struct rmj_gl_buf {
     u8* cpu_mirror;
 } rmj_gl_buf;
 
+#define RMJ_GL_TEX_CACHE_CAP 128U
+
+typedef struct rmj_gl_cached_tex {
+    bool used;
+    u32 id;
+    u64 version;
+    u32 width;
+    u32 height;
+    GLuint gl_tex;
+} rmj_gl_cached_tex;
+
+typedef struct rmj_gl_frame_ubo {
+    rmj_mat4 view;
+    rmj_mat4 proj;
+    rmj_vec4 cam_pos_near;
+    rmj_vec4 sun_dir_int;
+    rmj_vec4 sun_col_far;
+    rmj_vec4 csm_meta;
+    rmj_vec4 csm_splits;
+    rmj_mat4 csm_vp[4];
+    i32 pt_shadow_idx[4];
+    rmj_vec4 pt_shadow_meta;
+    rmj_vec4 pt_shadow_pos_rad[4];
+    rmj_mat4 pt_shadow_vp[24];
+    rmj_mat4 skin_bones[RMJ_MAX_SKIN_BONES];
+} rmj_gl_frame_ubo;
+
 struct rmj_gl_backend {
     rmj_window* window;
     bool headless;
@@ -33,19 +60,46 @@ struct rmj_gl_backend {
     GLuint fbo_color;
     GLuint fbo_depth;
 
+    /* Y2 GPU HDR + CSM + Point-Light 6x4 Atlas + Clustered TBO + Multi-Texture PBR resources */
+    GLuint shadow_fbo;
+    GLuint shadow_tex;
+    GLuint pt_shadow_fbo;
+    GLuint pt_shadow_tex;
+    GLuint hdr_fbo;
+    GLuint hdr_tex;
+    GLuint hdr_depth_rb;
+
+    GLuint ubo_frame;
+    GLuint tbo_lights_buf;
+    GLuint tbo_lights_tex;
+    GLuint tbo_cells_buf;
+    GLuint tbo_cells_tex;
+    GLuint tbo_indices_buf;
+    GLuint tbo_indices_tex;
+
+    GLuint tex_default_white;
+    GLuint tex_default_normal;
+    rmj_gl_cached_tex tex_cache[RMJ_GL_TEX_CACHE_CAP];
+
     GLuint pt_tex;
     GLuint prog_mesh;
     GLuint prog_fs;
+    GLuint prog_shadow;
+    GLuint prog_pbr;
+    GLuint prog_tonemap;
     GLuint vao;
     GLuint vbo;
     GLuint ibo;
 
-    /* Offscreen readback / software HDR+CSM buffers */
+    /* Offscreen readback / software HDR+CSM+PtShadow buffers */
     u8* color_rgba8;
     f32* hdr_rgb;
+    f32* hdr_rgba_readback;
     f32* depth_buf;
     u32 shadow_res;
+    u32 pt_shadow_res;
     f32* shadow_depths[RMJ_CSM_MAX_CASCADES];
+    f32* pt_shadow_atlas_cpu;
     rmj_hdr_stats last_hdr_stats;
     rmj_gpu_caps caps;
 
@@ -97,7 +151,7 @@ static GLuint link_program(const char* vs_src, const char* fs_src) {
     return p;
 }
 
-/* Matches Vulkan SPIR-V raster shaders identically for backend conformance */
+/* Matches Vulkan SPIR-V legacy/hot-reload raster shaders identically */
 static const char* g_gl_mesh_vs =
     "#version 330 core\n"
     "layout(location=0) in vec3 aPos;\n"
@@ -142,28 +196,416 @@ static const char* g_gl_fs_fs =
     "out vec4 FragColor;\n"
     "void main() { FragColor = texture(uTex, vUv); }\n";
 
+static const char* g_gl_shadow_vs =
+    "#version 330 core\n"
+    "layout(location=0) in vec3 aPos;\n"
+    "layout(location=4) in uvec4 aJoints;\n"
+    "layout(location=5) in vec4 aWeights;\n"
+    "layout(std140) uniform FrameUBO {\n"
+    "  mat4 view;\n"
+    "  mat4 proj;\n"
+    "  vec4 cam_pos_near;\n"
+    "  vec4 sun_dir_int;\n"
+    "  vec4 sun_col_far;\n"
+    "  vec4 csm_meta;\n"
+    "  vec4 csm_splits;\n"
+    "  mat4 csm_vp[4];\n"
+    "  ivec4 pt_shadow_idx;\n"
+    "  vec4 pt_shadow_meta;\n"
+    "  vec4 pt_shadow_pos_rad[4];\n"
+    "  mat4 pt_shadow_vp[24];\n"
+    "  mat4 skin_bones[128];\n"
+    "};\n"
+    "uniform mat4 uMVP;\n"
+    "uniform uint uSkinOffset;\n"
+    "uniform uint uSkinCount;\n"
+    "void main() {\n"
+    "  vec4 p4 = vec4(aPos, 1.0);\n"
+    "  float wsum = aWeights.x + aWeights.y + aWeights.z + aWeights.w;\n"
+    "  if (uSkinCount > 0u && wsum > 0.001) {\n"
+    "    float invw = 1.0 / wsum;\n"
+    "    vec4 sp = vec4(0.0);\n"
+    "    for (int k = 0; k < 4; ++k) {\n"
+    "      uint bi = min(uSkinOffset + aJoints[k], 127u);\n"
+    "      sp += (skin_bones[bi] * p4) * (aWeights[k] * invw);\n"
+    "    }\n"
+    "    p4 = vec4(sp.xyz, 1.0);\n"
+    "  }\n"
+    "  vec4 c = uMVP * p4;\n"
+    "  c.z = c.z * 2.0 - c.w;\n"
+    "  gl_Position = c;\n"
+    "}\n";
+
+static const char* g_gl_shadow_fs =
+    "#version 330 core\n"
+    "void main() {}\n";
+
+static const char* g_gl_tonemap_vs =
+    "#version 330 core\n"
+    "out vec2 vUv;\n"
+    "void main() {\n"
+    "  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+    "  vUv = p;\n"
+    "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+static const char* g_gl_tonemap_fs =
+    "#version 330 core\n"
+    "in vec2 vUv;\n"
+    "uniform sampler2D uHdrTex;\n"
+    "uniform float uExposure;\n"
+    "uniform int uOp;\n"
+    "out vec4 FragColor;\n"
+    "void main() {\n"
+    "  vec3 hdr = texture(uHdrTex, vUv).rgb;\n"
+    "  if (uOp == 2) {\n"
+    "    FragColor = vec4(clamp(hdr, 0.0, 1.0), 1.0);\n"
+    "    return;\n"
+    "  }\n"
+    "  vec3 x = max(hdr, vec3(0.0)) * uExposure;\n"
+    "  vec3 tm;\n"
+    "  if (uOp == 1) {\n"
+    "    tm = x / (vec3(1.0) + x);\n"
+    "  } else {\n"
+    "    tm = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);\n"
+    "  }\n"
+    "  vec3 srgb = pow(clamp(tm, vec3(1e-6), vec3(1.0)), vec3(1.0 / 2.2));\n"
+    "  FragColor = vec4(srgb, 1.0);\n"
+    "}\n";
+
+static const char* g_gl_pbr_vs =
+    "#version 330 core\n"
+    "layout(location=0) in vec3 aPos;\n"
+    "layout(location=1) in vec3 aNrm;\n"
+    "layout(location=2) in vec2 aUv;\n"
+    "layout(location=3) in vec4 aCol;\n"
+    "layout(location=4) in uvec4 aJoints;\n"
+    "layout(location=5) in vec4 aWeights;\n"
+    "layout(std140) uniform FrameUBO {\n"
+    "  mat4 view;\n"
+    "  mat4 proj;\n"
+    "  vec4 cam_pos_near;\n"
+    "  vec4 sun_dir_int;\n"
+    "  vec4 sun_col_far;\n"
+    "  vec4 csm_meta;\n"
+    "  vec4 csm_splits;\n"
+    "  mat4 csm_vp[4];\n"
+    "  ivec4 pt_shadow_idx;\n"
+    "  vec4 pt_shadow_meta;\n"
+    "  vec4 pt_shadow_pos_rad[4];\n"
+    "  mat4 pt_shadow_vp[24];\n"
+    "  mat4 skin_bones[128];\n"
+    "};\n"
+    "uniform mat4 uModel;\n"
+    "uniform vec4 uAlbedoRough;\n"
+    "uniform vec2 uUvScale;\n"
+    "uniform uint uSkinOffset;\n"
+    "uniform uint uSkinCount;\n"
+    "out vec3 vWorldPos;\n"
+    "out vec3 vWorldNormal;\n"
+    "out vec2 vUv;\n"
+    "out vec4 vCol;\n"
+    "out float vViewZ;\n"
+    "void main() {\n"
+    "  vec4 p4 = vec4(aPos, 1.0);\n"
+    "  vec3 n3 = aNrm;\n"
+    "  float wsum = aWeights.x + aWeights.y + aWeights.z + aWeights.w;\n"
+    "  if (uSkinCount > 0u && wsum > 0.001) {\n"
+    "    float invw = 1.0 / wsum;\n"
+    "    vec4 sp = vec4(0.0);\n"
+    "    vec4 sn = vec4(0.0);\n"
+    "    vec4 n4 = vec4(aNrm, 0.0);\n"
+    "    for (int k = 0; k < 4; ++k) {\n"
+    "      uint bi = min(uSkinOffset + aJoints[k], 127u);\n"
+    "      float wk = aWeights[k] * invw;\n"
+    "      sp += (skin_bones[bi] * p4) * wk;\n"
+    "      sn += (skin_bones[bi] * n4) * wk;\n"
+    "    }\n"
+    "    p4 = vec4(sp.xyz, 1.0);\n"
+    "    n3 = normalize(sn.xyz);\n"
+    "  }\n"
+    "  vec4 wp4 = uModel * p4;\n"
+    "  vWorldPos = wp4.xyz;\n"
+    "  vec4 vp4 = view * wp4;\n"
+    "  gl_Position = proj * vp4;\n"
+    "  vViewZ = -vp4.z;\n"
+    "  vec3 m0 = uModel[0].xyz;\n"
+    "  vec3 m1 = uModel[1].xyz;\n"
+    "  vec3 m2 = uModel[2].xyz;\n"
+    "  vec3 cf0 = cross(m1, m2);\n"
+    "  vec3 cf1 = cross(m2, m0);\n"
+    "  vec3 cf2 = cross(m0, m1);\n"
+    "  float det_s = (dot(m0, cf0) < 0.0) ? -1.0 : 1.0;\n"
+    "  vWorldNormal = normalize((cf0 * n3.x + cf1 * n3.y + cf2 * n3.z) * det_s);\n"
+    "  vUv = vec2(aUv.x * (uUvScale.x > 0.0 ? uUvScale.x : 1.0),\n"
+    "             aUv.y * (uUvScale.y > 0.0 ? uUvScale.y : 1.0));\n"
+    "  vCol = vec4(aCol.rgb * uAlbedoRough.rgb, aCol.a);\n"
+    "}\n";
+
+static const char* g_gl_pbr_fs =
+    "#version 330 core\n"
+    "in vec3 vWorldPos;\n"
+    "in vec3 vWorldNormal;\n"
+    "in vec2 vUv;\n"
+    "in vec4 vCol;\n"
+    "in float vViewZ;\n"
+    "layout(std140) uniform FrameUBO {\n"
+    "  mat4 view;\n"
+    "  mat4 proj;\n"
+    "  vec4 cam_pos_near;\n"
+    "  vec4 sun_dir_int;\n"
+    "  vec4 sun_col_far;\n"
+    "  vec4 csm_meta;\n"
+    "  vec4 csm_splits;\n"
+    "  mat4 csm_vp[4];\n"
+    "  ivec4 pt_shadow_idx;\n"
+    "  vec4 pt_shadow_meta;\n"
+    "  vec4 pt_shadow_pos_rad[4];\n"
+    "  mat4 pt_shadow_vp[24];\n"
+    "  mat4 skin_bones[128];\n"
+    "};\n"
+    "uniform vec4 uAlbedoRough;\n"
+    "uniform vec4 uEmitMetal;\n"
+    "uniform float uAo;\n"
+    "uniform int uHasNormalMap;\n"
+    "uniform ivec4 uClusterMeta;\n"
+    "uniform vec2 uClusterNearFar;\n"
+    "uniform samplerBuffer uClusterLights;\n"
+    "uniform usamplerBuffer uClusterCells;\n"
+    "uniform usamplerBuffer uClusterIndices;\n"
+    "uniform sampler2D uShadowAtlas;\n"
+    "uniform sampler2D uPtShadowAtlas;\n"
+    "uniform sampler2D uTexAlbedo;\n"
+    "uniform sampler2D uTexNormal;\n"
+    "uniform sampler2D uTexMR;\n"
+    "uniform sampler2D uTexAO;\n"
+    "uniform sampler2D uTexEmissive;\n"
+    "out vec4 FragColor;\n"
+    "vec3 evalBrdf(vec3 n, vec3 v, vec3 l, vec3 rad, vec3 alb, float rough, float metal, vec3 f0, float ndotv) {\n"
+    "  float ndotl = max(dot(n, l), 0.0);\n"
+    "  if (ndotl <= 0.0) return vec3(0.0);\n"
+    "  vec3 h = normalize(v + l);\n"
+    "  float ndoth = max(dot(n, h), 0.0);\n"
+    "  float hdotv = max(dot(h, v), 0.0);\n"
+    "  float a = rough * rough;\n"
+    "  float a2 = a * a;\n"
+    "  float dt = ndoth * ndoth * (a2 - 1.0) + 1.0;\n"
+    "  float ndf = a2 / max(3.14159265 * dt * dt, 1e-6);\n"
+    "  float rp1 = rough + 1.0;\n"
+    "  float k = (rp1 * rp1) * 0.125;\n"
+    "  float omk = 1.0 - k;\n"
+    "  float g1 = ndotv / max(ndotv * omk + k, 1e-6);\n"
+    "  float g2 = ndotl / max(ndotl * omk + k, 1e-6);\n"
+    "  float geom = g1 * g2;\n"
+    "  float fb = clamp(1.0 - hdotv, 0.0, 1.0);\n"
+    "  float fb2 = fb * fb;\n"
+    "  float fb5 = fb2 * fb2 * fb;\n"
+    "  vec3 F = f0 + (vec3(1.0) - f0) * fb5;\n"
+    "  vec3 spec = F * ((ndf * geom) / max(4.0 * ndotv * ndotl, 1e-4));\n"
+    "  vec3 kD = (vec3(1.0) - F) * (1.0 - metal);\n"
+    "  vec3 diff = (kD * alb) * (1.0 / 3.14159265);\n"
+    "  return (diff + spec) * rad * ndotl;\n"
+    "}\n"
+    "void main() {\n"
+    "  vec3 wn_raw = normalize(vWorldNormal);\n"
+    "  vec3 dp1 = dFdx(vWorldPos);\n"
+    "  vec3 dp2 = dFdy(vWorldPos);\n"
+    "  vec2 duv1 = dFdx(vUv);\n"
+    "  vec2 duv2 = dFdy(vUv);\n"
+    "  vec4 t_alb = texture(uTexAlbedo, vUv);\n"
+    "  vec4 t_nrm = texture(uTexNormal, vUv);\n"
+    "  vec4 t_mr  = texture(uTexMR, vUv);\n"
+    "  vec4 t_ao  = texture(uTexAO, vUv);\n"
+    "  vec4 t_em  = texture(uTexEmissive, vUv);\n"
+    "  vec3 albedo = vCol.rgb * t_alb.rgb;\n"
+    "  float rough = clamp(uAlbedoRough.w * t_mr.g, 0.045, 1.0);\n"
+    "  float metal = clamp(uEmitMetal.w * t_mr.b, 0.0, 1.0);\n"
+    "  float ao = clamp(uAo * t_ao.r, 0.0, 1.0);\n"
+    "  vec3 emission = uEmitMetal.rgb * t_em.rgb;\n"
+    "  vec3 n = wn_raw;\n"
+    "  if (uHasNormalMap != 0) {\n"
+    "    vec3 dp2perp = cross(dp2, wn_raw);\n"
+    "    vec3 dp1perp = cross(wn_raw, dp1);\n"
+    "    vec3 T_raw = dp2perp * duv1.x + dp1perp * duv2.x;\n"
+    "    vec3 B_raw = dp2perp * duv1.y + dp1perp * duv2.y;\n"
+    "    float invmax = max(max(dot(T_raw, T_raw), dot(B_raw, B_raw)), 1e-8);\n"
+    "    float inv_len = 1.0 / sqrt(invmax);\n"
+    "    vec3 T = T_raw * inv_len;\n"
+    "    vec3 B = B_raw * inv_len;\n"
+    "    vec3 nm_ts = t_nrm.rgb * 2.0 - vec3(1.0);\n"
+    "    n = normalize(T * nm_ts.x + B * nm_ts.y + wn_raw * nm_ts.z);\n"
+    "  }\n"
+    "  vec3 v = normalize(cam_pos_near.xyz - vWorldPos);\n"
+    "  float ndotv = max(dot(n, v), 1e-4);\n"
+    "  vec3 f0 = mix(vec3(0.04), albedo, metal);\n"
+    "  vec3 sun_dir = normalize(sun_dir_int.xyz);\n"
+    "  float sun_int = sun_dir_int.w;\n"
+    "  vec3 sun_col = sun_col_far.rgb;\n"
+    "  float sres = max(csm_meta.x, 1.0);\n"
+    "  float dbias = csm_meta.y;\n"
+    "  int c_idx = 3;\n"
+    "  if (vViewZ <= csm_splits.z) c_idx = 2;\n"
+    "  if (vViewZ <= csm_splits.y) c_idx = 1;\n"
+    "  if (vViewZ <= csm_splits.x) c_idx = 0;\n"
+    "  float ndotl_sun = clamp(dot(n, sun_dir), 0.0, 1.0);\n"
+    "  float norm_off = 0.03 * (1.0 - ndotl_sun) + 0.01;\n"
+    "  vec3 wp_biased = vWorldPos + n * norm_off;\n"
+    "  vec4 lclip = csm_vp[c_idx] * vec4(wp_biased, 1.0);\n"
+    "  float lu = lclip.x * 0.5 + 0.5;\n"
+    "  float lv = lclip.y * 0.5 + 0.5;\n"
+    "  float lz = lclip.z;\n"
+    "  float vis = 1.0;\n"
+    "  if (lu >= 0.0 && lu <= 1.0 && lv >= 0.0 && lv <= 1.0 && lz > 0.0 && lz < 1.0) {\n"
+    "    float qx = ((c_idx & 1) == 1) ? 0.5 : 0.0;\n"
+    "    float qy = (c_idx > 1) ? 0.5 : 0.0;\n"
+    "    float atlas_u = qx + lu * 0.5;\n"
+    "    float atlas_v = qy + lv * 0.5;\n"
+    "    float texel_step = 0.5 / sres;\n"
+    "    float bias = max(dbias * (1.0 - ndotl_sun), 0.0008);\n"
+    "    float sum = 0.0;\n"
+    "    for (int dy = -1; dy <= 1; ++dy) {\n"
+    "      for (int dx = -1; dx <= 1; ++dx) {\n"
+    "        float su = clamp(atlas_u + float(dx) * texel_step, qx, qx + 0.5);\n"
+    "        float sv = clamp(atlas_v + float(dy) * texel_step, qy, qy + 0.5);\n"
+    "        float map_d = textureLod(uShadowAtlas, vec2(su, sv), 0.0).r;\n"
+    "        sum += ((lz - bias) <= map_d) ? (1.0 / 9.0) : 0.0;\n"
+    "      }\n"
+    "    }\n"
+    "    vis = sum;\n"
+    "  }\n"
+    "  vec3 lo = evalBrdf(n, v, sun_dir, sun_col * (sun_int * vis), albedo, rough, metal, f0, ndotv);\n"
+    "  if (uClusterMeta.x > 0) {\n"
+    "    float sw = max(csm_meta.z, 1.0);\n"
+    "    float sh = max(csm_meta.w, 1.0);\n"
+    "    float nx = clamp(gl_FragCoord.x / sw, 0.0, 0.999);\n"
+    "    float ny = clamp((sh - gl_FragCoord.y) / sh, 0.0, 0.999);\n"
+    "    float near_z = max(uClusterNearFar.x, 0.05);\n"
+    "    float far_z  = max(uClusterNearFar.y, 1.0);\n"
+    "    float zt = clamp(log(max(vViewZ, near_z) / near_z) / log(far_z / near_z), 0.0, 0.999);\n"
+    "    int icx = int(floor(nx * float(uClusterMeta.y)));\n"
+    "    int icy = int(floor(ny * float(uClusterMeta.z)));\n"
+    "    int icz = int(floor(zt * float(uClusterMeta.w)));\n"
+    "    int cell_idx = (icz * uClusterMeta.z + icy) * uClusterMeta.y + icx;\n"
+    "    uvec2 cell = texelFetch(uClusterCells, cell_idx).xy;\n"
+    "    float pt_fres = max(pt_shadow_meta.x, 1.0);\n"
+    "    float pt_dbias = pt_shadow_meta.y;\n"
+    "    for (uint i = 0u; i < cell.y; ++i) {\n"
+    "      uint lidx = texelFetch(uClusterIndices, int(cell.x + i)).x;\n"
+    "      vec4 pr  = texelFetch(uClusterLights, int(lidx * 2u + 0u));\n"
+    "      vec4 ci4 = texelFetch(uClusterLights, int(lidx * 2u + 1u));\n"
+    "      vec3 delta = pr.xyz - vWorldPos;\n"
+    "      float dist2 = dot(delta, delta);\n"
+    "      float dist = sqrt(max(dist2, 1e-4));\n"
+    "      float lrad_max = max(pr.w, 0.1);\n"
+    "      float ratio = dist / lrad_max;\n"
+    "      float r2 = ratio * ratio;\n"
+    "      float win = max(1.0 - r2 * r2, 0.0);\n"
+    "      float atten = (win * win) / (dist2 + 1.0);\n"
+    "      vec3 ldir = delta / dist;\n"
+    "      int sh_slot = -1;\n"
+    "      int li_i = int(lidx);\n"
+    "      if (pt_shadow_idx.x == li_i) sh_slot = 0;\n"
+    "      else if (pt_shadow_idx.y == li_i) sh_slot = 1;\n"
+    "      else if (pt_shadow_idx.z == li_i) sh_slot = 2;\n"
+    "      else if (pt_shadow_idx.w == li_i) sh_slot = 3;\n"
+    "      float pt_vis = 1.0;\n"
+    "      if (sh_slot >= 0) {\n"
+    "        float ndotl_pt = clamp(dot(n, ldir), 0.0, 1.0);\n"
+    "        vec3 wp_ptb = vWorldPos + n * (0.035 * (1.0 - ndotl_pt) + 0.015);\n"
+    "        vec3 d_pt = wp_ptb - pr.xyz;\n"
+    "        float ax = abs(d_pt.x), ay = abs(d_pt.y), az = abs(d_pt.z);\n"
+    "        int face_i = 0;\n"
+    "        if (ax >= ay && ax >= az) face_i = (d_pt.x >= 0.0) ? 0 : 1;\n"
+    "        else if (ay >= ax && ay >= az) face_i = (d_pt.y >= 0.0) ? 2 : 3;\n"
+    "        else face_i = (d_pt.z >= 0.0) ? 4 : 5;\n"
+    "        vec4 pclip = pt_shadow_vp[sh_slot * 6 + face_i] * vec4(wp_ptb, 1.0);\n"
+    "        if (pclip.w > 1e-5) {\n"
+    "          float piw = 1.0 / pclip.w;\n"
+    "          float plu = (pclip.x * piw) * 0.5 + 0.5;\n"
+    "          float plv = (pclip.y * piw) * 0.5 + 0.5;\n"
+    "          float plz = pclip.z * piw;\n"
+    "          if (plu >= 0.0 && plu <= 1.0 && plv >= 0.0 && plv <= 1.0 && plz > 0.0 && plz < 1.0) {\n"
+    "            float tile_w = 1.0 / 6.0;\n"
+    "            float tile_h = 1.0 / 4.0;\n"
+    "            float tx0 = float(face_i) * tile_w;\n"
+    "            float ty0 = float(sh_slot) * tile_h;\n"
+    "            float pt_au = tx0 + plu * tile_w;\n"
+    "            float pt_av = ty0 + plv * tile_h;\n"
+    "            float step_u = tile_w / pt_fres;\n"
+    "            float step_v = tile_h / pt_fres;\n"
+    "            float pt_bias = max(pt_dbias * (1.0 - ndotl_pt), 0.00008);\n"
+    "            float psum = 0.0;\n"
+    "            for (int dy = -1; dy <= 1; ++dy) {\n"
+    "              for (int dx = -1; dx <= 1; ++dx) {\n"
+    "                float psu = clamp(pt_au + float(dx) * step_u, tx0, tx0 + tile_w);\n"
+    "                float psv = clamp(pt_av + float(dy) * step_v, ty0, ty0 + tile_h);\n"
+    "                float pmap_d = textureLod(uPtShadowAtlas, vec2(psu, psv), 0.0).r;\n"
+    "                psum += ((plz - pt_bias) <= pmap_d) ? (1.0 / 9.0) : 0.0;\n"
+    "              }\n"
+    "            }\n"
+    "            pt_vis = psum;\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "      vec3 lrad = ci4.rgb * (ci4.a * atten * pt_vis);\n"
+    "      lo += evalBrdf(n, v, ldir, lrad, albedo, rough, metal, f0, ndotv);\n"
+    "    }\n"
+    "  }\n"
+    "  float hemi = n.y * 0.5 + 0.5;\n"
+    "  vec3 sky = mix(vec3(0.05, 0.05, 0.06), vec3(0.14, 0.18, 0.25), hemi);\n"
+    "  vec3 amb = sky * albedo * ((1.0 - metal * 0.65) * ao);\n"
+    "  FragColor = vec4(amb + lo + emission, 1.0);\n"
+    "}\n";
+
 static void alloc_offscreen_cpu_buffers(rmj_gl_backend* gl) {
     rmj_free(RMJ_MEM_OPENGL, gl->color_rgba8);
     rmj_free(RMJ_MEM_OPENGL, gl->hdr_rgb);
+    rmj_free(RMJ_MEM_OPENGL, gl->hdr_rgba_readback);
     rmj_free(RMJ_MEM_OPENGL, gl->depth_buf);
     for (u32 c = 0; c < RMJ_CSM_MAX_CASCADES; ++c) {
         rmj_free(RMJ_MEM_OPENGL, gl->shadow_depths[c]);
         gl->shadow_depths[c] = NULL;
     }
+    rmj_free(RMJ_MEM_OPENGL, gl->pt_shadow_atlas_cpu);
+    gl->pt_shadow_atlas_cpu = NULL;
+
     size_t px = (size_t)gl->width * gl->height;
     gl->color_rgba8 = (u8*)rmj_calloc(RMJ_MEM_OPENGL, px * 4, 1);
     gl->hdr_rgb = (f32*)rmj_calloc(RMJ_MEM_OPENGL, px * 3, sizeof(f32));
+    gl->hdr_rgba_readback = (f32*)rmj_calloc(RMJ_MEM_OPENGL, px * 4, sizeof(f32));
     gl->depth_buf = (f32*)rmj_alloc(RMJ_MEM_OPENGL, px * sizeof(f32));
     u32 sres = gl->shadow_res ? gl->shadow_res : RMJ_CSM_DEFAULT_RES;
     gl->shadow_res = sres;
+    u32 pt_res = gl->pt_shadow_res ? gl->pt_shadow_res : RMJ_CLAMP(sres / 2U, 64U, RMJ_PT_SHADOW_DEFAULT_RES);
+    gl->pt_shadow_res = pt_res;
     for (u32 c = 0; c < RMJ_CSM_MAX_CASCADES; ++c) {
         gl->shadow_depths[c] = (f32*)rmj_alloc(RMJ_MEM_OPENGL, (size_t)sres * sres * sizeof(f32));
     }
+    gl->pt_shadow_atlas_cpu = (f32*)rmj_alloc(
+        RMJ_MEM_OPENGL,
+        (size_t)(pt_res * RMJ_PT_SHADOW_FACES) * (size_t)(pt_res * RMJ_PT_SHADOW_MAX_LIGHTS) * sizeof(f32)
+    );
+}
+
+static GLuint create_solid_gl_tex(u8 r, u8 g, u8 b, u8 a) {
+    GLuint tex = 0;
+    u8 px[4] = {r, g, b, a};
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    return tex;
 }
 
 static bool init_gl_objects(rmj_gl_backend* gl) {
     gl->prog_mesh = link_program(g_gl_mesh_vs, g_gl_mesh_fs);
     gl->prog_fs = link_program(g_gl_fs_vs, g_gl_fs_fs);
+    gl->prog_shadow = link_program(g_gl_shadow_vs, g_gl_shadow_fs);
+    gl->prog_pbr = link_program(g_gl_pbr_vs, g_gl_pbr_fs);
+    gl->prog_tonemap = link_program(g_gl_tonemap_vs, g_gl_tonemap_fs);
 
     glGenVertexArrays(1, &gl->vao);
     glGenBuffers(1, &gl->vbo);
@@ -173,6 +615,89 @@ static bool init_gl_objects(rmj_gl_backend* gl) {
     glBindTexture(GL_TEXTURE_2D, gl->pt_tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    gl->tex_default_white = create_solid_gl_tex(255, 255, 255, 255);
+    gl->tex_default_normal = create_solid_gl_tex(128, 128, 255, 255);
+
+    /* UBO + Cluster TBOs (Pure OpenGL 3.3 Core) */
+    glGenBuffers(1, &gl->ubo_frame);
+    glBindBuffer(GL_UNIFORM_BUFFER, gl->ubo_frame);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof(rmj_gl_frame_ubo), NULL, GL_DYNAMIC_DRAW);
+
+    glGenBuffers(1, &gl->tbo_lights_buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, gl->tbo_lights_buf);
+    glBufferData(GL_TEXTURE_BUFFER, sizeof(rmj_gpu_light) * RMJ_MAX_GPU_LIGHTS, NULL, GL_DYNAMIC_DRAW);
+    glGenTextures(1, &gl->tbo_lights_tex);
+    glBindTexture(GL_TEXTURE_BUFFER, gl->tbo_lights_tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, gl->tbo_lights_buf);
+
+    glGenBuffers(1, &gl->tbo_cells_buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, gl->tbo_cells_buf);
+    glBufferData(GL_TEXTURE_BUFFER, sizeof(rmj_cluster_cell) * RMJ_CLUSTER_COUNT, NULL, GL_DYNAMIC_DRAW);
+    glGenTextures(1, &gl->tbo_cells_tex);
+    glBindTexture(GL_TEXTURE_BUFFER, gl->tbo_cells_tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RG32UI, gl->tbo_cells_buf);
+
+    glGenBuffers(1, &gl->tbo_indices_buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, gl->tbo_indices_buf);
+    glBufferData(GL_TEXTURE_BUFFER, sizeof(u32) * RMJ_CLUSTER_MAX_INDICES, NULL, GL_DYNAMIC_DRAW);
+    glGenTextures(1, &gl->tbo_indices_tex);
+    glBindTexture(GL_TEXTURE_BUFFER, gl->tbo_indices_tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, gl->tbo_indices_buf);
+
+    /* CSM 2x2 Shadow Atlas FBO */
+    u32 sres = gl->shadow_res ? gl->shadow_res : RMJ_CSM_DEFAULT_RES;
+    glGenFramebuffers(1, &gl->shadow_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, gl->shadow_fbo);
+    glGenTextures(1, &gl->shadow_tex);
+    glBindTexture(GL_TEXTURE_2D, gl->shadow_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, (GLsizei)(sres * 2U), (GLsizei)(sres * 2U),
+                 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, gl->shadow_tex, 0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+
+    /* Point-Light 6x4 Omnidirectional Shadow Atlas FBO */
+    u32 pt_res = gl->pt_shadow_res ? gl->pt_shadow_res : RMJ_CLAMP(sres / 2U, 64U, RMJ_PT_SHADOW_DEFAULT_RES);
+    gl->pt_shadow_res = pt_res;
+    glGenFramebuffers(1, &gl->pt_shadow_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, gl->pt_shadow_fbo);
+    glGenTextures(1, &gl->pt_shadow_tex);
+    glBindTexture(GL_TEXTURE_2D, gl->pt_shadow_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F,
+                 (GLsizei)(pt_res * RMJ_PT_SHADOW_FACES),
+                 (GLsizei)(pt_res * RMJ_PT_SHADOW_MAX_LIGHTS),
+                 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, gl->pt_shadow_tex, 0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+
+    /* HDR RGBA16F Offscreen Target */
+    glGenFramebuffers(1, &gl->hdr_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, gl->hdr_fbo);
+    glGenTextures(1, &gl->hdr_tex);
+    glBindTexture(GL_TEXTURE_2D, gl->hdr_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, (GLsizei)gl->width, (GLsizei)gl->height,
+                 0, GL_RGBA, GL_HALF_FLOAT, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gl->hdr_tex, 0);
+
+    glGenRenderbuffers(1, &gl->hdr_depth_rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, gl->hdr_depth_rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, (GLsizei)gl->width, (GLsizei)gl->height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gl->hdr_depth_rb);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     if (gl->headless) {
         glGenFramebuffers(1, &gl->fbo);
@@ -190,7 +715,8 @@ static bool init_gl_objects(rmj_gl_backend* gl) {
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gl->fbo_depth);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
-    return gl->prog_mesh != 0 && gl->prog_fs != 0;
+    return gl->prog_mesh != 0 && gl->prog_fs != 0 && gl->prog_shadow != 0 &&
+           gl->prog_pbr != 0 && gl->prog_tonemap != 0;
 }
 
 rmj_gl_backend* rmj_gl_backend_create(const rmj_rhi_desc* desc, rmj_gpu_caps* out_caps) {
@@ -202,6 +728,7 @@ rmj_gl_backend* rmj_gl_backend_create(const rmj_rhi_desc* desc, rmj_gpu_caps* ou
     gl->width = desc->width ? desc->width : 1280;
     gl->height = desc->height ? desc->height : 720;
     gl->shadow_res = desc->shadow_res ? desc->shadow_res : RMJ_CSM_DEFAULT_RES;
+    gl->pt_shadow_res = RMJ_CLAMP(gl->shadow_res / 2U, 64U, RMJ_PT_SHADOW_DEFAULT_RES);
     gl->headless = !desc->window || rmj_window_is_headless(desc->window);
     gl->frag_light_dir = rmj_v3(0.45f, 0.75f, 0.50f);
     gl->frag_ambient = 0.30f;
@@ -281,18 +808,14 @@ rmj_gl_backend* rmj_gl_backend_create(const rmj_rhi_desc* desc, rmj_gpu_caps* ou
     XVisualInfo* vi = glXChooseVisual(gl->dpy, screen, attribs);
     if (!vi) {
         RMJ_LOGE("opengl", "glXChooseVisual failed");
-        rmj_free(RMJ_MEM_OPENGL, gl->color_rgba8);
-        rmj_free(RMJ_MEM_OPENGL, gl->depth_buf);
-        rmj_free(RMJ_MEM_OPENGL, gl);
+        rmj_gl_backend_destroy(gl);
         return NULL;
     }
     gl->ctx = glXCreateContext(gl->dpy, vi, NULL, GL_TRUE);
     XFree(vi);
     if (!gl->ctx) {
         RMJ_LOGE("opengl", "glXCreateContext failed");
-        rmj_free(RMJ_MEM_OPENGL, gl->color_rgba8);
-        rmj_free(RMJ_MEM_OPENGL, gl->depth_buf);
-        rmj_free(RMJ_MEM_OPENGL, gl);
+        rmj_gl_backend_destroy(gl);
         return NULL;
     }
     glXMakeCurrent(gl->dpy, gl->xwin, gl->ctx);
@@ -313,6 +836,27 @@ void rmj_gl_backend_destroy(rmj_gl_backend* gl) {
     if (!gl->use_sw_raster && gl->dpy && gl->ctx) {
         GLXDrawable draw = gl->headless ? (GLXDrawable)gl->pbuf : (GLXDrawable)gl->xwin;
         glXMakeCurrent(gl->dpy, draw, gl->ctx);
+        for (u32 i = 0; i < RMJ_GL_TEX_CACHE_CAP; ++i) {
+            if (gl->tex_cache[i].used && gl->tex_cache[i].gl_tex) {
+                glDeleteTextures(1, &gl->tex_cache[i].gl_tex);
+            }
+        }
+        if (gl->tex_default_white) glDeleteTextures(1, &gl->tex_default_white);
+        if (gl->tex_default_normal) glDeleteTextures(1, &gl->tex_default_normal);
+        if (gl->hdr_depth_rb) glDeleteRenderbuffers(1, &gl->hdr_depth_rb);
+        if (gl->hdr_tex) glDeleteTextures(1, &gl->hdr_tex);
+        if (gl->hdr_fbo) glDeleteFramebuffers(1, &gl->hdr_fbo);
+        if (gl->pt_shadow_tex) glDeleteTextures(1, &gl->pt_shadow_tex);
+        if (gl->pt_shadow_fbo) glDeleteFramebuffers(1, &gl->pt_shadow_fbo);
+        if (gl->shadow_tex) glDeleteTextures(1, &gl->shadow_tex);
+        if (gl->shadow_fbo) glDeleteFramebuffers(1, &gl->shadow_fbo);
+        if (gl->tbo_indices_tex) glDeleteTextures(1, &gl->tbo_indices_tex);
+        if (gl->tbo_indices_buf) glDeleteBuffers(1, &gl->tbo_indices_buf);
+        if (gl->tbo_cells_tex) glDeleteTextures(1, &gl->tbo_cells_tex);
+        if (gl->tbo_cells_buf) glDeleteBuffers(1, &gl->tbo_cells_buf);
+        if (gl->tbo_lights_tex) glDeleteTextures(1, &gl->tbo_lights_tex);
+        if (gl->tbo_lights_buf) glDeleteBuffers(1, &gl->tbo_lights_buf);
+        if (gl->ubo_frame) glDeleteBuffers(1, &gl->ubo_frame);
         if (gl->fbo_depth) glDeleteRenderbuffers(1, &gl->fbo_depth);
         if (gl->fbo_color) glDeleteTextures(1, &gl->fbo_color);
         if (gl->fbo) glDeleteFramebuffers(1, &gl->fbo);
@@ -320,6 +864,9 @@ void rmj_gl_backend_destroy(rmj_gl_backend* gl) {
         if (gl->ibo) glDeleteBuffers(1, &gl->ibo);
         if (gl->vbo) glDeleteBuffers(1, &gl->vbo);
         if (gl->vao) glDeleteVertexArrays(1, &gl->vao);
+        if (gl->prog_tonemap) glDeleteProgram(gl->prog_tonemap);
+        if (gl->prog_pbr) glDeleteProgram(gl->prog_pbr);
+        if (gl->prog_shadow) glDeleteProgram(gl->prog_shadow);
         if (gl->prog_mesh) glDeleteProgram(gl->prog_mesh);
         if (gl->prog_fs) glDeleteProgram(gl->prog_fs);
         glXMakeCurrent(gl->dpy, None, NULL);
@@ -329,10 +876,12 @@ void rmj_gl_backend_destroy(rmj_gl_backend* gl) {
     }
     rmj_free(RMJ_MEM_OPENGL, gl->color_rgba8);
     rmj_free(RMJ_MEM_OPENGL, gl->hdr_rgb);
+    rmj_free(RMJ_MEM_OPENGL, gl->hdr_rgba_readback);
     rmj_free(RMJ_MEM_OPENGL, gl->depth_buf);
     for (u32 c = 0; c < RMJ_CSM_MAX_CASCADES; ++c) {
         rmj_free(RMJ_MEM_OPENGL, gl->shadow_depths[c]);
     }
+    rmj_free(RMJ_MEM_OPENGL, gl->pt_shadow_atlas_cpu);
     rmj_free(RMJ_MEM_OPENGL, gl);
 }
 
@@ -342,13 +891,25 @@ bool rmj_gl_backend_resize(rmj_gl_backend* gl, u32 width, u32 height) {
     gl->height = height;
     alloc_offscreen_cpu_buffers(gl);
 
-    if (!gl->use_sw_raster && gl->headless && gl->dpy && gl->ctx && gl->fbo_color) {
-        glXMakeCurrent(gl->dpy, (GLXDrawable)gl->pbuf, gl->ctx);
-        glBindTexture(GL_TEXTURE_2D, gl->fbo_color);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height,
-                     0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glBindRenderbuffer(GL_RENDERBUFFER, gl->fbo_depth);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, (GLsizei)width, (GLsizei)height);
+    if (!gl->use_sw_raster && gl->dpy && gl->ctx) {
+        GLXDrawable draw = gl->headless ? (GLXDrawable)gl->pbuf : (GLXDrawable)gl->xwin;
+        glXMakeCurrent(gl->dpy, draw, gl->ctx);
+        if (gl->hdr_tex) {
+            glBindTexture(GL_TEXTURE_2D, gl->hdr_tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, (GLsizei)width, (GLsizei)height,
+                         0, GL_RGBA, GL_HALF_FLOAT, NULL);
+        }
+        if (gl->hdr_depth_rb) {
+            glBindRenderbuffer(GL_RENDERBUFFER, gl->hdr_depth_rb);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, (GLsizei)width, (GLsizei)height);
+        }
+        if (gl->headless && gl->fbo_color) {
+            glBindTexture(GL_TEXTURE_2D, gl->fbo_color);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)width, (GLsizei)height,
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glBindRenderbuffer(GL_RENDERBUFFER, gl->fbo_depth);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, (GLsizei)width, (GLsizei)height);
+        }
     }
     return true;
 }
@@ -401,6 +962,40 @@ void rmj_gl_backend_destroy_buffer(rmj_gl_backend* gl, void* buf_handle) {
 /* Software rasterizer used ONLY when headless OpenGL has no X11/GLX display (display-less CI/sandbox) */
 static f32 edge_fn(f32 ax, f32 ay, f32 bx, f32 by, f32 px, f32 py) {
     return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
+}
+
+static rmj_vertex sw_skin_vertex(
+    const rmj_vertex* src,
+    const rmj_backend_frame_params* frame,
+    const rmj_vk_draw_item* it
+) {
+    rmj_vertex out = *src;
+    if (!frame || !frame->skin_matrices || it->skin_count == 0U || frame->skin_matrix_count == 0U) {
+        return out;
+    }
+    f32 wsum = src->weights.x + src->weights.y + src->weights.z + src->weights.w;
+    if (wsum <= 0.001f) return out;
+    f32 invw = 1.0f / wsum;
+    const f32 w[4] = {
+        src->weights.x * invw, src->weights.y * invw,
+        src->weights.z * invw, src->weights.w * invw
+    };
+    rmj_vec3 sp = rmj_v3(0.0f, 0.0f, 0.0f);
+    rmj_vec3 sn = rmj_v3(0.0f, 0.0f, 0.0f);
+    for (u32 k = 0; k < 4U; ++k) {
+        if (w[k] <= 0.0f) continue;
+        u32 bi = it->skin_offset + (u32)src->joints[k];
+        if (bi >= frame->skin_matrix_count) bi = frame->skin_matrix_count - 1U;
+        if (bi >= 128U) bi = 127U;
+        const rmj_mat4 m = frame->skin_matrices[bi];
+        rmj_vec4 tp = rmj_mat4_mul_v4(m, rmj_v4(src->pos.x, src->pos.y, src->pos.z, 1.0f));
+        rmj_vec4 tn = rmj_mat4_mul_v4(m, rmj_v4(src->normal.x, src->normal.y, src->normal.z, 0.0f));
+        sp = rmj_v3_add(sp, rmj_v3_scale(rmj_v3(tp.x, tp.y, tp.z), w[k]));
+        sn = rmj_v3_add(sn, rmj_v3_scale(rmj_v3(tn.x, tn.y, tn.z), w[k]));
+    }
+    out.pos = sp;
+    if (rmj_v3_len_sq(sn) > 1e-8f) out.normal = rmj_v3_norm(sn);
+    return out;
 }
 
 static void sw_raster_triangle(
@@ -519,8 +1114,11 @@ static rmj_vec4 sample_gl_tex(const rmj_backend_tex_ref* tr, f32 u, f32 v, rmj_v
     return out;
 }
 
-static void sw_raster_shadow_triangle(
+static void sw_raster_shadow_triangle_tile(
     f32* depth_out,
+    u32 stride,
+    u32 tx0,
+    u32 ty0,
     u32 res,
     rmj_mat4 lmvp,
     const rmj_vertex* v0,
@@ -531,6 +1129,7 @@ static void sw_raster_shadow_triangle(
     rmj_vec4 c1 = rmj_mat4_mul_v4(lmvp, rmj_v4(v1->pos.x, v1->pos.y, v1->pos.z, 1.0f));
     rmj_vec4 c2 = rmj_mat4_mul_v4(lmvp, rmj_v4(v2->pos.x, v2->pos.y, v2->pos.z, 1.0f));
     if (fabsf(c0.w) < 1e-5f || fabsf(c1.w) < 1e-5f || fabsf(c2.w) < 1e-5f) return;
+    if (c0.w <= 0.0f && c1.w <= 0.0f && c2.w <= 0.0f) return;
 
     f32 x0 = (c0.x / c0.w * 0.5f + 0.5f) * (f32)res;
     f32 y0 = (c0.y / c0.w * 0.5f + 0.5f) * (f32)res;
@@ -564,10 +1163,21 @@ static void sw_raster_shadow_triangle(
 
             f32 z = w0 * z0 + w1 * z1 + w2 * z2;
             if (z < 0.0f || z > 1.0f) continue;
-            size_t idx = (size_t)py * (size_t)res + (size_t)px;
+            size_t idx = (size_t)(ty0 + (u32)py) * (size_t)stride + (size_t)(tx0 + (u32)px);
             if (z < depth_out[idx]) depth_out[idx] = z;
         }
     }
+}
+
+static void sw_raster_shadow_triangle(
+    f32* depth_out,
+    u32 res,
+    rmj_mat4 lmvp,
+    const rmj_vertex* v0,
+    const rmj_vertex* v1,
+    const rmj_vertex* v2
+) {
+    sw_raster_shadow_triangle_tile(depth_out, res, 0U, 0U, res, lmvp, v0, v1, v2);
 }
 
 static void sw_raster_pbr_triangle(
@@ -609,12 +1219,25 @@ static void sw_raster_pbr_triangle(
     f32 area = edge_fn(x0, y0, x1, y1, x2, y2);
     if (area <= 1e-4f) return;
 
-    rmj_vec4 wn0_4 = rmj_mat4_mul_v4(it->model, rmj_v4(v0->normal.x, v0->normal.y, v0->normal.z, 0.0f));
-    rmj_vec4 wn1_4 = rmj_mat4_mul_v4(it->model, rmj_v4(v1->normal.x, v1->normal.y, v1->normal.z, 0.0f));
-    rmj_vec4 wn2_4 = rmj_mat4_mul_v4(it->model, rmj_v4(v2->normal.x, v2->normal.y, v2->normal.z, 0.0f));
-    rmj_vec3 wn0 = rmj_v3_norm(rmj_v3(wn0_4.x, wn0_4.y, wn0_4.z));
-    rmj_vec3 wn1 = rmj_v3_norm(rmj_v3(wn1_4.x, wn1_4.y, wn1_4.z));
-    rmj_vec3 wn2 = rmj_v3_norm(rmj_v3(wn2_4.x, wn2_4.y, wn2_4.z));
+    rmj_vec3 m0 = rmj_v3(it->model.m[0], it->model.m[1], it->model.m[2]);
+    rmj_vec3 m1 = rmj_v3(it->model.m[4], it->model.m[5], it->model.m[6]);
+    rmj_vec3 m2 = rmj_v3(it->model.m[8], it->model.m[9], it->model.m[10]);
+    rmj_vec3 cof0 = rmj_v3_cross(m1, m2);
+    rmj_vec3 cof1 = rmj_v3_cross(m2, m0);
+    rmj_vec3 cof2 = rmj_v3_cross(m0, m1);
+    f32 det_sign = rmj_v3_dot(m0, cof0) < 0.0f ? -1.0f : 1.0f;
+    rmj_vec3 wn0 = rmj_v3_norm(rmj_v3_scale(
+        rmj_v3_add(rmj_v3_scale(cof0, v0->normal.x),
+                   rmj_v3_add(rmj_v3_scale(cof1, v0->normal.y), rmj_v3_scale(cof2, v0->normal.z))),
+        det_sign));
+    rmj_vec3 wn1 = rmj_v3_norm(rmj_v3_scale(
+        rmj_v3_add(rmj_v3_scale(cof0, v1->normal.x),
+                   rmj_v3_add(rmj_v3_scale(cof1, v1->normal.y), rmj_v3_scale(cof2, v1->normal.z))),
+        det_sign));
+    rmj_vec3 wn2 = rmj_v3_norm(rmj_v3_scale(
+        rmj_v3_add(rmj_v3_scale(cof0, v2->normal.x),
+                   rmj_v3_add(rmj_v3_scale(cof1, v2->normal.y), rmj_v3_scale(cof2, v2->normal.z))),
+        det_sign));
 
     const rmj_backend_tex_ref* t_alb = find_gl_tex(frame, it->tex_albedo_id);
     const rmj_backend_tex_ref* t_nrm = find_gl_tex(frame, it->tex_normal_id);
@@ -622,13 +1245,16 @@ static void sw_raster_pbr_triangle(
     const rmj_backend_tex_ref* t_ao  = find_gl_tex(frame, it->tex_ao_id);
     const rmj_backend_tex_ref* t_em  = find_gl_tex(frame, it->tex_emissive_id);
 
+    f32 uv_sx = it->uv_scale.x > 0.0f ? it->uv_scale.x : 1.0f;
+    f32 uv_sy = it->uv_scale.y > 0.0f ? it->uv_scale.y : 1.0f;
+
     /* Triangle tangent vectors for optional normal mapping */
     rmj_vec3 tri_T = rmj_v3(1, 0, 0), tri_B = rmj_v3(0, 1, 0);
     if (t_nrm) {
         rmj_vec3 e1 = rmj_v3(wp1_4.x - wp0_4.x, wp1_4.y - wp0_4.y, wp1_4.z - wp0_4.z);
         rmj_vec3 e2 = rmj_v3(wp2_4.x - wp0_4.x, wp2_4.y - wp0_4.y, wp2_4.z - wp0_4.z);
-        f32 du1 = v1->uv.x - v0->uv.x, dv1 = v1->uv.y - v0->uv.y;
-        f32 du2 = v2->uv.x - v0->uv.x, dv2 = v2->uv.y - v0->uv.y;
+        f32 du1 = (v1->uv.x - v0->uv.x) * uv_sx, dv1 = (v1->uv.y - v0->uv.y) * uv_sy;
+        f32 du2 = (v2->uv.x - v0->uv.x) * uv_sx, dv2 = (v2->uv.y - v0->uv.y) * uv_sy;
         f32 det = du1 * dv2 - du2 * dv1;
         if (fabsf(det) > 1e-6f) {
             f32 inv_d = 1.0f / det;
@@ -671,8 +1297,8 @@ static void sw_raster_pbr_triangle(
                 w0 * wn0.y + w1 * wn1.y + w2 * wn2.y,
                 w0 * wn0.z + w1 * wn1.z + w2 * wn2.z
             });
-            f32 u = w0 * v0->uv.x + w1 * v1->uv.x + w2 * v2->uv.x;
-            f32 v = w0 * v0->uv.y + w1 * v1->uv.y + w2 * v2->uv.y;
+            f32 u = (w0 * v0->uv.x + w1 * v1->uv.x + w2 * v2->uv.x) * uv_sx;
+            f32 v = (w0 * v0->uv.y + w1 * v1->uv.y + w2 * v2->uv.y) * uv_sy;
 
             rmj_vec4 tex_alb = sample_gl_tex(t_alb, u, v, rmj_v4(1, 1, 1, 1));
             rmj_vec4 tex_mr  = sample_gl_tex(t_mr,  u, v, rmj_v4(1, 1, 1, 1));
@@ -706,10 +1332,15 @@ static void sw_raster_pbr_triangle(
 
             f32 view_z_pos = -(w0 * vp0.z + w1 * vp1.z + w2 * vp2.z);
             rmj_vec3 vdir = rmj_v3_norm(rmj_v3_sub(frame->cam_pos, wp));
+            u32 pt_res = (frame->pt_shadows && frame->pt_shadows->face_res) ? frame->pt_shadows->face_res : gl->pt_shadow_res;
             rmj_vec3 hdr = rmj_pbr_eval_radiance(
                 &surf, vdir, view_z_pos,
                 cx / (f32)gl->width, cy / (f32)gl->height,
-                frame->csm, (const f32* const*)gl->shadow_depths, frame->clusters
+                frame->csm, (const f32* const*)gl->shadow_depths,
+                frame->pt_shadows, gl->pt_shadow_atlas_cpu,
+                pt_res * RMJ_PT_SHADOW_FACES,
+                pt_res * RMJ_PT_SHADOW_MAX_LIGHTS,
+                frame->clusters
             );
 
             gl->hdr_rgb[idx * 3 + 0] = hdr.x;
@@ -717,6 +1348,76 @@ static void sw_raster_pbr_triangle(
             gl->hdr_rgb[idx * 3 + 2] = hdr.z;
         }
     }
+}
+
+
+
+static void sync_gl_textures(rmj_gl_backend* gl, const rmj_backend_tex_ref* textures, u32 tex_count) {
+    if (!gl || !textures || tex_count == 0) return;
+    for (u32 i = 0; i < tex_count; ++i) {
+        const rmj_backend_tex_ref* tr = &textures[i];
+        if (!tr->rgba8 || tr->width == 0 || tr->height == 0 || tr->id == 0) continue;
+
+        rmj_gl_cached_tex* slot = NULL;
+        for (u32 s = 0; s < RMJ_GL_TEX_CACHE_CAP; ++s) {
+            if (gl->tex_cache[s].used && gl->tex_cache[s].id == tr->id) {
+                slot = &gl->tex_cache[s];
+                break;
+            }
+        }
+        if (slot && slot->version == tr->version && slot->width == tr->width && slot->height == tr->height) {
+            continue;
+        }
+        if (!slot) {
+            for (u32 s = 0; s < RMJ_GL_TEX_CACHE_CAP; ++s) {
+                if (!gl->tex_cache[s].used) {
+                    slot = &gl->tex_cache[s];
+                    break;
+                }
+            }
+            if (!slot) slot = &gl->tex_cache[tr->id % RMJ_GL_TEX_CACHE_CAP];
+        }
+        if (!slot->gl_tex) glGenTextures(1, &slot->gl_tex);
+        glBindTexture(GL_TEXTURE_2D, slot->gl_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)tr->width, (GLsizei)tr->height,
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, tr->rgba8);
+        slot->used = true;
+        slot->id = tr->id;
+        slot->version = tr->version;
+        slot->width = tr->width;
+        slot->height = tr->height;
+    }
+}
+
+static GLuint resolve_gl_tex(const rmj_gl_backend* gl, u32 id, GLuint fallback) {
+    if (id == 0) return fallback;
+    for (u32 s = 0; s < RMJ_GL_TEX_CACHE_CAP; ++s) {
+        if (gl->tex_cache[s].used && gl->tex_cache[s].id == id && gl->tex_cache[s].gl_tex) {
+            return gl->tex_cache[s].gl_tex;
+        }
+    }
+    return fallback;
+}
+
+static void bind_vertex_layout_gl(const rmj_gl_buf* vbo, const rmj_gl_buf* ibo) {
+    glBindBuffer(GL_ARRAY_BUFFER, vbo->gl_id);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo->gl_id);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(rmj_vertex), (void*)offsetof(rmj_vertex, pos));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(rmj_vertex), (void*)offsetof(rmj_vertex, normal));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(rmj_vertex), (void*)offsetof(rmj_vertex, uv));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, sizeof(rmj_vertex), (void*)offsetof(rmj_vertex, color));
+    glEnableVertexAttribArray(4);
+    glVertexAttribIPointer(4, 4, GL_UNSIGNED_BYTE, sizeof(rmj_vertex), (void*)offsetof(rmj_vertex, joints));
+    glEnableVertexAttribArray(5);
+    glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(rmj_vertex), (void*)offsetof(rmj_vertex, weights));
 }
 
 bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_params* frame) {
@@ -755,7 +1456,50 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
                             u32 i0 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 0]);
                             u32 i1 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 1]);
                             u32 i2 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 2]);
-                            sw_raster_shadow_triangle(sbuf, sres, lmvp, &verts[i0], &verts[i1], &verts[i2]);
+                            rmj_vertex sv0 = sw_skin_vertex(&verts[i0], frame, it);
+                            rmj_vertex sv1 = sw_skin_vertex(&verts[i1], frame, it);
+                            rmj_vertex sv2 = sw_skin_vertex(&verts[i2], frame, it);
+                            sw_raster_shadow_triangle(sbuf, sres, lmvp, &sv0, &sv1, &sv2);
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Pass 1B: Point-Light 6x4 Shadow Atlas (SW) */
+        if (!frame->use_legacy_raster_override && frame->pt_shadows && frame->pt_shadows->count > 0 &&
+            gl->pt_shadow_atlas_cpu && gl->pt_shadow_res > 0) {
+            u32 pres = frame->pt_shadows->face_res ? frame->pt_shadows->face_res : gl->pt_shadow_res;
+            if (pres == gl->pt_shadow_res) {
+                u32 atlas_w = pres * RMJ_PT_SHADOW_FACES;
+                u32 atlas_h = pres * RMJ_PT_SHADOW_MAX_LIGHTS;
+                size_t ppx = (size_t)atlas_w * (size_t)atlas_h;
+                for (size_t k = 0; k < ppx; ++k) gl->pt_shadow_atlas_cpu[k] = 1.0f;
+                if (frame->shadow_items && frame->shadow_count > 0) {
+                    for (u32 s = 0; s < frame->pt_shadows->count && s < RMJ_PT_SHADOW_MAX_LIGHTS; ++s) {
+                        for (u32 f = 0; f < RMJ_PT_SHADOW_FACES; ++f) {
+                            rmj_mat4 vp_face = frame->pt_shadows->light_view_proj[s * RMJ_PT_SHADOW_FACES + f];
+                            for (u32 i = 0; i < frame->shadow_count; ++i) {
+                                const rmj_vk_draw_item* it = &frame->shadow_items[i];
+                                const rmj_gl_buf* vbo = (const rmj_gl_buf*)it->vbo_backend_handle;
+                                const rmj_gl_buf* ibo = (const rmj_gl_buf*)it->ibo_backend_handle;
+                                if (!vbo || !ibo || !vbo->cpu_mirror || !ibo->cpu_mirror) continue;
+                                const rmj_vertex* verts = (const rmj_vertex*)vbo->cpu_mirror;
+                                const u32* idxs = (const u32*)ibo->cpu_mirror;
+                                rmj_mat4 lmvp = rmj_mat4_mul(vp_face, it->model);
+                                for (u32 k = 0; k + 2 < it->index_count; k += 3) {
+                                    u32 i0 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 0]);
+                                    u32 i1 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 1]);
+                                    u32 i2 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 2]);
+                                    rmj_vertex sv0 = sw_skin_vertex(&verts[i0], frame, it);
+                                    rmj_vertex sv1 = sw_skin_vertex(&verts[i1], frame, it);
+                                    rmj_vertex sv2 = sw_skin_vertex(&verts[i2], frame, it);
+                                    sw_raster_shadow_triangle_tile(
+                                        gl->pt_shadow_atlas_cpu, atlas_w, f * pres, s * pres, pres,
+                                        lmvp, &sv0, &sv1, &sv2
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -783,10 +1527,13 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
                 u32 i0 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 0]);
                 u32 i1 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 1]);
                 u32 i2 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 2]);
+                rmj_vertex sv0 = sw_skin_vertex(&verts[i0], frame, it);
+                rmj_vertex sv1 = sw_skin_vertex(&verts[i1], frame, it);
+                rmj_vertex sv2 = sw_skin_vertex(&verts[i2], frame, it);
                 if (frame->use_legacy_raster_override) {
-                    sw_raster_triangle(gl, mvp, it->eff_tint, &verts[i0], &verts[i1], &verts[i2]);
+                    sw_raster_triangle(gl, mvp, it->eff_tint, &sv0, &sv1, &sv2);
                 } else {
-                    sw_raster_pbr_triangle(gl, frame, it, vp, &verts[i0], &verts[i1], &verts[i2]);
+                    sw_raster_pbr_triangle(gl, frame, it, vp, &sv0, &sv1, &sv2);
                 }
             }
         }
@@ -816,58 +1563,366 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
 
     GLXDrawable draw = gl->headless ? (GLXDrawable)gl->pbuf : (GLXDrawable)gl->xwin;
     glXMakeCurrent(gl->dpy, draw, gl->ctx);
-    if (gl->headless && gl->fbo) glBindFramebuffer(GL_FRAMEBUFFER, gl->fbo);
+    glBindVertexArray(gl->vao);
 
+    bool present_pt = (frame->mode != RMJ_RENDER_RASTER) && (frame->pt_rgba8_if_fallback != NULL);
+    if (present_pt) {
+        if (gl->headless && gl->fbo) glBindFramebuffer(GL_FRAMEBUFFER, gl->fbo);
+        else glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glViewport(0, 0, (GLsizei)gl->width, (GLsizei)gl->height);
+        glClearColor(frame->clear_color.x, frame->clear_color.y, frame->clear_color.z, frame->clear_color.w);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        if (gl->prog_fs) {
+            glUseProgram(gl->prog_fs);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, gl->pt_tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)gl->width, (GLsizei)gl->height,
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, frame->pt_rgba8_if_fallback);
+            glUniform1i(glGetUniformLocation(gl->prog_fs, "uTex"), 0);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        if (!gl->headless) glXSwapBuffers(gl->dpy, gl->xwin);
+        return true;
+    }
+
+    if (frame->textures && frame->texture_count > 0) {
+        sync_gl_textures(gl, frame->textures, frame->texture_count);
+    }
+
+    if (!frame->use_legacy_raster_override && (gl->prog_shadow || gl->prog_pbr)) {
+        rmj_gl_frame_ubo ubo;
+        memset(&ubo, 0, sizeof(ubo));
+        ubo.view = frame->view;
+        ubo.proj = frame->proj;
+        ubo.cam_pos_near = rmj_v4(
+            frame->cam_pos.x, frame->cam_pos.y, frame->cam_pos.z,
+            frame->near_z > 0.0f ? frame->near_z : 0.1f
+        );
+        if (frame->csm) {
+            ubo.sun_dir_int = rmj_v4(
+                frame->csm->sun_dir.x, frame->csm->sun_dir.y, frame->csm->sun_dir.z,
+                frame->csm->sun_intensity
+            );
+            ubo.sun_col_far = rmj_v4(
+                frame->csm->sun_color.x, frame->csm->sun_color.y, frame->csm->sun_color.z,
+                frame->far_z > 1.0f ? frame->far_z : 300.0f
+            );
+            ubo.csm_meta = rmj_v4(
+                (f32)(frame->csm->shadow_res ? frame->csm->shadow_res : gl->shadow_res),
+                frame->csm->depth_bias,
+                (f32)gl->width,
+                (f32)gl->height
+            );
+            ubo.csm_splits = rmj_v4(
+                frame->csm->split_depths[0], frame->csm->split_depths[1],
+                frame->csm->split_depths[2], frame->csm->split_depths[3]
+            );
+            for (u32 c = 0; c < RMJ_CSM_MAX_CASCADES; ++c) ubo.csm_vp[c] = frame->csm->light_view_proj[c];
+        } else {
+            ubo.sun_dir_int = rmj_v4(0.45f, 0.75f, 0.50f, 0.0f);
+            ubo.sun_col_far = rmj_v4(1.0f, 1.0f, 1.0f, frame->far_z > 1.0f ? frame->far_z : 300.0f);
+            ubo.csm_meta = rmj_v4((f32)gl->shadow_res, 0.002f, (f32)gl->width, (f32)gl->height);
+            ubo.csm_splits = rmj_v4(10.0f, 30.0f, 70.0f, 120.0f);
+            for (u32 c = 0; c < RMJ_CSM_MAX_CASCADES; ++c) ubo.csm_vp[c] = rmj_mat4_identity();
+        }
+        if (frame->pt_shadows) {
+            for (u32 s = 0; s < RMJ_PT_SHADOW_MAX_LIGHTS; ++s) {
+                ubo.pt_shadow_idx[s] = frame->pt_shadows->light_indices[s];
+                ubo.pt_shadow_pos_rad[s] = frame->pt_shadows->pos_rad[s];
+            }
+            ubo.pt_shadow_meta = rmj_v4(
+                (f32)(frame->pt_shadows->face_res ? frame->pt_shadows->face_res : gl->pt_shadow_res),
+                frame->pt_shadows->depth_bias,
+                (f32)RMJ_PT_SHADOW_MAX_LIGHTS,
+                (f32)frame->pt_shadows->count
+            );
+            for (u32 s = 0; s < RMJ_PT_SHADOW_MAX_LIGHTS * RMJ_PT_SHADOW_FACES; ++s) {
+                ubo.pt_shadow_vp[s] = frame->pt_shadows->light_view_proj[s];
+            }
+        } else {
+            for (u32 s = 0; s < RMJ_PT_SHADOW_MAX_LIGHTS; ++s) {
+                ubo.pt_shadow_idx[s] = -1;
+                ubo.pt_shadow_pos_rad[s] = rmj_v4(0.0f, 0.0f, 0.0f, 1.0f);
+            }
+            ubo.pt_shadow_meta = rmj_v4((f32)gl->pt_shadow_res, 0.00025f, (f32)RMJ_PT_SHADOW_MAX_LIGHTS, 0.0f);
+            for (u32 s = 0; s < RMJ_PT_SHADOW_MAX_LIGHTS * RMJ_PT_SHADOW_FACES; ++s) {
+                ubo.pt_shadow_vp[s] = rmj_mat4_identity();
+            }
+        }
+        u32 bone_cnt = (frame->skin_matrices && frame->skin_matrix_count > 0)
+                           ? RMJ_MIN(frame->skin_matrix_count, RMJ_MAX_SKIN_BONES)
+                           : 0U;
+        for (u32 b = 0; b < bone_cnt; ++b) {
+            ubo.skin_bones[b] = frame->skin_matrices[b];
+        }
+        for (u32 b = bone_cnt; b < RMJ_MAX_SKIN_BONES; ++b) {
+            ubo.skin_bones[b] = rmj_mat4_identity();
+        }
+        glBindBuffer(GL_UNIFORM_BUFFER, gl->ubo_frame);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(ubo), &ubo);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, gl->ubo_frame);
+    }
+
+    /* Pass 1: CSM 2x2 Shadow Atlas Depth Pass */
+    u32 sres = (frame->csm && frame->csm->shadow_res) ? frame->csm->shadow_res : gl->shadow_res;
+    if (sres != gl->shadow_res && sres > 0) {
+        gl->shadow_res = sres;
+        glBindTexture(GL_TEXTURE_2D, gl->shadow_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, (GLsizei)(sres * 2U), (GLsizei)(sres * 2U),
+                     0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, gl->shadow_fbo);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
+    glViewport(0, 0, (GLsizei)(gl->shadow_res * 2U), (GLsizei)(gl->shadow_res * 2U));
+    glClear(GL_DEPTH_BUFFER_BIT);
+
+    if (!frame->use_legacy_raster_override && gl->prog_shadow && frame->csm && frame->shadow_items && frame->shadow_count > 0) {
+        glUseProgram(gl->prog_shadow);
+        GLuint sh_ubo_blk = glGetUniformBlockIndex(gl->prog_shadow, "FrameUBO");
+        if (sh_ubo_blk != GL_INVALID_INDEX) glUniformBlockBinding(gl->prog_shadow, sh_ubo_blk, 0);
+        GLint loc_smvp = glGetUniformLocation(gl->prog_shadow, "uMVP");
+        GLint loc_ssoff = glGetUniformLocation(gl->prog_shadow, "uSkinOffset");
+        GLint loc_sscnt = glGetUniformLocation(gl->prog_shadow, "uSkinCount");
+        glEnable(GL_SCISSOR_TEST);
+        for (u32 c = 0; c < RMJ_CSM_MAX_CASCADES; ++c) {
+            GLint qx = (GLint)((c & 1U) * gl->shadow_res);
+            GLint qy = (GLint)((c >> 1U) * gl->shadow_res);
+            glViewport(qx, qy, (GLsizei)gl->shadow_res, (GLsizei)gl->shadow_res);
+            glScissor(qx, qy, (GLsizei)gl->shadow_res, (GLsizei)gl->shadow_res);
+
+            for (u32 i = 0; i < frame->shadow_count; ++i) {
+                const rmj_vk_draw_item* it = &frame->shadow_items[i];
+                const rmj_gl_buf* vbo = (const rmj_gl_buf*)it->vbo_backend_handle;
+                const rmj_gl_buf* ibo = (const rmj_gl_buf*)it->ibo_backend_handle;
+                if (!vbo || !ibo || !vbo->gl_id || !ibo->gl_id || it->index_count == 0) continue;
+                bind_vertex_layout_gl(vbo, ibo);
+                rmj_mat4 lmvp = rmj_mat4_mul(frame->csm->light_view_proj[c], it->model);
+                glUniformMatrix4fv(loc_smvp, 1, GL_FALSE, lmvp.m);
+                glUniform1ui(loc_ssoff, it->skin_offset);
+                glUniform1ui(loc_sscnt, it->skin_count);
+                glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)it->index_count, GL_UNSIGNED_INT,
+                                         (const void*)(uintptr_t)(it->first_index * sizeof(u32)),
+                                         (GLint)it->vertex_offset);
+            }
+        }
+        glDisable(GL_SCISSOR_TEST);
+    }
+
+    /* Pass 1B: Point-Light 6x4 Shadow Atlas Depth Pass */
+    u32 pres = (frame->pt_shadows && frame->pt_shadows->face_res) ? frame->pt_shadows->face_res : gl->pt_shadow_res;
+    if (pres != gl->pt_shadow_res && pres > 0) {
+        gl->pt_shadow_res = pres;
+        glBindTexture(GL_TEXTURE_2D, gl->pt_shadow_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F,
+                     (GLsizei)(pres * RMJ_PT_SHADOW_FACES),
+                     (GLsizei)(pres * RMJ_PT_SHADOW_MAX_LIGHTS),
+                     0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, gl->pt_shadow_fbo);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
+    glViewport(0, 0,
+               (GLsizei)(gl->pt_shadow_res * RMJ_PT_SHADOW_FACES),
+               (GLsizei)(gl->pt_shadow_res * RMJ_PT_SHADOW_MAX_LIGHTS));
+    glClear(GL_DEPTH_BUFFER_BIT);
+
+    if (!frame->use_legacy_raster_override && gl->prog_shadow &&
+        frame->pt_shadows && frame->pt_shadows->count > 0 &&
+        frame->shadow_items && frame->shadow_count > 0) {
+        glUseProgram(gl->prog_shadow);
+        GLuint sh_ubo_blk = glGetUniformBlockIndex(gl->prog_shadow, "FrameUBO");
+        if (sh_ubo_blk != GL_INVALID_INDEX) glUniformBlockBinding(gl->prog_shadow, sh_ubo_blk, 0);
+        GLint loc_smvp = glGetUniformLocation(gl->prog_shadow, "uMVP");
+        GLint loc_ssoff = glGetUniformLocation(gl->prog_shadow, "uSkinOffset");
+        GLint loc_sscnt = glGetUniformLocation(gl->prog_shadow, "uSkinCount");
+        glEnable(GL_SCISSOR_TEST);
+        for (u32 s = 0; s < frame->pt_shadows->count && s < RMJ_PT_SHADOW_MAX_LIGHTS; ++s) {
+            for (u32 f = 0; f < RMJ_PT_SHADOW_FACES; ++f) {
+                GLint tx = (GLint)(f * gl->pt_shadow_res);
+                GLint ty = (GLint)(s * gl->pt_shadow_res);
+                glViewport(tx, ty, (GLsizei)gl->pt_shadow_res, (GLsizei)gl->pt_shadow_res);
+                glScissor(tx, ty, (GLsizei)gl->pt_shadow_res, (GLsizei)gl->pt_shadow_res);
+                rmj_mat4 vp_face = frame->pt_shadows->light_view_proj[s * RMJ_PT_SHADOW_FACES + f];
+                for (u32 i = 0; i < frame->shadow_count; ++i) {
+                    const rmj_vk_draw_item* it = &frame->shadow_items[i];
+                    const rmj_gl_buf* vbo = (const rmj_gl_buf*)it->vbo_backend_handle;
+                    const rmj_gl_buf* ibo = (const rmj_gl_buf*)it->ibo_backend_handle;
+                    if (!vbo || !ibo || !vbo->gl_id || !ibo->gl_id || it->index_count == 0) continue;
+                    bind_vertex_layout_gl(vbo, ibo);
+                    rmj_mat4 lmvp = rmj_mat4_mul(vp_face, it->model);
+                    glUniformMatrix4fv(loc_smvp, 1, GL_FALSE, lmvp.m);
+                    glUniform1ui(loc_ssoff, it->skin_offset);
+                    glUniform1ui(loc_sscnt, it->skin_count);
+                    glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)it->index_count, GL_UNSIGNED_INT,
+                                             (const void*)(uintptr_t)(it->first_index * sizeof(u32)),
+                                             (GLint)it->vertex_offset);
+                }
+            }
+        }
+        glDisable(GL_SCISSOR_TEST);
+    }
+
+    /* Pass 2: HDR RGBA16F Geometry + Clustered Forward PBR Pass */
+    glBindFramebuffer(GL_FRAMEBUFFER, gl->hdr_fbo);
     glViewport(0, 0, (GLsizei)gl->width, (GLsizei)gl->height);
     glClearColor(frame->clear_color.x, frame->clear_color.y, frame->clear_color.z, frame->clear_color.w);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    if (frame->mode != RMJ_RENDER_RASTER && frame->pt_rgba8_if_fallback && gl->prog_fs) {
-        glDisable(GL_DEPTH_TEST);
-        glUseProgram(gl->prog_fs);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, gl->pt_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)gl->width, (GLsizei)gl->height,
-                     0, GL_RGBA, GL_UNSIGNED_BYTE, frame->pt_rgba8_if_fallback);
-        glBindVertexArray(gl->vao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-    } else if (gl->prog_mesh && frame->visible_items && frame->visible_count > 0) {
+    if (frame->visible_items && frame->visible_count > 0) {
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_CULL_FACE);
         glCullFace(GL_BACK);
         glFrontFace(GL_CCW);
-        glUseProgram(gl->prog_mesh);
-        glBindVertexArray(gl->vao);
 
-        GLint loc_mvp = glGetUniformLocation(gl->prog_mesh, "uMVP");
-        GLint loc_tint = glGetUniformLocation(gl->prog_mesh, "uTint");
-        rmj_mat4 vp = rmj_mat4_mul(frame->proj, frame->view);
+        if (frame->use_legacy_raster_override && gl->prog_mesh) {
+            glUseProgram(gl->prog_mesh);
+            GLint loc_mvp = glGetUniformLocation(gl->prog_mesh, "uMVP");
+            GLint loc_tint = glGetUniformLocation(gl->prog_mesh, "uTint");
+            rmj_mat4 vp = rmj_mat4_mul(frame->proj, frame->view);
+            for (u32 i = 0; i < frame->visible_count; ++i) {
+                const rmj_vk_draw_item* it = &frame->visible_items[i];
+                const rmj_gl_buf* vbo = (const rmj_gl_buf*)it->vbo_backend_handle;
+                const rmj_gl_buf* ibo = (const rmj_gl_buf*)it->ibo_backend_handle;
+                if (!vbo || !ibo || !vbo->gl_id || !ibo->gl_id || it->index_count == 0) continue;
+                bind_vertex_layout_gl(vbo, ibo);
+                rmj_mat4 mvp = rmj_mat4_mul(vp, it->model);
+                glUniformMatrix4fv(loc_mvp, 1, GL_FALSE, mvp.m);
+                glUniform4fv(loc_tint, 1, &it->eff_tint.x);
+                glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)it->index_count, GL_UNSIGNED_INT,
+                                         (const void*)(uintptr_t)(it->first_index * sizeof(u32)),
+                                         (GLint)it->vertex_offset);
+            }
+        } else if (gl->prog_pbr) {
+            i32 light_cnt = 0;
+            i32 cx = (i32)RMJ_CLUSTER_X, cy = (i32)RMJ_CLUSTER_Y, cz = (i32)RMJ_CLUSTER_Z;
+            f32 cnear = 0.1f, cfar = 300.0f;
+            if (frame->clusters && frame->clusters->light_count > 0) {
+                light_cnt = (i32)RMJ_MIN(frame->clusters->light_count, RMJ_MAX_GPU_LIGHTS);
+                cx = (i32)frame->clusters->cluster_x;
+                cy = (i32)frame->clusters->cluster_y;
+                cz = (i32)frame->clusters->cluster_z;
+                cnear = frame->clusters->near_z;
+                cfar = frame->clusters->far_z;
 
-        for (u32 i = 0; i < frame->visible_count; ++i) {
-            const rmj_vk_draw_item* it = &frame->visible_items[i];
-            const rmj_gl_buf* vbo = (const rmj_gl_buf*)it->vbo_backend_handle;
-            const rmj_gl_buf* ibo = (const rmj_gl_buf*)it->ibo_backend_handle;
-            if (!vbo || !ibo || !vbo->gl_id || !ibo->gl_id || it->index_count == 0) continue;
+                glBindBuffer(GL_TEXTURE_BUFFER, gl->tbo_lights_buf);
+                glBufferSubData(GL_TEXTURE_BUFFER, 0, (GLsizeiptr)(sizeof(rmj_gpu_light) * (size_t)light_cnt),
+                                frame->clusters->lights);
+                glBindBuffer(GL_TEXTURE_BUFFER, gl->tbo_cells_buf);
+                glBufferSubData(GL_TEXTURE_BUFFER, 0, (GLsizeiptr)(sizeof(rmj_cluster_cell) * RMJ_CLUSTER_COUNT),
+                                frame->clusters->cells);
+                u32 id_cnt = RMJ_MIN(frame->clusters->total_assigned_indices, RMJ_CLUSTER_MAX_INDICES);
+                if (id_cnt > 0) {
+                    glBindBuffer(GL_TEXTURE_BUFFER, gl->tbo_indices_buf);
+                    glBufferSubData(GL_TEXTURE_BUFFER, 0, (GLsizeiptr)(sizeof(u32) * (size_t)id_cnt),
+                                    frame->clusters->light_indices);
+                }
+            }
 
-            glBindBuffer(GL_ARRAY_BUFFER, vbo->gl_id);
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo->gl_id);
+            glUseProgram(gl->prog_pbr);
+            GLuint ubo_blk = glGetUniformBlockIndex(gl->prog_pbr, "FrameUBO");
+            if (ubo_blk != GL_INVALID_INDEX) glUniformBlockBinding(gl->prog_pbr, ubo_blk, 0);
 
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(rmj_vertex), (void*)offsetof(rmj_vertex, pos));
-            glEnableVertexAttribArray(1);
-            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(rmj_vertex), (void*)offsetof(rmj_vertex, normal));
-            glEnableVertexAttribArray(2);
-            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(rmj_vertex), (void*)offsetof(rmj_vertex, uv));
-            glEnableVertexAttribArray(3);
-            glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, sizeof(rmj_vertex), (void*)offsetof(rmj_vertex, color));
+            glUniform4i(glGetUniformLocation(gl->prog_pbr, "uClusterMeta"), light_cnt, cx, cy, cz);
+            glUniform2f(glGetUniformLocation(gl->prog_pbr, "uClusterNearFar"), cnear, cfar);
 
-            rmj_mat4 mvp = rmj_mat4_mul(vp, it->model);
-            glUniformMatrix4fv(loc_mvp, 1, GL_FALSE, mvp.m);
-            glUniform4fv(loc_tint, 1, &it->eff_tint.x);
-            glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)it->index_count, GL_UNSIGNED_INT,
-                                     (const void*)(uintptr_t)(it->first_index * sizeof(u32)),
-                                     (GLint)it->vertex_offset);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, gl->shadow_tex);
+            glUniform1i(glGetUniformLocation(gl->prog_pbr, "uShadowAtlas"), 0);
+
+            glActiveTexture(GL_TEXTURE6);
+            glBindTexture(GL_TEXTURE_BUFFER, gl->tbo_lights_tex);
+            glUniform1i(glGetUniformLocation(gl->prog_pbr, "uClusterLights"), 6);
+
+            glActiveTexture(GL_TEXTURE7);
+            glBindTexture(GL_TEXTURE_BUFFER, gl->tbo_cells_tex);
+            glUniform1i(glGetUniformLocation(gl->prog_pbr, "uClusterCells"), 7);
+
+            glActiveTexture(GL_TEXTURE8);
+            glBindTexture(GL_TEXTURE_BUFFER, gl->tbo_indices_tex);
+            glUniform1i(glGetUniformLocation(gl->prog_pbr, "uClusterIndices"), 8);
+
+            glActiveTexture(GL_TEXTURE9);
+            glBindTexture(GL_TEXTURE_2D, gl->pt_shadow_tex);
+            glUniform1i(glGetUniformLocation(gl->prog_pbr, "uPtShadowAtlas"), 9);
+
+            glUniform1i(glGetUniformLocation(gl->prog_pbr, "uTexAlbedo"), 1);
+            glUniform1i(glGetUniformLocation(gl->prog_pbr, "uTexNormal"), 2);
+            glUniform1i(glGetUniformLocation(gl->prog_pbr, "uTexMR"), 3);
+            glUniform1i(glGetUniformLocation(gl->prog_pbr, "uTexAO"), 4);
+            glUniform1i(glGetUniformLocation(gl->prog_pbr, "uTexEmissive"), 5);
+
+            GLint loc_model = glGetUniformLocation(gl->prog_pbr, "uModel");
+            GLint loc_ar    = glGetUniformLocation(gl->prog_pbr, "uAlbedoRough");
+            GLint loc_em    = glGetUniformLocation(gl->prog_pbr, "uEmitMetal");
+            GLint loc_ao    = glGetUniformLocation(gl->prog_pbr, "uAo");
+            GLint loc_nm    = glGetUniformLocation(gl->prog_pbr, "uHasNormalMap");
+            GLint loc_uvs   = glGetUniformLocation(gl->prog_pbr, "uUvScale");
+            GLint loc_soff  = glGetUniformLocation(gl->prog_pbr, "uSkinOffset");
+            GLint loc_scnt  = glGetUniformLocation(gl->prog_pbr, "uSkinCount");
+
+            for (u32 i = 0; i < frame->visible_count; ++i) {
+                const rmj_vk_draw_item* it = &frame->visible_items[i];
+                const rmj_gl_buf* vbo = (const rmj_gl_buf*)it->vbo_backend_handle;
+                const rmj_gl_buf* ibo = (const rmj_gl_buf*)it->ibo_backend_handle;
+                if (!vbo || !ibo || !vbo->gl_id || !ibo->gl_id || it->index_count == 0) continue;
+                bind_vertex_layout_gl(vbo, ibo);
+
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, resolve_gl_tex(gl, it->tex_albedo_id, gl->tex_default_white));
+                glActiveTexture(GL_TEXTURE2);
+                glBindTexture(GL_TEXTURE_2D, resolve_gl_tex(gl, it->tex_normal_id, gl->tex_default_normal));
+                glActiveTexture(GL_TEXTURE3);
+                glBindTexture(GL_TEXTURE_2D, resolve_gl_tex(gl, it->tex_mr_id, gl->tex_default_white));
+                glActiveTexture(GL_TEXTURE4);
+                glBindTexture(GL_TEXTURE_2D, resolve_gl_tex(gl, it->tex_ao_id, gl->tex_default_white));
+                glActiveTexture(GL_TEXTURE5);
+                glBindTexture(GL_TEXTURE_2D, resolve_gl_tex(gl, it->tex_emissive_id, gl->tex_default_white));
+
+                glUniformMatrix4fv(loc_model, 1, GL_FALSE, it->model.m);
+                glUniform4f(loc_ar, it->eff_tint.x, it->eff_tint.y, it->eff_tint.z,
+                            it->roughness > 0.0f ? it->roughness : 0.5f);
+                glUniform4f(loc_em, it->emission.x, it->emission.y, it->emission.z, it->metallic);
+                glUniform1f(loc_ao, it->ao > 0.0f ? it->ao : 1.0f);
+                glUniform1i(loc_nm, (it->tex_normal_id != 0) ? 1 : 0);
+                glUniform2f(loc_uvs,
+                            it->uv_scale.x > 0.0f ? it->uv_scale.x : 1.0f,
+                            it->uv_scale.y > 0.0f ? it->uv_scale.y : 1.0f);
+                glUniform1ui(loc_soff, it->skin_offset);
+                glUniform1ui(loc_scnt, it->skin_count);
+
+                glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)it->index_count, GL_UNSIGNED_INT,
+                                         (const void*)(uintptr_t)(it->first_index * sizeof(u32)),
+                                         (GLint)it->vertex_offset);
+            }
         }
+    }
+
+    /* Pass 3: ACES / Reinhard / Linear Tonemap -> Final Target */
+    if (gl->headless && gl->fbo) glBindFramebuffer(GL_FRAMEBUFFER, gl->fbo);
+    else glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glViewport(0, 0, (GLsizei)gl->width, (GLsizei)gl->height);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (gl->prog_tonemap) {
+        glUseProgram(gl->prog_tonemap);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, gl->hdr_tex);
+        glUniform1i(glGetUniformLocation(gl->prog_tonemap, "uHdrTex"), 0);
+        glUniform1f(glGetUniformLocation(gl->prog_tonemap, "uExposure"), exposure);
+        glUniform1i(glGetUniformLocation(gl->prog_tonemap, "uOp"), (GLint)frame->tonemap_op);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
     }
 
     if (!gl->headless) {
@@ -876,8 +1931,30 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
     return true;
 }
 
-rmj_hdr_stats rmj_gl_backend_get_hdr_stats(const rmj_gl_backend* gl) {
+rmj_hdr_stats rmj_gl_backend_get_hdr_stats(const rmj_gl_backend* c_gl) {
+    rmj_gl_backend* gl = (rmj_gl_backend*)c_gl;
     if (!gl) return (rmj_hdr_stats){0};
+    if (!gl->use_sw_raster && gl->headless && gl->hdr_fbo && gl->hdr_rgba_readback && gl->dpy && gl->ctx) {
+        glXMakeCurrent(gl->dpy, (GLXDrawable)gl->pbuf, gl->ctx);
+        glBindFramebuffer(GL_FRAMEBUFFER, gl->hdr_fbo);
+        glReadPixels(0, 0, (GLsizei)gl->width, (GLsizei)gl->height, GL_RGBA, GL_FLOAT, gl->hdr_rgba_readback);
+        size_t px = (size_t)gl->width * gl->height;
+        f64 sum_lum = 0.0;
+        f32 max_lum = 0.0f;
+        u64 above1 = 0;
+        for (size_t i = 0; i < px; ++i) {
+            f32 r = gl->hdr_rgba_readback[i * 4 + 0];
+            f32 g = gl->hdr_rgba_readback[i * 4 + 1];
+            f32 b = gl->hdr_rgba_readback[i * 4 + 2];
+            f32 lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            if (lum > max_lum) max_lum = lum;
+            if (lum > 1.0f) above1++;
+            sum_lum += (f64)lum;
+        }
+        gl->last_hdr_stats.max_luminance = max_lum;
+        gl->last_hdr_stats.avg_luminance = px > 0 ? (f32)(sum_lum / (f64)px) : 0.0f;
+        gl->last_hdr_stats.hdr_pixels_above_1 = above1;
+    }
     return gl->last_hdr_stats;
 }
 

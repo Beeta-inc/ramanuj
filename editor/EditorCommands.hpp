@@ -43,6 +43,8 @@ inline u32 nextUniqueEntityId(const rmj_map* map) {
 
 struct EntityTransformSnapshot {
     char name[32]{};
+    rmj_entity_mesh_kind mesh_kind = RMJ_MESH_CUBE;
+    u32 custom_mesh_id = 0;
     rmj_vec3 pos{};
     rmj_quat rot{};
     rmj_vec3 scale{};
@@ -55,6 +57,8 @@ struct EntityTransformSnapshot {
 inline EntityTransformSnapshot snapshotFromEntity(const rmj_map_entity& ent) {
     EntityTransformSnapshot s{};
     std::snprintf(s.name, sizeof(s.name), "%s", ent.name);
+    s.mesh_kind = ent.mesh_kind;
+    s.custom_mesh_id = ent.custom_mesh_id;
     s.pos = ent.pos;
     s.rot = ent.rot;
     s.scale = ent.scale;
@@ -101,6 +105,8 @@ private:
         if (idx < 0) return;
         rmj_map_entity& ent = map->entities[idx];
         std::snprintf(ent.name, sizeof(ent.name), "%s", s.name);
+        ent.mesh_kind = s.mesh_kind;
+        ent.custom_mesh_id = s.custom_mesh_id;
         ent.pos = s.pos;
         ent.rot = s.rot;
         ent.scale = s.scale;

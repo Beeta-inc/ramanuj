@@ -1,4 +1,6 @@
 #include "ramanuj/render/csm.h"
+#include "ramanuj/render/clustered.h"
+#include "ramanuj/render/bvh.h"
 
 #include <math.h>
 #include <string.h>
@@ -150,4 +152,153 @@ f32 rmj_csm_sample_pcf(
         }
     }
     return shadow_sum / 9.0f;
+}
+
+void rmj_pt_shadow_compute(
+    rmj_pt_shadow_data* out,
+    const rmj_cluster_ssbo_data* clusters,
+    const rmj_pt_light* scene_lights,
+    u32 scene_light_count,
+    rmj_vec3 cam_pos,
+    u32 face_res
+) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->face_res = face_res ? face_res : RMJ_PT_SHADOW_DEFAULT_RES;
+    out->depth_bias = 0.00025f;
+    for (u32 i = 0; i < RMJ_PT_SHADOW_MAX_LIGHTS; ++i) {
+        out->light_indices[i] = -1;
+        out->pos_rad[i] = rmj_v4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    for (u32 i = 0; i < RMJ_PT_SHADOW_MAX_LIGHTS * RMJ_PT_SHADOW_FACES; ++i) {
+        out->light_view_proj[i] = rmj_mat4_identity();
+    }
+    if (!clusters || clusters->light_count == 0) return;
+
+    u32 picked_idx[RMJ_PT_SHADOW_MAX_LIGHTS] = {0};
+    f32 picked_score[RMJ_PT_SHADOW_MAX_LIGHTS] = {-1.0f, -1.0f, -1.0f, -1.0f};
+    u32 picked_cnt = 0;
+
+    for (u32 i = 0; i < clusters->light_count; ++i) {
+        if (scene_lights && i < scene_light_count && scene_lights[i].disable_shadows) continue;
+        f32 intensity = clusters->lights[i].color_intensity.w;
+        if (intensity <= 0.0f) continue;
+
+        rmj_vec3 lp = rmj_v3(
+            clusters->lights[i].pos_radius.x,
+            clusters->lights[i].pos_radius.y,
+            clusters->lights[i].pos_radius.z
+        );
+        f32 dist2 = rmj_v3_len_sq(rmj_v3_sub(lp, cam_pos));
+        f32 score = intensity / (1.0f + dist2 * 0.02f);
+
+        if (picked_cnt < RMJ_PT_SHADOW_MAX_LIGHTS) {
+            picked_idx[picked_cnt] = i;
+            picked_score[picked_cnt] = score;
+            picked_cnt++;
+        } else {
+            u32 min_s = 0;
+            for (u32 k = 1; k < RMJ_PT_SHADOW_MAX_LIGHTS; ++k) {
+                if (picked_score[k] < picked_score[min_s]) min_s = k;
+            }
+            if (score > picked_score[min_s]) {
+                picked_idx[min_s] = i;
+                picked_score[min_s] = score;
+            }
+        }
+    }
+
+    static const rmj_vec3 face_dirs[RMJ_PT_SHADOW_FACES] = {
+        { 1.0f,  0.0f,  0.0f}, {-1.0f,  0.0f,  0.0f},
+        { 0.0f,  1.0f,  0.0f}, { 0.0f, -1.0f,  0.0f},
+        { 0.0f,  0.0f,  1.0f}, { 0.0f,  0.0f, -1.0f}
+    };
+    static const rmj_vec3 face_ups[RMJ_PT_SHADOW_FACES] = {
+        {0.0f, 1.0f,  0.0f}, {0.0f, 1.0f,  0.0f},
+        {0.0f, 0.0f,  1.0f}, {0.0f, 0.0f, -1.0f},
+        {0.0f, 1.0f,  0.0f}, {0.0f, 1.0f,  0.0f}
+    };
+
+    out->count = picked_cnt;
+    for (u32 s = 0; s < picked_cnt; ++s) {
+        u32 li = picked_idx[s];
+        rmj_vec4 pr = clusters->lights[li].pos_radius;
+        rmj_vec3 lpos = rmj_v3(pr.x, pr.y, pr.z);
+        f32 far_rad = RMJ_MAX(1.5f, pr.w);
+        out->light_indices[s] = (i32)li;
+        out->pos_rad[s] = rmj_v4(lpos.x, lpos.y, lpos.z, far_rad);
+
+        rmj_mat4 proj = rmj_mat4_perspective_zo(RMJ_PI * 0.5f, 1.0f, 0.1f, far_rad);
+        for (u32 f = 0; f < RMJ_PT_SHADOW_FACES; ++f) {
+            rmj_mat4 view = rmj_mat4_look_at(lpos, rmj_v3_add(lpos, face_dirs[f]), face_ups[f]);
+            out->light_view_proj[s * RMJ_PT_SHADOW_FACES + f] = rmj_mat4_mul(proj, view);
+        }
+    }
+}
+
+f32 rmj_pt_shadow_sample_pcf(
+    const rmj_pt_shadow_data* pt_sh,
+    u32 light_idx,
+    const f32* atlas_depth,
+    u32 atlas_w,
+    u32 atlas_h,
+    rmj_vec3 world_pos,
+    rmj_vec3 world_normal
+) {
+    if (!pt_sh || pt_sh->count == 0 || !atlas_depth || atlas_w == 0 || atlas_h == 0) return 1.0f;
+
+    i32 slot = -1;
+    for (u32 s = 0; s < pt_sh->count && s < RMJ_PT_SHADOW_MAX_LIGHTS; ++s) {
+        if (pt_sh->light_indices[s] == (i32)light_idx) {
+            slot = (i32)s;
+            break;
+        }
+    }
+    if (slot < 0) return 1.0f;
+
+    rmj_vec3 lpos = rmj_v3(pt_sh->pos_rad[slot].x, pt_sh->pos_rad[slot].y, pt_sh->pos_rad[slot].z);
+    rmj_vec3 to_l = rmj_v3_sub(lpos, world_pos);
+    f32 d2 = rmj_v3_len_sq(to_l);
+    if (d2 < 1e-6f) return 1.0f;
+    rmj_vec3 ldir = rmj_v3_scale(to_l, 1.0f / sqrtf(d2));
+    f32 ndotl = RMJ_CLAMP(rmj_v3_dot(rmj_v3_norm(world_normal), ldir), 0.0f, 1.0f);
+
+    rmj_vec3 biased_pos = rmj_v3_add(world_pos, rmj_v3_scale(world_normal, 0.035f * (1.0f - ndotl) + 0.015f));
+    rmj_vec3 d = rmj_v3_sub(biased_pos, lpos);
+    f32 ax = fabsf(d.x), ay = fabsf(d.y), az = fabsf(d.z);
+    u32 face = 0;
+    if (ax >= ay && ax >= az) face = (d.x >= 0.0f) ? 0U : 1U;
+    else if (ay >= ax && ay >= az) face = (d.y >= 0.0f) ? 2U : 3U;
+    else face = (d.z >= 0.0f) ? 4U : 5U;
+
+    rmj_vec4 pclip = rmj_mat4_mul_v4(
+        pt_sh->light_view_proj[(u32)slot * RMJ_PT_SHADOW_FACES + face],
+        rmj_v4(biased_pos.x, biased_pos.y, biased_pos.z, 1.0f)
+    );
+    if (pclip.w <= 1e-5f) return 1.0f;
+    f32 iw = 1.0f / pclip.w;
+    f32 lu = pclip.x * iw * 0.5f + 0.5f;
+    f32 lv = pclip.y * iw * 0.5f + 0.5f;
+    f32 lz = pclip.z * iw;
+    if (lu < 0.0f || lu > 1.0f || lv < 0.0f || lv > 1.0f || lz <= 0.0f || lz >= 1.0f) return 1.0f;
+
+    u32 fres = pt_sh->face_res ? pt_sh->face_res : RMJ_PT_SHADOW_DEFAULT_RES;
+    int tx0 = (int)(face * fres);
+    int ty0 = (int)((u32)slot * fres);
+    int cx = tx0 + RMJ_CLAMP((int)(lu * (f32)fres), 0, (int)fres - 1);
+    int cy = ty0 + RMJ_CLAMP((int)(lv * (f32)fres), 0, (int)fres - 1);
+
+    f32 bias = RMJ_MAX(pt_sh->depth_bias * (1.0f - ndotl), 0.00008f);
+    f32 sum = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int sy = RMJ_CLAMP(cy + dy, ty0, ty0 + (int)fres - 1);
+        if (sy >= (int)atlas_h) continue;
+        for (int dx = -1; dx <= 1; ++dx) {
+            int sx = RMJ_CLAMP(cx + dx, tx0, tx0 + (int)fres - 1);
+            if (sx >= (int)atlas_w) continue;
+            f32 map_d = atlas_depth[(size_t)sy * (size_t)atlas_w + (size_t)sx];
+            sum += ((lz - bias) <= map_d) ? 1.0f : 0.0f;
+        }
+    }
+    return sum / 9.0f;
 }

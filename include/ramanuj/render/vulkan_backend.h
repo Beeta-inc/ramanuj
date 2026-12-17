@@ -21,11 +21,14 @@ typedef struct rmj_vk_draw_item {
     f32 metallic;
     f32 ao;
     rmj_vec3 emission;
+    rmj_vec2 uv_scale;
     u32 tex_albedo_id;
     u32 tex_normal_id;
     u32 tex_mr_id;
     u32 tex_ao_id;
     u32 tex_emissive_id;
+    u32 skin_offset;
+    u32 skin_count;
 } rmj_vk_draw_item;
 
 typedef struct rmj_backend_tex_ref {
@@ -48,9 +51,12 @@ typedef struct rmj_backend_frame_params {
     const rmj_vk_draw_item* shadow_items;
     u32 shadow_count;
     const rmj_csm_data* csm;
+    const rmj_pt_shadow_data* pt_shadows;
     const rmj_cluster_ssbo_data* clusters;
     const rmj_backend_tex_ref* textures;
     u32 texture_count;
+    const rmj_mat4* skin_matrices;
+    u32 skin_matrix_count;
     rmj_tonemap_op tonemap_op;
     f32 exposure;
     rmj_render_mode mode;

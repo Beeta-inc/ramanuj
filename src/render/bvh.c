@@ -303,10 +303,47 @@ rmj_ray_hit rmj_bvh_intersect(const rmj_bvh* bvh, rmj_ray ray) {
         if (rmj_v3_len_sq(n) < 1e-6f) {
             n = rmj_v3_cross(rmj_v3_sub(tri->v1, tri->v0), rmj_v3_sub(tri->v2, tri->v0));
         }
-        hit.normal = rmj_v3_norm(n);
-        if (rmj_v3_dot(hit.normal, ray.dir) > 0.0f) {
-            hit.normal = rmj_v3_scale(hit.normal, -1.0f);
+        n = rmj_v3_norm(n);
+        hit.front_face = rmj_v3_dot(n, ray.dir) < 0.0f;
+        hit.normal = hit.front_face ? n : rmj_v3_scale(n, -1.0f);
+        hit.uv = (rmj_vec2){
+            tri->uv0.x * w + tri->uv1.x * hit.u + tri->uv2.x * hit.v,
+            tri->uv0.y * w + tri->uv1.y * hit.u + tri->uv2.y * hit.v
+        };
+
+        rmj_vec3 e1 = rmj_v3_sub(tri->v1, tri->v0);
+        rmj_vec3 e2 = rmj_v3_sub(tri->v2, tri->v0);
+        f32 du1 = tri->uv1.x - tri->uv0.x;
+        f32 dv1 = tri->uv1.y - tri->uv0.y;
+        f32 du2 = tri->uv2.x - tri->uv0.x;
+        f32 dv2 = tri->uv2.y - tri->uv0.y;
+        f32 uv_det = du1 * dv2 - du2 * dv1;
+        rmj_vec3 tan_v, bit_v;
+        if (fabsf(uv_det) > 1e-6f) {
+            f32 inv_det = 1.0f / uv_det;
+            tan_v = rmj_v3_scale(rmj_v3_sub(rmj_v3_scale(e1, dv2), rmj_v3_scale(e2, dv1)), inv_det);
+            /* Gram-Schmidt orthogonalize tangent against hit.normal */
+            tan_v = rmj_v3_sub(tan_v, rmj_v3_scale(hit.normal, rmj_v3_dot(hit.normal, tan_v)));
+            if (rmj_v3_len_sq(tan_v) > 1e-6f) {
+                tan_v = rmj_v3_norm(tan_v);
+                bit_v = rmj_v3_sub(rmj_v3_scale(e2, du1), rmj_v3_scale(e1, du2));
+                bit_v = rmj_v3_scale(bit_v, inv_det);
+                bit_v = rmj_v3_norm(rmj_v3_cross(hit.normal, tan_v));
+                if (rmj_v3_dot(bit_v, rmj_v3_scale(rmj_v3_sub(rmj_v3_scale(e2, du1), rmj_v3_scale(e1, du2)), inv_det)) < 0.0f) {
+                    bit_v = rmj_v3_scale(bit_v, -1.0f);
+                }
+            } else {
+                rmj_vec3 up_v = fabsf(hit.normal.y) < 0.99f ? rmj_v3(0.0f, 1.0f, 0.0f) : rmj_v3(1.0f, 0.0f, 0.0f);
+                tan_v = rmj_v3_norm(rmj_v3_cross(up_v, hit.normal));
+                bit_v = rmj_v3_cross(hit.normal, tan_v);
+            }
+        } else {
+            rmj_vec3 up_v = fabsf(hit.normal.y) < 0.99f ? rmj_v3(0.0f, 1.0f, 0.0f) : rmj_v3(1.0f, 0.0f, 0.0f);
+            tan_v = rmj_v3_norm(rmj_v3_cross(up_v, hit.normal));
+            bit_v = rmj_v3_cross(hit.normal, tan_v);
         }
+        hit.tangent = tan_v;
+        hit.bitangent = bit_v;
     }
     return hit;
 }
@@ -355,6 +392,9 @@ bool rmj_pathtracer_init(rmj_pathtracer* pt, u32 width, u32 height, u32 max_boun
     pt->width = width;
     pt->height = height;
     pt->max_bounces = max_bounces ? max_bounces : 5;
+    pt->sun_dir = rmj_v3_norm(rmj_v3(0.45f, 0.72f, 0.52f));
+    pt->sun_color = rmj_v3(1.0f, 0.96f, 0.90f);
+    pt->sun_intensity = 2.8f;
     size_t count = (size_t)width * (size_t)height;
     pt->accum_hdr = (rmj_vec4*)rmj_calloc(RMJ_MEM_BVH, count, sizeof(rmj_vec4));
     pt->rgba8_out = (u8*)rmj_calloc(RMJ_MEM_BVH, count * 4, 1);
@@ -387,6 +427,25 @@ void rmj_pathtracer_reset(rmj_pathtracer* pt) {
     }
 }
 
+void rmj_pathtracer_set_sun(rmj_pathtracer* pt, rmj_vec3 dir_to_sun, rmj_vec3 color, f32 intensity) {
+    if (!pt) return;
+    rmj_vec3 nd = rmj_v3_len_sq(dir_to_sun) > 1e-6f ? rmj_v3_norm(dir_to_sun) : pt->sun_dir;
+    f32 ni = RMJ_MAX(0.0f, intensity);
+    f32 diff = fabsf(nd.x - pt->sun_dir.x) + fabsf(nd.y - pt->sun_dir.y) + fabsf(nd.z - pt->sun_dir.z) +
+               fabsf(color.x - pt->sun_color.x) + fabsf(color.y - pt->sun_color.y) + fabsf(color.z - pt->sun_color.z) +
+               fabsf(ni - pt->sun_intensity);
+    pt->sun_dir = nd;
+    pt->sun_color = color;
+    pt->sun_intensity = ni;
+    if (diff > 1e-3f) rmj_pathtracer_reset(pt);
+}
+
+void rmj_pathtracer_set_textures(rmj_pathtracer* pt, const rmj_texture_asset* textures, u32 texture_count) {
+    if (!pt) return;
+    pt->textures = textures;
+    pt->texture_count = texture_count;
+}
+
 void rmj_pathtracer_destroy(rmj_pathtracer* pt) {
     if (!pt) return;
     rmj_free(RMJ_MEM_BVH, pt->accum_hdr);
@@ -416,20 +475,157 @@ static rmj_vec3 sample_cosine_hemisphere(rmj_vec3 n, rmj_rng* rng) {
     ));
 }
 
+static rmj_vec3 sample_ggx_halfvec(rmj_vec3 n, f32 rough, rmj_rng* rng) {
+    f32 a = rough * rough;
+    f32 u1 = RMJ_CLAMP(rmj_rng_f32(rng), 1e-4f, 0.9999f);
+    f32 u2 = rmj_rng_f32(rng);
+    f32 phi = 2.0f * RMJ_PI * u2;
+    f32 cos_th = sqrtf((1.0f - u1) / RMJ_MAX(1e-6f, 1.0f + (a * a - 1.0f) * u1));
+    f32 sin_th = sqrtf(RMJ_MAX(0.0f, 1.0f - cos_th * cos_th));
+    rmj_vec3 t, b;
+    make_onb(n, &t, &b);
+    return rmj_v3_norm(rmj_v3_add(
+        rmj_v3_add(rmj_v3_scale(t, sin_th * cosf(phi)), rmj_v3_scale(b, sin_th * sinf(phi))),
+        rmj_v3_scale(n, cos_th)
+    ));
+}
+
 static rmj_vec3 reflect_vec(rmj_vec3 v, rmj_vec3 n) {
     return rmj_v3_sub(v, rmj_v3_scale(n, 2.0f * rmj_v3_dot(v, n)));
 }
 
-static rmj_vec3 sky_radiance(rmj_vec3 dir) {
-    f32 t = 0.5f * (dir.y + 1.0f);
-    rmj_vec3 horizon = {0.58f, 0.72f, 0.88f};
-    rmj_vec3 zenith  = {0.14f, 0.28f, 0.55f};
-    rmj_vec3 c = rmj_v3_lerp(horizon, zenith, RMJ_CLAMP(t, 0.0f, 1.0f));
-    /* Subtle sun disk */
-    rmj_vec3 sun_dir = rmj_v3_norm(rmj_v3(0.45f, 0.72f, 0.52f));
-    f32 sun_dot = RMJ_MAX(0.0f, rmj_v3_dot(dir, sun_dir));
-    if (sun_dot > 0.996f) {
-        c = rmj_v3_add(c, rmj_v3(12.0f, 10.5f, 8.5f));
+static bool refract_vec(rmj_vec3 v_in, rmj_vec3 n, f32 eta, rmj_vec3* out_dir) {
+    f32 cos_i = RMJ_CLAMP(-rmj_v3_dot(v_in, n), 0.0f, 1.0f);
+    f32 sin2_t = eta * eta * (1.0f - cos_i * cos_i);
+    if (sin2_t > 1.0f) return false;
+    f32 cos_t = sqrtf(RMJ_MAX(0.0f, 1.0f - sin2_t));
+    *out_dir = rmj_v3_norm(rmj_v3_add(
+        rmj_v3_scale(v_in, eta),
+        rmj_v3_scale(n, eta * cos_i - cos_t)
+    ));
+    return true;
+}
+
+static f32 dielectric_fresnel(f32 cos_i, f32 eta_i, f32 eta_t) {
+    f32 r0 = (eta_i - eta_t) / (eta_i + eta_t);
+    r0 *= r0;
+    f32 omc = RMJ_CLAMP(1.0f - cos_i, 0.0f, 1.0f);
+    return r0 + (1.0f - r0) * (omc * omc * omc * omc * omc);
+}
+
+static rmj_vec4 pt_sample_tex(const rmj_pathtracer* pt, u32 tex_id, f32 u, f32 v, rmj_vec4 fallback) {
+    if (!pt || !pt->textures || tex_id == 0) return fallback;
+    const rmj_texture_asset* ta = NULL;
+    for (u32 i = 0; i < pt->texture_count; ++i) {
+        if (pt->textures[i].id == tex_id) {
+            ta = &pt->textures[i];
+            break;
+        }
+    }
+    if (!ta || !ta->rgba8 || ta->width == 0 || ta->height == 0) return fallback;
+
+    f32 fu = u - floorf(u);
+    f32 fv = v - floorf(v);
+    f32 gx = fu * (f32)ta->width - 0.5f;
+    f32 gy = fv * (f32)ta->height - 0.5f;
+    i32 x0 = (i32)floorf(gx);
+    i32 y0 = (i32)floorf(gy);
+    f32 fx = gx - (f32)x0;
+    f32 fy = gy - (f32)y0;
+    i32 w = (i32)ta->width;
+    i32 h = (i32)ta->height;
+    i32 x0m = ((x0 % w) + w) % w;
+    i32 y0m = ((y0 % h) + h) % h;
+    i32 x1m = (x0m + 1) % w;
+    i32 y1m = (y0m + 1) % h;
+
+    const u8* p00 = &ta->rgba8[((size_t)y0m * (size_t)w + (size_t)x0m) * 4U];
+    const u8* p10 = &ta->rgba8[((size_t)y0m * (size_t)w + (size_t)x1m) * 4U];
+    const u8* p01 = &ta->rgba8[((size_t)y1m * (size_t)w + (size_t)x0m) * 4U];
+    const u8* p11 = &ta->rgba8[((size_t)y1m * (size_t)w + (size_t)x1m) * 4U];
+
+    f32 w00 = (1.0f - fx) * (1.0f - fy);
+    f32 w10 = fx * (1.0f - fy);
+    f32 w01 = (1.0f - fx) * fy;
+    f32 w11 = fx * fy;
+    const f32 inv255 = 1.0f / 255.0f;
+    return rmj_v4(
+        ((f32)p00[0] * w00 + (f32)p10[0] * w10 + (f32)p01[0] * w01 + (f32)p11[0] * w11) * inv255,
+        ((f32)p00[1] * w00 + (f32)p10[1] * w10 + (f32)p01[1] * w01 + (f32)p11[1] * w11) * inv255,
+        ((f32)p00[2] * w00 + (f32)p10[2] * w10 + (f32)p01[2] * w01 + (f32)p11[2] * w11) * inv255,
+        ((f32)p00[3] * w00 + (f32)p10[3] * w10 + (f32)p01[3] * w01 + (f32)p11[3] * w11) * inv255
+    );
+}
+
+static f32 pt_ggx_g1(f32 ndotv, f32 rough) {
+    f32 r = rough + 1.0f;
+    f32 k = (r * r) * 0.125f;
+    return ndotv / RMJ_MAX(ndotv * (1.0f - k) + k, 1e-5f);
+}
+
+static rmj_vec3 pt_eval_cook_torrance(
+    rmj_vec3 n,
+    rmj_vec3 v,
+    rmj_vec3 l,
+    rmj_vec3 rad,
+    rmj_vec3 albedo,
+    f32 rough,
+    f32 metal,
+    f32 transmission
+) {
+    f32 ndotl = RMJ_MAX(rmj_v3_dot(n, l), 0.0f);
+    if (ndotl <= 0.0f) return rmj_v3(0.0f, 0.0f, 0.0f);
+
+    rmj_vec3 h = rmj_v3_norm(rmj_v3_add(v, l));
+    f32 ndotv = RMJ_MAX(rmj_v3_dot(n, v), 1e-4f);
+    f32 ndoth = RMJ_MAX(rmj_v3_dot(n, h), 0.0f);
+    f32 hdotv = RMJ_MAX(rmj_v3_dot(h, v), 0.0f);
+
+    f32 a = rough * rough;
+    f32 a2 = a * a;
+    f32 dt = ndoth * ndoth * (a2 - 1.0f) + 1.0f;
+    f32 ndf = a2 / RMJ_MAX(RMJ_PI * dt * dt, 1e-6f);
+    f32 geom = pt_ggx_g1(ndotv, rough) * pt_ggx_g1(ndotl, rough);
+
+    rmj_vec3 f0 = rmj_v3_lerp(rmj_v3(0.04f, 0.04f, 0.04f), albedo, metal);
+    f32 omh = RMJ_CLAMP(1.0f - hdotv, 0.0f, 1.0f);
+    f32 omh5 = omh * omh * omh * omh * omh;
+    rmj_vec3 F = rmj_v3(
+        f0.x + (1.0f - f0.x) * omh5,
+        f0.y + (1.0f - f0.y) * omh5,
+        f0.z + (1.0f - f0.z) * omh5
+    );
+    rmj_vec3 spec = rmj_v3_scale(F, (ndf * geom) / RMJ_MAX(4.0f * ndotv * ndotl, 1e-4f));
+    f32 diff_weight = (1.0f - metal) * (1.0f - RMJ_CLAMP(transmission, 0.0f, 1.0f));
+    rmj_vec3 kD = rmj_v3(
+        (1.0f - F.x) * diff_weight,
+        (1.0f - F.y) * diff_weight,
+        (1.0f - F.z) * diff_weight
+    );
+    rmj_vec3 diff = rmj_v3_scale(rmj_v3_mul(kD, albedo), 1.0f / RMJ_PI);
+    return rmj_v3(
+        (diff.x + spec.x) * rad.x * ndotl,
+        (diff.y + spec.y) * rad.y * ndotl,
+        (diff.z + spec.z) * rad.z * ndotl
+    );
+}
+
+static rmj_vec3 sky_radiance(const rmj_pathtracer* pt, rmj_vec3 dir) {
+    rmj_vec3 sdir = pt ? pt->sun_dir : rmj_v3_norm(rmj_v3(0.45f, 0.72f, 0.52f));
+    rmj_vec3 scol = pt ? pt->sun_color : rmj_v3(1.0f, 0.96f, 0.90f);
+    f32 sint = pt ? pt->sun_intensity : 2.8f;
+
+    f32 t = RMJ_CLAMP(0.5f * (dir.y + 1.0f), 0.0f, 1.0f);
+    f32 day_factor = RMJ_CLAMP((sint - 0.55f) / 2.2f, 0.0f, 1.0f);
+    rmj_vec3 horizon = rmj_v3_lerp(rmj_v3(0.08f, 0.11f, 0.22f), rmj_v3(0.58f, 0.72f, 0.88f), day_factor);
+    rmj_vec3 zenith  = rmj_v3_lerp(rmj_v3(0.02f, 0.04f, 0.12f), rmj_v3(0.14f, 0.28f, 0.55f), day_factor);
+    rmj_vec3 c = rmj_v3_lerp(horizon, zenith, t);
+
+    if (sint > 0.01f) {
+        f32 sun_dot = RMJ_MAX(0.0f, rmj_v3_dot(dir, sdir));
+        if (sun_dot > 0.996f) {
+            c = rmj_v3_add(c, rmj_v3_scale(scol, 4.0f * sint));
+        }
     }
     return c;
 }
@@ -455,6 +651,7 @@ static u8 linear_to_srgb_u8(f32 c) {
 }
 
 static rmj_vec3 trace_path(
+    const rmj_pathtracer* pt,
     const rmj_bvh* bvh,
     const rmj_material* materials,
     u32 material_count,
@@ -472,26 +669,82 @@ static rmj_vec3 trace_path(
     for (u32 depth = 0; depth < bounces; ++depth) {
         rmj_ray_hit hit = rmj_bvh_intersect(bvh, ray);
         if (!hit.hit) {
-            radiance = rmj_v3_add(radiance, rmj_v3_mul(throughput, sky_radiance(ray.dir)));
+            radiance = rmj_v3_add(radiance, rmj_v3_mul(throughput, sky_radiance(pt, ray.dir)));
             break;
         }
 
-        rmj_material mat = {
-            .albedo = {0.75f, 0.75f, 0.75f},
-            .roughness = 0.6f,
-            .emission = {0.0f, 0.0f, 0.0f},
-            .metallic = 0.0f,
-            .ior = 1.5f,
-            .transmission = 0.0f
-        };
+        rmj_material mat;
+        memset(&mat, 0, sizeof(mat));
+        mat.albedo = rmj_v3(0.75f, 0.75f, 0.75f);
+        mat.roughness = 0.6f;
+        mat.ior = 1.5f;
         if (materials && hit.material_id < material_count) {
             mat = materials[hit.material_id];
         }
 
-        radiance = rmj_v3_add(radiance, rmj_v3_mul(throughput, mat.emission));
+        f32 uv_sx = mat.uv_scale.x > 0.0f ? mat.uv_scale.x : 1.0f;
+        f32 uv_sy = mat.uv_scale.y > 0.0f ? mat.uv_scale.y : 1.0f;
+        f32 su = hit.uv.x * uv_sx;
+        f32 sv = hit.uv.y * uv_sy;
 
-        /* Direct light sampling (Next-Event Estimation) */
-        if (lights && light_count > 0) {
+        rmj_vec4 tex_alb = pt_sample_tex(pt, mat.albedo_tex_id, su, sv, rmj_v4(1, 1, 1, 1));
+        rmj_vec4 tex_mr  = pt_sample_tex(pt, mat.mr_tex_id,     su, sv, rmj_v4(1, 1, 1, 1));
+        rmj_vec4 tex_ao  = pt_sample_tex(pt, mat.ao_tex_id,     su, sv, rmj_v4(1, 1, 1, 1));
+        rmj_vec4 tex_em  = pt_sample_tex(pt, mat.emissive_tex_id, su, sv, rmj_v4(1, 1, 1, 1));
+
+        rmj_vec3 albedo = rmj_v3(mat.albedo.x * tex_alb.x, mat.albedo.y * tex_alb.y, mat.albedo.z * tex_alb.z);
+        f32 rough = RMJ_CLAMP((mat.roughness > 0.0f ? mat.roughness : 0.5f) * tex_mr.y, 0.045f, 1.0f);
+        f32 metal = RMJ_CLAMP(mat.metallic * tex_mr.z, 0.0f, 1.0f);
+        f32 ao = RMJ_CLAMP(tex_ao.x, 0.05f, 1.0f);
+        f32 ior = mat.ior > 1.01f ? mat.ior : 1.5f;
+        f32 trans = RMJ_CLAMP(mat.transmission, 0.0f, 1.0f);
+        rmj_vec3 emission = rmj_v3(mat.emission.x * tex_em.x, mat.emission.y * tex_em.y, mat.emission.z * tex_em.z);
+
+        rmj_vec3 n_geom = hit.normal;
+        rmj_vec3 n_shade = n_geom;
+        if (mat.normal_tex_id != 0) {
+            rmj_vec4 nm = pt_sample_tex(pt, mat.normal_tex_id, su, sv, rmj_v4(0.5f, 0.5f, 1.0f, 1.0f));
+            f32 tx = nm.x * 2.0f - 1.0f;
+            f32 ty = nm.y * 2.0f - 1.0f;
+            f32 tz = nm.z * 2.0f - 1.0f;
+            rmj_vec3 perturbed = rmj_v3_norm(rmj_v3_add(
+                rmj_v3_add(rmj_v3_scale(hit.tangent, tx), rmj_v3_scale(hit.bitangent, ty)),
+                rmj_v3_scale(n_geom, tz)
+            ));
+            if (rmj_v3_dot(perturbed, rmj_v3_scale(ray.dir, -1.0f)) > 0.02f) {
+                n_shade = perturbed;
+            }
+        }
+
+        radiance = rmj_v3_add(radiance, rmj_v3_mul(throughput, emission));
+
+        rmj_vec3 v_dir = rmj_v3_scale(ray.dir, -1.0f);
+
+        /* Direct Sunlight Next-Event Estimation + Soft Cone Shadow Ray */
+        if (pt && pt->sun_intensity > 0.0f && trans < 0.85f) {
+            rmj_vec3 st, sb;
+            make_onb(pt->sun_dir, &st, &sb);
+            f32 jx = (rmj_rng_f32(rng) - 0.5f) * 0.02f;
+            f32 jy = (rmj_rng_f32(rng) - 0.5f) * 0.02f;
+            rmj_vec3 ldir_sun = rmj_v3_norm(rmj_v3_add(pt->sun_dir, rmj_v3_add(rmj_v3_scale(st, jx), rmj_v3_scale(sb, jy))));
+            f32 ndotl_s = rmj_v3_dot(n_shade, ldir_sun);
+            if (ndotl_s > 0.0f) {
+                rmj_ray sray = {
+                    .origin = rmj_v3_add(hit.pos, rmj_v3_scale(n_geom, 1.5e-3f)),
+                    .dir = ldir_sun,
+                    .t_min = 1e-3f,
+                    .t_max = 1e5f
+                };
+                if (!rmj_bvh_occluded(bvh, sray)) {
+                    rmj_vec3 srad = rmj_v3_scale(pt->sun_color, pt->sun_intensity * ao);
+                    rmj_vec3 dl = pt_eval_cook_torrance(n_shade, v_dir, ldir_sun, srad, albedo, rough, metal, trans);
+                    radiance = rmj_v3_add(radiance, rmj_v3_mul(throughput, dl));
+                }
+            }
+        }
+
+        /* Point-Light Next-Event Estimation + Optional Shadow Ray */
+        if (lights && light_count > 0 && trans < 0.85f) {
             u32 li = (u32)(rmj_rng_f32(rng) * (f32)light_count);
             if (li >= light_count) li = light_count - 1;
             const rmj_pt_light* lgt = &lights[li];
@@ -506,42 +759,86 @@ static rmj_vec3 trace_path(
             f32 dist2 = RMJ_MAX(0.01f, rmj_v3_len_sq(to_l));
             f32 dist = sqrtf(dist2);
             rmj_vec3 ldir = rmj_v3_scale(to_l, 1.0f / dist);
-            f32 ndotl = rmj_v3_dot(hit.normal, ldir);
+            f32 ndotl = rmj_v3_dot(n_shade, ldir);
             if (ndotl > 0.0f) {
-                rmj_ray sray = {
-                    .origin = rmj_v3_add(hit.pos, rmj_v3_scale(hit.normal, 1e-3f)),
-                    .dir = ldir,
-                    .t_min = 1e-3f,
-                    .t_max = dist - 1e-3f
-                };
-                if (!rmj_bvh_occluded(bvh, sray)) {
-                    rmj_vec3 brdf = rmj_v3_scale(mat.albedo, (1.0f - mat.metallic * 0.7f) / RMJ_PI);
-                    f32 atten = (lgt->intensity * (f32)light_count) / dist2;
-                    rmj_vec3 dl = rmj_v3_mul(brdf, rmj_v3_scale(lgt->color, atten * ndotl));
+                bool occluded = false;
+                if (!lgt->disable_shadows) {
+                    rmj_ray sray = {
+                        .origin = rmj_v3_add(hit.pos, rmj_v3_scale(n_geom, 1.5e-3f)),
+                        .dir = ldir,
+                        .t_min = 1e-3f,
+                        .t_max = RMJ_MAX(1e-3f, dist - 2e-3f)
+                    };
+                    occluded = rmj_bvh_occluded(bvh, sray);
+                }
+                if (!occluded) {
+                    f32 atten = (lgt->intensity * (f32)light_count) / (dist2 + 1.0f);
+                    rmj_vec3 lrad = rmj_v3_scale(lgt->color, atten * ao);
+                    rmj_vec3 dl = pt_eval_cook_torrance(n_shade, v_dir, ldir, lrad, albedo, rough, metal, trans);
                     radiance = rmj_v3_add(radiance, rmj_v3_mul(throughput, dl));
                 }
             }
         }
 
-        if (rt_direct_only && depth == 0 && mat.roughness > 0.35f && mat.metallic < 0.3f) {
-            /* Fast RT mode stops diffuse surfaces after direct shadow pass, bounces glossy/metallic */
+        if (rt_direct_only && depth == 0 && rough > 0.35f && metal < 0.3f && trans < 0.1f) {
             break;
         }
 
-        /* Sample next bounce direction */
-        rmj_vec3 refl = reflect_vec(ray.dir, hit.normal);
-        f32 spec_prob = RMJ_CLAMP(mat.metallic + (1.0f - mat.roughness) * 0.4f, 0.05f, 0.95f);
+        /* Indirect Bounce: Dielectric Refraction / Transmission or GGX Reflection / Cosine Diffuse */
         rmj_vec3 next_dir;
-        if (rmj_rng_f32(rng) < spec_prob) {
-            rmj_vec3 fuzz = sample_cosine_hemisphere(hit.normal, rng);
-            next_dir = rmj_v3_norm(rmj_v3_lerp(refl, fuzz, mat.roughness * mat.roughness));
-            if (rmj_v3_dot(next_dir, hit.normal) <= 0.0f) {
-                next_dir = sample_cosine_hemisphere(hit.normal, rng);
+        rmj_vec3 ray_off_dir = n_geom;
+        if (trans > 0.05f && rmj_rng_f32(rng) < trans) {
+            f32 eta = hit.front_face ? (1.0f / ior) : ior;
+            f32 cos_i = RMJ_CLAMP(rmj_v3_dot(v_dir, n_shade), 0.0f, 1.0f);
+            f32 F_diel = dielectric_fresnel(cos_i, hit.front_face ? 1.0f : ior, hit.front_face ? ior : 1.0f);
+            rmj_vec3 refr_dir;
+            if (rmj_rng_f32(rng) < F_diel || !refract_vec(ray.dir, n_shade, eta, &refr_dir)) {
+                next_dir = reflect_vec(ray.dir, n_shade);
+                if (rmj_v3_dot(next_dir, n_geom) <= 0.0f) {
+                    next_dir = reflect_vec(ray.dir, n_geom);
+                }
+            } else {
+                if (rough > 0.06f) {
+                    rmj_vec3 fuzz = sample_cosine_hemisphere(refr_dir, rng);
+                    refr_dir = rmj_v3_norm(rmj_v3_lerp(refr_dir, fuzz, rough * rough * 0.65f));
+                }
+                next_dir = refr_dir;
+                ray_off_dir = rmj_v3_scale(n_geom, -1.0f);
+                throughput = rmj_v3_mul(throughput, albedo);
             }
-            throughput = rmj_v3_mul(throughput, rmj_v3_lerp(rmj_v3(0.95f, 0.95f, 0.95f), mat.albedo, mat.metallic));
         } else {
-            next_dir = sample_cosine_hemisphere(hit.normal, rng);
-            throughput = rmj_v3_mul(throughput, mat.albedo);
+            f32 ndotv = RMJ_MAX(rmj_v3_dot(n_shade, v_dir), 1e-4f);
+            rmj_vec3 f0 = rmj_v3_lerp(rmj_v3(0.04f, 0.04f, 0.04f), albedo, metal);
+            f32 F_avg = (f0.x + f0.y + f0.z) * (1.0f / 3.0f);
+            f32 spec_prob = RMJ_CLAMP(metal + (1.0f - rough) * (0.25f + 0.65f * F_avg), 0.05f, 0.95f);
+
+            if (rmj_rng_f32(rng) < spec_prob) {
+                rmj_vec3 hv = sample_ggx_halfvec(n_shade, rough, rng);
+                next_dir = reflect_vec(ray.dir, hv);
+                if (rmj_v3_dot(next_dir, n_geom) <= 0.0f) {
+                    next_dir = reflect_vec(ray.dir, n_geom);
+                }
+                f32 ndotl_b = RMJ_MAX(rmj_v3_dot(n_shade, next_dir), 1e-4f);
+                f32 ndoth_b = RMJ_MAX(rmj_v3_dot(n_shade, hv), 1e-4f);
+                f32 vdoth_b = RMJ_MAX(rmj_v3_dot(v_dir, hv), 1e-4f);
+                f32 omh = RMJ_CLAMP(1.0f - vdoth_b, 0.0f, 1.0f);
+                f32 omh5 = omh * omh * omh * omh * omh;
+                rmj_vec3 F_b = rmj_v3(
+                    f0.x + (1.0f - f0.x) * omh5,
+                    f0.y + (1.0f - f0.y) * omh5,
+                    f0.z + (1.0f - f0.z) * omh5
+                );
+                f32 G_b = pt_ggx_g1(ndotv, rough) * pt_ggx_g1(ndotl_b, rough);
+                f32 w_spec = RMJ_MIN((G_b * vdoth_b) / RMJ_MAX(ndotv * ndoth_b * spec_prob, 1e-4f), 8.0f);
+                throughput = rmj_v3_mul(throughput, rmj_v3_scale(F_b, w_spec));
+            } else {
+                next_dir = sample_cosine_hemisphere(n_shade, rng);
+                if (rmj_v3_dot(next_dir, n_geom) <= 0.0f) {
+                    next_dir = sample_cosine_hemisphere(n_geom, rng);
+                }
+                f32 diff_w = (1.0f - metal) * ao / RMJ_MAX(1.0f - spec_prob, 0.05f);
+                throughput = rmj_v3_mul(throughput, rmj_v3_scale(albedo, RMJ_MIN(diff_w, 4.0f)));
+            }
         }
 
         /* Russian Roulette after bounce 2 */
@@ -552,12 +849,15 @@ static rmj_vec3 trace_path(
             throughput = rmj_v3_scale(throughput, 1.0f / p);
         }
 
-        ray.origin = rmj_v3_add(hit.pos, rmj_v3_scale(hit.normal, 1e-3f));
+        ray.origin = rmj_v3_add(hit.pos, rmj_v3_scale(ray_off_dir, 1.5e-3f));
         ray.dir = next_dir;
         ray.t_min = 1e-3f;
         ray.t_max = 1e6f;
     }
 
+    radiance.x = RMJ_CLAMP(radiance.x, 0.0f, 24.0f);
+    radiance.y = RMJ_CLAMP(radiance.y, 0.0f, 24.0f);
+    radiance.z = RMJ_CLAMP(radiance.z, 0.0f, 24.0f);
     return radiance;
 }
 
@@ -601,7 +901,7 @@ static void* pt_worker_fn(void* arg) {
 
             rmj_ray r = {c->cam->pos, dir, 1e-3f, 1e6f};
             rmj_vec3 sample_rgb = trace_path(
-                c->bvh, c->materials, c->material_count, c->lights, c->light_count,
+                pt, c->bvh, c->materials, c->material_count, c->lights, c->light_count,
                 r, pt->max_bounces, c->rt_direct_only, &rng
             );
 

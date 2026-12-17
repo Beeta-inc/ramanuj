@@ -3,6 +3,8 @@
 
 #include "../core/types.h"
 #include "../render/rhi.h"
+#include "../render/texture.h"
+#include "../render/mesh.h"
 #include "../physics/physics.h"
 
 #ifdef __cplusplus
@@ -10,7 +12,8 @@ extern "C" {
 #endif
 
 #define RMJ_MAP_MAGIC 0x4D4A4D52u /* "RMJM" */
-#define RMJ_MAP_VERSION 1u
+#define RMJ_MAP_VERSION_V1 1u
+#define RMJ_MAP_VERSION 2u
 #define RMJ_MAX_MAP_NAME 64
 #define RMJ_MAX_NAV_LAYERS 3
 
@@ -19,13 +22,15 @@ typedef enum rmj_entity_mesh_kind {
     RMJ_MESH_SPHERE,
     RMJ_MESH_CAPSULE,
     RMJ_MESH_PLANE,
-    RMJ_MESH_TERRAIN
+    RMJ_MESH_TERRAIN,
+    RMJ_MESH_BIPED_SKINNED
 } rmj_entity_mesh_kind;
 
 typedef struct rmj_map_entity {
     u32 id;
     char name[32];
     rmj_entity_mesh_kind mesh_kind;
+    u32 custom_mesh_id; /* 0 = use mesh_kind builtin, >0 = 1-based slot into custom_meshes */
     u32 material_id;
     rmj_vec3 pos;
     rmj_quat rot;
@@ -72,6 +77,11 @@ typedef struct rmj_map {
     rmj_terrain_data terrain;
     rmj_nav_layer nav_layers[RMJ_MAX_NAV_LAYERS];
 
+    rmj_texture_asset* textures;
+    u32 texture_count;
+    u32 texture_capacity;
+    u32 next_texture_id;
+
     rmj_material* materials;
     u32 material_count;
     u32 material_capacity;
@@ -88,8 +98,17 @@ typedef struct rmj_map {
     u32 npc_spawn_count;
     u32 npc_spawn_capacity;
 
-    /* Built-in procedural primitive meshes + terrain mesh for RHI & BVH */
-    rmj_render_mesh builtin_meshes[5];
+    /* Built-in procedural primitive meshes + skinned biped + terrain + custom imported meshes */
+    rmj_render_mesh builtin_meshes[6];
+    rmj_mesh_asset biped_asset;
+    rmj_mesh_asset* custom_meshes;
+    u32 custom_mesh_count;
+    u32 custom_mesh_capacity;
+    u32 next_custom_mesh_id;
+    rmj_render_mesh* scene_meshes;
+    u32 scene_mesh_count;
+    u32 scene_mesh_capacity;
+
     rmj_vertex* terrain_verts;
     u32 terrain_vert_count;
     u32* terrain_indices;
@@ -100,6 +119,17 @@ rmj_map* rmj_map_create(const char* name);
 void rmj_map_destroy(rmj_map* map);
 
 /* Map Builder helpers */
+u32 rmj_map_add_texture(rmj_map* map, const rmj_texture_asset* tex);
+u32 rmj_map_add_texture_from_file(rmj_map* map, const char* name, const char* path, rmj_tex_channel_kind chan);
+bool rmj_map_apply_pbr_preset(rmj_map* map, u32 mat_id, rmj_tex_preset preset, u32 tex_res);
+const rmj_texture_asset* rmj_map_find_texture(const rmj_map* map, u32 tex_id);
+
+u32 rmj_map_add_mesh(rmj_map* map, const rmj_mesh_asset* mesh);
+u32 rmj_map_add_mesh_from_file(rmj_map* map, const char* path);
+u32 rmj_map_generate_mesh_lod(rmj_map* map, u32 custom_mesh_id, f32 target_ratio);
+const rmj_mesh_asset* rmj_map_find_mesh(const rmj_map* map, u32 custom_mesh_id);
+const rmj_render_mesh* rmj_map_get_render_meshes(const rmj_map* map, u32* out_count);
+
 u32 rmj_map_add_material(rmj_map* map, const rmj_material* mat);
 u32 rmj_map_add_entity(rmj_map* map, const rmj_map_entity* ent);
 u32 rmj_map_add_light(rmj_map* map, const rmj_pt_light* light);
@@ -112,7 +142,7 @@ u8 rmj_map_sample_nav_cost(const rmj_map* map, u32 layer_idx, rmj_vec3 world_pos
 /* Builds a rich Cornell-style + outdoor terrain + physics stack + multi-layer NPC demo world */
 rmj_map* rmj_map_build_default_demo(void);
 
-/* Binary .rmjmap serialization (full map save/load) */
+/* Binary .rmjmap serialization (full map save/load, supports v1 & v2) */
 bool rmj_map_save(const rmj_map* map, const char* filepath);
 rmj_map* rmj_map_load(const char* filepath);
 rmj_map* rmj_map_clone(const rmj_map* src);

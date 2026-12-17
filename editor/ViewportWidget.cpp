@@ -93,14 +93,36 @@ void ViewportWidget::setupOverlayToolbar() {
     hb->addWidget(m_vpRotateBtn);
     hb->addWidget(m_vpScaleBtn);
 
+    m_vpSpaceBtn = new QPushButton("World", m_overlayBar);
+    m_vpSpaceBtn->setCheckable(true);
+    m_vpSpaceBtn->setToolTip("Toggle World / Local Transform Space (G)");
+    connect(m_vpSpaceBtn, &QPushButton::clicked, this, [this](bool local) {
+        setGizmoSpace(local ? GizmoSpace::Local : GizmoSpace::World);
+        emit gizmoSpaceChanged(m_gizmoSpace);
+    });
+    hb->addWidget(m_vpSpaceBtn);
+
     m_vpSnapBtn = new QPushButton("Snap", m_overlayBar);
     m_vpSnapBtn->setCheckable(true);
-    m_vpSnapBtn->setToolTip("Toggle Grid & Angle Snap (0.25m / 15°)");
+    m_vpSnapBtn->setToolTip("Toggle Grid & Angle Snap");
     connect(m_vpSnapBtn, &QPushButton::toggled, this, [this](bool on) {
-        setGridSnap(on, m_snapMoveStep, m_snapRotStepDeg);
+        setGridSnap(on, m_snapMoveStep, m_snapRotStepDeg, m_snapScaleStep);
         emit gridSnapToggled(on);
     });
     hb->addWidget(m_vpSnapBtn);
+
+    m_vpSnapStepCombo = new QComboBox(m_overlayBar);
+    m_vpSnapStepCombo->addItem("0.1m",  0.10f);
+    m_vpSnapStepCombo->addItem("0.25m", 0.25f);
+    m_vpSnapStepCombo->addItem("0.5m",  0.50f);
+    m_vpSnapStepCombo->addItem("1.0m",  1.00f);
+    m_vpSnapStepCombo->setCurrentIndex(1);
+    m_vpSnapStepCombo->setToolTip("Grid Snap Increment");
+    connect(m_vpSnapStepCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int i) {
+        m_snapMoveStep = m_vpSnapStepCombo->itemData(i).toFloat();
+        m_snapScaleStep = m_snapMoveStep;
+    });
+    hb->addWidget(m_vpSnapStepCombo);
 
     m_vpSpeedCombo = new QComboBox(m_overlayBar);
     m_vpSpeedCombo->addItem("0.5x", 0.5f);
@@ -128,6 +150,13 @@ void ViewportWidget::syncOverlayToolbarUi() {
     m_vpMoveBtn->setChecked(m_gizmoMode == GizmoMode::Move);
     m_vpRotateBtn->setChecked(m_gizmoMode == GizmoMode::Rotate);
     m_vpScaleBtn->setChecked(m_gizmoMode == GizmoMode::Scale);
+
+    if (m_vpSpaceBtn) {
+        const QSignalBlocker bsp(m_vpSpaceBtn);
+        bool loc = (m_gizmoSpace == GizmoSpace::Local);
+        m_vpSpaceBtn->setChecked(loc);
+        m_vpSpaceBtn->setText(loc ? "Local" : "World");
+    }
 
     const QSignalBlocker bs(m_vpSnapBtn);
     m_vpSnapBtn->setChecked(m_gridSnap);
@@ -160,10 +189,17 @@ void ViewportWidget::setGizmoMode(GizmoMode mode) {
     update();
 }
 
-void ViewportWidget::setGridSnap(bool enabled, float moveStep, float rotStepDeg) {
+void ViewportWidget::setGizmoSpace(GizmoSpace space) {
+    m_gizmoSpace = space;
+    syncOverlayToolbarUi();
+    update();
+}
+
+void ViewportWidget::setGridSnap(bool enabled, float moveStep, float rotStepDeg, float scaleStep) {
     m_gridSnap = enabled;
     if (moveStep > 0.01f) m_snapMoveStep = moveStep;
     if (rotStepDeg > 0.5f) m_snapRotStepDeg = rotStepDeg;
+    if (scaleStep > 0.01f) m_snapScaleStep = scaleStep;
     syncOverlayToolbarUi();
 }
 
@@ -358,6 +394,38 @@ static float distPointToSegment(const QPointF& pt, const QPointF& a, const QPoin
     return std::sqrt((float)(d.x() * d.x() + d.y() * d.y()));
 }
 
+void ViewportWidget::computeGizmoAxes(rmj_quat& outRot, rmj_vec3 outDirs[3]) const {
+    rmj_vec3 dummyPos{};
+    rmj_quat selRot = rmj_quat_identity();
+    getSelectionOrigin(dummyPos, &selRot);
+    bool useLocal = (m_gizmoSpace == GizmoSpace::Local || m_gizmoMode == GizmoMode::Scale);
+    outRot = useLocal ? selRot : rmj_quat_identity();
+    outDirs[0] = rmj_quat_rotate(outRot, rmj_v3(1, 0, 0));
+    outDirs[1] = rmj_quat_rotate(outRot, rmj_v3(0, 1, 0));
+    outDirs[2] = rmj_quat_rotate(outRot, rmj_v3(0, 0, 1));
+}
+
+void ViewportWidget::getEntityLocalBounds(const rmj_map* map, const rmj_map_entity& ent, rmj_vec3& bmin, rmj_vec3& bmax) {
+    if (ent.custom_mesh_id > 0U && map) {
+        const rmj_mesh_asset* cm = rmj_map_find_mesh(map, ent.custom_mesh_id);
+        if (cm) {
+            bmin = cm->bounds.min;
+            bmax = cm->bounds.max;
+            return;
+        }
+    }
+    if (ent.mesh_kind == RMJ_MESH_PLANE) {
+        bmin = rmj_v3(-0.5f, -0.04f, -0.5f);
+        bmax = rmj_v3( 0.5f,  0.04f,  0.5f);
+    } else if (ent.mesh_kind == RMJ_MESH_BIPED_SKINNED) {
+        bmin = rmj_v3(-0.50f, -0.95f, -0.35f);
+        bmax = rmj_v3( 0.50f,  1.05f,  0.35f);
+    } else {
+        bmin = rmj_v3(-0.5f, -0.5f, -0.5f);
+        bmax = rmj_v3( 0.5f,  0.5f,  0.5f);
+    }
+}
+
 int ViewportWidget::hitTestGizmoAxis(const QPoint& pt) const {
     if (!m_engine || m_gizmoMode == GizmoMode::Select || !m_selection.isValid()) return -1;
     rmj_vec3 origin{};
@@ -371,7 +439,9 @@ int ViewportWidget::hitTestGizmoAxis(const QPoint& pt) const {
     float camDist = rmj_v3_len(rmj_v3_sub(origin, camPos));
     float gizmoRadius = RMJ_CLAMP(camDist * 0.18f, 0.55f, 14.0f);
 
-    static const rmj_vec3 axes[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    rmj_quat gizmoRot{};
+    rmj_vec3 axes[3]{};
+    computeGizmoAxes(gizmoRot, axes);
     int bestAxis = -1;
     float bestDist = 14.0f;
 
@@ -381,12 +451,14 @@ int ViewportWidget::hitTestGizmoAxis(const QPoint& pt) const {
         static const rmj_vec3 vVecs[3] = {{0, 0, 1}, {0, 0, 1}, {0, 1, 0}};
         constexpr int N = 28;
         for (int a = 0; a < 3; ++a) {
+            rmj_vec3 uW = rmj_quat_rotate(gizmoRot, uVecs[a]);
+            rmj_vec3 vW = rmj_quat_rotate(gizmoRot, vVecs[a]);
             QPointF prev;
             bool hasPrev = false;
             for (int k = 0; k <= N; ++k) {
                 float th = (float)k / (float)N * (2.0f * RMJ_PI);
                 rmj_vec3 ringW = rmj_v3_add(origin, rmj_v3_scale(
-                    rmj_v3_add(rmj_v3_scale(uVecs[a], std::cos(th)), rmj_v3_scale(vVecs[a], std::sin(th))),
+                    rmj_v3_add(rmj_v3_scale(uW, std::cos(th)), rmj_v3_scale(vW, std::sin(th))),
                     gizmoRadius * 0.92f
                 ));
                 QPointF cur;
@@ -414,6 +486,29 @@ int ViewportWidget::hitTestGizmoAxis(const QPoint& pt) const {
         if (d < bestDist) {
             bestDist = d;
             bestAxis = a;
+        }
+    }
+    if (bestAxis >= 0 && bestDist <= 9.0f) return bestAxis;
+
+    /* Check XY (3), XZ (4), YZ (5) planar handles in Move mode */
+    if (m_gizmoMode == GizmoMode::Move) {
+        static const int pairA[3] = {0, 0, 1};
+        static const int pairB[3] = {1, 2, 2};
+        float ps = gizmoRadius * 0.34f;
+        for (int pIdx = 0; pIdx < 3; ++pIdx) {
+            rmj_vec3 da = rmj_v3_scale(axes[pairA[pIdx]], ps);
+            rmj_vec3 db = rmj_v3_scale(axes[pairB[pIdx]], ps);
+            QPointF c0, c1, c2, c3;
+            if (projectWorldToScreen(origin, vp, c0) &&
+                projectWorldToScreen(rmj_v3_add(origin, da), vp, c1) &&
+                projectWorldToScreen(rmj_v3_add(rmj_v3_add(origin, da), db), vp, c2) &&
+                projectWorldToScreen(rmj_v3_add(origin, db), vp, c3)) {
+                QPolygonF quad;
+                quad << c0 << c1 << c2 << c3;
+                if (quad.containsPoint(QPointF(pt), Qt::OddEvenFill)) {
+                    return 3 + pIdx;
+                }
+            }
         }
     }
     return bestAxis;
@@ -489,11 +584,11 @@ EditorSelection ViewportWidget::pickActorAtScreen(const QPoint& pt) const {
             rmj_vec4 lo = rmj_mat4_mul_v4(invM, rmj_v4(camPos.x, camPos.y, camPos.z, 1.0f));
             rmj_vec4 ld = rmj_mat4_mul_v4(invM, rmj_v4(rayDir.x, rayDir.y, rayDir.z, 0.0f));
 
-            rmj_vec3 bmin = (ent.mesh_kind == RMJ_MESH_PLANE) ? rmj_v3(-0.5f, -0.05f, -0.5f) : rmj_v3(-0.5f, -0.5f, -0.5f);
-            rmj_vec3 bmax = (ent.mesh_kind == RMJ_MESH_PLANE) ? rmj_v3(0.5f, 0.05f, 0.5f)   : rmj_v3(0.5f, 0.5f, 0.5f);
+            rmj_vec3 bmin{}, bmax{};
+            getEntityLocalBounds(map, ent, bmin, bmax);
             float t = 0.0f;
             if (rayIntersectsLocalAABB(rmj_v3(lo.x, lo.y, lo.z), rmj_v3(ld.x, ld.y, ld.z), bmin, bmax, &t)) {
-                if (ent.mesh_kind == RMJ_MESH_PLANE) {
+                if (ent.mesh_kind == RMJ_MESH_PLANE && ent.custom_mesh_id == 0U) {
                     if (t < bestPlaneT) { bestPlaneT = t; bestPlane = {EditorSelType::Entity, ent.id}; }
                 } else {
                     if (t < bestSolidT) { bestSolidT = t; bestSolid = {EditorSelType::Entity, ent.id}; }
@@ -558,28 +653,97 @@ void ViewportWidget::drawEditorGrid(QPainter& p, const rmj_mat4& vp, rmj_vec3 ca
 void ViewportWidget::drawWireframeScene(QPainter& p, const rmj_mat4& vp) {
     const rmj_map* map = rmj_engine_get_map(m_engine);
     if (map) {
+        u32 meshCount = 0;
+        const rmj_render_mesh* meshes = rmj_map_get_render_meshes(map, &meshCount);
+        bool drawMeshEdges = (m_shadingMode == ShadingMode::Wireframe) && meshes && meshCount > 0;
+
+        if (drawMeshEdges && map->terrain_vert_count > 0 && RMJ_MESH_TERRAIN < meshCount) {
+            const rmj_render_mesh& tm = meshes[RMJ_MESH_TERRAIN];
+            if (tm.vertices && tm.indices && tm.index_count >= 3) {
+                rmj_mat4 tmodel = rmj_mat4_translate(rmj_v3(0.0f, -0.02f, 0.0f));
+                p.setPen(QPen(QColor(64, 118, 178, 115), 0.9));
+                u32 tcnt = tm.index_count / 3U;
+                u32 step = (tcnt > 600U) ? (tcnt / 600U) : 1U;
+                for (u32 t = 0; t < tcnt; t += step) {
+                    u32 i0 = tm.indices[t * 3 + 0];
+                    u32 i1 = tm.indices[t * 3 + 1];
+                    u32 i2 = tm.indices[t * 3 + 2];
+                    if (i0 >= tm.vertex_count || i1 >= tm.vertex_count || i2 >= tm.vertex_count) continue;
+                    QPointF s0, s1, s2;
+                    rmj_vec4 w0 = rmj_mat4_mul_v4(tmodel, rmj_v4(tm.vertices[i0].pos.x, tm.vertices[i0].pos.y, tm.vertices[i0].pos.z, 1.0f));
+                    rmj_vec4 w1 = rmj_mat4_mul_v4(tmodel, rmj_v4(tm.vertices[i1].pos.x, tm.vertices[i1].pos.y, tm.vertices[i1].pos.z, 1.0f));
+                    rmj_vec4 w2 = rmj_mat4_mul_v4(tmodel, rmj_v4(tm.vertices[i2].pos.x, tm.vertices[i2].pos.y, tm.vertices[i2].pos.z, 1.0f));
+                    bool k0 = projectWorldToScreen(rmj_v3(w0.x, w0.y, w0.z), vp, s0);
+                    bool k1 = projectWorldToScreen(rmj_v3(w1.x, w1.y, w1.z), vp, s1);
+                    bool k2 = projectWorldToScreen(rmj_v3(w2.x, w2.y, w2.z), vp, s2);
+                    if (k0 && k1) p.drawLine(s0, s1);
+                    if (k1 && k2) p.drawLine(s1, s2);
+                    if (k2 && k0) p.drawLine(s2, s0);
+                }
+            }
+        }
+
         static const int edges[12][2] = {
             {0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}
         };
         for (u32 i = 0; i < map->entity_count; ++i) {
             const rmj_map_entity& ent = map->entities[i];
             rmj_mat4 model = rmj_mat4_trs(ent.pos, ent.rot, ent.scale);
-            float hy = (ent.mesh_kind == RMJ_MESH_PLANE) ? 0.01f : 0.5f;
-            rmj_vec3 lc[8] = {
-                {-0.5f, -hy, -0.5f}, { 0.5f, -hy, -0.5f}, { 0.5f,  hy, -0.5f}, {-0.5f,  hy, -0.5f},
-                {-0.5f, -hy,  0.5f}, { 0.5f, -hy,  0.5f}, { 0.5f,  hy,  0.5f}, {-0.5f,  hy,  0.5f}
-            };
-            QPointF sc[8];
-            bool ok[8]{};
-            for (int k = 0; k < 8; ++k) {
-                rmj_vec4 w4 = rmj_mat4_mul_v4(model, rmj_v4(lc[k].x, lc[k].y, lc[k].z, 1.0f));
-                ok[k] = projectWorldToScreen(rmj_v3(w4.x, w4.y, w4.z), vp, sc[k]);
+            QColor wireCol = ent.is_static ? QColor(88, 166, 255, 175) : QColor(74, 222, 128, 190);
+
+            if (drawMeshEdges) {
+                u32 mid = (u32)ent.mesh_kind;
+                if (ent.custom_mesh_id > 0U) {
+                    for (u32 c = 0; c < map->custom_mesh_count; ++c) {
+                        if (map->custom_meshes[c].id == ent.custom_mesh_id) {
+                            mid = 6U + c;
+                            break;
+                        }
+                    }
+                }
+                if (mid < meshCount && meshes[mid].vertices && meshes[mid].indices && meshes[mid].index_count >= 3U) {
+                    const rmj_render_mesh& m = meshes[mid];
+                    p.setPen(QPen(wireCol, 1.0));
+                    u32 tcnt = m.index_count / 3U;
+                    u32 step = (tcnt > 450U) ? (tcnt / 450U) : 1U;
+                    for (u32 t = 0; t < tcnt; t += step) {
+                        u32 i0 = m.indices[t * 3 + 0];
+                        u32 i1 = m.indices[t * 3 + 1];
+                        u32 i2 = m.indices[t * 3 + 2];
+                        if (i0 >= m.vertex_count || i1 >= m.vertex_count || i2 >= m.vertex_count) continue;
+                        QPointF s0, s1, s2;
+                        rmj_vec4 w0 = rmj_mat4_mul_v4(model, rmj_v4(m.vertices[i0].pos.x, m.vertices[i0].pos.y, m.vertices[i0].pos.z, 1.0f));
+                        rmj_vec4 w1 = rmj_mat4_mul_v4(model, rmj_v4(m.vertices[i1].pos.x, m.vertices[i1].pos.y, m.vertices[i1].pos.z, 1.0f));
+                        rmj_vec4 w2 = rmj_mat4_mul_v4(model, rmj_v4(m.vertices[i2].pos.x, m.vertices[i2].pos.y, m.vertices[i2].pos.z, 1.0f));
+                        bool k0 = projectWorldToScreen(rmj_v3(w0.x, w0.y, w0.z), vp, s0);
+                        bool k1 = projectWorldToScreen(rmj_v3(w1.x, w1.y, w1.z), vp, s1);
+                        bool k2 = projectWorldToScreen(rmj_v3(w2.x, w2.y, w2.z), vp, s2);
+                        if (k0 && k1) p.drawLine(s0, s1);
+                        if (k1 && k2) p.drawLine(s1, s2);
+                        if (k2 && k0) p.drawLine(s2, s0);
+                    }
+                }
             }
-            QColor wireCol = ent.is_static ? QColor(88, 166, 255, 165) : QColor(74, 222, 128, 185);
-            p.setPen(QPen(wireCol, 1.1));
-            for (int e = 0; e < 12; ++e) {
-                if (ok[edges[e][0]] && ok[edges[e][1]]) {
-                    p.drawLine(sc[edges[e][0]], sc[edges[e][1]]);
+
+            if (m_showBounds) {
+                rmj_vec3 bmin{}, bmax{};
+                getEntityLocalBounds(map, ent, bmin, bmax);
+                rmj_vec3 lc[8] = {
+                    {bmin.x, bmin.y, bmin.z}, {bmax.x, bmin.y, bmin.z}, {bmax.x, bmax.y, bmin.z}, {bmin.x, bmax.y, bmin.z},
+                    {bmin.x, bmin.y, bmax.z}, {bmax.x, bmin.y, bmax.z}, {bmax.x, bmax.y, bmax.z}, {bmin.x, bmax.y, bmax.z}
+                };
+                QPointF sc[8];
+                bool ok[8]{};
+                for (int k = 0; k < 8; ++k) {
+                    rmj_vec4 w4 = rmj_mat4_mul_v4(model, rmj_v4(lc[k].x, lc[k].y, lc[k].z, 1.0f));
+                    ok[k] = projectWorldToScreen(rmj_v3(w4.x, w4.y, w4.z), vp, sc[k]);
+                }
+                QColor bCol = drawMeshEdges ? QColor(245, 158, 11, 130) : wireCol;
+                p.setPen(QPen(bCol, 1.1));
+                for (int e = 0; e < 12; ++e) {
+                    if (ok[edges[e][0]] && ok[edges[e][1]]) {
+                        p.drawLine(sc[edges[e][0]], sc[edges[e][1]]);
+                    }
                 }
             }
         }
@@ -587,17 +751,29 @@ void ViewportWidget::drawWireframeScene(QPainter& p, const rmj_mat4& vp) {
 
     const rmj_npc_world* nw = rmj_engine_get_npcs(m_engine);
     if (nw) {
+        static const int k_boneLinks[6][2] = {
+            {RMJ_BONE_PELVIS, RMJ_BONE_SPINE},
+            {RMJ_BONE_SPINE,  RMJ_BONE_HEAD},
+            {RMJ_BONE_SPINE,  RMJ_BONE_ARM_L},
+            {RMJ_BONE_SPINE,  RMJ_BONE_ARM_R},
+            {RMJ_BONE_PELVIS, RMJ_BONE_LEG_L},
+            {RMJ_BONE_PELVIS, RMJ_BONE_LEG_R}
+        };
         u32 ncnt = rmj_npc_count(nw);
-        p.setPen(QPen(QColor(244, 114, 182, 180), 1.1));
+        p.setPen(QPen(QColor(244, 114, 182, 195), 1.4));
         for (u32 i = 0; i < ncnt; ++i) {
             const rmj_npc* npc = rmj_npc_at(nw, i);
             if (!npc) continue;
-            QPointF pBot, pTop;
-            if (projectWorldToScreen(rmj_v3_add(npc->pos, rmj_v3(0, -0.8f, 0)), vp, pBot) &&
-                projectWorldToScreen(rmj_v3_add(npc->pos, rmj_v3(0,  0.9f, 0)), vp, pTop)) {
-                p.drawLine(pBot, pTop);
-                p.drawEllipse(pTop, 5.0, 5.0);
+            QPointF bpts[RMJ_BONE_COUNT];
+            bool bok[RMJ_BONE_COUNT]{};
+            for (u32 b = 0; b < RMJ_BONE_COUNT; ++b) {
+                bok[b] = projectWorldToScreen(npc->bones[b].world_pos, vp, bpts[b]);
             }
+            for (int l = 0; l < 6; ++l) {
+                int a = k_boneLinks[l][0], b = k_boneLinks[l][1];
+                if (bok[a] && bok[b]) p.drawLine(bpts[a], bpts[b]);
+            }
+            if (bok[RMJ_BONE_HEAD]) p.drawEllipse(bpts[RMJ_BONE_HEAD], 4.5, 4.5);
         }
     }
 }
@@ -636,10 +812,11 @@ void ViewportWidget::drawSelectionAndGizmo(QPainter& p, const rmj_mat4& vp, rmj_
         if (idx >= 0) {
             const rmj_map_entity& ent = map->entities[idx];
             rmj_mat4 model = rmj_mat4_trs(ent.pos, ent.rot, ent.scale);
-            float hy = (ent.mesh_kind == RMJ_MESH_PLANE) ? 0.02f : 0.5f;
+            rmj_vec3 bmin{}, bmax{};
+            getEntityLocalBounds(map, ent, bmin, bmax);
             rmj_vec3 lc[8] = {
-                {-0.5f, -hy, -0.5f}, { 0.5f, -hy, -0.5f}, { 0.5f,  hy, -0.5f}, {-0.5f,  hy, -0.5f},
-                {-0.5f, -hy,  0.5f}, { 0.5f, -hy,  0.5f}, { 0.5f,  hy,  0.5f}, {-0.5f,  hy,  0.5f}
+                {bmin.x, bmin.y, bmin.z}, {bmax.x, bmin.y, bmin.z}, {bmax.x, bmax.y, bmin.z}, {bmin.x, bmax.y, bmin.z},
+                {bmin.x, bmin.y, bmax.z}, {bmax.x, bmin.y, bmax.z}, {bmax.x, bmax.y, bmax.z}, {bmin.x, bmax.y, bmax.z}
             };
             QPointF sc[8];
             bool ok[8]{};
@@ -672,11 +849,17 @@ void ViewportWidget::drawSelectionAndGizmo(QPainter& p, const rmj_mat4& vp, rmj_
     const QColor baseCols[3] = {QColor(239, 68, 68), QColor(34, 197, 94), QColor(59, 130, 246)};
     static const char* names[3] = {"X", "Y", "Z"};
 
+    rmj_quat gizmoRot{};
+    rmj_vec3 dirs[3]{};
+    computeGizmoAxes(gizmoRot, dirs);
+
     if (m_gizmoMode == GizmoMode::Rotate) {
         static const rmj_vec3 uVecs[3] = {{0, 1, 0}, {1, 0, 0}, {1, 0, 0}};
         static const rmj_vec3 vVecs[3] = {{0, 0, 1}, {0, 0, 1}, {0, 1, 0}};
         constexpr int N = 36;
         for (int a = 0; a < 3; ++a) {
+            rmj_vec3 uW = rmj_quat_rotate(gizmoRot, uVecs[a]);
+            rmj_vec3 vW = rmj_quat_rotate(gizmoRot, vVecs[a]);
             bool active = (m_dragAxis == a || m_hoverAxis == a);
             QColor col = active ? QColor(253, 224, 71) : baseCols[a];
             p.setPen(QPen(col, active ? 3.2 : 2.1));
@@ -686,7 +869,7 @@ void ViewportWidget::drawSelectionAndGizmo(QPainter& p, const rmj_mat4& vp, rmj_
             for (int k = 0; k <= N; ++k) {
                 float th = (float)k / (float)N * (2.0f * RMJ_PI);
                 rmj_vec3 wpt = rmj_v3_add(origin, rmj_v3_scale(
-                    rmj_v3_add(rmj_v3_scale(uVecs[a], std::cos(th)), rmj_v3_scale(vVecs[a], std::sin(th))),
+                    rmj_v3_add(rmj_v3_scale(uW, std::cos(th)), rmj_v3_scale(vW, std::sin(th))),
                     gizmoRadius * 0.92f
                 ));
                 QPointF cur;
@@ -698,7 +881,7 @@ void ViewportWidget::drawSelectionAndGizmo(QPainter& p, const rmj_mat4& vp, rmj_
             }
             if (!labelPt.isNull()) p.drawText(labelPt + QPointF(4, -4), names[a]);
         }
-        if (m_dragAxis >= 0) {
+        if (m_dragAxis >= 0 && m_dragAxis < 3) {
             QPointF pO;
             if (projectWorldToScreen(origin, vp, pO)) {
                 p.setPen(QColor(253, 224, 71));
@@ -712,7 +895,33 @@ void ViewportWidget::drawSelectionAndGizmo(QPainter& p, const rmj_mat4& vp, rmj_
 
     QPointF pO;
     if (!projectWorldToScreen(origin, vp, pO)) return;
-    static const rmj_vec3 dirs[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+
+    /* Planar XY (3), XZ (4), YZ (5) handles in Move mode */
+    if (m_gizmoMode == GizmoMode::Move) {
+        static const int pairA[3] = {0, 0, 1};
+        static const int pairB[3] = {1, 2, 2};
+        const QColor planeCols[3] = {QColor(59, 130, 246), QColor(34, 197, 94), QColor(239, 68, 68)};
+        float ps = gizmoRadius * 0.34f;
+        for (int pIdx = 0; pIdx < 3; ++pIdx) {
+            rmj_vec3 da = rmj_v3_scale(dirs[pairA[pIdx]], ps);
+            rmj_vec3 db = rmj_v3_scale(dirs[pairB[pIdx]], ps);
+            QPointF c0, c1, c2, c3;
+            if (projectWorldToScreen(origin, vp, c0) &&
+                projectWorldToScreen(rmj_v3_add(origin, da), vp, c1) &&
+                projectWorldToScreen(rmj_v3_add(rmj_v3_add(origin, da), db), vp, c2) &&
+                projectWorldToScreen(rmj_v3_add(origin, db), vp, c3)) {
+                bool pActive = (m_dragAxis == 3 + pIdx || m_hoverAxis == 3 + pIdx);
+                QColor fillC = pActive ? QColor(253, 224, 71, 135) : QColor(planeCols[pIdx].red(), planeCols[pIdx].green(), planeCols[pIdx].blue(), 75);
+                QColor edgeC = pActive ? QColor(253, 224, 71, 245) : QColor(planeCols[pIdx].red(), planeCols[pIdx].green(), planeCols[pIdx].blue(), 200);
+                QPolygonF quad;
+                quad << c0 << c1 << c2 << c3;
+                p.setBrush(fillC);
+                p.setPen(QPen(edgeC, pActive ? 2.0 : 1.2));
+                p.drawPolygon(quad);
+            }
+        }
+    }
+
     for (int a = 0; a < 3; ++a) {
         QPointF pTip;
         if (!projectWorldToScreen(rmj_v3_add(origin, rmj_v3_scale(dirs[a], gizmoRadius)), vp, pTip)) continue;
@@ -811,7 +1020,7 @@ void ViewportWidget::drawHudOverlay(QPainter& p) {
     p.setPen(rmj_engine_is_paused(m_engine) ? QColor(251, 191, 36) : QColor(52, 211, 153));
     p.drawText(22, topOffset + 56, l3);
 
-    QString hint = "WASD+QE Fly | RMB Look | LMB Pick/Gizmo | Q/W/E/R Tools | Space Cycle | Ctrl+Space Content | Del";
+    QString hint = "WASD+QE Fly | RMB Look | Alt+LMB Orbit | MMB Pan | Q/W/E/R Tools | G World/Local | Ctrl+Space Content";
     p.setPen(QColor(156, 163, 175, 200));
     p.drawText(QRect(12, height() - 26, width() - 95, 20), Qt::AlignLeft | Qt::AlignVCenter, hint);
 
@@ -890,6 +1099,12 @@ void ViewportWidget::keyPressEvent(QKeyEvent* event) {
         if (event->key() == Qt::Key_W) { setGizmoMode(GizmoMode::Move);   emit gizmoModeRequested(GizmoMode::Move);   return; }
         if (event->key() == Qt::Key_E) { setGizmoMode(GizmoMode::Rotate); emit gizmoModeRequested(GizmoMode::Rotate); return; }
         if (event->key() == Qt::Key_R) { setGizmoMode(GizmoMode::Scale);  emit gizmoModeRequested(GizmoMode::Scale);  return; }
+        if (event->key() == Qt::Key_G) {
+            GizmoSpace nextSpace = (m_gizmoSpace == GizmoSpace::World) ? GizmoSpace::Local : GizmoSpace::World;
+            setGizmoSpace(nextSpace);
+            emit gizmoSpaceChanged(nextSpace);
+            return;
+        }
         if (event->key() == Qt::Key_Space) {
             GizmoMode next = GizmoMode::Move;
             if (m_gizmoMode == GizmoMode::Move) next = GizmoMode::Rotate;
@@ -922,6 +1137,28 @@ void ViewportWidget::mousePressEvent(QMouseEvent* event) {
         m_input.mouse_right = true;
         m_lastMouse = event->pos();
         m_hasLastMouse = true;
+    } else if (event->button() == Qt::MiddleButton) {
+        m_panDragging = true;
+        m_lastMouse = event->pos();
+        m_hasLastMouse = true;
+        setCursor(Qt::ClosedHandCursor);
+    } else if (event->button() == Qt::LeftButton && (event->modifiers() & Qt::AltModifier)) {
+        m_orbitDragging = true;
+        m_lastMouse = event->pos();
+        m_hasLastMouse = true;
+        rmj_vec3 pivot{};
+        if (!getSelectionOrigin(pivot, nullptr) && m_engine) {
+            rmj_vec3 cpos{}; f32 cyaw = 0.0f, cpitch = 0.0f;
+            rmj_engine_get_camera(m_engine, &cpos, &cyaw, &cpitch);
+            rmj_vec3 fwd = rmj_v3(
+                -std::sin(cyaw) * std::cos(cpitch),
+                std::sin(cpitch),
+                -std::cos(cyaw) * std::cos(cpitch)
+            );
+            pivot = rmj_v3_add(cpos, rmj_v3_scale(fwd, 5.0f));
+        }
+        m_orbitPivot = pivot;
+        setCursor(Qt::ClosedHandCursor);
     } else if (event->button() == Qt::LeftButton) {
         m_input.mouse_left = true;
         int axis = hitTestGizmoAxis(event->pos());
@@ -957,8 +1194,17 @@ void ViewportWidget::mouseReleaseEvent(QMouseEvent* event) {
     if (event->button() == Qt::RightButton) {
         m_input.mouse_right = false;
         m_hasLastMouse = false;
+    } else if (event->button() == Qt::MiddleButton) {
+        m_panDragging = false;
+        m_hasLastMouse = false;
+        unsetCursor();
     } else if (event->button() == Qt::LeftButton) {
         m_input.mouse_left = false;
+        if (m_orbitDragging) {
+            m_orbitDragging = false;
+            m_hasLastMouse = false;
+            unsetCursor();
+        }
         if (m_dragAxis >= 0 && m_selection.isValid()) {
             rmj_map* map = rmj_engine_get_map(m_engine);
             if (m_selection.type == EditorSelType::Entity) {
@@ -985,7 +1231,40 @@ void ViewportWidget::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
-    if (m_input.mouse_right && m_hasLastMouse) {
+    if (m_orbitDragging && m_hasLastMouse && m_engine) {
+        QPoint delta = event->pos() - m_lastMouse;
+        m_lastMouse = event->pos();
+        rmj_vec3 cam{};
+        f32 yaw = 0.0f, pitch = 0.0f;
+        rmj_engine_get_camera(m_engine, &cam, &yaw, &pitch);
+        f32 dist = RMJ_CLAMP(rmj_v3_len(rmj_v3_sub(m_orbitPivot, cam)), 1.0f, 120.0f);
+        yaw -= (float)delta.x() * 0.0065f;
+        pitch = RMJ_CLAMP(pitch - (float)delta.y() * 0.0065f, -1.45f, 1.45f);
+        rmj_vec3 fwd = {
+            -std::sin(yaw) * std::cos(pitch),
+            std::sin(pitch),
+            -std::cos(yaw) * std::cos(pitch)
+        };
+        rmj_vec3 nextCam = rmj_v3_sub(m_orbitPivot, rmj_v3_scale(fwd, dist));
+        rmj_engine_set_camera(m_engine, nextCam, yaw, pitch);
+    } else if (m_panDragging && m_hasLastMouse && m_engine) {
+        QPoint delta = event->pos() - m_lastMouse;
+        m_lastMouse = event->pos();
+        rmj_vec3 cam{};
+        f32 yaw = 0.0f, pitch = 0.0f;
+        rmj_engine_get_camera(m_engine, &cam, &yaw, &pitch);
+        rmj_vec3 fwd = rmj_v3_norm(rmj_v3(
+            -std::sin(yaw) * std::cos(pitch),
+            std::sin(pitch),
+            -std::cos(yaw) * std::cos(pitch)
+        ));
+        rmj_vec3 right = rmj_v3_norm(rmj_v3_cross(fwd, rmj_v3(0, 1, 0)));
+        rmj_vec3 up = rmj_v3_cross(right, fwd);
+        float panScale = 0.015f * m_camSpeedMult;
+        cam = rmj_v3_add(cam, rmj_v3_scale(right, -(float)delta.x() * panScale));
+        cam = rmj_v3_add(cam, rmj_v3_scale(up,     (float)delta.y() * panScale));
+        rmj_engine_set_camera(m_engine, cam, yaw, pitch);
+    } else if (m_input.mouse_right && m_hasLastMouse) {
         QPoint delta = event->pos() - m_lastMouse;
         m_input.mouse_dx += (float)delta.x();
         m_input.mouse_dy += (float)delta.y();
@@ -993,9 +1272,19 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
     } else if (m_dragAxis >= 0 && m_selection.isValid()) {
         rmj_map* map = rmj_engine_get_map(m_engine);
         rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
-        static const rmj_vec3 dirs[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
 
-        if (m_gizmoMode == GizmoMode::Rotate && m_selection.type == EditorSelType::Entity) {
+        rmj_quat snapRot = rmj_quat_identity();
+        if (m_gizmoSpace == GizmoSpace::Local || m_gizmoMode == GizmoMode::Scale) {
+            if (m_selection.type == EditorSelType::Entity) snapRot = m_dragEntitySnap.rot;
+            else if (m_selection.type == EditorSelType::Npc) snapRot = rmj_quat_from_axis_angle(rmj_v3(0, 1, 0), m_dragNpcStartYaw);
+        }
+        const rmj_vec3 dirs[3] = {
+            rmj_quat_rotate(snapRot, rmj_v3(1, 0, 0)),
+            rmj_quat_rotate(snapRot, rmj_v3(0, 1, 0)),
+            rmj_quat_rotate(snapRot, rmj_v3(0, 0, 1))
+        };
+
+        if (m_gizmoMode == GizmoMode::Rotate && m_selection.type == EditorSelType::Entity && m_dragAxis < 3) {
             int idx = findEntityIndexById(map, m_selection.id);
             if (idx >= 0) {
                 float dx = (float)(event->pos().x() - m_dragStartMouse.x());
@@ -1034,47 +1323,97 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
             computeCameraMatrices(view, proj, camPos);
             rmj_mat4 vp = rmj_mat4_mul(proj, view);
 
-            QPointF s0, s1;
-            if (projectWorldToScreen(startPos, vp, s0) &&
-                projectWorldToScreen(rmj_v3_add(startPos, dirs[m_dragAxis]), vp, s1)) {
-                QPointF axis2D = s1 - s0;
-                float axisPx = std::sqrt((float)(axis2D.x() * axis2D.x() + axis2D.y() * axis2D.y()));
-                if (axisPx > 2.0f) {
-                    QPointF mouseDelta = QPointF(event->pos() - m_dragStartMouse);
-                    float worldDelta = (float)((mouseDelta.x() * axis2D.x() + mouseDelta.y() * axis2D.y()) / (axisPx * axisPx));
-                    if (m_gridSnap) {
-                        worldDelta = std::round(worldDelta / m_snapMoveStep) * m_snapMoveStep;
-                    }
-                    if (m_selection.type == EditorSelType::Entity) {
-                        int idx = findEntityIndexById(map, m_selection.id);
-                        if (idx >= 0) {
-                            rmj_map_entity& ent = map->entities[idx];
-                            if (m_gizmoMode == GizmoMode::Move) {
-                                ent.pos = rmj_v3_add(startPos, rmj_v3_scale(dirs[m_dragAxis], worldDelta));
-                            } else if (m_gizmoMode == GizmoMode::Scale) {
-                                rmj_vec3 sc = m_dragEntitySnap.scale;
-                                float* c = &sc.x;
-                                c[m_dragAxis] = RMJ_MAX(0.1f, c[m_dragAxis] + worldDelta);
-                                ent.scale = sc;
+            if (m_gizmoMode == GizmoMode::Move && m_dragAxis >= 3 && m_dragAxis <= 5) {
+                /* Planar XY (3), XZ (4), YZ (5) 2D Jacobian drag solve */
+                static const int pairA[3] = {0, 0, 1};
+                static const int pairB[3] = {1, 2, 2};
+                int pIdx = m_dragAxis - 3;
+                rmj_vec3 dirA = dirs[pairA[pIdx]];
+                rmj_vec3 dirB = dirs[pairB[pIdx]];
+                QPointF s0, sA, sB;
+                if (projectWorldToScreen(startPos, vp, s0) &&
+                    projectWorldToScreen(rmj_v3_add(startPos, dirA), vp, sA) &&
+                    projectWorldToScreen(rmj_v3_add(startPos, dirB), vp, sB)) {
+                    QPointF va = sA - s0;
+                    QPointF vb = sB - s0;
+                    double det = va.x() * vb.y() - va.y() * vb.x();
+                    if (std::fabs(det) > 4.0) {
+                        QPointF md = QPointF(event->pos() - m_dragStartMouse);
+                        float dA = (float)((md.x() * vb.y() - md.y() * vb.x()) / det);
+                        float dB = (float)((va.x() * md.y() - va.y() * md.x()) / det);
+                        dA = RMJ_CLAMP(dA, -250.0f, 250.0f);
+                        dB = RMJ_CLAMP(dB, -250.0f, 250.0f);
+                        if (m_gridSnap) {
+                            dA = std::round(dA / m_snapMoveStep) * m_snapMoveStep;
+                            dB = std::round(dB / m_snapMoveStep) * m_snapMoveStep;
+                        }
+                        rmj_vec3 newPos = rmj_v3_add(startPos, rmj_v3_add(rmj_v3_scale(dirA, dA), rmj_v3_scale(dirB, dB)));
+                        if (m_selection.type == EditorSelType::Entity) {
+                            int idx = findEntityIndexById(map, m_selection.id);
+                            if (idx >= 0) {
+                                map->entities[idx].pos = newPos;
+                                rmj_map_sync_entity_to_physics(&map->entities[idx], phys);
                             }
-                            rmj_map_sync_entity_to_physics(&ent, phys);
+                        } else if (m_selection.type == EditorSelType::Light) {
+                            if (map && m_selection.id < map->light_count) map->lights[m_selection.id].pos = newPos;
+                        } else if (m_selection.type == EditorSelType::Npc) {
+                            rmj_npc* npc = rmj_npc_get(rmj_engine_get_npcs(m_engine), m_selection.id);
+                            if (npc) {
+                                npc->pos = newPos;
+                                npc->patrol_a = newPos;
+                                npc->patrol_b = rmj_v3_add(newPos, rmj_v3(4.0f, 0.0f, 0.0f));
+                                rmj_npc_sync_pose(npc, phys);
+                            }
                         }
-                    } else if (m_selection.type == EditorSelType::Light && m_gizmoMode == GizmoMode::Move) {
-                        if (map && m_selection.id < map->light_count) {
-                            map->lights[m_selection.id].pos = rmj_v3_add(startPos, rmj_v3_scale(dirs[m_dragAxis], worldDelta));
-                        }
-                    } else if (m_selection.type == EditorSelType::Npc && m_gizmoMode == GizmoMode::Move) {
-                        rmj_npc* npc = rmj_npc_get(rmj_engine_get_npcs(m_engine), m_selection.id);
-                        if (npc) {
-                            npc->pos = rmj_v3_add(startPos, rmj_v3_scale(dirs[m_dragAxis], worldDelta));
-                            npc->patrol_a = npc->pos;
-                            npc->patrol_b = rmj_v3_add(npc->pos, rmj_v3(4.0f, 0.0f, 0.0f));
-                            rmj_npc_sync_pose(npc, phys);
-                        }
+                        rmj_engine_mark_scene_dirty(m_engine);
+                        emit actorDragging(m_selection);
+                        update();
                     }
-                    rmj_engine_mark_scene_dirty(m_engine);
-                    emit actorDragging(m_selection);
-                    update();
+                }
+            } else if (m_dragAxis < 3) {
+                QPointF s0, s1;
+                if (projectWorldToScreen(startPos, vp, s0) &&
+                    projectWorldToScreen(rmj_v3_add(startPos, dirs[m_dragAxis]), vp, s1)) {
+                    QPointF axis2D = s1 - s0;
+                    float axisPx = std::sqrt((float)(axis2D.x() * axis2D.x() + axis2D.y() * axis2D.y()));
+                    if (axisPx > 2.0f) {
+                        QPointF mouseDelta = QPointF(event->pos() - m_dragStartMouse);
+                        float worldDelta = (float)((mouseDelta.x() * axis2D.x() + mouseDelta.y() * axis2D.y()) / (axisPx * axisPx));
+                        if (m_gridSnap) {
+                            float step = (m_gizmoMode == GizmoMode::Scale) ? m_snapScaleStep : m_snapMoveStep;
+                            worldDelta = std::round(worldDelta / step) * step;
+                        }
+                        if (m_selection.type == EditorSelType::Entity) {
+                            int idx = findEntityIndexById(map, m_selection.id);
+                            if (idx >= 0) {
+                                rmj_map_entity& ent = map->entities[idx];
+                                if (m_gizmoMode == GizmoMode::Move) {
+                                    ent.pos = rmj_v3_add(startPos, rmj_v3_scale(dirs[m_dragAxis], worldDelta));
+                                } else if (m_gizmoMode == GizmoMode::Scale) {
+                                    rmj_vec3 sc = m_dragEntitySnap.scale;
+                                    float* c = &sc.x;
+                                    c[m_dragAxis] = RMJ_MAX(0.1f, c[m_dragAxis] + worldDelta);
+                                    ent.scale = sc;
+                                }
+                                rmj_map_sync_entity_to_physics(&ent, phys);
+                            }
+                        } else if (m_selection.type == EditorSelType::Light && m_gizmoMode == GizmoMode::Move) {
+                            if (map && m_selection.id < map->light_count) {
+                                map->lights[m_selection.id].pos = rmj_v3_add(startPos, rmj_v3_scale(dirs[m_dragAxis], worldDelta));
+                            }
+                        } else if (m_selection.type == EditorSelType::Npc && m_gizmoMode == GizmoMode::Move) {
+                            rmj_npc* npc = rmj_npc_get(rmj_engine_get_npcs(m_engine), m_selection.id);
+                            if (npc) {
+                                npc->pos = rmj_v3_add(startPos, rmj_v3_scale(dirs[m_dragAxis], worldDelta));
+                                npc->patrol_a = npc->pos;
+                                npc->patrol_b = rmj_v3_add(npc->pos, rmj_v3(4.0f, 0.0f, 0.0f));
+                                rmj_npc_sync_pose(npc, phys);
+                            }
+                        }
+                        rmj_engine_mark_scene_dirty(m_engine);
+                        emit actorDragging(m_selection);
+                        update();
+                    }
                 }
             }
         }

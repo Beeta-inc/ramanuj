@@ -109,8 +109,14 @@ static void update_procedural_skeleton(rmj_npc* npc, f32 dt) {
     };
 
     for (u32 b = 0; b < RMJ_BONE_COUNT; ++b) {
+        f32 limb_pitch = 0.0f;
+        if (b == RMJ_BONE_ARM_L) limb_pitch =  swing * 0.6f;
+        if (b == RMJ_BONE_ARM_R) limb_pitch = -swing * 0.6f;
+        if (b == RMJ_BONE_LEG_L) limb_pitch = -swing * 0.7f;
+        if (b == RMJ_BONE_LEG_R) limb_pitch =  swing * 0.7f;
+        rmj_quat pitch_q = rmj_quat_from_axis_angle(rmj_v3(1, 0, 0), limb_pitch);
         npc->bones[b].world_pos = rmj_v3_add(npc->pos, rmj_quat_rotate(yaw_q, local_pos[b]));
-        npc->bones[b].world_rot = yaw_q;
+        npc->bones[b].world_rot = rmj_quat_mul(yaw_q, pitch_q);
     }
 
     /* Layer 1 Cloth/Equipment spring physics */
@@ -656,6 +662,89 @@ u32 rmj_npc_collect_render_instances(
             };
         }
     }
+    return count;
+}
+
+u32 rmj_npc_collect_skinned_instances(
+    const rmj_npc_world* nw,
+    u32 skinned_biped_mesh_id,
+    u32 cube_mesh_id,
+    u32 sphere_mesh_id,
+    u32 capsule_mesh_id,
+    u32 base_material_id,
+    rmj_render_instance* out_instances,
+    u32 max_instances,
+    rmj_mat4* out_skin_matrices,
+    u32 max_skin_matrices,
+    u32* out_skin_matrix_count
+) {
+    if (out_skin_matrix_count) *out_skin_matrix_count = 0U;
+    if (!nw || !out_instances || max_instances == 0U) return 0U;
+
+    static const rmj_vec3 k_bind_pos[RMJ_BONE_COUNT] = {
+        [RMJ_BONE_PELVIS] = { 0.00f,  0.00f, 0.0f},
+        [RMJ_BONE_SPINE]  = { 0.00f,  0.38f, 0.0f},
+        [RMJ_BONE_HEAD]   = { 0.00f,  0.80f, 0.0f},
+        [RMJ_BONE_ARM_L]  = {-0.36f,  0.35f, 0.0f},
+        [RMJ_BONE_ARM_R]  = { 0.36f,  0.35f, 0.0f},
+        [RMJ_BONE_LEG_L]  = {-0.16f, -0.45f, 0.0f},
+        [RMJ_BONE_LEG_R]  = { 0.16f, -0.45f, 0.0f}
+    };
+
+    u32 count = 0U;
+    u32 skin_cursor = 0U;
+
+    for (u32 i = 0; i < nw->count && count < max_instances; ++i) {
+        const rmj_npc* npc = &nw->npcs[i];
+        if (npc->lod == RMJ_NPC_LOD2_MACRO && !npc->ragdoll_active) {
+            out_instances[count++] = (rmj_render_instance){
+                .mesh_id = capsule_mesh_id,
+                .material_id = base_material_id,
+                .transform = rmj_mat4_trs(npc->pos, rmj_quat_from_axis_angle(rmj_v3(0, 1, 0), npc->yaw_rad), rmj_v3(1.2f, 1.6f, 1.2f)),
+                .tint = npc->equip.primary_tint
+            };
+            continue;
+        }
+
+        if (out_skin_matrices && (skin_cursor + RMJ_BONE_COUNT) <= max_skin_matrices) {
+            rmj_vec3 anchor = npc->ragdoll_active ? npc->bones[RMJ_BONE_PELVIS].world_pos : npc->pos;
+            for (u32 b = 0; b < RMJ_BONE_COUNT; ++b) {
+                rmj_vec3 rel_pos = rmj_v3_sub(npc->bones[b].world_pos, anchor);
+                rmj_mat4 pose = rmj_mat4_mul(
+                    rmj_mat4_translate(rel_pos),
+                    rmj_mat4_from_quat(npc->bones[b].world_rot)
+                );
+                rmj_mat4 inv_bind = rmj_mat4_translate(rmj_v3_scale(k_bind_pos[b], -1.0f));
+                out_skin_matrices[skin_cursor + b] = rmj_mat4_mul(pose, inv_bind);
+            }
+            out_instances[count++] = (rmj_render_instance){
+                .mesh_id = skinned_biped_mesh_id,
+                .material_id = base_material_id,
+                .transform = rmj_mat4_translate(anchor),
+                .tint = npc->equip.primary_tint,
+                .skin_offset = skin_cursor,
+                .skin_count = RMJ_BONE_COUNT
+            };
+            skin_cursor += RMJ_BONE_COUNT;
+        } else {
+            /* Palette capacity fallback: articulated unskinned primitives */
+            for (u32 b = 0; b < RMJ_BONE_COUNT && count < max_instances; ++b) {
+                u32 mid = (b == RMJ_BONE_HEAD || b == RMJ_BONE_PELVIS) ? sphere_mesh_id : cube_mesh_id;
+                f32 d = npc->bones[b].radius * 2.0f;
+                rmj_vec3 sc = (b == RMJ_BONE_HEAD || b == RMJ_BONE_PELVIS)
+                    ? rmj_v3(d, d, d)
+                    : rmj_v3(d, npc->bones[b].length, d);
+                out_instances[count++] = (rmj_render_instance){
+                    .mesh_id = mid,
+                    .material_id = base_material_id,
+                    .transform = rmj_mat4_trs(npc->bones[b].world_pos, npc->bones[b].world_rot, sc),
+                    .tint = (b == RMJ_BONE_HEAD) ? npc->equip.accent_tint : npc->equip.primary_tint
+                };
+            }
+        }
+    }
+
+    if (out_skin_matrix_count) *out_skin_matrix_count = skin_cursor;
     return count;
 }
 

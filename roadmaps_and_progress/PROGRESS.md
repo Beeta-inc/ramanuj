@@ -5,18 +5,18 @@
 ## Live Codebase Telemetry
 
 - **Baseline (commit `442d502`)**: 8,750 LOC across 31 files
-- **Current Workspace**: 18,493 LOC across 55 C/C++ source & header files
+- **Current Workspace**: 24,994 LOC across 59 C/C++ source & header files
 - **Bare `malloc`/`calloc`/`realloc` calls outside `src/core/alloc.c`**: `0`
 
 ## Capability Scorecard (0–5 Rubric)
 
 | Strip | Current | Target | Notes |
 |---|---|---|---|
-| Renderer Fidelity | 3 / 5 | 5 / 5 | Vulkan/OpenGL RHI v2, HDR RGBA16F + ACES tonemap, 4-cascade CSM PCF, Frustum+HiZ culling, Clustered Forward PBR & SAH-BVH PT |
-| Editor Tooling | 3 / 5 | 5 / 5 | Qt6 UE5-Style Studio: Place Actors, Hierarchical Outliner, Collapsible Context Details, Content Drawer, Move/Rotate/Scale Gizmos, Undo/Redo, PIE Rollback, ToD/HDR |
-| Asset Pipeline | 1 / 5 | 5 / 5 | Binary .rmjmap + 5 built-ins; needs cgltf, KTX2, meshoptimizer, asset DB |
-| Scripting Gameplay | 2 / 5 | 5 / 5 | C ABI + 4-layer NPC GOAP; needs ECS with reflection + hot-reload script VM |
-| Cross Cutting | 3 / 5 | 5 / 5 | CI, sanitizers (ASan/TSan), -Werror, tagged host allocator, hierarchical frame profiler & live shader hot-reload DONE (Gate 0.1) |
+| Renderer Fidelity | 4 / 5 | 5 / 5 | Vulkan/OpenGL RHI v2 parity (<=0.36/255), HDR RGBA16F+ACES, 4-cascade CSM, per-point-light 6x4 shadow atlas, cofactor normals, multi-tex PBR (albedo/normal/MR/AO/emissive), 7-bone GPU skinning, GGX NEE+refraction PT |
+| Editor Tooling | 4 / 5 | 5 / 5 | Qt6 UE5-Style Studio: true mesh wireframe, World/Local & XY/XZ/YZ gizmos, Alt+LMB orbit & MMB pan, Material/Texture/UV/Transmission/Shadow Inspector, .obj/.glb import + LOD, differential Outliner, asset Content Drawer, PIE rollback |
+| Asset Pipeline | 3 / 5 | 5 / 5 | .rmjmap v2 + MSH1 custom mesh chunk, PNG/TGA/BMP/PPM disk textures + procedural presets, native C11 .obj & .glb/.gltf importers + vertex-cache FIFO opt + spatial LOD + 7-bone biped; KTX2/Basis remaining |
+| Scripting Gameplay | 2 / 5 | 5 / 5 | C ABI + 4-layer NPC GOAP with 7-bone articulated skinning & ragdoll; needs ECS with reflection + hot-reload script VM |
+| Cross Cutting | 4 / 5 | 5 / 5 | CI, sanitizers (ASan/TSan), -Werror, tagged host allocator, hierarchical frame profiler & live shader hot-reload |
 
 ## Automated Gate 0.1 Checks
 
@@ -33,13 +33,13 @@
 | Year | Release | Theme | Done / Total Hours | Progress |
 |---|---|---|---|---|
 | Y1 | `0.1` | Platform & Iteration Loop | 750 / 1000 h | 75.0% |
-| Y2 | `0.3` | Render Targets, Lighting & External Content | 550 / 1100 h | 50.0% |
+| Y2 | `0.3` | Render Targets, Lighting & External Content | 920 / 1100 h | 83.6% |
 | Y3 | `0.5` | Buildable Game Framework & Editor Level 3 | 200 / 1100 h | 18.2% |
 | Y4 | `0.7` | Modern Visuals, Dynamic GI & Advanced VFX | 0 / 1000 h | 0.0% |
 | Y5 | `0.9` | Content at Scale, Material Graphs & Streaming | 0 / 800 h | 0.0% |
 | Y6 | `1.0` | Release, Hardware Matrix & Documentation | 0 / 400 h | 0.0% |
 
-**Overall Program Completion**: **1500 / 5400 h (27.8%)** | In Progress: 0 h
+**Overall Program Completion**: **1870 / 5400 h (34.6%)** | In Progress: 0 h
 
 ## Detailed Breakdown
 
@@ -60,17 +60,17 @@
 | `Y1-Q4-3` | Q4 | Unified tagged host allocator (src/core/alloc.c / mimalloc) | 60 h | ✅ DONE |
 | `Y1-BUF` | Buffer | Year 1 regression & profiling buffer | 250 h | ⬜ TODO |
 
-### Y2 — `v0.3`: Render Targets, Lighting & External Content (550/1100 h)
+### Y2 — `v0.3`: Render Targets, Lighting & External Content (920/1100 h)
 
 | ID | Phase | Deliverable | Est. Hours | Status |
 |---|---|---|---|---|
 | `Y2-H1-1` | H1 | HDR framebuffer & tonemapping in raster path | 120 h | ✅ DONE |
-| `Y2-H1-2` | H1 | Cascaded Shadow Maps (CSM) | 150 h | ✅ DONE |
+| `Y2-H1-2` | H1 | Cascaded Shadow Maps (CSM) & Per-Point-Light 6-Face Shadow Atlas | 150 h | ✅ DONE |
 | `Y2-H1-3` | H1 | Frustum & occlusion culling | 120 h | ✅ DONE |
-| `Y2-H1-4` | H1 | Clustered forward shading & multi-texture PBR material system | 160 h | ✅ DONE |
-| `Y2-H2-1` | H2 | glTF mesh/scene import (cgltf) & LOD/vertex opt (meshoptimizer) | 180 h | ⬜ TODO |
+| `Y2-H1-4` | H1 | Clustered forward shading, Multi-Texture PBR & GGX Path Tracer | 160 h | ✅ DONE |
+| `Y2-H2-1` | H2 | Native C11 .obj/.glb/.gltf mesh import, FIFO vertex-cache opt & spatial LOD | 180 h | ✅ DONE |
 | `Y2-H2-2` | H2 | GPU compressed textures (KTX2 / Basis Universal) & stable Asset IDs | 180 h | ⬜ TODO |
-| `Y2-H2-3` | H2 | Async asset loading & GPU skinning (rmj_vertex bone weights for NPCs) | 190 h | ⬜ TODO |
+| `Y2-H2-3` | H2 | GPU skinning (128-bone UBO, 7-bone NPC biped, BVH & shadow skinning) | 190 h | ✅ DONE |
 
 ### Y3 — `v0.5`: Buildable Game Framework & Editor Level 3 (200/1100 h)
 

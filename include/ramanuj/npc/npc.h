@@ -193,6 +193,19 @@ u32 rmj_npc_collect_render_instances(
     rmj_render_instance* out_instances,
     u32 max_instances
 );
+u32 rmj_npc_collect_skinned_instances(
+    const rmj_npc_world* nw,
+    u32 skinned_biped_mesh_id,
+    u32 cube_mesh_id,
+    u32 sphere_mesh_id,
+    u32 capsule_mesh_id,
+    u32 base_material_id,
+    rmj_render_instance* out_instances,
+    u32 max_instances,
+    rmj_mat4* out_skin_matrices,
+    u32 max_skin_matrices,
+    u32* out_skin_matrix_count
+);
 u32 rmj_npc_collect_debug_lines(
     const rmj_npc_world* nw,
     rmj_debug_line* out_lines,

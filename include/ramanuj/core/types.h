@@ -61,6 +61,26 @@ typedef struct rmj_ray {
     f32 t_max;
 } rmj_ray;
 
+#ifndef RMJ_MAX_SKIN_BONES
+#define RMJ_MAX_SKIN_BONES 128U
+#endif
+
+typedef struct rmj_vertex {
+    rmj_vec3 pos;
+    rmj_vec3 normal;
+    rmj_vec2 uv;
+    rmj_vec4 color;
+    u8 joints[4];
+    rmj_vec4 weights;
+} rmj_vertex;
+
+typedef struct rmj_render_mesh {
+    const rmj_vertex* vertices;
+    u32 vertex_count;
+    const u32* indices;
+    u32 index_count;
+} rmj_render_mesh;
+
 static inline rmj_vec3 rmj_v3(f32 x, f32 y, f32 z) {
     return (rmj_vec3){x, y, z};
 }
@@ -163,6 +183,7 @@ rmj_mat4 rmj_mat4_scale(rmj_vec3 s);
 rmj_mat4 rmj_mat4_from_quat(rmj_quat q);
 rmj_mat4 rmj_mat4_trs(rmj_vec3 t, rmj_quat r, rmj_vec3 s);
 rmj_mat4 rmj_mat4_perspective(f32 fov_rad, f32 aspect, f32 z_near, f32 z_far);
+rmj_mat4 rmj_mat4_perspective_zo(f32 fov_rad, f32 aspect, f32 z_near, f32 z_far);
 rmj_mat4 rmj_mat4_ortho_zo(f32 left, f32 right, f32 bottom, f32 top, f32 z_near, f32 z_far);
 rmj_mat4 rmj_mat4_look_at(rmj_vec3 eye, rmj_vec3 target, rmj_vec3 up);
 rmj_mat4 rmj_mat4_inverse(rmj_mat4 m);

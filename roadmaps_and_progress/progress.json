@@ -5,11 +5,11 @@
   "target_version": "v1.0",
   "total_capacity_hours_planned": 5400,
   "scorecard": {
-    "renderer_fidelity": { "current": 3, "target": 5, "note": "Vulkan/OpenGL RHI v2, HDR RGBA16F + ACES tonemap, 4-cascade CSM PCF, Frustum+HiZ culling, Clustered Forward PBR & SAH-BVH PT" },
-    "editor_tooling": { "current": 3, "target": 5, "note": "Qt6 UE5-Style Studio: Place Actors, Hierarchical Outliner, Collapsible Context Details, Content Drawer, Move/Rotate/Scale Gizmos, Undo/Redo, PIE Rollback, ToD/HDR" },
-    "asset_pipeline": { "current": 1, "target": 5, "note": "Binary .rmjmap + 5 built-ins; needs cgltf, KTX2, meshoptimizer, asset DB" },
-    "scripting_gameplay": { "current": 2, "target": 5, "note": "C ABI + 4-layer NPC GOAP; needs ECS with reflection + hot-reload script VM" },
-    "cross_cutting": { "current": 3, "target": 5, "note": "CI, sanitizers (ASan/TSan), -Werror, tagged host allocator, hierarchical frame profiler & live shader hot-reload DONE (Gate 0.1)" }
+    "renderer_fidelity": { "current": 4, "target": 5, "note": "Vulkan/OpenGL RHI v2 parity (<=0.36/255), HDR RGBA16F+ACES, 4-cascade CSM, per-point-light 6x4 shadow atlas, cofactor normals, multi-tex PBR (albedo/normal/MR/AO/emissive), 7-bone GPU skinning, GGX NEE+refraction PT" },
+    "editor_tooling": { "current": 4, "target": 5, "note": "Qt6 UE5-Style Studio: true mesh wireframe, World/Local & XY/XZ/YZ gizmos, Alt+LMB orbit & MMB pan, Material/Texture/UV/Transmission/Shadow Inspector, .obj/.glb import + LOD, differential Outliner, asset Content Drawer, PIE rollback" },
+    "asset_pipeline": { "current": 3, "target": 5, "note": ".rmjmap v2 + MSH1 custom mesh chunk, PNG/TGA/BMP/PPM disk textures + procedural presets, native C11 .obj & .glb/.gltf importers + vertex-cache FIFO opt + spatial LOD + 7-bone biped; KTX2/Basis remaining" },
+    "scripting_gameplay": { "current": 2, "target": 5, "note": "C ABI + 4-layer NPC GOAP with 7-bone articulated skinning & ragdoll; needs ECS with reflection + hot-reload script VM" },
+    "cross_cutting": { "current": 4, "target": 5, "note": "CI, sanitizers (ASan/TSan), -Werror, tagged host allocator, hierarchical frame profiler & live shader hot-reload" }
   },
   "milestones": [
     {
@@ -39,12 +39,12 @@
       "hours": 1100,
       "items": [
         { "id": "Y2-H1-1", "quarter": "H1", "title": "HDR framebuffer & tonemapping in raster path", "hours": 120, "status": "DONE" },
-        { "id": "Y2-H1-2", "quarter": "H1", "title": "Cascaded Shadow Maps (CSM)", "hours": 150, "status": "DONE" },
+        { "id": "Y2-H1-2", "quarter": "H1", "title": "Cascaded Shadow Maps (CSM) & Per-Point-Light 6-Face Shadow Atlas", "hours": 150, "status": "DONE" },
         { "id": "Y2-H1-3", "quarter": "H1", "title": "Frustum & occlusion culling", "hours": 120, "status": "DONE" },
-        { "id": "Y2-H1-4", "quarter": "H1", "title": "Clustered forward shading & multi-texture PBR material system", "hours": 160, "status": "DONE" },
-        { "id": "Y2-H2-1", "quarter": "H2", "title": "glTF mesh/scene import (cgltf) & LOD/vertex opt (meshoptimizer)", "hours": 180, "status": "TODO" },
+        { "id": "Y2-H1-4", "quarter": "H1", "title": "Clustered forward shading, Multi-Texture PBR & GGX Path Tracer", "hours": 160, "status": "DONE" },
+        { "id": "Y2-H2-1", "quarter": "H2", "title": "Native C11 .obj/.glb/.gltf mesh import, FIFO vertex-cache opt & spatial LOD", "hours": 180, "status": "DONE" },
         { "id": "Y2-H2-2", "quarter": "H2", "title": "GPU compressed textures (KTX2 / Basis Universal) & stable Asset IDs", "hours": 180, "status": "TODO" },
-        { "id": "Y2-H2-3", "quarter": "H2", "title": "Async asset loading & GPU skinning (rmj_vertex bone weights for NPCs)", "hours": 190, "status": "TODO" }
+        { "id": "Y2-H2-3", "quarter": "H2", "title": "GPU skinning (128-bone UBO, 7-bone NPC biped, BVH & shadow skinning)", "hours": 190, "status": "DONE" }
       ]
     },
     {

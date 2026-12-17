@@ -49,6 +49,7 @@ OpDot = 148
 OpConvertFToS = 110
 OpConvertSToF = 111
 OpConvertUToF = 112
+OpBitcast = 124
 OpIAdd = 128
 OpIMul = 132
 OpFOrdEqual = 180
@@ -105,6 +106,7 @@ DecNonWritable = 24
 BuiltInPosition = 0
 
 # GLSL.std.450 extended instruction IDs
+GLSL_FAbs = 4
 GLSL_FMin = 37
 GLSL_FMax = 40
 GLSL_FClamp = 43
@@ -143,6 +145,8 @@ class SpvHelper:
         self.t_v2 = b.id(); b.inst(b.types_consts, OpTypeVector, self.t_v2, self.t_f32, 2)
         self.t_v3 = b.id(); b.inst(b.types_consts, OpTypeVector, self.t_v3, self.t_f32, 3)
         self.t_v4 = b.id(); b.inst(b.types_consts, OpTypeVector, self.t_v4, self.t_f32, 4)
+        self.t_iv4 = b.id(); b.inst(b.types_consts, OpTypeVector, self.t_iv4, self.t_i32, 4)
+        self.t_uv4 = b.id(); b.inst(b.types_consts, OpTypeVector, self.t_uv4, self.t_u32, 4)
         self.t_m4 = b.id(); b.inst(b.types_consts, OpTypeMatrix, self.t_m4, self.t_v4, 4)
         self.ext_glsl = b.id()
         b.inst(b.ext_imports, OpExtInstImport, self.ext_glsl, *encode_str("GLSL.std.450"))
@@ -230,6 +234,7 @@ class SpvHelper:
     def div(self, ty, a, b): return self.op(OpFDiv, ty, a, b)
     def vscale(self, vty, v, s): return self.op(OpVectorTimesScalar, vty, v, s)
     def fneg(self, ty, a): return self.op(OpFNegate, ty, a)
+    def fabs(self, ty, a): return self.glsl(ty, GLSL_FAbs, a)
     def fdot(self, a, b): return self.op(OpDot, self.t_f32, a, b)
     def fnorm(self, a): return self.glsl(self.t_v3, GLSL_Normalize, a)
     def fcross(self, a, b): return self.glsl(self.t_v3, GLSL_Cross, a, b)
@@ -249,34 +254,42 @@ def make_shadow_vert(builder_cls):
     b.inst(b.memory_model, OpMemoryModel, 0, 1)
     h = SpvHelper(b)
 
-    t_pc = b.id(); b.inst(b.types_consts, OpTypeStruct, t_pc, h.t_m4, h.t_v4)
-    b.inst(b.annotations, OpDecorate, t_pc, DecBlock)
-    b.inst(b.annotations, OpMemberDecorate, t_pc, 0, DecColMajor)
-    b.inst(b.annotations, OpMemberDecorate, t_pc, 0, DecOffset, 0)
-    b.inst(b.annotations, OpMemberDecorate, t_pc, 0, DecMatrixStride, 16)
-    b.inst(b.annotations, OpMemberDecorate, t_pc, 1, DecOffset, 64)
+    t_pc, t_ubo, _ = declare_frame_ubo_and_pc(b, h)
 
-    v_in_pos = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v3), v_in_pos, SCInput)
-    v_in_nrm = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v3), v_in_nrm, SCInput)
-    v_in_uv  = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v2), v_in_uv,  SCInput)
-    v_in_col = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v4), v_in_col, SCInput)
+    v_in_pos = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v3),  v_in_pos, SCInput)
+    v_in_nrm = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v3),  v_in_nrm, SCInput)
+    v_in_uv  = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v2),  v_in_uv,  SCInput)
+    v_in_col = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v4),  v_in_col, SCInput)
+    v_in_jnt = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_uv4), v_in_jnt, SCInput)
+    v_in_wgt = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v4),  v_in_wgt, SCInput)
     v_out_pos = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCOutput, h.t_v4), v_out_pos, SCOutput)
-    v_pc = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCPushConstant, t_pc), v_pc, SCPushConstant)
+    v_pc  = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCPushConstant, t_pc), v_pc, SCPushConstant)
+    v_ubo = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCUniform, t_ubo), v_ubo, SCUniform)
 
     b.inst(b.annotations, OpDecorate, v_in_pos, DecLocation, 0)
     b.inst(b.annotations, OpDecorate, v_in_nrm, DecLocation, 1)
     b.inst(b.annotations, OpDecorate, v_in_uv,  DecLocation, 2)
     b.inst(b.annotations, OpDecorate, v_in_col, DecLocation, 3)
+    b.inst(b.annotations, OpDecorate, v_in_jnt, DecLocation, 4)
+    b.inst(b.annotations, OpDecorate, v_in_wgt, DecLocation, 5)
     b.inst(b.annotations, OpDecorate, v_out_pos, DecBuiltIn, BuiltInPosition)
+    b.inst(b.annotations, OpDecorate, v_ubo, DecDescriptorSet, 0)
+    b.inst(b.annotations, OpDecorate, v_ubo, DecBinding, 0)
 
     fn = b.id()
     b.inst(b.entry_points, OpEntryPoint, ExecVertex, fn, *encode_str("main"),
-           v_in_pos, v_in_nrm, v_in_uv, v_in_col, v_out_pos)
+           v_in_pos, v_in_nrm, v_in_uv, v_in_col, v_in_jnt, v_in_wgt, v_out_pos)
 
     b.inst(b.funcs, OpFunction, h.t_void, fn, 0, h.t_fn)
     b.inst(b.funcs, OpLabel, b.id())
+
+    var_p = h.op(OpVariable, h.ptr(SCFunction, h.t_v4), SCFunction)
     p3 = h.load(h.t_v3, v_in_pos)
-    p4 = h.v4(h.ext(h.t_f32, p3, 0), h.ext(h.t_f32, p3, 1), h.ext(h.t_f32, p3, 2), h.cf(1.0))
+    raw_p4 = h.v4(h.ext(h.t_f32, p3, 0), h.ext(h.t_f32, p3, 1), h.ext(h.t_f32, p3, 2), h.cf(1.0))
+    jnt4 = h.load(h.t_uv4, v_in_jnt)
+    wgt4 = h.load(h.t_v4,  v_in_wgt)
+
+    p4, _ = emit_gpu_skin(b, h, v_ubo, v_pc, var_p, None, raw_p4, None, jnt4, wgt4)
     mvp = h.load(h.t_m4, h.chain(h.t_m4, SCPushConstant, v_pc, h.ci(0)))
     clip = h.op(OpMatrixTimesVector, h.t_v4, mvp, p4)
     h.store(v_out_pos, clip)
@@ -366,9 +379,14 @@ def make_tonemap_frag(builder_cls):
 
 
 def declare_frame_ubo_and_pc(b, h):
-    # PushConstants: mat4 model (0), vec4 albedo_rough (64), vec4 emit_metal (80), float ao (96), uint has_nrm (100), float p0 (104), float p1 (108)
+    # PushConstants (128B):
+    #   0: mat4 model (0), 1: vec4 albedo_rough (64), 2: vec4 emit_metal (80), 3: float ao (96),
+    #   4: uint has_nrm (100), 5: float uv_sx (104), 6: float uv_sy (108),
+    #   7: uint skin_offset (112), 8: uint skin_count (116), 9: uint pad0 (120), 10: uint pad1 (124)
     t_pc = b.id()
-    b.inst(b.types_consts, OpTypeStruct, t_pc, h.t_m4, h.t_v4, h.t_v4, h.t_f32, h.t_u32, h.t_f32, h.t_f32)
+    b.inst(b.types_consts, OpTypeStruct, t_pc,
+           h.t_m4, h.t_v4, h.t_v4, h.t_f32, h.t_u32, h.t_f32, h.t_f32,
+           h.t_u32, h.t_u32, h.t_u32, h.t_u32)
     b.inst(b.annotations, OpDecorate, t_pc, DecBlock)
     b.inst(b.annotations, OpMemberDecorate, t_pc, 0, DecColMajor)
     b.inst(b.annotations, OpMemberDecorate, t_pc, 0, DecOffset, 0)
@@ -379,12 +397,30 @@ def declare_frame_ubo_and_pc(b, h):
     b.inst(b.annotations, OpMemberDecorate, t_pc, 4, DecOffset, 100)
     b.inst(b.annotations, OpMemberDecorate, t_pc, 5, DecOffset, 104)
     b.inst(b.annotations, OpMemberDecorate, t_pc, 6, DecOffset, 108)
+    b.inst(b.annotations, OpMemberDecorate, t_pc, 7, DecOffset, 112)
+    b.inst(b.annotations, OpMemberDecorate, t_pc, 8, DecOffset, 116)
+    b.inst(b.annotations, OpMemberDecorate, t_pc, 9, DecOffset, 120)
+    b.inst(b.annotations, OpMemberDecorate, t_pc, 10, DecOffset, 124)
 
-    # FrameUBO: view (0), proj (64), cam_pos_near (128), sun_dir_int (144), sun_col_far (160), csm_meta (176), csm_splits (192), mat4 csm_vp[4] (208)
+    # FrameUBO (10288B):
+    #  0: view (0), 1: proj (64), 2: cam_pos_near (128), 3: sun_dir_int (144), 4: sun_col_far (160),
+    #  5: csm_meta (176), 6: csm_splits (192), 7: mat4 csm_vp[4] (208),
+    #  8: ivec4 pt_shadow_idx (464), 9: vec4 pt_shadow_meta (480),
+    #  10: vec4 pt_shadow_pos_rad[4] (496), 11: mat4 pt_shadow_vp[24] (560),
+    #  12: mat4 skin_bones[128] (2096)
     t_arr_csm = b.id(); b.inst(b.types_consts, OpTypeArray, t_arr_csm, h.t_m4, h.cu(4))
     b.inst(b.annotations, OpDecorate, t_arr_csm, DecArrayStride, 64)
+    t_arr_pt_pr = b.id(); b.inst(b.types_consts, OpTypeArray, t_arr_pt_pr, h.t_v4, h.cu(4))
+    b.inst(b.annotations, OpDecorate, t_arr_pt_pr, DecArrayStride, 16)
+    t_arr_pt_vp = b.id(); b.inst(b.types_consts, OpTypeArray, t_arr_pt_vp, h.t_m4, h.cu(24))
+    b.inst(b.annotations, OpDecorate, t_arr_pt_vp, DecArrayStride, 64)
+    t_arr_skin = b.id(); b.inst(b.types_consts, OpTypeArray, t_arr_skin, h.t_m4, h.cu(128))
+    b.inst(b.annotations, OpDecorate, t_arr_skin, DecArrayStride, 64)
+
     t_ubo = b.id()
-    b.inst(b.types_consts, OpTypeStruct, t_ubo, h.t_m4, h.t_m4, h.t_v4, h.t_v4, h.t_v4, h.t_v4, h.t_v4, t_arr_csm)
+    b.inst(b.types_consts, OpTypeStruct, t_ubo,
+           h.t_m4, h.t_m4, h.t_v4, h.t_v4, h.t_v4, h.t_v4, h.t_v4, t_arr_csm,
+           h.t_iv4, h.t_v4, t_arr_pt_pr, t_arr_pt_vp, t_arr_skin)
     b.inst(b.annotations, OpDecorate, t_ubo, DecBlock)
     b.inst(b.annotations, OpMemberDecorate, t_ubo, 0, DecColMajor)
     b.inst(b.annotations, OpMemberDecorate, t_ubo, 0, DecOffset, 0)
@@ -400,8 +436,63 @@ def declare_frame_ubo_and_pc(b, h):
     b.inst(b.annotations, OpMemberDecorate, t_ubo, 7, DecColMajor)
     b.inst(b.annotations, OpMemberDecorate, t_ubo, 7, DecOffset, 208)
     b.inst(b.annotations, OpMemberDecorate, t_ubo, 7, DecMatrixStride, 16)
+    b.inst(b.annotations, OpMemberDecorate, t_ubo, 8, DecOffset, 464)
+    b.inst(b.annotations, OpMemberDecorate, t_ubo, 9, DecOffset, 480)
+    b.inst(b.annotations, OpMemberDecorate, t_ubo, 10, DecOffset, 496)
+    b.inst(b.annotations, OpMemberDecorate, t_ubo, 11, DecColMajor)
+    b.inst(b.annotations, OpMemberDecorate, t_ubo, 11, DecOffset, 560)
+    b.inst(b.annotations, OpMemberDecorate, t_ubo, 11, DecMatrixStride, 16)
+    b.inst(b.annotations, OpMemberDecorate, t_ubo, 12, DecColMajor)
+    b.inst(b.annotations, OpMemberDecorate, t_ubo, 12, DecOffset, 2096)
+    b.inst(b.annotations, OpMemberDecorate, t_ubo, 12, DecMatrixStride, 16)
 
     return t_pc, t_ubo, t_arr_csm
+
+
+def emit_gpu_skin(b, h, v_ubo, v_pc, var_p, var_n, p4, n3, jnt4, wgt4):
+    h.store(var_p, p4)
+    if var_n is not None:
+        h.store(var_n, n3)
+
+    skin_off = h.load(h.t_u32, h.chain(h.t_u32, SCPushConstant, v_pc, h.ci(7)))
+    skin_cnt = h.load(h.t_u32, h.chain(h.t_u32, SCPushConstant, v_pc, h.ci(8)))
+    wsum = h.add(h.t_f32, h.add(h.t_f32, h.ext(h.t_f32, wgt4, 0), h.ext(h.t_f32, wgt4, 1)),
+                 h.add(h.t_f32, h.ext(h.t_f32, wgt4, 2), h.ext(h.t_f32, wgt4, 3)))
+    has_cnt = h.op(OpINotEqual, h.t_bool, skin_cnt, h.cu(0))
+    has_wgt = h.op(OpFOrdGreaterThan, h.t_bool, wsum, h.cf(0.001))
+    do_skin = h.op(OpLogicalAnd, h.t_bool, has_cnt, has_wgt)
+
+    lbl_then = b.id()
+    lbl_merge = b.id()
+    b.inst(b.funcs, OpSelectionMerge, lbl_merge, 0)
+    b.inst(b.funcs, OpBranchConditional, do_skin, lbl_then, lbl_merge)
+
+    b.inst(b.funcs, OpLabel, lbl_then)
+    inv_w = h.div(h.t_f32, h.cf(1.0), wsum)
+    n4 = h.v4(h.ext(h.t_f32, n3, 0), h.ext(h.t_f32, n3, 1), h.ext(h.t_f32, n3, 2), h.cf(0.0)) if var_n is not None else None
+    acc_p = h.v4(h.cf(0.0), h.cf(0.0), h.cf(0.0), h.cf(0.0))
+    acc_n = h.v4(h.cf(0.0), h.cf(0.0), h.cf(0.0), h.cf(0.0)) if var_n is not None else None
+    for k in range(4):
+        jk_raw = h.op(OpIAdd, h.t_u32, skin_off, h.ext(h.t_u32, jnt4, k))
+        jk = h.op(OpSelect, h.t_u32, h.op(OpULessThan, h.t_bool, jk_raw, h.cu(128)), jk_raw, h.cu(127))
+        bm = h.load(h.t_m4, h.chain(h.t_m4, SCUniform, v_ubo, h.ci(12), jk))
+        wk = h.mul(h.t_f32, h.ext(h.t_f32, wgt4, k), inv_w)
+        bp = h.vscale(h.t_v4, h.op(OpMatrixTimesVector, h.t_v4, bm, p4), wk)
+        acc_p = h.add(h.t_v4, acc_p, bp)
+        if var_n is not None:
+            bn = h.vscale(h.t_v4, h.op(OpMatrixTimesVector, h.t_v4, bm, n4), wk)
+            acc_n = h.add(h.t_v4, acc_n, bn)
+
+    h.store(var_p, h.v4(h.ext(h.t_f32, acc_p, 0), h.ext(h.t_f32, acc_p, 1), h.ext(h.t_f32, acc_p, 2), h.cf(1.0)))
+    if var_n is not None:
+        sn3 = h.fnorm(h.v3(h.ext(h.t_f32, acc_n, 0), h.ext(h.t_f32, acc_n, 1), h.ext(h.t_f32, acc_n, 2)))
+        h.store(var_n, sn3)
+    b.inst(b.funcs, OpBranch, lbl_merge)
+
+    b.inst(b.funcs, OpLabel, lbl_merge)
+    out_p = h.load(h.t_v4, var_p)
+    out_n = h.load(h.t_v3, var_n) if var_n is not None else None
+    return out_p, out_n
 
 
 def make_hdr_pbr_vert(builder_cls):
@@ -412,10 +503,12 @@ def make_hdr_pbr_vert(builder_cls):
 
     t_pc, t_ubo, _ = declare_frame_ubo_and_pc(b, h)
 
-    v_in_pos = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v3), v_in_pos, SCInput)
-    v_in_nrm = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v3), v_in_nrm, SCInput)
-    v_in_uv  = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v2), v_in_uv,  SCInput)
-    v_in_col = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v4), v_in_col, SCInput)
+    v_in_pos = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v3),  v_in_pos, SCInput)
+    v_in_nrm = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v3),  v_in_nrm, SCInput)
+    v_in_uv  = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v2),  v_in_uv,  SCInput)
+    v_in_col = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v4),  v_in_col, SCInput)
+    v_in_jnt = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_uv4), v_in_jnt, SCInput)
+    v_in_wgt = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCInput, h.t_v4),  v_in_wgt, SCInput)
 
     v_out_pos  = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCOutput, h.t_v4), v_out_pos,  SCOutput)
     v_out_wp   = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCOutput, h.t_v3), v_out_wp,   SCOutput)
@@ -431,6 +524,8 @@ def make_hdr_pbr_vert(builder_cls):
     b.inst(b.annotations, OpDecorate, v_in_nrm, DecLocation, 1)
     b.inst(b.annotations, OpDecorate, v_in_uv,  DecLocation, 2)
     b.inst(b.annotations, OpDecorate, v_in_col, DecLocation, 3)
+    b.inst(b.annotations, OpDecorate, v_in_jnt, DecLocation, 4)
+    b.inst(b.annotations, OpDecorate, v_in_wgt, DecLocation, 5)
 
     b.inst(b.annotations, OpDecorate, v_out_pos, DecBuiltIn, BuiltInPosition)
     b.inst(b.annotations, OpDecorate, v_out_wp,  DecLocation, 0)
@@ -444,14 +539,23 @@ def make_hdr_pbr_vert(builder_cls):
 
     fn = b.id()
     b.inst(b.entry_points, OpEntryPoint, ExecVertex, fn, *encode_str("main"),
-           v_in_pos, v_in_nrm, v_in_uv, v_in_col,
+           v_in_pos, v_in_nrm, v_in_uv, v_in_col, v_in_jnt, v_in_wgt,
            v_out_pos, v_out_wp, v_out_wn, v_out_uv, v_out_col, v_out_vz)
 
     b.inst(b.funcs, OpFunction, h.t_void, fn, 0, h.t_fn)
     b.inst(b.funcs, OpLabel, b.id())
 
+    var_p = h.op(OpVariable, h.ptr(SCFunction, h.t_v4), SCFunction)
+    var_n = h.op(OpVariable, h.ptr(SCFunction, h.t_v3), SCFunction)
+
     pos3 = h.load(h.t_v3, v_in_pos)
-    pos4 = h.v4(h.ext(h.t_f32, pos3, 0), h.ext(h.t_f32, pos3, 1), h.ext(h.t_f32, pos3, 2), h.cf(1.0))
+    raw_pos4 = h.v4(h.ext(h.t_f32, pos3, 0), h.ext(h.t_f32, pos3, 1), h.ext(h.t_f32, pos3, 2), h.cf(1.0))
+    raw_nrm3 = h.load(h.t_v3, v_in_nrm)
+    jnt4 = h.load(h.t_uv4, v_in_jnt)
+    wgt4 = h.load(h.t_v4,  v_in_wgt)
+
+    pos4, nrm3 = emit_gpu_skin(b, h, v_ubo, v_pc, var_p, var_n, raw_pos4, raw_nrm3, jnt4, wgt4)
+
     model = h.load(h.t_m4, h.chain(h.t_m4, SCPushConstant, v_pc, h.ci(0)))
     view  = h.load(h.t_m4, h.chain(h.t_m4, SCUniform, v_ubo, h.ci(0)))
     proj  = h.load(h.t_m4, h.chain(h.t_m4, SCUniform, v_ubo, h.ci(1)))
@@ -466,15 +570,31 @@ def make_hdr_pbr_vert(builder_cls):
     vz = h.fneg(h.t_f32, h.ext(h.t_f32, vp4, 2))
     h.store(v_out_vz, vz)
 
-    # Normal transform using upper 3x3 of model (safe for uniform scales; non-uniform supported on GPU via adjoint later)
-    nrm3 = h.load(h.t_v3, v_in_nrm)
-    nrm4 = h.v4(h.ext(h.t_f32, nrm3, 0), h.ext(h.t_f32, nrm3, 1), h.ext(h.t_f32, nrm3, 2), h.cf(0.0))
-    wn4 = h.op(OpMatrixTimesVector, h.t_v4, model, nrm4)
-    wn3 = h.fnorm(h.v3(h.ext(h.t_f32, wn4, 0), h.ext(h.t_f32, wn4, 1), h.ext(h.t_f32, wn4, 2)))
+    # Exact cofactor normal matrix of upper 3x3 of model (handles arbitrary non-uniform scales!)
+    m0_4 = h.ext(h.t_v4, model, 0)
+    m1_4 = h.ext(h.t_v4, model, 1)
+    m2_4 = h.ext(h.t_v4, model, 2)
+    m0 = h.v3(h.ext(h.t_f32, m0_4, 0), h.ext(h.t_f32, m0_4, 1), h.ext(h.t_f32, m0_4, 2))
+    m1 = h.v3(h.ext(h.t_f32, m1_4, 0), h.ext(h.t_f32, m1_4, 1), h.ext(h.t_f32, m1_4, 2))
+    m2 = h.v3(h.ext(h.t_f32, m2_4, 0), h.ext(h.t_f32, m2_4, 1), h.ext(h.t_f32, m2_4, 2))
+    cf0 = h.fcross(m1, m2)
+    cf1 = h.fcross(m2, m0)
+    cf2 = h.fcross(m0, m1)
+    det = h.fdot(m0, cf0)
+    det_sign = h.op(OpSelect, h.t_f32, h.op(OpFOrdLessThan, h.t_bool, det, h.cf(0.0)), h.cf(-1.0), h.cf(1.0))
+
+    nx_c = h.vscale(h.t_v3, cf0, h.ext(h.t_f32, nrm3, 0))
+    ny_c = h.vscale(h.t_v3, cf1, h.ext(h.t_f32, nrm3, 1))
+    nz_c = h.vscale(h.t_v3, cf2, h.ext(h.t_f32, nrm3, 2))
+    wn3 = h.fnorm(h.vscale(h.t_v3, h.add(h.t_v3, h.add(h.t_v3, nx_c, ny_c), nz_c), det_sign))
     h.store(v_out_wn, wn3)
 
     uv = h.load(h.t_v2, v_in_uv)
-    h.store(v_out_uv, uv)
+    uv_sx_raw = h.load(h.t_f32, h.chain(h.t_f32, SCPushConstant, v_pc, h.ci(5)))
+    uv_sy_raw = h.load(h.t_f32, h.chain(h.t_f32, SCPushConstant, v_pc, h.ci(6)))
+    uv_sx = h.op(OpSelect, h.t_f32, h.op(OpFOrdGreaterThan, h.t_bool, uv_sx_raw, h.cf(0.0)), uv_sx_raw, h.cf(1.0))
+    uv_sy = h.op(OpSelect, h.t_f32, h.op(OpFOrdGreaterThan, h.t_bool, uv_sy_raw, h.cf(0.0)), uv_sy_raw, h.cf(1.0))
+    h.store(v_out_uv, h.mul(h.t_v2, uv, h.v2(uv_sx, uv_sy)))
 
     in_col = h.load(h.t_v4, v_in_col)
     alb_r = h.load(h.t_v4, h.chain(h.t_v4, SCPushConstant, v_pc, h.ci(1)))
@@ -497,14 +617,12 @@ def make_hdr_pbr_frag(builder_cls):
     t_pc, t_ubo, _ = declare_frame_ubo_and_pc(b, h)
 
     # Cluster SSBO (std430 using BufferBlock + SCUniform for pure SPIR-V 1.0 compat)
-    # struct rmj_gpu_light { vec4 pos_rad; vec4 col_int; } (32 bytes)
     t_gpu_light = b.id(); b.inst(b.types_consts, OpTypeStruct, t_gpu_light, h.t_v4, h.t_v4)
     b.inst(b.annotations, OpMemberDecorate, t_gpu_light, 0, DecOffset, 0)
     b.inst(b.annotations, OpMemberDecorate, t_gpu_light, 1, DecOffset, 16)
     t_arr_lights = b.id(); b.inst(b.types_consts, OpTypeArray, t_arr_lights, t_gpu_light, h.cu(128))
     b.inst(b.annotations, OpDecorate, t_arr_lights, DecArrayStride, 32)
 
-    # struct rmj_cluster_cell { uint offset; uint count; } (8 bytes)
     t_cell = b.id(); b.inst(b.types_consts, OpTypeStruct, t_cell, h.t_u32, h.t_u32)
     b.inst(b.annotations, OpMemberDecorate, t_cell, 0, DecOffset, 0)
     b.inst(b.annotations, OpMemberDecorate, t_cell, 1, DecOffset, 4)
@@ -553,6 +671,7 @@ def make_hdr_pbr_frag(builder_cls):
     v_t_mr   = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCUniformConstant, t_samp), v_t_mr, SCUniformConstant)
     v_t_ao   = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCUniformConstant, t_samp), v_t_ao, SCUniformConstant)
     v_t_em   = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCUniformConstant, t_samp), v_t_em, SCUniformConstant)
+    v_pt_sh  = b.id(); b.inst(b.globals, OpVariable, h.ptr(SCUniformConstant, t_samp), v_pt_sh, SCUniformConstant)
 
     b.inst(b.annotations, OpDecorate, v_in_wp, DecLocation, 0)
     b.inst(b.annotations, OpDecorate, v_in_wn, DecLocation, 1)
@@ -563,7 +682,7 @@ def make_hdr_pbr_frag(builder_cls):
     b.inst(b.annotations, OpDecorate, v_out, DecLocation, 0)
 
     for binding, var in [(0, v_ubo), (1, v_ssbo), (2, v_shadow), (3, v_t_alb),
-                         (4, v_t_nrm), (5, v_t_mr), (6, v_t_ao), (7, v_t_em)]:
+                         (4, v_t_nrm), (5, v_t_mr), (6, v_t_ao), (7, v_t_em), (8, v_pt_sh)]:
         b.inst(b.annotations, OpDecorate, var, DecDescriptorSet, 0)
         b.inst(b.annotations, OpDecorate, var, DecBinding, binding)
     b.inst(b.annotations, OpDecorate, v_ssbo, DecNonWritable)
@@ -582,6 +701,9 @@ def make_hdr_pbr_frag(builder_cls):
     var_pcf_dy = h.op(OpVariable, h.ptr(SCFunction, h.t_i32), SCFunction)
     var_pcf_dx = h.op(OpVariable, h.ptr(SCFunction, h.t_i32), SCFunction)
     var_li     = h.op(OpVariable, h.ptr(SCFunction, h.t_u32), SCFunction)
+    var_pt_vis = h.op(OpVariable, h.ptr(SCFunction, h.t_f32), SCFunction)
+    var_pt_dy  = h.op(OpVariable, h.ptr(SCFunction, h.t_i32), SCFunction)
+    var_pt_dx  = h.op(OpVariable, h.ptr(SCFunction, h.t_i32), SCFunction)
 
     wp = h.load(h.t_v3, v_in_wp)
     wn_raw = h.fnorm(h.load(h.t_v3, v_in_wn))
@@ -589,20 +711,17 @@ def make_hdr_pbr_frag(builder_cls):
     col4 = h.load(h.t_v4, v_in_col)
     vz = h.load(h.t_f32, v_in_vz)
 
-    # Top-level derivative calculation for TBN normal mapping (uniform control flow!)
     dp1 = h.op(OpDPdx, h.t_v3, wp)
-    dp2 = h.op(OpDPdy, h.t_v3, wp)
+    dp2 = h.fneg(h.t_v3, h.op(OpDPdy, h.t_v3, wp))
     duv1 = h.op(OpDPdx, h.t_v2, uv)
-    duv2 = h.op(OpDPdy, h.t_v2, uv)
+    duv2 = h.fneg(h.t_v2, h.op(OpDPdy, h.t_v2, uv))
 
-    # Sample all 5 PBR textures at top-level uniform control flow
     tex_alb = h.op(OpImageSampleImplicitLod, h.t_v4, h.load(t_samp, v_t_alb), uv)
     tex_nrm = h.op(OpImageSampleImplicitLod, h.t_v4, h.load(t_samp, v_t_nrm), uv)
     tex_mr  = h.op(OpImageSampleImplicitLod, h.t_v4, h.load(t_samp, v_t_mr), uv)
     tex_ao  = h.op(OpImageSampleImplicitLod, h.t_v4, h.load(t_samp, v_t_ao), uv)
     tex_em  = h.op(OpImageSampleImplicitLod, h.t_v4, h.load(t_samp, v_t_em), uv)
 
-    # Combine vertex*albedo with albedo texture
     albedo = h.mul(h.t_v3,
                    h.v3(h.ext(h.t_f32, col4, 0), h.ext(h.t_f32, col4, 1), h.ext(h.t_f32, col4, 2)),
                    h.v3(h.ext(h.t_f32, tex_alb, 0), h.ext(h.t_f32, tex_alb, 1), h.ext(h.t_f32, tex_alb, 2)))
@@ -618,7 +737,6 @@ def make_hdr_pbr_frag(builder_cls):
                      h.v3(h.ext(h.t_f32, em_m, 0), h.ext(h.t_f32, em_m, 1), h.ext(h.t_f32, em_m, 2)),
                      h.v3(h.ext(h.t_f32, tex_em, 0), h.ext(h.t_f32, tex_em, 1), h.ext(h.t_f32, tex_em, 2)))
 
-    # Screen-space Cotangent-Frame Normal Mapping when has_nm != 0
     dp2perp = h.fcross(dp2, wn_raw)
     dp1perp = h.fcross(wn_raw, dp1)
     T_raw = h.add(h.t_v3, h.vscale(h.t_v3, dp2perp, h.ext(h.t_f32, duv1, 0)), h.vscale(h.t_v3, dp1perp, h.ext(h.t_f32, duv2, 0)))
@@ -634,7 +752,9 @@ def make_hdr_pbr_frag(builder_cls):
                               h.add(h.t_v3, h.vscale(h.t_v3, T, h.ext(h.t_f32, nm_ts, 0)), h.vscale(h.t_v3, B, h.ext(h.t_f32, nm_ts, 1))),
                               h.vscale(h.t_v3, wn_raw, h.ext(h.t_f32, nm_ts, 2))))
     use_nm = h.op(OpINotEqual, h.t_bool, has_nm, h.cu(0))
-    n = h.op(OpSelect, h.t_v3, use_nm, wn_mapped, wn_raw)
+    t_bv3 = b.id(); b.inst(b.types_consts, OpTypeVector, t_bv3, h.t_bool, 3)
+    use_nm3 = h.op(OpCompositeConstruct, t_bv3, use_nm, use_nm, use_nm)
+    n = h.op(OpSelect, h.t_v3, use_nm3, wn_mapped, wn_raw)
 
     cam_near = h.load(h.t_v4, h.chain(h.t_v4, SCUniform, v_ubo, h.ci(2)))
     cam_pos = h.v3(h.ext(h.t_f32, cam_near, 0), h.ext(h.t_f32, cam_near, 1), h.ext(h.t_f32, cam_near, 2))
@@ -648,13 +768,11 @@ def make_hdr_pbr_frag(builder_cls):
         ndoth = h.fmax(h.t_f32, h.fdot(n, halfv), h.cf(0.0))
         hdotv = h.fmax(h.t_f32, h.fdot(halfv, v), h.cf(0.0))
 
-        # GGX NDF
         a = h.mul(h.t_f32, rough, rough)
         a2 = h.mul(h.t_f32, a, a)
         d_term = h.add(h.t_f32, h.mul(h.t_f32, h.mul(h.t_f32, ndoth, ndoth), h.sub(h.t_f32, a2, h.cf(1.0))), h.cf(1.0))
         ndf = h.div(h.t_f32, a2, h.fmax(h.t_f32, h.mul(h.t_f32, h.cf(3.14159265), h.mul(h.t_f32, d_term, d_term)), h.cf(1e-6)))
 
-        # Smith Schlick-GGX
         rp1 = h.add(h.t_f32, rough, h.cf(1.0))
         k = h.mul(h.t_f32, h.mul(h.t_f32, rp1, rp1), h.cf(0.125))
         omk = h.sub(h.t_f32, h.cf(1.0), k)
@@ -662,7 +780,6 @@ def make_hdr_pbr_frag(builder_cls):
         g2 = h.div(h.t_f32, ndotl, h.fmax(h.t_f32, h.add(h.t_f32, h.mul(h.t_f32, ndotl, omk), k), h.cf(1e-6)))
         geom = h.mul(h.t_f32, g1, g2)
 
-        # Fresnel Schlick (f5 via multiplications to avoid pow(0, 5) NaN)
         f_base = h.fclamp(h.t_f32, h.sub(h.t_f32, h.cf(1.0), hdotv), h.cf(0.0), h.cf(1.0))
         f2 = h.mul(h.t_f32, f_base, f_base)
         f5 = h.mul(h.t_f32, h.mul(h.t_f32, f2, f2), f_base)
@@ -685,13 +802,11 @@ def make_hdr_pbr_frag(builder_cls):
     sres = h.fmax(h.t_f32, h.ext(h.t_f32, csm_meta, 0), h.cf(1.0))
     dbias = h.ext(h.t_f32, csm_meta, 1)
 
-    # Select cascade index 0..3 using compare select chain
     c_idx = h.ci(3)
     c_idx = h.op(OpSelect, h.t_i32, h.op(OpFOrdLessThanEqual, h.t_bool, vz, h.ext(h.t_f32, csm_splits, 2)), h.ci(2), c_idx)
     c_idx = h.op(OpSelect, h.t_i32, h.op(OpFOrdLessThanEqual, h.t_bool, vz, h.ext(h.t_f32, csm_splits, 1)), h.ci(1), c_idx)
     c_idx = h.op(OpSelect, h.t_i32, h.op(OpFOrdLessThanEqual, h.t_bool, vz, h.ext(h.t_f32, csm_splits, 0)), h.ci(0), c_idx)
 
-    # Dynamic lookup on 4-element UBO array using c_idx
     csm_vp = h.load(h.t_m4, h.chain(h.t_m4, SCUniform, v_ubo, h.ci(7), c_idx))
     ndotl_sun = h.fclamp(h.t_f32, h.fdot(n, sun_dir), h.cf(0.0), h.cf(1.0))
     normal_off = h.add(h.t_f32, h.mul(h.t_f32, h.cf(0.03), h.sub(h.t_f32, h.cf(1.0), ndotl_sun)), h.cf(0.01))
@@ -701,23 +816,20 @@ def make_hdr_pbr_frag(builder_cls):
     lv = h.add(h.t_f32, h.mul(h.t_f32, h.ext(h.t_f32, lclip, 1), h.cf(0.5)), h.cf(0.5))
     lz = h.ext(h.t_f32, lclip, 2)
 
-    # Check in shadow bounds [0,1]^3
     in_u = h.op(OpLogicalAnd, h.t_bool, h.op(OpFOrdGreaterThanEqual, h.t_bool, lu, h.cf(0.0)), h.op(OpFOrdLessThanEqual, h.t_bool, lu, h.cf(1.0)))
     in_v = h.op(OpLogicalAnd, h.t_bool, h.op(OpFOrdGreaterThanEqual, h.t_bool, lv, h.cf(0.0)), h.op(OpFOrdLessThanEqual, h.t_bool, lv, h.cf(1.0)))
     in_z = h.op(OpLogicalAnd, h.t_bool, h.op(OpFOrdGreaterThan, h.t_bool, lz, h.cf(0.0)), h.op(OpFOrdLessThan, h.t_bool, lz, h.cf(1.0)))
     in_sh = h.op(OpLogicalAnd, h.t_bool, in_u, h.op(OpLogicalAnd, h.t_bool, in_v, in_z))
 
-    # Quadrant offset for 2x2 atlas: qx = (c_idx & 1)*0.5, qy = (c_idx >> 1)*0.5
-    qx = h.op(OpSelect, h.t_f32, h.op(OpIEqual, h.t_bool, h.op(OpBitwiseAnd if False else 199, h.t_i32, c_idx, h.ci(1)), h.ci(1)), h.cf(0.5), h.cf(0.0))
+    qx = h.op(OpSelect, h.t_f32, h.op(OpIEqual, h.t_bool, h.op(199, h.t_i32, c_idx, h.ci(1)), h.ci(1)), h.cf(0.5), h.cf(0.0))
     qy = h.op(OpSelect, h.t_f32, h.op(OpSLessThan, h.t_bool, h.ci(1), c_idx), h.cf(0.5), h.cf(0.0))
     atlas_u = h.add(h.t_f32, qx, h.mul(h.t_f32, lu, h.cf(0.5)))
     atlas_v = h.add(h.t_f32, qy, h.mul(h.t_f32, lv, h.cf(0.5)))
-    texel_step = h.div(h.t_f32, h.cf(0.5), sres) # Atlas width = 2 * sres
+    texel_step = h.div(h.t_f32, h.cf(0.5), sres)
     bias = h.fmax(h.t_f32, h.mul(h.t_f32, dbias, h.sub(h.t_f32, h.cf(1.0), ndotl_sun)), h.cf(0.0008))
 
     h.store(var_vis, h.cf(1.0))
 
-    # If in_sh: run 3x3 PCF loops
     lbl_sh_then = b.id()
     lbl_sh_merge = b.id()
     b.inst(b.funcs, OpSelectionMerge, lbl_sh_merge, 0)
@@ -728,7 +840,6 @@ def make_hdr_pbr_frag(builder_cls):
     sum_var = var_vis
     h.store(sum_var, h.cf(0.0))
 
-    # Outer dy loop -1..1
     h.store(var_pcf_dy, h.ci(-1))
     dy_hdr = b.id(); dy_body = b.id(); dy_cont = b.id(); dy_merge = b.id()
     b.inst(b.funcs, OpBranch, dy_hdr)
@@ -739,7 +850,6 @@ def make_hdr_pbr_frag(builder_cls):
     b.inst(b.funcs, OpBranchConditional, dy_cond, dy_body, dy_merge)
 
     b.inst(b.funcs, OpLabel, dy_body)
-    # Inner dx loop -1..1
     h.store(var_pcf_dx, h.ci(-1))
     dx_hdr = b.id(); dx_body = b.id(); dx_cont = b.id(); dx_merge = b.id()
     b.inst(b.funcs, OpBranch, dx_hdr)
@@ -754,7 +864,6 @@ def make_hdr_pbr_frag(builder_cls):
     f_dy = h.op(OpConvertSToF, h.t_f32, dy_val)
     su = h.fclamp(h.t_f32, h.add(h.t_f32, atlas_u, h.mul(h.t_f32, f_dx, texel_step)), qx, h.add(h.t_f32, qx, h.cf(0.5)))
     sv = h.fclamp(h.t_f32, h.add(h.t_f32, atlas_v, h.mul(h.t_f32, f_dy, texel_step)), qy, h.add(h.t_f32, qy, h.cf(0.5)))
-    # Explicit Lod=0.0 sample (ImageOperands=0x2)
     s4 = h.op(OpImageSampleExplicitLod, h.t_v4, sh_samp, h.v2(su, sv), 2, h.cf(0.0))
     map_d = h.ext(h.t_f32, s4, 0)
     lit_cmp = h.op(OpFOrdLessThanEqual, h.t_bool, h.sub(h.t_f32, lz, bias), map_d)
@@ -779,7 +888,12 @@ def make_hdr_pbr_frag(builder_cls):
     sun_lo = eval_brdf(sun_dir, h.vscale(h.t_v3, sun_col, h.mul(h.t_f32, sun_int, vis)))
     h.store(var_lo, sun_lo)
 
-    # 2. Clustered Point Light Loop (lookup cluster cell in SSBO)
+    # 2. Clustered Point Light Loop + Per-Point-Light 6-Face Shadow Sampling
+    pt_sh_idx4 = h.load(h.t_iv4, h.chain(h.t_iv4, SCUniform, v_ubo, h.ci(8)))
+    pt_sh_meta = h.load(h.t_v4, h.chain(h.t_v4, SCUniform, v_ubo, h.ci(9)))
+    pt_fres    = h.fmax(h.t_f32, h.ext(h.t_f32, pt_sh_meta, 0), h.cf(1.0))
+    pt_dbias   = h.ext(h.t_f32, pt_sh_meta, 1)
+
     l_count = h.load(h.t_u32, h.chain(h.t_u32, SCUniform, v_ssbo, h.ci(0)))
     cx_max = h.load(h.t_u32, h.chain(h.t_u32, SCUniform, v_ssbo, h.ci(1)))
     cy_max = h.load(h.t_u32, h.chain(h.t_u32, SCUniform, v_ssbo, h.ci(2)))
@@ -787,7 +901,6 @@ def make_hdr_pbr_frag(builder_cls):
     near_z = h.fmax(h.t_f32, h.load(h.t_f32, h.chain(h.t_f32, SCUniform, v_ssbo, h.ci(8))), h.cf(0.05))
     far_z  = h.fmax(h.t_f32, h.load(h.t_f32, h.chain(h.t_f32, SCUniform, v_ssbo, h.ci(9))), h.cf(1.0))
 
-    # Screen cluster UV from clip-less viewport approx: map csm_meta.zw (screen width/height!)
     sw = h.fmax(h.t_f32, h.ext(h.t_f32, csm_meta, 2), h.cf(1.0))
     sh = h.fmax(h.t_f32, h.ext(h.t_f32, csm_meta, 3), h.cf(1.0))
     fc = h.load(h.t_v4, v_fragcoord)
@@ -838,19 +951,132 @@ def make_hdr_pbr_frag(builder_cls):
     r2 = h.mul(h.t_f32, ratio, ratio)
     win = h.fmax(h.t_f32, h.sub(h.t_f32, h.cf(1.0), h.mul(h.t_f32, r2, r2)), h.cf(0.0))
     atten = h.div(h.t_f32, h.mul(h.t_f32, win, win), h.add(h.t_f32, dist2, h.cf(1.0)))
+
+    # Check if light_idx maps to a shadow-casting point light slot 0..3
+    li_i = h.op(OpBitcast, h.t_i32, light_idx)
+    sh_slot = h.ci(-1)
+    sh_slot = h.op(OpSelect, h.t_i32, h.op(OpIEqual, h.t_bool, h.ext(h.t_i32, pt_sh_idx4, 3), li_i), h.ci(3), sh_slot)
+    sh_slot = h.op(OpSelect, h.t_i32, h.op(OpIEqual, h.t_bool, h.ext(h.t_i32, pt_sh_idx4, 2), li_i), h.ci(2), sh_slot)
+    sh_slot = h.op(OpSelect, h.t_i32, h.op(OpIEqual, h.t_bool, h.ext(h.t_i32, pt_sh_idx4, 1), li_i), h.ci(1), sh_slot)
+    sh_slot = h.op(OpSelect, h.t_i32, h.op(OpIEqual, h.t_bool, h.ext(h.t_i32, pt_sh_idx4, 0), li_i), h.ci(0), sh_slot)
+
+    h.store(var_pt_vis, h.cf(1.0))
+    has_pt_sh = h.op(OpSLessThan, h.t_bool, h.ci(-1), sh_slot)
+    pt_sh_then = b.id(); pt_sh_merge = b.id()
+    b.inst(b.funcs, OpSelectionMerge, pt_sh_merge, 0)
+    b.inst(b.funcs, OpBranchConditional, has_pt_sh, pt_sh_then, pt_sh_merge)
+
+    b.inst(b.funcs, OpLabel, pt_sh_then)
+    ndotl_pt = h.fclamp(h.t_f32, h.fdot(n, ldir), h.cf(0.0), h.cf(1.0))
+    pt_noff = h.add(h.t_f32, h.mul(h.t_f32, h.cf(0.035), h.sub(h.t_f32, h.cf(1.0), ndotl_pt)), h.cf(0.015))
+    wp_ptb = h.add(h.t_v3, wp, h.vscale(h.t_v3, n, pt_noff))
+    d_pt = h.sub(h.t_v3, wp_ptb, lpos)
+    dx_f = h.ext(h.t_f32, d_pt, 0)
+    dy_f = h.ext(h.t_f32, d_pt, 1)
+    dz_f = h.ext(h.t_f32, d_pt, 2)
+    ax = h.fabs(h.t_f32, dx_f)
+    ay = h.fabs(h.t_f32, dy_f)
+    az = h.fabs(h.t_f32, dz_f)
+
+    fx = h.op(OpSelect, h.t_i32, h.op(OpFOrdGreaterThanEqual, h.t_bool, dx_f, h.cf(0.0)), h.ci(0), h.ci(1))
+    fy = h.op(OpSelect, h.t_i32, h.op(OpFOrdGreaterThanEqual, h.t_bool, dy_f, h.cf(0.0)), h.ci(2), h.ci(3))
+    fz = h.op(OpSelect, h.t_i32, h.op(OpFOrdGreaterThanEqual, h.t_bool, dz_f, h.cf(0.0)), h.ci(4), h.ci(5))
+    x_dom = h.op(OpLogicalAnd, h.t_bool, h.op(OpFOrdGreaterThanEqual, h.t_bool, ax, ay), h.op(OpFOrdGreaterThanEqual, h.t_bool, ax, az))
+    y_dom = h.op(OpLogicalAnd, h.t_bool, h.op(OpFOrdGreaterThanEqual, h.t_bool, ay, ax), h.op(OpFOrdGreaterThanEqual, h.t_bool, ay, az))
+    face_i = h.op(OpSelect, h.t_i32, x_dom, fx, h.op(OpSelect, h.t_i32, y_dom, fy, fz))
+
+    vp_idx = h.op(OpIAdd, h.t_i32, h.op(OpIMul, h.t_i32, sh_slot, h.ci(6)), face_i)
+    pt_vp = h.load(h.t_m4, h.chain(h.t_m4, SCUniform, v_ubo, h.ci(11), vp_idx))
+    pclip = h.op(OpMatrixTimesVector, h.t_v4, pt_vp, h.v4(h.ext(h.t_f32, wp_ptb, 0), h.ext(h.t_f32, wp_ptb, 1), h.ext(h.t_f32, wp_ptb, 2), h.cf(1.0)))
+    pw = h.ext(h.t_f32, pclip, 3)
+    piw = h.div(h.t_f32, h.cf(1.0), h.fmax(h.t_f32, pw, h.cf(1e-5)))
+    plu = h.add(h.t_f32, h.mul(h.t_f32, h.mul(h.t_f32, h.ext(h.t_f32, pclip, 0), piw), h.cf(0.5)), h.cf(0.5))
+    plv = h.add(h.t_f32, h.mul(h.t_f32, h.mul(h.t_f32, h.ext(h.t_f32, pclip, 1), piw), h.cf(0.5)), h.cf(0.5))
+    plz = h.mul(h.t_f32, h.ext(h.t_f32, pclip, 2), piw)
+
+    in_pw = h.op(OpFOrdGreaterThan, h.t_bool, pw, h.cf(1e-5))
+    in_pu = h.op(OpLogicalAnd, h.t_bool, h.op(OpFOrdGreaterThanEqual, h.t_bool, plu, h.cf(0.0)), h.op(OpFOrdLessThanEqual, h.t_bool, plu, h.cf(1.0)))
+    in_pv = h.op(OpLogicalAnd, h.t_bool, h.op(OpFOrdGreaterThanEqual, h.t_bool, plv, h.cf(0.0)), h.op(OpFOrdLessThanEqual, h.t_bool, plv, h.cf(1.0)))
+    in_pz = h.op(OpLogicalAnd, h.t_bool, h.op(OpFOrdGreaterThan, h.t_bool, plz, h.cf(0.0)), h.op(OpFOrdLessThan, h.t_bool, plz, h.cf(1.0)))
+    in_pt = h.op(OpLogicalAnd, h.t_bool, in_pw, h.op(OpLogicalAnd, h.t_bool, in_pu, h.op(OpLogicalAnd, h.t_bool, in_pv, in_pz)))
+
+    tile_w = h.cf(1.0 / 6.0)
+    tile_h = h.cf(1.0 / 4.0)
+    tx0 = h.mul(h.t_f32, h.op(OpConvertSToF, h.t_f32, face_i), tile_w)
+    ty0 = h.mul(h.t_f32, h.op(OpConvertSToF, h.t_f32, sh_slot), tile_h)
+    pt_au = h.add(h.t_f32, tx0, h.mul(h.t_f32, plu, tile_w))
+    pt_av = h.add(h.t_f32, ty0, h.mul(h.t_f32, plv, tile_h))
+    step_u = h.div(h.t_f32, tile_w, pt_fres)
+    step_v = h.div(h.t_f32, tile_h, pt_fres)
+    pt_bias = h.fmax(h.t_f32, h.mul(h.t_f32, pt_dbias, h.sub(h.t_f32, h.cf(1.0), ndotl_pt)), h.cf(0.00008))
+
+    pt_in_then = b.id(); pt_in_merge = b.id()
+    b.inst(b.funcs, OpSelectionMerge, pt_in_merge, 0)
+    b.inst(b.funcs, OpBranchConditional, in_pt, pt_in_then, pt_in_merge)
+
+    b.inst(b.funcs, OpLabel, pt_in_then)
+    pt_samp = h.load(t_samp, v_pt_sh)
+    h.store(var_pt_vis, h.cf(0.0))
+
+    h.store(var_pt_dy, h.ci(-1))
+    pdy_hdr = b.id(); pdy_body = b.id(); pdy_cont = b.id(); pdy_merge = b.id()
+    b.inst(b.funcs, OpBranch, pdy_hdr)
+    b.inst(b.funcs, OpLabel, pdy_hdr)
+    pdy_v = h.load(h.t_i32, var_pt_dy)
+    pdy_cond = h.op(OpSLessThan, h.t_bool, pdy_v, h.ci(2))
+    b.inst(b.funcs, OpLoopMerge, pdy_merge, pdy_cont, 0)
+    b.inst(b.funcs, OpBranchConditional, pdy_cond, pdy_body, pdy_merge)
+
+    b.inst(b.funcs, OpLabel, pdy_body)
+    h.store(var_pt_dx, h.ci(-1))
+    pdx_hdr = b.id(); pdx_body = b.id(); pdx_cont = b.id(); pdx_merge = b.id()
+    b.inst(b.funcs, OpBranch, pdx_hdr)
+    b.inst(b.funcs, OpLabel, pdx_hdr)
+    pdx_v = h.load(h.t_i32, var_pt_dx)
+    pdx_cond = h.op(OpSLessThan, h.t_bool, pdx_v, h.ci(2))
+    b.inst(b.funcs, OpLoopMerge, pdx_merge, pdx_cont, 0)
+    b.inst(b.funcs, OpBranchConditional, pdx_cond, pdx_body, pdx_merge)
+
+    b.inst(b.funcs, OpLabel, pdx_body)
+    psu = h.fclamp(h.t_f32, h.add(h.t_f32, pt_au, h.mul(h.t_f32, h.op(OpConvertSToF, h.t_f32, pdx_v), step_u)), tx0, h.add(h.t_f32, tx0, tile_w))
+    psv = h.fclamp(h.t_f32, h.add(h.t_f32, pt_av, h.mul(h.t_f32, h.op(OpConvertSToF, h.t_f32, pdy_v), step_v)), ty0, h.add(h.t_f32, ty0, tile_h))
+    ps4 = h.op(OpImageSampleExplicitLod, h.t_v4, pt_samp, h.v2(psu, psv), 2, h.cf(0.0))
+    pmap_d = h.ext(h.t_f32, ps4, 0)
+    plit_c = h.op(OpFOrdLessThanEqual, h.t_bool, h.sub(h.t_f32, plz, pt_bias), pmap_d)
+    pcontrib = h.op(OpSelect, h.t_f32, plit_c, h.cf(1.0 / 9.0), h.cf(0.0))
+    h.store(var_pt_vis, h.add(h.t_f32, h.load(h.t_f32, var_pt_vis), pcontrib))
+    b.inst(b.funcs, OpBranch, pdx_cont)
+
+    b.inst(b.funcs, OpLabel, pdx_cont)
+    h.store(var_pt_dx, h.op(OpIAdd, h.t_i32, h.load(h.t_i32, var_pt_dx), h.ci(1)))
+    b.inst(b.funcs, OpBranch, pdx_hdr)
+    b.inst(b.funcs, OpLabel, pdx_merge)
+    b.inst(b.funcs, OpBranch, pdy_cont)
+
+    b.inst(b.funcs, OpLabel, pdy_cont)
+    h.store(var_pt_dy, h.op(OpIAdd, h.t_i32, h.load(h.t_i32, var_pt_dy), h.ci(1)))
+    b.inst(b.funcs, OpBranch, pdy_hdr)
+    b.inst(b.funcs, OpLabel, pdy_merge)
+    b.inst(b.funcs, OpBranch, pt_in_merge)
+
+    b.inst(b.funcs, OpLabel, pt_in_merge)
+    b.inst(b.funcs, OpBranch, pt_sh_merge)
+
+    b.inst(b.funcs, OpLabel, pt_sh_merge)
+    pt_vis = h.load(h.t_f32, var_pt_vis)
+
     lcol = h.v3(h.ext(h.t_f32, ci4, 0), h.ext(h.t_f32, ci4, 1), h.ext(h.t_f32, ci4, 2))
-    lrad = h.vscale(h.t_v3, lcol, h.mul(h.t_f32, h.ext(h.t_f32, ci4, 3), atten))
+    lrad = h.vscale(h.t_v3, lcol, h.mul(h.t_f32, h.mul(h.t_f32, h.ext(h.t_f32, ci4, 3), atten), pt_vis))
     pt_lo = eval_brdf(ldir, lrad)
     h.store(var_lo, h.add(h.t_v3, h.load(h.t_v3, var_lo), pt_lo))
     b.inst(b.funcs, OpBranch, l_cont)
 
     b.inst(b.funcs, OpLabel, l_cont)
-    h.store(var_li, h.op(OpIAdd, h.t_u32, h.load(h.t_u32, var_li), h.cu(1)))
+    h.store(var_li, h.op(OpIAdd, h.t_i32 if False else h.t_u32, h.load(h.t_u32, var_li), h.cu(1)))
     b.inst(b.funcs, OpBranch, l_hdr)
 
     b.inst(b.funcs, OpLabel, l_merge)
 
-    # Hemisphere ambient + emission -> linear HDR RGBA16F
     hemi = h.add(h.t_f32, h.mul(h.t_f32, h.ext(h.t_f32, n, 1), h.cf(0.5)), h.cf(0.5))
     sky = h.fmix(h.t_v3, h.cv3(0.05, 0.05, 0.06), h.cv3(0.14, 0.18, 0.25), h.splat3(hemi))
     amb = h.vscale(h.t_v3, h.mul(h.t_v3, sky, albedo), h.mul(h.t_f32, h.sub(h.t_f32, h.cf(1.0), h.mul(h.t_f32, metal, h.cf(0.65))), ao))

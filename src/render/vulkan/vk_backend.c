@@ -52,6 +52,7 @@ rmj_vk_backend* rmj_vk_backend_create(const rmj_rhi_desc* desc, rmj_gpu_caps* ou
     vk->width = desc->width ? desc->width : 1280;
     vk->height = desc->height ? desc->height : 720;
     vk->shadow_res = desc->shadow_res ? desc->shadow_res : RMJ_CSM_DEFAULT_RES;
+    vk->pt_shadow_res = RMJ_CLAMP(vk->shadow_res / 2U, 64U, RMJ_PT_SHADOW_DEFAULT_RES);
     vk->headless = !desc->window || rmj_window_is_headless(desc->window);
 
     if (!rmj_vk_device_init(vk, desc->enable_validation)) {
@@ -407,6 +408,37 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
             ubo.csm_splits = rmj_v4(10.0f, 30.0f, 70.0f, 120.0f);
             for (u32 c = 0; c < RMJ_CSM_MAX_CASCADES; ++c) ubo.csm_vp[c] = rmj_mat4_identity();
         }
+        if (frame->pt_shadows && frame->pt_shadows->count > 0) {
+            u32 fres = frame->pt_shadows->face_res ? frame->pt_shadows->face_res : vk->pt_shadow_res;
+            for (u32 s = 0; s < RMJ_PT_SHADOW_MAX_LIGHTS; ++s) {
+                ubo.pt_shadow_idx[s] = frame->pt_shadows->light_indices[s];
+                ubo.pt_shadow_pos_rad[s] = frame->pt_shadows->pos_rad[s];
+            }
+            ubo.pt_shadow_meta = rmj_v4(
+                (f32)fres, frame->pt_shadows->depth_bias,
+                (f32)RMJ_PT_SHADOW_MAX_LIGHTS, (f32)frame->pt_shadows->count
+            );
+            for (u32 k = 0; k < RMJ_PT_SHADOW_MAX_LIGHTS * RMJ_PT_SHADOW_FACES; ++k) {
+                ubo.pt_shadow_vp[k] = frame->pt_shadows->light_view_proj[k];
+            }
+        } else {
+            for (u32 s = 0; s < RMJ_PT_SHADOW_MAX_LIGHTS; ++s) {
+                ubo.pt_shadow_idx[s] = -1;
+                ubo.pt_shadow_pos_rad[s] = rmj_v4(0.0f, 0.0f, 0.0f, 1.0f);
+            }
+            ubo.pt_shadow_meta = rmj_v4((f32)vk->pt_shadow_res, 0.00025f, (f32)RMJ_PT_SHADOW_MAX_LIGHTS, 0.0f);
+            for (u32 k = 0; k < RMJ_PT_SHADOW_MAX_LIGHTS * RMJ_PT_SHADOW_FACES; ++k) {
+                ubo.pt_shadow_vp[k] = rmj_mat4_identity();
+            }
+        }
+        u32 copy_bones = (frame->skin_matrices && frame->skin_matrix_count > 0)
+            ? RMJ_MIN(frame->skin_matrix_count, RMJ_MAX_SKIN_BONES) : 0U;
+        for (u32 b = 0; b < copy_bones; ++b) {
+            ubo.skin_bones[b] = frame->skin_matrices[b];
+        }
+        for (u32 b = copy_bones; b < RMJ_MAX_SKIN_BONES; ++b) {
+            ubo.skin_bones[b] = rmj_mat4_identity();
+        }
         if (vk->frame_ubo.alloc.mapped) {
             memcpy(vk->frame_ubo.alloc.mapped, &ubo, sizeof(ubo));
         }
@@ -446,6 +478,9 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
                 draw_sets[i] = found;
             }
         }
+        if (!frame->use_legacy_raster_override && set_cache_count == 0 && frame->shadow_count > 0) {
+            rmj_vk_bind_pbr_material_set(vk, 0, 0, 0, 0, 0, 0);
+        }
     }
 
     vkResetCommandBuffer(vk->cmd_buf, 0);
@@ -480,7 +515,7 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
         vkCmdDraw(vk->cmd_buf, 3, 1, 0, 0);
         vkCmdEndRenderPass(vk->cmd_buf);
     } else {
-        /* Pass 1: CSM 2x2 Shadow Atlas Depth Pass */
+        /* Pass 1A: CSM 2x2 Shadow Atlas Depth Pass */
         u32 sres = vk->shadow_res ? vk->shadow_res : RMJ_CSM_DEFAULT_RES;
         VkClearValue sh_clear;
         sh_clear.depthStencil = (VkClearDepthStencilValue){1.0f, 0};
@@ -495,6 +530,8 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
         vkCmdBeginRenderPass(vk->cmd_buf, &srpbi, VK_SUBPASS_CONTENTS_INLINE);
         if (!frame->use_legacy_raster_override && frame->csm && frame->shadow_items && frame->shadow_count > 0) {
             vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->shadow_pipeline);
+            vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pbr_layout,
+                                    0, 1, &vk->pbr_sets[0], 0, NULL);
             for (u32 c = 0; c < RMJ_CSM_MAX_CASCADES; ++c) {
                 i32 qx = (i32)((c & 1U) * sres);
                 i32 qy = (i32)((c >> 1U) * sres);
@@ -512,11 +549,68 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
                     VkDeviceSize zero_off = 0;
                     vkCmdBindVertexBuffers(vk->cmd_buf, 0, 1, &vbo->handle, &zero_off);
                     vkCmdBindIndexBuffer(vk->cmd_buf, ibo->handle, 0, VK_INDEX_TYPE_UINT32);
-                    struct { rmj_mat4 mvp; rmj_vec4 tint; } spc;
-                    spc.mvp = rmj_mat4_mul(frame->csm->light_view_proj[c], it->model);
-                    spc.tint = it->eff_tint;
-                    vkCmdPushConstants(vk->cmd_buf, vk->raster_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(spc), &spc);
+                    rmj_vk_pbr_pc spc;
+                    memset(&spc, 0, sizeof(spc));
+                    spc.model = rmj_mat4_mul(frame->csm->light_view_proj[c], it->model);
+                    spc.skin_offset = it->skin_offset;
+                    spc.skin_count = it->skin_count;
+                    vkCmdPushConstants(vk->cmd_buf, vk->pbr_layout,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0, sizeof(spc), &spc);
                     vkCmdDrawIndexed(vk->cmd_buf, it->index_count, 1, it->first_index, it->vertex_offset, 0);
+                }
+            }
+        }
+        vkCmdEndRenderPass(vk->cmd_buf);
+
+        /* Pass 1B: Point-Light 6x4 Omnidirectional Shadow Atlas Depth Pass */
+        u32 pt_res = vk->pt_shadow_res ? vk->pt_shadow_res : RMJ_PT_SHADOW_DEFAULT_RES;
+        VkClearValue pt_clear;
+        pt_clear.depthStencil = (VkClearDepthStencilValue){1.0f, 0};
+        VkRenderPassBeginInfo prpbi = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = vk->shadow_render_pass,
+            .framebuffer = vk->pt_shadow_fb,
+            .renderArea = {{0, 0}, {pt_res * RMJ_PT_SHADOW_FACES, pt_res * RMJ_PT_SHADOW_MAX_LIGHTS}},
+            .clearValueCount = 1,
+            .pClearValues = &pt_clear
+        };
+        vkCmdBeginRenderPass(vk->cmd_buf, &prpbi, VK_SUBPASS_CONTENTS_INLINE);
+        if (!frame->use_legacy_raster_override && frame->pt_shadows && frame->pt_shadows->count > 0 &&
+            frame->shadow_items && frame->shadow_count > 0) {
+            vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->shadow_pipeline);
+            vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->pbr_layout,
+                                    0, 1, &vk->pbr_sets[0], 0, NULL);
+            u32 pcnt = RMJ_MIN(frame->pt_shadows->count, RMJ_PT_SHADOW_MAX_LIGHTS);
+            for (u32 s = 0; s < pcnt; ++s) {
+                for (u32 f = 0; f < RMJ_PT_SHADOW_FACES; ++f) {
+                    i32 qx = (i32)(f * pt_res);
+                    i32 qy = (i32)(s * pt_res);
+                    VkViewport pvp = {(f32)qx, (f32)qy, (f32)pt_res, (f32)pt_res, 0.0f, 1.0f};
+                    VkRect2D psc = {{qx, qy}, {pt_res, pt_res}};
+                    vkCmdSetViewport(vk->cmd_buf, 0, 1, &pvp);
+                    vkCmdSetScissor(vk->cmd_buf, 0, 1, &psc);
+
+                    rmj_mat4 face_vp = frame->pt_shadows->light_view_proj[s * RMJ_PT_SHADOW_FACES + f];
+                    for (u32 i = 0; i < frame->shadow_count; ++i) {
+                        const rmj_vk_draw_item* it = &frame->shadow_items[i];
+                        const rmj_vk_buffer* vbo = (const rmj_vk_buffer*)it->vbo_backend_handle;
+                        const rmj_vk_buffer* ibo = (const rmj_vk_buffer*)it->ibo_backend_handle;
+                        if (!vbo || !ibo || !vbo->handle || !ibo->handle || it->index_count == 0) continue;
+
+                        VkDeviceSize zero_off = 0;
+                        vkCmdBindVertexBuffers(vk->cmd_buf, 0, 1, &vbo->handle, &zero_off);
+                        vkCmdBindIndexBuffer(vk->cmd_buf, ibo->handle, 0, VK_INDEX_TYPE_UINT32);
+                        rmj_vk_pbr_pc spc;
+                        memset(&spc, 0, sizeof(spc));
+                        spc.model = rmj_mat4_mul(face_vp, it->model);
+                        spc.skin_offset = it->skin_offset;
+                        spc.skin_count = it->skin_count;
+                        vkCmdPushConstants(vk->cmd_buf, vk->pbr_layout,
+                                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                           0, sizeof(spc), &spc);
+                        vkCmdDrawIndexed(vk->cmd_buf, it->index_count, 1, it->first_index, it->vertex_offset, 0);
+                    }
                 }
             }
         }
@@ -592,6 +686,10 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
                     pc.emit_metal = rmj_v4(it->emission.x, it->emission.y, it->emission.z, it->metallic);
                     pc.ao = it->ao > 0.0f ? it->ao : 1.0f;
                     pc.has_normal_map = (it->tex_normal_id != 0) ? 1U : 0U;
+                    pc.uv_scale_x = it->uv_scale.x > 0.0f ? it->uv_scale.x : 1.0f;
+                    pc.uv_scale_y = it->uv_scale.y > 0.0f ? it->uv_scale.y : 1.0f;
+                    pc.skin_offset = it->skin_offset;
+                    pc.skin_count = it->skin_count;
                     vkCmdPushConstants(vk->cmd_buf, vk->pbr_layout,
                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                        0, sizeof(pc), &pc);

@@ -27,17 +27,19 @@ static VkPipeline build_mesh_pipeline(
         .stride = sizeof(rmj_vertex),
         .inputRate = VK_VERTEX_INPUT_RATE_VERTEX
     };
-    VkVertexInputAttributeDescription attr_descs[4] = {
+    VkVertexInputAttributeDescription attr_descs[6] = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(rmj_vertex, pos)},
         {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(rmj_vertex, normal)},
         {2, 0, VK_FORMAT_R32G32_SFLOAT,    offsetof(rmj_vertex, uv)},
-        {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(rmj_vertex, color)}
+        {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(rmj_vertex, color)},
+        {4, 0, VK_FORMAT_R8G8B8A8_UINT,    offsetof(rmj_vertex, joints)},
+        {5, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(rmj_vertex, weights)}
     };
     VkPipelineVertexInputStateCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount = 1,
         .pVertexBindingDescriptions = &bind_desc,
-        .vertexAttributeDescriptionCount = 4,
+        .vertexAttributeDescriptionCount = 6,
         .pVertexAttributeDescriptions = attr_descs
     };
     VkPipelineInputAssemblyStateCreateInfo ia = {
@@ -324,21 +326,8 @@ bool rmj_vk_pipelines_create(rmj_vk_backend* vk) {
     vkDestroyShaderModule(vk->device, rfrag, NULL);
     if (!vk->raster_pipeline || !vk->hdr_legacy_pipeline) return false;
 
-    /* 2. CSM Shadow pipeline */
-    VkShaderModule svert = create_shader_mod(vk->device, rmj_spv_get_shadow_vert());
-    VkShaderModule sfrag = create_shader_mod(vk->device, rmj_spv_get_shadow_frag());
-    if (!svert || !sfrag) {
-        if (svert) vkDestroyShaderModule(vk->device, svert, NULL);
-        if (sfrag) vkDestroyShaderModule(vk->device, sfrag, NULL);
-        return false;
-    }
-    vk->shadow_pipeline = build_mesh_pipeline(vk, vk->shadow_render_pass, vk->raster_layout, svert, sfrag, false, VK_CULL_MODE_NONE);
-    vkDestroyShaderModule(vk->device, svert, NULL);
-    vkDestroyShaderModule(vk->device, sfrag, NULL);
-    if (!vk->shadow_pipeline) return false;
-
-    /* 3. Clustered Forward Multi-Texture PBR pipeline */
-    VkDescriptorSetLayoutBinding pbr_bindings[8] = {
+    /* 2. Clustered Forward Multi-Texture PBR & Shadow Descriptor/Pipeline Layouts */
+    VkDescriptorSetLayoutBinding pbr_bindings[9] = {
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
@@ -346,11 +335,12 @@ bool rmj_vk_pipelines_create(rmj_vk_backend* vk) {
         {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
-        {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}
+        {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+        {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}
     };
     VkDescriptorSetLayoutCreateInfo pbr_dlci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 8,
+        .bindingCount = 9,
         .pBindings = pbr_bindings
     };
     if (vkCreateDescriptorSetLayout(vk->device, &pbr_dlci, NULL, &vk->pbr_desc_layout) != VK_SUCCESS) return false;
@@ -369,6 +359,20 @@ bool rmj_vk_pipelines_create(rmj_vk_backend* vk) {
     };
     if (vkCreatePipelineLayout(vk->device, &pbr_plci, NULL, &vk->pbr_layout) != VK_SUCCESS) return false;
 
+    /* CSM & Point-Light Shadow Depth Pipeline (uses pbr_layout for GPU skinning bone palette) */
+    VkShaderModule svert = create_shader_mod(vk->device, rmj_spv_get_shadow_vert());
+    VkShaderModule sfrag = create_shader_mod(vk->device, rmj_spv_get_shadow_frag());
+    if (!svert || !sfrag) {
+        if (svert) vkDestroyShaderModule(vk->device, svert, NULL);
+        if (sfrag) vkDestroyShaderModule(vk->device, sfrag, NULL);
+        return false;
+    }
+    vk->shadow_pipeline = build_mesh_pipeline(vk, vk->shadow_render_pass, vk->pbr_layout, svert, sfrag, false, VK_CULL_MODE_NONE);
+    vkDestroyShaderModule(vk->device, svert, NULL);
+    vkDestroyShaderModule(vk->device, sfrag, NULL);
+    if (!vk->shadow_pipeline) return false;
+
+    /* 3. Clustered Forward Multi-Texture PBR Pipeline */
     VkShaderModule pvert = create_shader_mod(vk->device, rmj_spv_get_hdr_pbr_vert());
     VkShaderModule pfrag = create_shader_mod(vk->device, rmj_spv_get_hdr_pbr_frag());
     if (!pvert || !pfrag) {

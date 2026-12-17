@@ -143,6 +143,20 @@ rmj_mat4 rmj_mat4_perspective(f32 fov_rad, f32 aspect, f32 z_near, f32 z_far) {
     return r;
 }
 
+rmj_mat4 rmj_mat4_perspective_zo(f32 fov_rad, f32 aspect, f32 z_near, f32 z_far) {
+    f32 f = 1.0f / tanf(fov_rad * 0.5f);
+    f32 fn = (z_far - z_near);
+    if (fabsf(fn) < 1e-6f) fn = 1.0f;
+    rmj_mat4 r;
+    memset(&r, 0, sizeof(r));
+    r.m[0] = f / (aspect > 1e-5f ? aspect : 1.0f);
+    r.m[5] = f;
+    r.m[10] = -z_far / fn;
+    r.m[11] = -1.0f;
+    r.m[14] = -(z_far * z_near) / fn;
+    return r;
+}
+
 rmj_mat4 rmj_mat4_look_at(rmj_vec3 eye, rmj_vec3 target, rmj_vec3 up) {
     rmj_vec3 f = rmj_v3_norm(rmj_v3_sub(target, eye));
     rmj_vec3 s = rmj_v3_norm(rmj_v3_cross(f, up));

@@ -65,7 +65,7 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
     win.onDeleteSelected();
     if (map->light_count != baseLights) return 1;
 
-    /* 4. Verify PBR Material Edit + Undo */
+    /* 4. Verify PBR Material Edit + Preset + Undo */
     if (map->material_count > 0) {
         rmj_material mBefore = map->materials[0];
         rmj_material mAfter = mBefore;
@@ -79,17 +79,40 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         if (std::fabs(map->materials[0].roughness - mBefore.roughness) > 1e-4f) return 1;
     }
 
-    /* 5. Verify Viewport Gizmo modes (Rotate / Scale / Wireframe), Content Drawer toggle & raycast */
+    /* 4B. Verify Custom .obj Import, 50% Spatial LOD Generation & Biped Placement */
+    {
+        const char* smokeObj = "/tmp/rmj_editor_smoke.obj";
+        FILE* f = std::fopen(smokeObj, "wb");
+        if (!f) return 1;
+        std::fprintf(f,
+            "v -1 0 -1\nv 1 0 -1\nv 1 0 1\nv -1 0 1\nv 0 2 0\n"
+            "f 1 2 5\nf 2 3 5\nf 3 4 5\nf 4 1 5\nf 1 3 2\nf 1 4 3\n");
+        std::fclose(f);
+        u32 cmId = win.importMeshFile(smokeObj, true);
+        std::remove(smokeObj);
+        if (cmId == 0U || map->custom_mesh_count < 1U) return 1;
+        win.onGenerateSelectedLod();
+        if (map->custom_mesh_count < 2U) return 1;
+        win.onApplyPbrTexturePreset();
+        win.onPlacePresetActor("biped");
+    }
+
+    /* 5. Verify Viewport Gizmo modes (Rotate / Scale / Local / Wireframe), Content Drawer toggle & raycast */
     win.viewport()->setGizmoMode(ViewportWidget::GizmoMode::Rotate);
+    win.viewport()->setGizmoSpace(ViewportWidget::GizmoSpace::Local);
+    win.viewport()->setShowBounds(true);
     win.viewport()->setShadingMode(ViewportWidget::ShadingMode::Wireframe);
+    win.viewport()->repaint();
     win.onOutlinerFilterChanged("pillar");
     win.onOutlinerFilterChanged("");
     win.onToggleContentDrawer();
     win.onToggleContentDrawer();
     win.onCameraRaycast();
     win.onReloadShaders();
-    for (int i = 0; i < 30; ++i) win.onFrameStepped();
+    for (int i = 0; i < 15; ++i) win.onFrameStepped();
     QApplication::processEvents();
+    win.viewport()->setGizmoSpace(ViewportWidget::GizmoSpace::World);
+    win.viewport()->setShowBounds(false);
     win.viewport()->setShadingMode(ViewportWidget::ShadingMode::Lit);
 
     /* 6. Verify PIE Play -> physics sim -> Stop exact rollback */

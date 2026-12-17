@@ -8,9 +8,11 @@
 #include <QDockWidget>
 #include <QDialog>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QKeySequence>
@@ -18,6 +20,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSplitter>
@@ -47,6 +50,7 @@ static const PlacePresetDef kPlacePresets[] = {
     {"cube",        "Basic Shapes", "Static Cube",       "Textured architectural block (Static)"},
     {"sphere",      "Basic Shapes", "Static Sphere",     "Smooth PBR UV sphere (Static)"},
     {"capsule",     "Basic Shapes", "Capsule Primitive", "Humanoid / collision capsule"},
+    {"biped",       "Basic Shapes", "Skinned Biped Mesh","7-bone articulated biped mesh (Static)"},
     {"plane",       "Basic Shapes", "Floor Plane Slab",  "Flat 10x10m ground plane slab"},
     {"beacon",      "Lights",       "Emissive Beacon",   "HDR glowing studio panel"},
     {"light_warm",  "Lights",       "Point Light (Warm)","36lm warm indoor tungsten light"},
@@ -110,11 +114,12 @@ const char* goalName(rmj_npc_goal g) {
 
 const char* meshKindLabel(rmj_entity_mesh_kind k) {
     switch (k) {
-        case RMJ_MESH_CUBE:    return "StaticMesh (Cube)";
-        case RMJ_MESH_SPHERE:  return "StaticMesh (Sphere)";
-        case RMJ_MESH_CAPSULE: return "StaticMesh (Capsule)";
-        case RMJ_MESH_PLANE:   return "StaticMesh (Plane)";
-        default:               return "TerrainMesh";
+        case RMJ_MESH_CUBE:          return "StaticMesh (Cube)";
+        case RMJ_MESH_SPHERE:        return "StaticMesh (Sphere)";
+        case RMJ_MESH_CAPSULE:       return "StaticMesh (Capsule)";
+        case RMJ_MESH_PLANE:         return "StaticMesh (Plane)";
+        case RMJ_MESH_BIPED_SKINNED: return "SkinnedMesh (Biped)";
+        default:                     return "TerrainMesh";
     }
 }
 
@@ -280,6 +285,7 @@ void MainWindow::setupMenusAndToolbar() {
     fileMenu->addSeparator();
     fileMenu->addAction("Open .rmjmap...", QKeySequence::Open, this, &MainWindow::onOpenMap);
     fileMenu->addAction("Save .rmjmap...", QKeySequence::Save, this, &MainWindow::onSaveMap);
+    fileMenu->addAction("Import Mesh (.obj / .glb)...", this, &MainWindow::onImportCustomMesh);
     fileMenu->addAction("Export Render (PPM)...", this, &MainWindow::onExportPpm);
     fileMenu->addSeparator();
     fileMenu->addAction("Exit", QKeySequence::Quit, this, &QWidget::close);
@@ -333,13 +339,17 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addSeparator();
 
     auto* saveBtn = new QPushButton("Save", tb);
+    auto* importBtn = new QPushButton("+ Mesh", tb);
+    importBtn->setToolTip("Import external .obj / .glb / .gltf 3D mesh");
     auto* emptyBtn = new QPushButton("Empty Level", tb);
     auto* clearBtn = new QPushButton("Clear Scene", tb);
     clearBtn->setObjectName("dangerBtn");
-    connect(saveBtn,  &QPushButton::clicked, this, &MainWindow::onSaveMap);
-    connect(emptyBtn, &QPushButton::clicked, this, &MainWindow::onNewEmptyVoidMap);
-    connect(clearBtn, &QPushButton::clicked, this, &MainWindow::onClearScene);
+    connect(saveBtn,   &QPushButton::clicked, this, &MainWindow::onSaveMap);
+    connect(importBtn, &QPushButton::clicked, this, &MainWindow::onImportCustomMesh);
+    connect(emptyBtn,  &QPushButton::clicked, this, &MainWindow::onNewEmptyVoidMap);
+    connect(clearBtn,  &QPushButton::clicked, this, &MainWindow::onClearScene);
     tb->addWidget(saveBtn);
+    tb->addWidget(importBtn);
     tb->addWidget(emptyBtn);
     tb->addWidget(clearBtn);
     tb->addSeparator();
@@ -535,13 +545,25 @@ void MainWindow::setupDetailsAndSystemsDock() {
     p1v->setSpacing(8);
 
     QFormLayout* idForm = nullptr;
-    p1v->addWidget(makeCollapsibleSection(p1, "Actor Identification", &idForm, true));
+    p1v->addWidget(makeCollapsibleSection(p1, "Actor Identification & Mesh", &idForm, true));
     m_entNameEdit = new QLineEdit(p1);
     connect(m_entNameEdit, &QLineEdit::editingFinished, this, &MainWindow::onApplyEntityInspector);
     m_entMetaLabel = new QLabel("-", p1);
     m_entMetaLabel->setStyleSheet("color: #93c5fd; font-weight: 600;");
+    m_entMeshAssetLabel = new QLabel("-", p1);
+    m_entMeshAssetLabel->setStyleSheet("color: #cbd5e1;");
+    auto* meshBtnRow = new QHBoxLayout();
+    auto* impMeshBtn = new QPushButton("Import Mesh...", p1);
+    connect(impMeshBtn, &QPushButton::clicked, this, &MainWindow::onImportCustomMesh);
+    m_entGenLodBtn = new QPushButton("Gen 50% LOD", p1);
+    m_entGenLodBtn->setToolTip("Generate spatially decimated 50% LOD for selected custom mesh");
+    connect(m_entGenLodBtn, &QPushButton::clicked, this, &MainWindow::onGenerateSelectedLod);
+    meshBtnRow->addWidget(impMeshBtn, 1);
+    meshBtnRow->addWidget(m_entGenLodBtn, 1);
     idForm->addRow("Name:", m_entNameEdit);
     idForm->addRow("Class / ID:", m_entMetaLabel);
+    idForm->addRow("Mesh Asset:", m_entMeshAssetLabel);
+    idForm->addRow("Mesh Tools:", meshBtnRow);
 
     QFormLayout* trForm = nullptr;
     p1v->addWidget(makeCollapsibleSection(p1, "Transform", &trForm, true));
@@ -574,7 +596,7 @@ void MainWindow::setupDetailsAndSystemsDock() {
     trForm->addRow("Scale:", makeXyzRow(p1, m_selScaleX, m_selScaleY, m_selScaleZ, 0.05, 100, 0.25, 1.0));
 
     for (auto* sp : {m_selPosX, m_selPosY, m_selPosZ, m_selRotYaw, m_selRotPitch, m_selRotRoll, m_selScaleX, m_selScaleY, m_selScaleZ}) {
-        connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &MainWindow::onApplyEntityInspector);
+        connect(sp, &QDoubleSpinBox::editingFinished, this, &MainWindow::onApplyEntityInspector);
     }
 
     QFormLayout* physForm = nullptr;
@@ -587,10 +609,10 @@ void MainWindow::setupDetailsAndSystemsDock() {
     physForm->addRow("Mass (kg):", m_selMassSpin);
     connect(m_selStaticCheck,  &QCheckBox::toggled, this, &MainWindow::onApplyEntityInspector);
     connect(m_selHasPhysCheck, &QCheckBox::toggled, this, &MainWindow::onApplyEntityInspector);
-    connect(m_selMassSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &MainWindow::onApplyEntityInspector);
+    connect(m_selMassSpin, &QDoubleSpinBox::editingFinished, this, &MainWindow::onApplyEntityInspector);
 
     QFormLayout* matForm = nullptr;
-    p1v->addWidget(makeCollapsibleSection(p1, "PBR Material (Cook-Torrance GGX)", &matForm, true));
+    p1v->addWidget(makeCollapsibleSection(p1, "PBR Material & Textures (GGX)", &matForm, true));
     auto* matRow = new QHBoxLayout();
     m_selMatCombo = new QComboBox(p1);
     auto* uniqBtn = new QPushButton("+ Unique", p1);
@@ -626,6 +648,22 @@ void MainWindow::setupDetailsAndSystemsDock() {
     mRow->addWidget(m_matMetalSlider, 1); mRow->addWidget(m_matMetalLabel);
     matForm->addRow("Metallic:", mRow);
 
+    auto* aoTransRow = new QHBoxLayout();
+    m_matIorSpin = makeAxisSpin(p1, nullptr, 1.0, 3.0, 0.05);
+    m_matTransmissionSpin = makeAxisSpin(p1, nullptr, 0.0, 1.0, 0.05);
+    aoTransRow->addWidget(new QLabel("IOR", p1));
+    aoTransRow->addWidget(m_matIorSpin, 1);
+    aoTransRow->addWidget(new QLabel("Transmission", p1));
+    aoTransRow->addWidget(m_matTransmissionSpin, 1);
+    matForm->addRow("Refraction:", aoTransRow);
+
+    auto* uvRow = new QHBoxLayout();
+    m_matUvScaleX = makeAxisSpin(p1, "axisX", 0.1, 50.0, 0.25);
+    m_matUvScaleY = makeAxisSpin(p1, "axisY", 0.1, 50.0, 0.25);
+    uvRow->addWidget(m_matUvScaleX, 1);
+    uvRow->addWidget(m_matUvScaleY, 1);
+    matForm->addRow("UV Tiling:", uvRow);
+
     auto* emRow = new QHBoxLayout();
     m_matEmitR = makeAxisSpin(p1, "axisX", 0.0, 25.0, 0.5);
     m_matEmitG = makeAxisSpin(p1, "axisY", 0.0, 25.0, 0.5);
@@ -633,15 +671,45 @@ void MainWindow::setupDetailsAndSystemsDock() {
     emRow->addWidget(m_matEmitR); emRow->addWidget(m_matEmitG); emRow->addWidget(m_matEmitB);
     matForm->addRow("HDR Emit:", emRow);
 
-    m_matIorSpin = makeAxisSpin(p1, nullptr, 1.0, 3.0, 0.05);
-    matForm->addRow("IOR:", m_matIorSpin);
+    auto* presetRow = new QHBoxLayout();
+    m_matPresetCombo = new QComboBox(p1);
+    for (int p = 0; p < 7; ++p) {
+        rmj_tex_preset tp = (rmj_tex_preset)p;
+        m_matPresetCombo->addItem(QString::fromUtf8(rmj_tex_preset_name(tp)), p);
+    }
+    auto* applyPresetBtn = new QPushButton("Apply", p1);
+    connect(applyPresetBtn, &QPushButton::clicked, this, &MainWindow::onApplyPbrTexturePreset);
+    presetRow->addWidget(m_matPresetCombo, 1);
+    presetRow->addWidget(applyPresetBtn);
+    matForm->addRow("Tex Preset:", presetRow);
+
+    static const char* kTexSlotLabels[5] = {
+        "Albedo Map:", "Normal Map:", "Metal/Rough:", "AO Map:", "Emissive Map:"
+    };
+    for (int s = 0; s < 5; ++s) {
+        auto* tRow = new QHBoxLayout();
+        rmj_tex_channel_kind chan = (rmj_tex_channel_kind)s;
+        m_matTexBtns[s] = new QPushButton("None (Load File...)", p1);
+        connect(m_matTexBtns[s], &QPushButton::clicked, this, [this, chan]() {
+            onPickTextureSlot(chan);
+        });
+        auto* clrBtn = new QToolButton(p1);
+        clrBtn->setText("×");
+        clrBtn->setToolTip("Clear Texture Slot");
+        connect(clrBtn, &QToolButton::clicked, this, [this, chan]() {
+            onClearTextureSlot(chan);
+        });
+        tRow->addWidget(m_matTexBtns[s], 1);
+        tRow->addWidget(clrBtn);
+        matForm->addRow(kTexSlotLabels[s], tRow);
+    }
 
     connect(m_matRoughSlider, &QSlider::valueChanged, this, &MainWindow::onApplyMaterialEdits);
     connect(m_matMetalSlider, &QSlider::valueChanged, this, &MainWindow::onApplyMaterialEdits);
-    connect(m_matEmitR, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &MainWindow::onApplyMaterialEdits);
-    connect(m_matEmitG, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &MainWindow::onApplyMaterialEdits);
-    connect(m_matEmitB, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &MainWindow::onApplyMaterialEdits);
-    connect(m_matIorSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &MainWindow::onApplyMaterialEdits);
+    for (auto* msp : {m_matEmitR, m_matEmitG, m_matEmitB, m_matIorSpin,
+                      m_matTransmissionSpin, m_matUvScaleX, m_matUvScaleY}) {
+        connect(msp, &QDoubleSpinBox::editingFinished, this, &MainWindow::onApplyMaterialEdits);
+    }
 
     auto* delEntBtn = new QPushButton("Delete This Actor (Del)", p1);
     delEntBtn->setObjectName("dangerBtn");
@@ -672,11 +740,14 @@ void MainWindow::setupDetailsAndSystemsDock() {
 
     m_lightIntensitySpin = makeAxisSpin(p2, nullptr, 0.0, 500.0, 2.0);
     m_lightRadiusSpin    = makeAxisSpin(p2, nullptr, 0.05, 50.0, 0.25);
+    m_lightDisableShadowsCheck = new QCheckBox("Disable Shadows (Skip 6-Face Shadow Atlas)", p2);
     lf->addRow("Intensity (lm):", m_lightIntensitySpin);
     lf->addRow("Source Radius:", m_lightRadiusSpin);
+    lf->addRow("Shadows:", m_lightDisableShadowsCheck);
     for (auto* s : {m_lightPosX, m_lightPosY, m_lightPosZ, m_lightIntensitySpin, m_lightRadiusSpin}) {
-        connect(s, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, &MainWindow::onApplyLightEdits);
+        connect(s, &QDoubleSpinBox::editingFinished, this, &MainWindow::onApplyLightEdits);
     }
+    connect(m_lightDisableShadowsCheck, &QCheckBox::toggled, this, &MainWindow::onApplyLightEdits);
 
     auto* delLightBtn = new QPushButton("Delete Point Light (Del)", p2);
     delLightBtn->setObjectName("dangerBtn");
@@ -863,9 +934,10 @@ void MainWindow::setupBottomDrawerDock() {
     cdH->setSpacing(8);
 
     m_contentCategories = new QListWidget(cdTab);
-    m_contentCategories->setMaximumWidth(175);
-    m_contentCategories->addItem("PBR Material Presets");
-    m_contentCategories->addItem("Mesh Primitives");
+    m_contentCategories->setMaximumWidth(185);
+    m_contentCategories->addItem("Materials & Presets");
+    m_contentCategories->addItem("Meshes & Primitives");
+    m_contentCategories->addItem("Textures (PNG/TGA/PBR)");
     m_contentCategories->addItem("Saved Maps (.rmjmap)");
     m_contentCategories->addItem("GLSL Shaders (shaders/)");
     m_contentCategories->setCurrentRow(0);
@@ -989,37 +1061,95 @@ void MainWindow::refreshOutliner() {
     const QSignalBlocker bMat(m_selMatCombo);
 
     /* Keep material dropdown populated */
-    m_selMatCombo->clear();
-    for (u32 i = 0; i < map->material_count; ++i) {
-        const rmj_material& m = map->materials[i];
-        m_selMatCombo->addItem(
-            QString("Slot %1 (rgb %2,%3,%4 | r=%5 m=%6)")
-                .arg(i)
-                .arg(m.albedo.x, 0, 'f', 2)
-                .arg(m.albedo.y, 0, 'f', 2)
-                .arg(m.albedo.z, 0, 'f', 2)
-                .arg(m.roughness, 0, 'f', 2)
-                .arg(m.metallic, 0, 'f', 2),
-            i
-        );
+    {
+        int prevMat = m_selMatCombo->currentIndex();
+        m_selMatCombo->clear();
+        for (u32 i = 0; i < map->material_count; ++i) {
+            const rmj_material& m = map->materials[i];
+            m_selMatCombo->addItem(
+                QString("%1Slot %2 (rgb %3,%4,%5 | r=%6 m=%7)")
+                    .arg(m.name[0] ? QString::fromUtf8(m.name) + QStringLiteral(" ") : QString())
+                    .arg(i)
+                    .arg(m.albedo.x, 0, 'f', 2)
+                    .arg(m.albedo.y, 0, 'f', 2)
+                    .arg(m.albedo.z, 0, 'f', 2)
+                    .arg(m.roughness, 0, 'f', 2)
+                    .arg(m.metallic, 0, 'f', 2),
+                i
+            );
+        }
+        if (prevMat >= 0 && prevMat < m_selMatCombo->count()) {
+            m_selMatCombo->setCurrentIndex(prevMat);
+        }
     }
 
     QString filter = m_outlinerFilter ? m_outlinerFilter->text().trimmed().toLower() : QString();
-    m_outlinerTree->clear();
+    u32 npcCnt = nw ? rmj_npc_count(nw) : 0;
 
+    QString sig = QString("%1|%2|%3|%4|%5|%6")
+                      .arg(filter)
+                      .arg(map->entity_count)
+                      .arg(map->light_count)
+                      .arg(npcCnt)
+                      .arg(map->terrain_vert_count)
+                      .arg(map->custom_mesh_count);
+    for (u32 i = 0; i < map->entity_count; ++i) {
+        const rmj_map_entity& ent = map->entities[i];
+        sig += QString(";%1:%2:%3:%4:%5").arg(ent.id).arg(ent.name).arg((int)ent.mesh_kind).arg(ent.custom_mesh_id).arg(ent.is_static ? 1 : 0);
+    }
+    for (u32 i = 0; i < map->light_count; ++i) {
+        sig += QString(";L%1:%2:%3").arg(i).arg((int)map->lights[i].intensity).arg(map->lights[i].disable_shadows ? 1 : 0);
+    }
+    for (u32 i = 0; i < npcCnt; ++i) {
+        const rmj_npc* npc = rmj_npc_at(nw, i);
+        if (npc) sig += QString(";N%1:%2:%3").arg(npc->id).arg((int)npc->lod).arg(npc->alive ? 1 : 0);
+    }
+
+    if (sig == m_lastOutlinerSig && m_outlinerTree->topLevelItemCount() > 0) {
+        for (int t = 0; t < m_outlinerTree->topLevelItemCount(); ++t) {
+            QTreeWidgetItem* top = m_outlinerTree->topLevelItem(t);
+            for (int c = 0; c < top->childCount(); ++c) {
+                QTreeWidgetItem* ch = top->child(c);
+                EditorSelType st = (EditorSelType)ch->data(0, Qt::UserRole).toInt();
+                u32 sid = ch->data(0, Qt::UserRole + 1).toUInt();
+                if (st == m_selection.type && (st == EditorSelType::Terrain || sid == m_selection.id)) {
+                    m_outlinerTree->setCurrentItem(ch);
+                    return;
+                }
+            }
+        }
+        m_outlinerTree->setCurrentItem(nullptr);
+        return;
+    }
+    m_lastOutlinerSig = sig;
+
+    QHash<QString, bool> expandedState;
+    for (int t = 0; t < m_outlinerTree->topLevelItemCount(); ++t) {
+        QTreeWidgetItem* top = m_outlinerTree->topLevelItem(t);
+        expandedState[top->text(0).section(' ', 0, 0)] = top->isExpanded();
+    }
+    int prevScroll = m_outlinerTree->verticalScrollBar() ? m_outlinerTree->verticalScrollBar()->value() : 0;
+
+    m_outlinerTree->clear();
     QTreeWidgetItem* itemToSelect = nullptr;
 
     /* Folder 1: Geometry & Meshes */
     auto* entFolder = new QTreeWidgetItem(m_outlinerTree, {QString("Actors (%1)").arg(map->entity_count), "Folder", ""});
-    entFolder->setExpanded(true);
+    entFolder->setExpanded(expandedState.value("Actors", true));
     for (u32 i = 0; i < map->entity_count; ++i) {
         const rmj_map_entity& ent = map->entities[i];
         QString name = ent.name[0] ? QString::fromUtf8(ent.name) : QString("Actor_%1").arg(ent.id);
         if (!filter.isEmpty() && !name.toLower().contains(filter)) continue;
 
+        QString typeStr = QString::fromUtf8(meshKindLabel(ent.mesh_kind)).replace("StaticMesh ", "");
+        if (ent.custom_mesh_id > 0U) {
+            const rmj_mesh_asset* cm = rmj_map_find_mesh(map, ent.custom_mesh_id);
+            typeStr = cm ? QString("Custom (%1)").arg(cm->name) : QString("Custom#%1").arg(ent.custom_mesh_id);
+        }
+
         auto* it = new QTreeWidgetItem(entFolder, {
-            QString("%1").arg(name),
-            QString::fromUtf8(meshKindLabel(ent.mesh_kind)).replace("StaticMesh ", ""),
+            name,
+            typeStr,
             ent.is_static ? QStringLiteral("Static") : QStringLiteral("Dynamic")
         });
         it->setData(0, Qt::UserRole, (int)EditorSelType::Entity);
@@ -1029,14 +1159,14 @@ void MainWindow::refreshOutliner() {
 
     /* Folder 2: Point Lights */
     auto* lightFolder = new QTreeWidgetItem(m_outlinerTree, {QString("Lights (%1)").arg(map->light_count), "Folder", ""});
-    lightFolder->setExpanded(true);
+    lightFolder->setExpanded(expandedState.value("Lights", true));
     for (u32 i = 0; i < map->light_count; ++i) {
         QString name = QString("PointLight_%1").arg(i);
         if (!filter.isEmpty() && !name.toLower().contains(filter)) continue;
 
         auto* it = new QTreeWidgetItem(lightFolder, {
             name,
-            "PointLight",
+            map->lights[i].disable_shadows ? "PtLight (NoSh)" : "PointLight",
             QString("%1 lm").arg(map->lights[i].intensity, 0, 'f', 0)
         });
         it->setData(0, Qt::UserRole, (int)EditorSelType::Light);
@@ -1045,9 +1175,8 @@ void MainWindow::refreshOutliner() {
     }
 
     /* Folder 3: AI NPCs */
-    u32 npcCnt = nw ? rmj_npc_count(nw) : 0;
     auto* npcFolder = new QTreeWidgetItem(m_outlinerTree, {QString("AI NPCs (%1)").arg(npcCnt), "Folder", ""});
-    npcFolder->setExpanded(true);
+    npcFolder->setExpanded(expandedState.value("AI", true));
     for (u32 i = 0; i < npcCnt; ++i) {
         const rmj_npc* npc = rmj_npc_at(nw, i);
         if (!npc) continue;
@@ -1069,7 +1198,7 @@ void MainWindow::refreshOutliner() {
         QString tname = "Terrain_Heightfield";
         if (filter.isEmpty() || tname.toLower().contains(filter)) {
             auto* envFolder = new QTreeWidgetItem(m_outlinerTree, {"Environment (1)", "Folder", ""});
-            envFolder->setExpanded(true);
+            envFolder->setExpanded(expandedState.value("Environment", true));
             auto* it = new QTreeWidgetItem(envFolder, {
                 tname,
                 QString("%1x%2 Grid").arg(map->terrain.grid_x).arg(map->terrain.grid_z),
@@ -1083,6 +1212,8 @@ void MainWindow::refreshOutliner() {
 
     if (itemToSelect) {
         m_outlinerTree->setCurrentItem(itemToSelect);
+    } else if (m_outlinerTree->verticalScrollBar()) {
+        m_outlinerTree->verticalScrollBar()->setValue(prevScroll);
     }
 }
 
@@ -1173,7 +1304,22 @@ void MainWindow::populateEntityInspector(u32 entityId) {
     ScopedUiLock uiLock(m_uiUpdateDepth);
     const rmj_map_entity& ent = map->entities[idx];
     m_entNameEdit->setText(ent.name[0] ? QString::fromUtf8(ent.name) : QString("Actor_%1").arg(ent.id));
-    m_entMetaLabel->setText(QString("%1  |  ID #%2").arg(meshKindLabel(ent.mesh_kind)).arg(ent.id));
+    if (ent.custom_mesh_id > 0U) {
+        const rmj_mesh_asset* cm = rmj_map_find_mesh(map, ent.custom_mesh_id);
+        m_entMetaLabel->setText(QString("CustomMesh (%1)  |  ID #%2")
+                                    .arg(cm && cm->name[0] ? cm->name : "Imported")
+                                    .arg(ent.id));
+        if (m_entMeshAssetLabel) {
+            m_entMeshAssetLabel->setText(cm
+                ? QString("%1 (%2 verts, %3 tris)").arg(cm->name).arg(cm->vertex_count).arg(cm->index_count / 3U)
+                : QString("Missing Custom Mesh #%1").arg(ent.custom_mesh_id));
+        }
+        if (m_entGenLodBtn) m_entGenLodBtn->setEnabled(cm != nullptr);
+    } else {
+        m_entMetaLabel->setText(QString("%1  |  ID #%2").arg(meshKindLabel(ent.mesh_kind)).arg(ent.id));
+        if (m_entMeshAssetLabel) m_entMeshAssetLabel->setText(meshKindLabel(ent.mesh_kind));
+        if (m_entGenLodBtn) m_entGenLodBtn->setEnabled(false);
+    }
 
     m_selPosX->setValue(ent.pos.x);
     m_selPosY->setValue(ent.pos.y);
@@ -1229,6 +1375,30 @@ void MainWindow::populateMaterialInspector(u32 matId) {
     m_matEmitG->setValue(m.emission.y);
     m_matEmitB->setValue(m.emission.z);
     m_matIorSpin->setValue(m.ior > 0.5f ? m.ior : 1.5f);
+    if (m_matTransmissionSpin) m_matTransmissionSpin->setValue(m.transmission);
+    if (m_matUvScaleX) m_matUvScaleX->setValue(m.uv_scale.x > 0.0f ? m.uv_scale.x : 1.0f);
+    if (m_matUvScaleY) m_matUvScaleY->setValue(m.uv_scale.y > 0.0f ? m.uv_scale.y : 1.0f);
+
+    const u32 texIds[5] = {
+        m.albedo_tex_id, m.normal_tex_id, m.mr_tex_id, m.ao_tex_id, m.emissive_tex_id
+    };
+    rmj_tex_preset activePreset = RMJ_TEX_PRESET_NONE;
+    for (int s = 0; s < 5; ++s) {
+        if (!m_matTexBtns[s]) continue;
+        const rmj_texture_asset* ta = rmj_map_find_texture(map, texIds[s]);
+        if (ta) {
+            m_matTexBtns[s]->setText(QString("%1 (%2x%3)")
+                .arg(ta->name[0] ? ta->name : "Tex").arg(ta->width).arg(ta->height));
+            if (s == 0 && ta->preset != RMJ_TEX_PRESET_NONE) activePreset = ta->preset;
+        } else {
+            m_matTexBtns[s]->setText("None (Load File...)");
+        }
+    }
+    if (m_matPresetCombo) {
+        const QSignalBlocker bp(m_matPresetCombo);
+        int pi = m_matPresetCombo->findData((int)activePreset);
+        if (pi >= 0) m_matPresetCombo->setCurrentIndex(pi);
+    }
 }
 
 void MainWindow::updateLightSwatchStyle(rmj_vec3 color) {
@@ -1256,6 +1426,7 @@ void MainWindow::populateLightInspector(u32 lightIdx) {
     updateLightSwatchStyle(l.color);
     m_lightIntensitySpin->setValue(l.intensity);
     m_lightRadiusSpin->setValue(l.radius);
+    if (m_lightDisableShadowsCheck) m_lightDisableShadowsCheck->setChecked(l.disable_shadows);
 }
 
 void MainWindow::populateNpcInspector(u32 npcId) {
@@ -1399,10 +1570,14 @@ void MainWindow::onApplyMaterialEdits() {
     u32 matId = RMJ_MIN(map->entities[idx].material_id, map->material_count - 1);
     const rmj_material before = map->materials[matId];
     rmj_material after = before;
-    after.roughness = (f32)m_matRoughSlider->value() / 100.0f;
-    after.metallic  = (f32)m_matMetalSlider->value() / 100.0f;
-    after.emission  = rmj_v3((f32)m_matEmitR->value(), (f32)m_matEmitG->value(), (f32)m_matEmitB->value());
-    after.ior       = (f32)m_matIorSpin->value();
+    after.roughness    = (f32)m_matRoughSlider->value() / 100.0f;
+    after.metallic     = (f32)m_matMetalSlider->value() / 100.0f;
+    after.emission     = rmj_v3((f32)m_matEmitR->value(), (f32)m_matEmitG->value(), (f32)m_matEmitB->value());
+    after.ior          = (f32)m_matIorSpin->value();
+    after.transmission = m_matTransmissionSpin ? (f32)m_matTransmissionSpin->value() : before.transmission;
+    if (m_matUvScaleX && m_matUvScaleY) {
+        after.uv_scale = rmj_vec2{(f32)m_matUvScaleX->value(), (f32)m_matUvScaleY->value()};
+    }
 
     m_matRoughLabel->setText(QString::number(after.roughness, 'f', 2));
     m_matMetalLabel->setText(QString::number(after.metallic, 'f', 2));
@@ -1411,6 +1586,99 @@ void MainWindow::onApplyMaterialEdits() {
         m_engine, matId, before, after,
         [this]() {
             if (m_uiUpdateDepth == 0) populateInspectorForSelection();
+            refreshOutliner();
+        }
+    ));
+}
+
+void MainWindow::onApplyPbrTexturePreset() {
+    if (m_selection.type != EditorSelType::Entity || !m_matPresetCombo) return;
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    int idx = findEntityIndexById(map, m_selection.id);
+    if (idx < 0 || map->material_count == 0) return;
+
+    u32 matId = RMJ_MIN(map->entities[idx].material_id, map->material_count - 1);
+    rmj_tex_preset preset = (rmj_tex_preset)m_matPresetCombo->currentData().toInt();
+    const rmj_material before = map->materials[matId];
+    if (!rmj_map_apply_pbr_preset(map, matId, preset, 128u)) return;
+    const rmj_material after = map->materials[matId];
+    map->materials[matId] = before; /* Apply via UndoStack cleanly */
+
+    m_undoStack->push(new CmdEditMaterial(
+        m_engine, matId, before, after,
+        [this]() {
+            populateInspectorForSelection();
+            refreshOutliner();
+            refreshContentBrowser();
+        }
+    ));
+    logMessage(QString("Applied PBR texture preset '%1' to Material Slot %2.")
+                   .arg(rmj_tex_preset_name(preset)).arg(matId));
+}
+
+void MainWindow::onPickTextureSlot(rmj_tex_channel_kind chan) {
+    if (m_selection.type != EditorSelType::Entity) return;
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    int idx = findEntityIndexById(map, m_selection.id);
+    if (idx < 0 || map->material_count == 0) return;
+
+    QString path = QFileDialog::getOpenFileName(
+        this, "Select Texture Image (PNG / TGA / BMP / PPM)", QString(),
+        "Images (*.png *.tga *.bmp *.ppm *.pgm);;All Files (*)");
+    if (path.isEmpty()) return;
+
+    QFileInfo fi(path);
+    u32 tid = rmj_map_add_texture_from_file(
+        map, fi.baseName().toUtf8().constData(), path.toUtf8().constData(), chan);
+    if (tid == 0U) {
+        QMessageBox::warning(this, "Texture Load Failed",
+                             "Could not decode the selected image file.");
+        return;
+    }
+
+    u32 matId = RMJ_MIN(map->entities[idx].material_id, map->material_count - 1);
+    const rmj_material before = map->materials[matId];
+    rmj_material after = before;
+    switch (chan) {
+        case RMJ_TEX_CHAN_NORMAL:   after.normal_tex_id = tid; break;
+        case RMJ_TEX_CHAN_MR:       after.mr_tex_id = tid; break;
+        case RMJ_TEX_CHAN_AO:       after.ao_tex_id = tid; break;
+        case RMJ_TEX_CHAN_EMISSIVE: after.emissive_tex_id = tid; break;
+        case RMJ_TEX_CHAN_ALBEDO:
+        default:                    after.albedo_tex_id = tid; break;
+    }
+    m_undoStack->push(new CmdEditMaterial(
+        m_engine, matId, before, after,
+        [this]() {
+            populateInspectorForSelection();
+            refreshOutliner();
+            refreshContentBrowser();
+        }
+    ));
+    logMessage(QString("Loaded texture '%1' into slot %2.").arg(fi.fileName()).arg((int)chan));
+}
+
+void MainWindow::onClearTextureSlot(rmj_tex_channel_kind chan) {
+    if (m_selection.type != EditorSelType::Entity) return;
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    int idx = findEntityIndexById(map, m_selection.id);
+    if (idx < 0 || map->material_count == 0) return;
+
+    u32 matId = RMJ_MIN(map->entities[idx].material_id, map->material_count - 1);
+    const rmj_material before = map->materials[matId];
+    rmj_material after = before;
+    switch (chan) {
+        case RMJ_TEX_CHAN_NORMAL:   after.normal_tex_id = 0; break;
+        case RMJ_TEX_CHAN_MR:       after.mr_tex_id = 0; break;
+        case RMJ_TEX_CHAN_AO:       after.ao_tex_id = 0; break;
+        case RMJ_TEX_CHAN_EMISSIVE: after.emissive_tex_id = 0; break;
+        case RMJ_TEX_CHAN_ALBEDO:
+        default:                    after.albedo_tex_id = 0; break;
+    }
+    m_undoStack->push(new CmdEditMaterial(
+        m_engine, matId, before, after,
+        [this]() {
+            populateInspectorForSelection();
             refreshOutliner();
         }
     ));
@@ -1446,6 +1714,7 @@ void MainWindow::onApplyLightEdits() {
     after.pos = rmj_v3((f32)m_lightPosX->value(), (f32)m_lightPosY->value(), (f32)m_lightPosZ->value());
     after.intensity = (f32)m_lightIntensitySpin->value();
     after.radius = (f32)m_lightRadiusSpin->value();
+    if (m_lightDisableShadowsCheck) after.disable_shadows = m_lightDisableShadowsCheck->isChecked();
     m_undoStack->push(new CmdEditLight(m_engine, m_selection.id, before, after, [this]() {
         if (m_uiUpdateDepth == 0) populateInspectorForSelection();
         refreshOutliner();
@@ -1562,6 +1831,8 @@ void MainWindow::onPlacePresetActor(const QString& presetId) {
         ent.mesh_kind = RMJ_MESH_SPHERE;
     } else if (presetId == "capsule") {
         ent.mesh_kind = RMJ_MESH_CAPSULE;
+    } else if (presetId == "biped") {
+        ent.mesh_kind = RMJ_MESH_BIPED_SKINNED;
     } else if (presetId == "plane") {
         ent.mesh_kind = RMJ_MESH_PLANE;
         ent.pos.y = 0.0f;
@@ -1702,7 +1973,7 @@ void MainWindow::onNewEmptyVoidMap() {
     rmj_map* fresh = rmj_map_create("empty_level");
     rmj_material m0{}; m0.albedo = {0.65f, 0.68f, 0.72f}; m0.roughness = 0.65f; m0.ior = 1.5f;
     rmj_map_add_material(fresh, &m0);
-    rmj_pt_light key{{3.0f, 7.0f, 5.0f}, 0.8f, {1.0f, 0.96f, 0.90f}, 42.0f};
+    rmj_pt_light key{{3.0f, 7.0f, 5.0f}, 0.8f, {1.0f, 0.96f, 0.90f}, 42.0f, false};
     rmj_map_add_light(fresh, &key);
 
     m_undoStack->clear();
@@ -1730,7 +2001,7 @@ void MainWindow::onNewStudioFloorMap() {
     flr.is_static = true;
     rmj_map_add_entity(fresh, &flr);
 
-    rmj_pt_light key{{2.0f, 7.0f, 3.0f}, 0.8f, {1.0f, 0.95f, 0.90f}, 45.0f};
+    rmj_pt_light key{{2.0f, 7.0f, 3.0f}, 0.8f, {1.0f, 0.95f, 0.90f}, 45.0f, false};
     rmj_map_add_light(fresh, &key);
 
     m_undoStack->clear();
@@ -1777,6 +2048,89 @@ void MainWindow::onSaveMap() {
         refreshContentBrowser();
     } else {
         QMessageBox::warning(this, "Save Failed", "Could not write .rmjmap file.");
+    }
+}
+
+u32 MainWindow::importMeshFile(const QString& path, bool spawnIntoScene) {
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    if (!map || path.isEmpty()) return 0U;
+    u32 cmId = rmj_map_add_mesh_from_file(map, path.toUtf8().constData());
+    if (cmId == 0U) {
+        logMessage(QString("Failed to import mesh: %1").arg(path));
+        return 0U;
+    }
+    const rmj_mesh_asset* cm = rmj_map_find_mesh(map, cmId);
+    if (spawnIntoScene && cm) {
+        rmj_vec3 cam{}; f32 yaw = 0.0f, pitch = 0.0f;
+        rmj_engine_get_camera(m_engine, &cam, &yaw, &pitch);
+        rmj_vec3 fwd = {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
+        rmj_map_entity ent{};
+        std::snprintf(ent.name, sizeof(ent.name), "%.24s_%u", cm->name[0] ? cm->name : "Mesh", nextUniqueEntityId(map));
+        ent.mesh_kind = RMJ_MESH_CUBE;
+        ent.custom_mesh_id = cmId;
+        ent.material_id = 0;
+        ent.pos = rmj_v3_add(cam, rmj_v3_scale(fwd, 5.5f));
+        ent.pos.y = RMJ_MAX(ent.pos.y, 1.0f);
+        ent.rot = rmj_quat_identity();
+        ent.scale = rmj_v3(1.0f, 1.0f, 1.0f);
+        ent.has_physics = true;
+        ent.is_static = true;
+        ent.mass = 5.0f;
+        ent.restitution = 0.35f;
+        ent.friction = 0.6f;
+        m_undoStack->push(new CmdAddEntity(m_engine, ent, [this](EditorSelection sel) {
+            selectActor(sel);
+        }, QString("Import %1").arg(QString::fromUtf8(cm->name))));
+    } else {
+        rmj_engine_mark_scene_dirty(m_engine);
+    }
+    refreshContentBrowser();
+    if (cm) {
+        logMessage(QString("Imported custom mesh '%1' (#%2, %3 verts, %4 tris).")
+                       .arg(cm->name).arg(cmId).arg(cm->vertex_count).arg(cm->index_count / 3U));
+    }
+    return cmId;
+}
+
+void MainWindow::onImportCustomMesh() {
+    QString path = QFileDialog::getOpenFileName(
+        this, "Import Custom 3D Mesh (.obj / .glb / .gltf)", QString(),
+        "3D Meshes (*.obj *.glb *.gltf);;All Files (*)");
+    if (path.isEmpty()) return;
+    if (importMeshFile(path, true) == 0U) {
+        QMessageBox::warning(this, "Mesh Import Failed",
+                             "Could not parse the selected .obj/.glb/.gltf mesh.");
+    }
+}
+
+void MainWindow::onGenerateSelectedLod() {
+    if (m_selection.type != EditorSelType::Entity) return;
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    int idx = findEntityIndexById(map, m_selection.id);
+    if (idx < 0) return;
+
+    const rmj_map_entity& ent = map->entities[idx];
+    if (ent.custom_mesh_id == 0U) {
+        logMessage("LOD generation applies to custom imported meshes (.obj/.glb).");
+        return;
+    }
+    u32 lodId = rmj_map_generate_mesh_lod(map, ent.custom_mesh_id, 0.50f);
+    if (lodId == 0U) {
+        logMessage("Failed to generate 50% decimated LOD.");
+        return;
+    }
+    EntityTransformSnapshot before = snapshotFromEntity(ent);
+    EntityTransformSnapshot after = before;
+    after.custom_mesh_id = lodId;
+    const rmj_mesh_asset* lm = rmj_map_find_mesh(map, lodId);
+    m_undoStack->push(new CmdTransformEntity(m_engine, ent.id, before, after, [this]() {
+        populateInspectorForSelection();
+        refreshOutliner();
+        refreshContentBrowser();
+    }, "Assign 50% Mesh LOD"));
+    if (lm) {
+        logMessage(QString("Generated & assigned LOD mesh '%1' (#%2: %3 tris).")
+                       .arg(lm->name).arg(lodId).arg(lm->index_count / 3U));
     }
 }
 
@@ -2102,8 +2456,27 @@ void MainWindow::refreshContentBrowser() {
     int cat = m_contentCategories->currentRow();
     QString f = m_contentFilter ? m_contentFilter->text().trimmed().toLower() : QString();
     m_contentItems->clear();
+    rmj_map* map = rmj_engine_get_map(m_engine);
 
     if (cat == 0) {
+        if (map) {
+            for (u32 i = 0; i < map->material_count; ++i) {
+                const rmj_material& m = map->materials[i];
+                QString mname = m.name[0] ? QString::fromUtf8(m.name) : QString("Mat_%1").arg(i);
+                if (!f.isEmpty() && !mname.toLower().contains(f)) continue;
+                QPixmap sw(28, 28);
+                sw.fill(QColor(
+                    RMJ_CLAMP((int)(m.albedo.x * 255.0f), 0, 255),
+                    RMJ_CLAMP((int)(m.albedo.y * 255.0f), 0, 255),
+                    RMJ_CLAMP((int)(m.albedo.z * 255.0f), 0, 255)
+                ));
+                auto* it = new QListWidgetItem(QIcon(sw),
+                    QString("%1 [Slot %2]\nr=%3 m=%4")
+                        .arg(mname).arg(i).arg(m.roughness, 0, 'f', 2).arg(m.metallic, 0, 'f', 2));
+                it->setData(Qt::UserRole, QString("matslot:%1").arg(i));
+                m_contentItems->addItem(it);
+            }
+        }
         for (int i = 0; i < (int)RMJ_ARRAY_COUNT(kMaterialPresets); ++i) {
             const auto& mp = kMaterialPresets[i];
             if (!f.isEmpty() && !QString::fromUtf8(mp.name).toLower().contains(f)) continue;
@@ -2118,6 +2491,22 @@ void MainWindow::refreshContentBrowser() {
             m_contentItems->addItem(it);
         }
     } else if (cat == 1) {
+        auto* impIt = new QListWidgetItem("+ Import Mesh\n(.obj / .glb / .gltf)");
+        impIt->setData(Qt::UserRole, QStringLiteral("import_mesh"));
+        m_contentItems->addItem(impIt);
+
+        if (map) {
+            for (u32 i = 0; i < map->custom_mesh_count; ++i) {
+                const rmj_mesh_asset& cm = map->custom_meshes[i];
+                QString mname = cm.name[0] ? QString::fromUtf8(cm.name) : QString("Mesh_%1").arg(cm.id);
+                if (!f.isEmpty() && !mname.toLower().contains(f)) continue;
+                auto* it = new QListWidgetItem(
+                    QString("%1\n[%2v / %3t]")
+                        .arg(mname).arg(cm.vertex_count).arg(cm.index_count / 3U));
+                it->setData(Qt::UserRole, QString("custom_mesh:%1").arg(cm.id));
+                m_contentItems->addItem(it);
+            }
+        }
         for (const auto& pp : kPlacePresets) {
             if (!f.isEmpty() && !QString::fromUtf8(pp.label).toLower().contains(f)) continue;
             auto* it = new QListWidgetItem(QString("%1\n[%2]").arg(pp.label).arg(pp.category));
@@ -2125,6 +2514,31 @@ void MainWindow::refreshContentBrowser() {
             m_contentItems->addItem(it);
         }
     } else if (cat == 2) {
+        auto* impTex = new QListWidgetItem("+ Load Albedo\n(PNG / TGA / BMP)");
+        impTex->setData(Qt::UserRole, QStringLiteral("import_tex"));
+        m_contentItems->addItem(impTex);
+
+        if (map) {
+            static const char* chNames[5] = {"Albedo", "Normal", "MetalRough", "AO", "Emissive"};
+            for (u32 i = 0; i < map->texture_count; ++i) {
+                const rmj_texture_asset& ta = map->textures[i];
+                QString tname = ta.name[0] ? QString::fromUtf8(ta.name) : QString("Tex_%1").arg(ta.id);
+                if (!f.isEmpty() && !tname.toLower().contains(f)) continue;
+                QImage thumb;
+                if (ta.rgba8 && ta.width > 0 && ta.height > 0) {
+                    thumb = QImage(ta.rgba8, (int)ta.width, (int)ta.height, QImage::Format_RGBA8888)
+                                .scaled(28, 28, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                }
+                const char* cstr = ((u32)ta.channel < 5U) ? chNames[ta.channel] : "Tex";
+                auto* it = thumb.isNull()
+                    ? new QListWidgetItem(QString("%1\n[%2 %3x%4]").arg(tname).arg(cstr).arg(ta.width).arg(ta.height))
+                    : new QListWidgetItem(QIcon(QPixmap::fromImage(thumb)),
+                                          QString("%1\n[%2 %3x%4]").arg(tname).arg(cstr).arg(ta.width).arg(ta.height));
+                it->setData(Qt::UserRole, QString("tex:%1").arg(ta.id));
+                m_contentItems->addItem(it);
+            }
+        }
+    } else if (cat == 3) {
         QDir d(QDir::currentPath());
         QStringList maps = d.entryList({"*.rmjmap"}, QDir::Files);
         for (const QString& mf : maps) {
@@ -2152,17 +2566,33 @@ void MainWindow::refreshContentBrowser() {
 void MainWindow::onContentItemActivated(QListWidgetItem* item) {
     if (!item || !item->data(Qt::UserRole).isValid()) return;
     QString tag = item->data(Qt::UserRole).toString();
-    if (tag.startsWith("mat:")) {
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    if (tag.startsWith("matslot:")) {
+        u32 slot = tag.mid(8).toUInt();
+        if (map && slot < map->material_count && m_selection.type == EditorSelType::Entity) {
+            int idx = findEntityIndexById(map, m_selection.id);
+            if (idx >= 0) {
+                EntityTransformSnapshot before = snapshotFromEntity(map->entities[idx]);
+                EntityTransformSnapshot after = before;
+                after.material_id = slot;
+                m_undoStack->push(new CmdTransformEntity(m_engine, m_selection.id, before, after, [this]() {
+                    refreshOutliner();
+                    populateInspectorForSelection();
+                }, QString("Assign Material Slot %1").arg(slot)));
+            }
+        }
+    } else if (tag.startsWith("mat:")) {
         int pi = tag.mid(4).toInt();
         if (pi < 0 || pi >= (int)RMJ_ARRAY_COUNT(kMaterialPresets)) return;
         const auto& mp = kMaterialPresets[pi];
-        rmj_map* map = rmj_engine_get_map(m_engine);
         if (!map) return;
 
         rmj_material newMat{};
+        std::snprintf(newMat.name, sizeof(newMat.name), "%s", mp.name);
         newMat.albedo = mp.albedo;
         newMat.roughness = mp.roughness;
         newMat.metallic = mp.metallic;
+        newMat.uv_scale = rmj_vec2{1.0f, 1.0f};
         newMat.emission = mp.emission;
         newMat.ior = mp.ior;
         u32 slot = rmj_map_add_material(map, &newMat);
@@ -2183,7 +2613,54 @@ void MainWindow::onContentItemActivated(QListWidgetItem* item) {
         }
         rmj_engine_mark_scene_dirty(m_engine);
         refreshOutliner();
+        refreshContentBrowser();
         logMessage(QString("Added preset '%1' as Material Slot %2.").arg(mp.name).arg(slot));
+    } else if (tag == "import_mesh") {
+        onImportCustomMesh();
+    } else if (tag.startsWith("custom_mesh:")) {
+        u32 cmId = tag.mid(12).toUInt();
+        if (map && rmj_map_find_mesh(map, cmId)) {
+            rmj_vec3 cam{}; f32 yaw = 0.0f, pitch = 0.0f;
+            rmj_engine_get_camera(m_engine, &cam, &yaw, &pitch);
+            rmj_vec3 fwd = {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
+            rmj_map_entity ent{};
+            const rmj_mesh_asset* cm = rmj_map_find_mesh(map, cmId);
+            std::snprintf(ent.name, sizeof(ent.name), "%.24s_%u", cm->name[0] ? cm->name : "Mesh", nextUniqueEntityId(map));
+            ent.mesh_kind = RMJ_MESH_CUBE;
+            ent.custom_mesh_id = cmId;
+            ent.pos = rmj_v3_add(cam, rmj_v3_scale(fwd, 5.0f));
+            ent.pos.y = RMJ_MAX(ent.pos.y, 1.0f);
+            ent.rot = rmj_quat_identity();
+            ent.scale = rmj_v3(1.0f, 1.0f, 1.0f);
+            ent.has_physics = true;
+            ent.is_static = true;
+            ent.mass = 5.0f;
+            m_undoStack->push(new CmdAddEntity(m_engine, ent, [this](EditorSelection sel) {
+                selectActor(sel);
+            }, QString("Spawn Custom Mesh")));
+        }
+    } else if (tag == "import_tex") {
+        onPickTextureSlot(RMJ_TEX_CHAN_ALBEDO);
+    } else if (tag.startsWith("tex:")) {
+        u32 texId = tag.mid(4).toUInt();
+        const rmj_texture_asset* ta = rmj_map_find_texture(map, texId);
+        if (ta && map && m_selection.type == EditorSelType::Entity && map->material_count > 0) {
+            int idx = findEntityIndexById(map, m_selection.id);
+            if (idx >= 0) {
+                u32 matId = RMJ_MIN(map->entities[idx].material_id, map->material_count - 1);
+                rmj_material before = map->materials[matId];
+                rmj_material after = before;
+                if (ta->channel == RMJ_TEX_CHAN_NORMAL) after.normal_tex_id = texId;
+                else if (ta->channel == RMJ_TEX_CHAN_MR) after.mr_tex_id = texId;
+                else if (ta->channel == RMJ_TEX_CHAN_AO) after.ao_tex_id = texId;
+                else if (ta->channel == RMJ_TEX_CHAN_EMISSIVE) after.emissive_tex_id = texId;
+                else after.albedo_tex_id = texId;
+                m_undoStack->push(new CmdEditMaterial(m_engine, matId, before, after, [this]() {
+                    populateInspectorForSelection();
+                    refreshOutliner();
+                }));
+            }
+        }
     } else if (tag.startsWith("spawn:")) {
         onPlacePresetActor(tag.mid(6));
     } else if (tag.startsWith("map:")) {

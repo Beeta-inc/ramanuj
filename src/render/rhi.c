@@ -86,11 +86,15 @@ struct rmj_rhi {
     rmj_vk_draw_item* shadow_items;
     u32 shadow_count;
     u32 shadow_capacity;
+    const rmj_mat4* frame_skin_matrices;
+    u32 frame_skin_matrix_count;
+    u64 last_skin_hash;
 
     /* Y2-H1 Systems: HDR, CSM, Frustum+HiZ Culling, Clustered Lighting */
     rmj_tonemap_op tonemap_op;
     f32 exposure;
     u32 shadow_res;
+    u32 pt_shadow_res;
     rmj_vec3 sun_dir;
     rmj_vec3 sun_color;
     f32 sun_intensity;
@@ -99,13 +103,17 @@ struct rmj_rhi {
     rmj_hiz_buffer hiz;
     rmj_cull_stats cull_stats;
     rmj_csm_data csm;
+    rmj_pt_shadow_data pt_shadows;
     rmj_cluster_ssbo_data* clusters;
-    rmj_backend_tex_ref tex_refs[32];
+    rmj_backend_tex_ref tex_refs[128];
     u32 tex_ref_count;
 
     /* Persistent scene cache used by high-level rmj_rhi_render_frame */
     cached_mesh_entry* cached_meshes;
     u32 cached_mesh_count;
+    rmj_rhi_texture_h* cached_texs;
+    u32* cached_tex_ids;
+    u32 cached_tex_count;
     rmj_rhi_material_h* cached_mats;
     u32 cached_mat_count;
     rmj_rhi_pipeline_h default_pipeline;
@@ -132,11 +140,67 @@ static rmj_vec3 transform_point(rmj_mat4 m, rmj_vec3 p) {
 }
 
 static rmj_vec3 transform_normal(rmj_mat4 m, rmj_vec3 n) {
-    rmj_vec4 r = rmj_mat4_mul_v4(m, rmj_v4(n.x, n.y, n.z, 0.0f));
-    return rmj_v3_norm(rmj_v3(r.x, r.y, r.z));
+    rmj_vec3 m0 = rmj_v3(m.m[0], m.m[1], m.m[2]);
+    rmj_vec3 m1 = rmj_v3(m.m[4], m.m[5], m.m[6]);
+    rmj_vec3 m2 = rmj_v3(m.m[8], m.m[9], m.m[10]);
+    rmj_vec3 cf0 = rmj_v3_cross(m1, m2);
+    rmj_vec3 cf1 = rmj_v3_cross(m2, m0);
+    rmj_vec3 cf2 = rmj_v3_cross(m0, m1);
+    f32 det_s = rmj_v3_dot(m0, cf0) < 0.0f ? -1.0f : 1.0f;
+    rmj_vec3 r = rmj_v3_scale(
+        rmj_v3_add(rmj_v3_scale(cf0, n.x),
+                   rmj_v3_add(rmj_v3_scale(cf1, n.y), rmj_v3_scale(cf2, n.z))),
+        det_s);
+    return rmj_v3_norm(r);
 }
 
-static void rebuild_scene_bvh(rmj_rhi* rhi, const rmj_render_scene* scene) {
+static u64 hash_skin_palette(const rmj_mat4* mats, u32 count) {
+    u64 h = 1469598103934665603ULL ^ (u64)count;
+    if (!mats || count == 0U) return h;
+    const u8* bytes = (const u8*)mats;
+    size_t len = (size_t)count * sizeof(rmj_mat4);
+    for (size_t i = 0; i < len; i += 4U) {
+        h ^= (u64)bytes[i] | ((u64)bytes[i + 1] << 8) | ((u64)bytes[i + 2] << 16) | ((u64)bytes[i + 3] << 24);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void skin_vertex_for_bvh(
+    const rmj_vertex* v,
+    const rmj_render_scene* scene,
+    u32 skin_offset,
+    u32 skin_count,
+    rmj_vec3* out_pos,
+    rmj_vec3* out_nrm
+) {
+    *out_pos = v->pos;
+    *out_nrm = v->normal;
+    if (!scene->skin_matrices || scene->skin_matrix_count == 0U || skin_count == 0U) return;
+    f32 wsum = v->weights.x + v->weights.y + v->weights.z + v->weights.w;
+    if (wsum <= 0.001f) return;
+    f32 invw = 1.0f / wsum;
+    const f32 w[4] = {
+        v->weights.x * invw, v->weights.y * invw,
+        v->weights.z * invw, v->weights.w * invw
+    };
+    rmj_vec3 sp = rmj_v3(0.0f, 0.0f, 0.0f);
+    rmj_vec3 sn = rmj_v3(0.0f, 0.0f, 0.0f);
+    for (u32 k = 0; k < 4U; ++k) {
+        if (w[k] <= 0.0f) continue;
+        u32 bi = skin_offset + (u32)v->joints[k];
+        if (bi >= scene->skin_matrix_count) bi = scene->skin_matrix_count - 1U;
+        const rmj_mat4 m = scene->skin_matrices[bi];
+        rmj_vec4 tp = rmj_mat4_mul_v4(m, rmj_v4(v->pos.x, v->pos.y, v->pos.z, 1.0f));
+        rmj_vec4 tn = rmj_mat4_mul_v4(m, rmj_v4(v->normal.x, v->normal.y, v->normal.z, 0.0f));
+        sp = rmj_v3_add(sp, rmj_v3_scale(rmj_v3(tp.x, tp.y, tp.z), w[k]));
+        sn = rmj_v3_add(sn, rmj_v3_scale(rmj_v3(tn.x, tn.y, tn.z), w[k]));
+    }
+    *out_pos = sp;
+    if (rmj_v3_len_sq(sn) > 1e-8f) *out_nrm = rmj_v3_norm(sn);
+}
+
+static void rebuild_scene_bvh(rmj_rhi* rhi, const rmj_render_scene* scene, bool reset_pt) {
     rmj_bvh_destroy(&rhi->bvh);
     rhi->bvh_ready = false;
     if (!scene || scene->mesh_count == 0 || scene->instance_count == 0) return;
@@ -165,21 +229,30 @@ static void rebuild_scene_bvh(rmj_rhi* rhi, const rmj_render_scene* scene) {
             u32 i2 = mesh->indices[t * 3 + 2];
             if (i0 >= mesh->vertex_count || i1 >= mesh->vertex_count || i2 >= mesh->vertex_count) continue;
 
+            rmj_vec3 p0, p1, p2, n0, n1, n2;
+            skin_vertex_for_bvh(&mesh->vertices[i0], scene, inst->skin_offset, inst->skin_count, &p0, &n0);
+            skin_vertex_for_bvh(&mesh->vertices[i1], scene, inst->skin_offset, inst->skin_count, &p1, &n1);
+            skin_vertex_for_bvh(&mesh->vertices[i2], scene, inst->skin_offset, inst->skin_count, &p2, &n2);
+
             rmj_rt_triangle rt;
-            rt.v0 = transform_point(inst->transform, mesh->vertices[i0].pos);
-            rt.v1 = transform_point(inst->transform, mesh->vertices[i1].pos);
-            rt.v2 = transform_point(inst->transform, mesh->vertices[i2].pos);
-            rt.n0 = transform_normal(inst->transform, mesh->vertices[i0].normal);
-            rt.n1 = transform_normal(inst->transform, mesh->vertices[i1].normal);
-            rt.n2 = transform_normal(inst->transform, mesh->vertices[i2].normal);
+            rt.v0 = transform_point(inst->transform, p0);
+            rt.v1 = transform_point(inst->transform, p1);
+            rt.v2 = transform_point(inst->transform, p2);
+            rt.n0 = transform_normal(inst->transform, n0);
+            rt.n1 = transform_normal(inst->transform, n1);
+            rt.n2 = transform_normal(inst->transform, n2);
+            rt.uv0 = mesh->vertices[i0].uv;
+            rt.uv1 = mesh->vertices[i1].uv;
+            rt.uv2 = mesh->vertices[i2].uv;
             rt.material_id = inst->material_id;
             tris[cursor++] = rt;
         }
     }
 
     rhi->bvh_ready = rmj_bvh_build(&rhi->bvh, tris, cursor);
+    rhi->last_skin_hash = hash_skin_palette(scene->skin_matrices, scene->skin_matrix_count);
     rmj_free(RMJ_MEM_RENDER, tris);
-    rmj_pathtracer_reset(&rhi->pt);
+    if (reset_pt) rmj_pathtracer_reset(&rhi->pt);
 }
 
 static bool camera_changed(const rmj_pt_camera* a, const rmj_pt_camera* b) {
@@ -197,6 +270,7 @@ rmj_rhi* rmj_rhi_create(const rmj_rhi_desc* desc) {
     rhi->tonemap_op = desc->tonemap;
     rhi->exposure = desc->exposure > 0.0f ? desc->exposure : 1.0f;
     rhi->shadow_res = desc->shadow_res ? desc->shadow_res : RMJ_CSM_DEFAULT_RES;
+    rhi->pt_shadow_res = RMJ_CLAMP(rhi->shadow_res / 2U, 64U, RMJ_PT_SHADOW_DEFAULT_RES);
     rhi->sun_dir = rmj_v3_norm(rmj_v3(0.45f, 0.75f, 0.50f));
     rhi->sun_color = rmj_v3(1.0f, 0.96f, 0.90f);
     rhi->sun_intensity = 2.8f;
@@ -268,6 +342,16 @@ static void free_cached_scene_handles(rmj_rhi* rhi) {
         rhi->cached_mats = NULL;
         rhi->cached_mat_count = 0;
     }
+    if (rhi->cached_texs) {
+        for (u32 i = 0; i < rhi->cached_tex_count; ++i) {
+            rmj_rhi_destroy_texture(rhi, rhi->cached_texs[i]);
+        }
+        rmj_free(RMJ_MEM_RENDER, rhi->cached_texs);
+        rhi->cached_texs = NULL;
+    }
+    rmj_free(RMJ_MEM_RENDER, rhi->cached_tex_ids);
+    rhi->cached_tex_ids = NULL;
+    rhi->cached_tex_count = 0;
 }
 
 void rmj_rhi_destroy(rmj_rhi* rhi) {
@@ -324,6 +408,7 @@ void rmj_rhi_set_sun(rmj_rhi* rhi, rmj_vec3 dir_to_sun, rmj_vec3 color, f32 inte
     if (rmj_v3_len_sq(dir_to_sun) > 1e-6f) rhi->sun_dir = rmj_v3_norm(dir_to_sun);
     rhi->sun_color = color;
     rhi->sun_intensity = RMJ_MAX(0.0f, intensity);
+    rmj_pathtracer_set_sun(&rhi->pt, rhi->sun_dir, rhi->sun_color, rhi->sun_intensity);
 }
 
 rmj_cull_stats rmj_rhi_get_cull_stats(const rmj_rhi* rhi) {
@@ -501,6 +586,8 @@ bool rmj_rhi_begin_frame(rmj_rhi* rhi, rmj_vec4 clear_color) {
     rhi->draw_count = 0;
     rhi->shadow_count = 0;
     rhi->tex_ref_count = 0;
+    rhi->frame_skin_matrices = NULL;
+    rhi->frame_skin_matrix_count = 0U;
     rhi->frame_view = rmj_mat4_identity();
     rhi->frame_proj = rmj_mat4_identity();
     return true;
@@ -552,6 +639,7 @@ static bool build_vk_draw_item(rmj_rhi* rhi, const rmj_rhi_draw_cmd* cmd, rmj_vk
     f32 metallic = 0.0f;
     f32 ao = 1.0f;
     rmj_vec3 emission = rmj_v3(0.0f, 0.0f, 0.0f);
+    rmj_vec2 uv_scale = (rmj_vec2){1.0f, 1.0f};
     u32 tex_a = 0, tex_n = 0, tex_mr = 0, tex_ao = 0, tex_em = 0;
 
     u32 m_idx = 0; u16 m_gen = 0;
@@ -565,6 +653,8 @@ static bool build_vk_draw_item(rmj_rhi* rhi, const rmj_rhi_draw_cmd* cmd, rmj_vk
         metallic = md->metallic;
         ao = md->ao > 0.0f ? md->ao : 1.0f;
         emission = md->emission;
+        uv_scale.x = md->uv_scale.x > 0.0f ? md->uv_scale.x : 1.0f;
+        uv_scale.y = md->uv_scale.y > 0.0f ? md->uv_scale.y : 1.0f;
         tex_a  = register_tex_ref(rhi, md->albedo_tex);
         tex_n  = register_tex_ref(rhi, md->normal_tex);
         tex_mr = register_tex_ref(rhi, md->metallic_roughness_tex);
@@ -584,11 +674,14 @@ static bool build_vk_draw_item(rmj_rhi* rhi, const rmj_rhi_draw_cmd* cmd, rmj_vk
         .metallic = metallic,
         .ao = ao,
         .emission = emission,
+        .uv_scale = uv_scale,
         .tex_albedo_id = tex_a,
         .tex_normal_id = tex_n,
         .tex_mr_id = tex_mr,
         .tex_ao_id = tex_ao,
-        .tex_emissive_id = tex_em
+        .tex_emissive_id = tex_em,
+        .skin_offset = cmd->skin_offset,
+        .skin_count = cmd->skin_count
     };
     return true;
 }
@@ -643,6 +736,10 @@ bool rmj_rhi_end_frame(rmj_rhi* rhi) {
                 rhi->frame_near, rhi->frame_far, NULL, 0
             );
         }
+        rmj_pt_shadow_compute(
+            &rhi->pt_shadows, rhi->clusters, NULL, 0,
+            rhi->frame_cam_pos, rhi->pt_shadow_res
+        );
         rhi->shadow_count = 0;
         for (u32 i = 0; i < rhi->draw_count; ++i) {
             push_shadow_item(rhi, &rhi->draw_items[i]);
@@ -662,9 +759,12 @@ bool rmj_rhi_end_frame(rmj_rhi* rhi) {
     fp.shadow_items = rhi->shadow_items;
     fp.shadow_count = rhi->shadow_count;
     fp.csm = &rhi->csm;
+    fp.pt_shadows = &rhi->pt_shadows;
     fp.clusters = rhi->clusters;
     fp.textures = rhi->tex_refs;
     fp.texture_count = rhi->tex_ref_count;
+    fp.skin_matrices = rhi->frame_skin_matrices;
+    fp.skin_matrix_count = rhi->frame_skin_matrix_count;
     fp.tonemap_op = rhi->tonemap_op;
     fp.exposure = rhi->exposure;
     fp.mode = rhi->mode;
@@ -716,6 +816,38 @@ static void sync_scene_cache(rmj_rhi* rhi, const rmj_render_scene* scene) {
         }
     }
 
+    if (scene->texture_count != rhi->cached_tex_count) {
+        if (rhi->cached_texs) {
+            for (u32 i = 0; i < rhi->cached_tex_count; ++i) {
+                rmj_rhi_destroy_texture(rhi, rhi->cached_texs[i]);
+            }
+            rmj_free(RMJ_MEM_RENDER, rhi->cached_texs);
+        }
+        rmj_free(RMJ_MEM_RENDER, rhi->cached_tex_ids);
+        rhi->cached_texs = scene->texture_count
+            ? (rmj_rhi_texture_h*)rmj_calloc(RMJ_MEM_RENDER, scene->texture_count, sizeof(rmj_rhi_texture_h))
+            : NULL;
+        rhi->cached_tex_ids = scene->texture_count
+            ? (u32*)rmj_calloc(RMJ_MEM_RENDER, scene->texture_count, sizeof(u32))
+            : NULL;
+        rhi->cached_tex_count = scene->texture_count;
+    }
+
+    for (u32 i = 0; i < scene->texture_count; ++i) {
+        const rmj_texture_asset* ta = &scene->textures[i];
+        if (!ta->rgba8 || ta->width == 0 || ta->height == 0 || ta->id == 0) continue;
+        if (!RMJ_RHI_HANDLE_VALID(rhi->cached_texs[i]) || rhi->cached_tex_ids[i] != ta->id) {
+            if (RMJ_RHI_HANDLE_VALID(rhi->cached_texs[i])) {
+                rmj_rhi_destroy_texture(rhi, rhi->cached_texs[i]);
+            }
+            rhi->cached_texs[i] = rmj_rhi_create_texture(rhi, &(rmj_rhi_texture_desc){
+                .width = ta->width, .height = ta->height,
+                .format = RMJ_RHI_TEX_RGBA8, .initial_data = ta->rgba8
+            });
+            rhi->cached_tex_ids[i] = ta->id;
+        }
+    }
+
     if (scene->material_count != rhi->cached_mat_count) {
         for (u32 i = 0; i < rhi->cached_mat_count; ++i) {
             rmj_rhi_destroy_material(rhi, rhi->cached_mats[i]);
@@ -728,12 +860,33 @@ static void sync_scene_cache(rmj_rhi* rhi, const rmj_render_scene* scene) {
     }
 
     for (u32 i = 0; i < scene->material_count; ++i) {
+        const rmj_material* sm = &scene->materials[i];
+        u32 req_ids[5] = {
+            sm->albedo_tex_id, sm->normal_tex_id, sm->mr_tex_id,
+            sm->ao_tex_id, sm->emissive_tex_id
+        };
+        rmj_rhi_texture_h resolved[5] = {{0}, {0}, {0}, {0}, {0}};
+        for (u32 s = 0; s < 5U; ++s) {
+            if (req_ids[s] == 0) continue;
+            for (u32 t = 0; t < rhi->cached_tex_count; ++t) {
+                if (rhi->cached_tex_ids[t] == req_ids[s]) {
+                    resolved[s] = rhi->cached_texs[t];
+                    break;
+                }
+            }
+        }
         rmj_rhi_material_desc md = {
-            .albedo = scene->materials[i].albedo,
-            .roughness = scene->materials[i].roughness,
-            .emission = scene->materials[i].emission,
-            .metallic = scene->materials[i].metallic,
-            .ao = 1.0f
+            .albedo = sm->albedo,
+            .roughness = sm->roughness,
+            .emission = sm->emission,
+            .metallic = sm->metallic,
+            .ao = 1.0f,
+            .uv_scale = sm->uv_scale,
+            .albedo_tex = resolved[0],
+            .normal_tex = resolved[1],
+            .metallic_roughness_tex = resolved[2],
+            .ao_tex = resolved[3],
+            .emissive_tex = resolved[4]
         };
         if (!RMJ_RHI_HANDLE_VALID(rhi->cached_mats[i])) {
             rhi->cached_mats[i] = rmj_rhi_create_material(rhi, &md);
@@ -747,14 +900,17 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
     if (!rhi || !scene) return false;
 
     if (rhi->mode == RMJ_RENDER_RAYTRACE || rhi->mode == RMJ_RENDER_PATHTRACE) {
-        if (!rhi->bvh_ready || scene->scene_dirty) {
-            rebuild_scene_bvh(rhi, scene);
+        u64 cur_skin_hash = hash_skin_palette(scene->skin_matrices, scene->skin_matrix_count);
+        bool topo_dirty = (!rhi->bvh_ready || scene->scene_dirty);
+        if (topo_dirty || cur_skin_hash != rhi->last_skin_hash) {
+            rebuild_scene_bvh(rhi, scene, topo_dirty);
         }
         if (camera_changed(&rhi->last_cam, &scene->camera)) {
             rmj_pathtracer_reset(&rhi->pt);
             rhi->last_cam = scene->camera;
         }
         bool rt_only = (rhi->mode == RMJ_RENDER_RAYTRACE);
+        rmj_pathtracer_set_textures(&rhi->pt, scene->textures, scene->texture_count);
         rmj_pathtracer_render_sample(
             &rhi->pt, &rhi->bvh,
             scene->materials, scene->material_count,
@@ -779,6 +935,8 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
     sync_scene_cache(rhi, scene);
     if (!rmj_rhi_begin_frame(rhi, rmj_v4(0.08f, 0.11f, 0.16f, 1.0f))) return false;
     rhi->has_scene_frame = true;
+    rhi->frame_skin_matrices = scene->skin_matrices;
+    rhi->frame_skin_matrix_count = scene->skin_matrix_count;
     rhi->frame_cam_pos = scene->camera.pos;
     rhi->frame_fov = scene->camera.fov_y_rad > 0.05f ? scene->camera.fov_y_rad : (60.0f * (RMJ_PI / 180.0f));
     rhi->frame_aspect = scene->camera.aspect > 0.05f ? scene->camera.aspect : ((f32)rhi->width / (f32)RMJ_MAX(1U, rhi->height));
@@ -798,6 +956,10 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
             rhi->frame_near, rhi->frame_far, scene->lights, scene->light_count
         );
     }
+    rmj_pt_shadow_compute(
+        &rhi->pt_shadows, rhi->clusters, scene->lights, scene->light_count,
+        scene->camera.pos, rhi->pt_shadow_res
+    );
 
     /* Two-stage Frustum + Conservative Hi-Z Occlusion Culling */
     rmj_mat4 vp = rmj_mat4_mul(scene->proj, scene->view);
@@ -840,7 +1002,9 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
             .vertex_offset = 0,
             .model = inst->transform,
             .material = mh,
-            .tint = inst->tint
+            .tint = inst->tint,
+            .skin_offset = inst->skin_offset,
+            .skin_count = inst->skin_count
         };
 
         /* Off-screen shadow casters still cast shadows into view */
@@ -850,6 +1014,10 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
         }
 
         rmj_aabb wa = rmj_aabb_transform(cm->local_aabb, inst->transform);
+        if (inst->skin_count > 0U) {
+            wa.min = rmj_v3_sub(wa.min, rmj_v3(0.5f, 0.5f, 0.5f));
+            wa.max = rmj_v3_add(wa.max, rmj_v3(0.5f, 0.5f, 0.5f));
+        }
         if (!rmj_frustum_test_aabb(&frustum, wa)) {
             rhi->cull_stats.frustum_culled++;
             continue;
