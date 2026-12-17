@@ -160,13 +160,15 @@ int main(int argc, char** argv) {
 
     bool smokeTest = false;
     const char* mapPath = nullptr;
+    const char* dumpUiPath = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) smokeTest = true;
         else if (std::strncmp(argv[i], "--map=", 6) == 0) mapPath = argv[i] + 6;
+        else if (std::strncmp(argv[i], "--dump-ui=", 10) == 0) dumpUiPath = argv[i] + 10;
     }
 
     QSplashScreen splash;
-    if (!smokeTest) {
+    if (!smokeTest && !dumpUiPath) {
         splash.setPixmap(rmj_ui::buildBrandedSplashPixmap());
         splash.show();
         splash.showMessage("  Initializing Vulkan / OpenGL RHI v2, HDR PBR, CSM Shadows & Physics...",
@@ -192,6 +194,21 @@ int main(int argc, char** argv) {
         MainWindow win(eng);
         if (smokeTest) {
             rc = runHeadlessUiSmokeTest(eng, win);
+        } else if (dumpUiPath) {
+            win.resize(1640, 960);
+            win.show();
+            for (int i = 0; i < 6; ++i) {
+                app.processEvents();
+                win.viewport()->repaint();
+            }
+            win.viewport()->requestRedraw(2);
+            QTimer::singleShot(150, &app, [&]() {
+                app.processEvents();
+                win.repaint();
+                bool ok = win.grab().save(QString::fromUtf8(dumpUiPath));
+                app.exit(ok ? 0 : 1);
+            });
+            rc = app.exec();
         } else {
             win.show();
             splash.finish(&win);

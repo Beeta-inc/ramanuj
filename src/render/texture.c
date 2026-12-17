@@ -107,33 +107,37 @@ static pbr_sample_px eval_preset_pixel(rmj_tex_preset preset, f32 u, f32 v) {
     } break;
 
     case RMJ_TEX_PRESET_SLATE_STONE: {
-        f32 n_broad = fbm_periodic(u, v, 4, 4, 211U);
-        f32 n_fine  = fbm_periodic(u, v, 16, 3, 503U);
-        f32 crack   = fabsf(fbm_periodic(u + n_broad * 0.12f, v - n_broad * 0.12f, 6, 3, 733U) - 0.5f) * 2.0f;
-        f32 groove  = RMJ_CLAMP(crack / 0.18f, 0.0f, 1.0f);
-        f32 h = 0.35f + 0.45f * n_broad + 0.20f * n_fine;
-        h *= (0.45f + 0.55f * groove);
-        p.r = RMJ_CLAMP(0.24f + 0.26f * h + 0.04f * n_fine, 0.05f, 0.95f);
-        p.g = RMJ_CLAMP(0.26f + 0.25f * h + 0.02f * n_fine, 0.05f, 0.95f);
-        p.b = RMJ_CLAMP(0.30f + 0.24f * h, 0.05f, 0.95f);
-        p.height = h;
-        p.roughness = RMJ_CLAMP(0.62f + 0.26f * (1.0f - n_broad) + 0.12f * (1.0f - groove), 0.25f, 0.96f);
-        p.metallic = 0.03f;
-        p.ao = 0.45f + 0.55f * RMJ_CLAMP(groove * 0.6f + n_broad * 0.4f, 0.0f, 1.0f);
+        f32 n_broad = fbm_periodic(u, v, 6, 3, 211U);
+        f32 n_fine  = fbm_periodic(u, v, 16, 2, 503U);
+        i32 ty = (i32)floorf(v * 2.0f);
+        f32 tu = fmodf(u * 2.0f + ((ty & 1) ? 0.5f : 0.0f), 1.0f);
+        f32 tv = fmodf(v * 2.0f, 1.0f);
+        f32 edge = RMJ_MIN(RMJ_MIN(tu, 1.0f - tu), RMJ_MIN(tv, 1.0f - tv));
+        f32 tile = RMJ_CLAMP((edge - 0.014f) / 0.022f, 0.0f, 1.0f);
+        f32 tone = 0.24f + 0.09f * n_broad + 0.04f * n_fine;
+        f32 grout = 0.14f + 0.03f * n_fine;
+        f32 base = grout + (tone - grout) * tile;
+        p.r = RMJ_CLAMP(base * 0.96f, 0.06f, 0.85f);
+        p.g = RMJ_CLAMP(base * 1.00f, 0.06f, 0.88f);
+        p.b = RMJ_CLAMP(base * 1.08f, 0.07f, 0.92f);
+        p.height = 0.25f + 0.55f * tile + 0.12f * n_broad + 0.06f * n_fine;
+        p.roughness = RMJ_CLAMP(0.56f + 0.18f * (1.0f - n_broad) + 0.18f * (1.0f - tile), 0.30f, 0.94f);
+        p.metallic = 0.04f;
+        p.ao = 0.55f + 0.45f * tile;
     } break;
 
     case RMJ_TEX_PRESET_BRUSHED_STEEL: {
-        f32 streak_a = smooth_noise_periodic(u * 0.25f, v, 64, 907U);
-        f32 streak_b = smooth_noise_periodic(u * 0.5f, v, 32, 919U);
-        f32 patina   = fbm_periodic(u, v, 4, 3, 941U);
-        f32 br = 0.55f * streak_a + 0.35f * streak_b + 0.10f * patina;
-        p.r = RMJ_CLAMP(0.64f + 0.20f * br, 0.2f, 0.95f);
-        p.g = RMJ_CLAMP(0.66f + 0.20f * br, 0.2f, 0.95f);
-        p.b = RMJ_CLAMP(0.70f + 0.20f * br, 0.2f, 0.96f);
-        p.height = 0.40f + 0.30f * streak_a + 0.20f * streak_b;
-        p.roughness = RMJ_CLAMP(0.20f + 0.22f * (1.0f - br), 0.12f, 0.55f);
-        p.metallic = 0.92f;
-        p.ao = 0.78f + 0.22f * br;
+        f32 streak_a = smooth_noise_periodic(u * 0.25f, v, 24, 907U);
+        f32 streak_b = smooth_noise_periodic(u * 0.50f, v, 14, 919U);
+        f32 patina   = fbm_periodic(u, v, 4, 2, 941U);
+        f32 br = 0.50f * streak_a + 0.35f * streak_b + 0.15f * patina;
+        p.r = RMJ_CLAMP(0.72f + 0.14f * br, 0.2f, 0.96f);
+        p.g = RMJ_CLAMP(0.74f + 0.14f * br, 0.2f, 0.96f);
+        p.b = RMJ_CLAMP(0.78f + 0.14f * br, 0.2f, 0.98f);
+        p.height = 0.46f + 0.14f * streak_a + 0.10f * streak_b;
+        p.roughness = RMJ_CLAMP(0.24f + 0.16f * (1.0f - br), 0.16f, 0.50f);
+        p.metallic = 0.90f;
+        p.ao = 0.86f + 0.14f * br;
     } break;
 
     case RMJ_TEX_PRESET_OAK_TIMBER: {
@@ -285,7 +289,9 @@ bool rmj_tex_synthesize_preset(
     }
 
     if (heights) {
-        f32 strength = (preset == RMJ_TEX_PRESET_BRUSHED_STEEL) ? 1.4f : 3.2f;
+        f32 strength = 1.15f;
+        if (preset == RMJ_TEX_PRESET_BRUSHED_STEEL) strength = 0.40f;
+        else if (preset == RMJ_TEX_PRESET_SLATE_STONE) strength = 0.85f;
         for (u32 y = 0; y < height; ++y) {
             u32 ym = (y + height - 1U) % height;
             u32 yp = (y + 1U) % height;

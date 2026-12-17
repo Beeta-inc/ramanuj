@@ -45,6 +45,7 @@ public:
 
     void setResolutionScale(float scale);
     void setLastRaycastResult(const rmj_physics_hit& hit);
+    void requestRedraw(int frames = 2);
 
     void setSelection(EditorSelection sel);
     EditorSelection selection() const { return m_selection; }
@@ -130,6 +131,9 @@ private:
     rmj_vec3 m_orbitPivot{};
     QImage m_frameImage;
     float m_resScale = 0.75f;
+    bool m_rtFastPreviewActive = false;
+    int m_rtSettleCountdown = 0;
+    int m_forceRenderFrames = 3;
     float m_camSpeedMult = 1.0f;
     rmj_physics_hit m_lastRayHit{};
     bool m_hasRayHit = false;
@@ -144,7 +148,7 @@ private:
     float m_snapMoveStep = 0.25f;
     float m_snapRotStepDeg = 15.0f;
     float m_snapScaleStep = 0.25f;
-    bool m_showGrid = true;
+    bool m_showGrid = false;
     bool m_showBounds = false;
     bool m_showHud = true;
     bool m_pieActive = false;

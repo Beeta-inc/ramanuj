@@ -19,6 +19,8 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPixmap>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QShortcut>
@@ -30,6 +32,7 @@
 #include <QVBoxLayout>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -149,9 +152,59 @@ QDoubleSpinBox* makeAxisSpin(QWidget* parent, const char* axisObjName, double lo
     s->setRange(lo, hi);
     s->setSingleStep(step);
     s->setDecimals(2);
+    s->setMinimumWidth(42);
+    s->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     s->setKeyboardTracking(false);
     s->setButtonSymbols(QAbstractSpinBox::NoButtons);
     return s;
+}
+
+QLabel* makeAxisTag(QWidget* parent, const char* letter, const char* objName) {
+    auto* lbl = new QLabel(letter, parent);
+    lbl->setObjectName(objName);
+    lbl->setAlignment(Qt::AlignCenter);
+    lbl->setFixedSize(16, 20);
+    return lbl;
+}
+
+QIcon makePlaceCategoryIcon(const char* category, const char* presetId) {
+    QPixmap pm(28, 28);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    QColor bg(40, 52, 74);
+    QColor fg(125, 190, 255);
+    QString glyph = "M";
+    if (std::strcmp(category, "Lights") == 0) {
+        bg = QColor(68, 52, 26);
+        fg = QColor(251, 191, 36);
+        glyph = "L";
+    } else if (std::strcmp(category, "Physics Props") == 0) {
+        bg = QColor(24, 58, 44);
+        fg = QColor(52, 211, 153);
+        glyph = "P";
+    } else if (std::strcmp(category, "AI & Pawns") == 0) {
+        bg = QColor(52, 34, 72);
+        fg = QColor(192, 132, 252);
+        glyph = "AI";
+    } else if (std::strcmp(presetId, "biped") == 0) {
+        bg = QColor(36, 56, 72);
+        fg = QColor(56, 189, 248);
+        glyph = "SK";
+    }
+
+    p.setPen(QPen(fg.darker(130), 1.2));
+    p.setBrush(bg);
+    p.drawRoundedRect(QRectF(1.5, 1.5, 25.0, 25.0), 5.0, 5.0);
+
+    QFont f = p.font();
+    f.setBold(true);
+    f.setPointSize(std::strlen(glyph.toUtf8().constData()) > 1 ? 8 : 10);
+    p.setFont(f);
+    p.setPen(fg);
+    p.drawText(QRectF(1.5, 1.5, 25.0, 25.0), Qt::AlignCenter, glyph);
+    return QIcon(pm);
 }
 
 QWidget* makeCollapsibleSection(QWidget* parent, const QString& title, QFormLayout** outForm, bool expanded = true) {
@@ -172,8 +225,11 @@ QWidget* makeCollapsibleSection(QWidget* parent, const QString& title, QFormLayo
     auto* body = new QWidget(frame);
     body->setVisible(expanded);
     auto* form = new QFormLayout(body);
-    form->setContentsMargins(10, 8, 10, 8);
-    form->setSpacing(6);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    form->setContentsMargins(9, 8, 9, 8);
+    form->setHorizontalSpacing(8);
+    form->setVerticalSpacing(6);
     vbox->addWidget(body);
 
     QObject::connect(toggle, &QToolButton::toggled, body, [toggle, body, title](bool on) {
@@ -199,6 +255,9 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
     m_viewport = new ViewportWidget(m_engine, this);
     setCentralWidget(m_viewport);
 
+    connect(m_undoStack, &QUndoStack::indexChanged, this, [this](int) {
+        if (m_viewport) m_viewport->requestRedraw(2);
+    });
     connect(m_viewport, &ViewportWidget::frameStepped, this, &MainWindow::onFrameStepped);
     connect(m_viewport, &ViewportWidget::selectionPicked, this, &MainWindow::onViewportSelectionPicked);
     connect(m_viewport, &ViewportWidget::actorDragging, this, &MainWindow::onViewportActorDragging);
@@ -271,10 +330,10 @@ void MainWindow::resetLayout() {
     m_detailsDock->show();
     m_bottomDock->show();
 
-    resizeDocks({m_placeDock}, {245}, Qt::Horizontal);
-    resizeDocks({m_outlinerDock, m_detailsDock}, {260, 440}, Qt::Vertical);
-    resizeDocks({m_outlinerDock}, {350}, Qt::Horizontal);
-    resizeDocks({m_bottomDock}, {215}, Qt::Vertical);
+    resizeDocks({m_placeDock}, {220}, Qt::Horizontal);
+    resizeDocks({m_outlinerDock, m_detailsDock}, {230, 530}, Qt::Vertical);
+    resizeDocks({m_outlinerDock, m_detailsDock}, {415, 415}, Qt::Horizontal);
+    resizeDocks({m_bottomDock}, {210}, Qt::Vertical);
 }
 
 void MainWindow::setupMenusAndToolbar() {
@@ -319,19 +378,19 @@ void MainWindow::setupMenusAndToolbar() {
     QMenu* helpMenu = menuBar()->addMenu("&Help");
     helpMenu->addAction("About Ramanuj Engine...", this, &MainWindow::onShowAbout);
 
-    QToolBar* tb = addToolBar("Unreal-Grade Studio Toolbar");
+    QToolBar* tb = addToolBar("Studio Toolbar");
     tb->setMovable(false);
 
     auto* brandBtn = new QPushButton(" RAMANUJ", tb);
     QIcon tbLogo = rmj_ui::buildMonogramIcon();
     if (!tbLogo.isNull()) {
         brandBtn->setIcon(tbLogo);
-        brandBtn->setIconSize(QSize(20, 20));
+        brandBtn->setIconSize(QSize(18, 18));
     }
     brandBtn->setToolTip("About Ramanuj Engine");
     brandBtn->setStyleSheet(
         "QPushButton { background-color: #13161c; color: #f4f4f5; border: 1px solid #303642; "
-        "border-radius: 4px; padding: 3px 9px; font-weight: 800; letter-spacing: 0.9px; }"
+        "border-radius: 4px; padding: 3px 9px; font-weight: 800; letter-spacing: 0.8px; }"
         "QPushButton:hover { border-color: #0070e0; background-color: #1c2430; }"
     );
     connect(brandBtn, &QPushButton::clicked, this, &MainWindow::onShowAbout);
@@ -339,19 +398,25 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addSeparator();
 
     auto* saveBtn = new QPushButton("Save", tb);
-    auto* importBtn = new QPushButton("+ Mesh", tb);
+    saveBtn->setToolTip("Save current level (.rmjmap)");
+    auto* importBtn = new QPushButton("Import Mesh", tb);
     importBtn->setToolTip("Import external .obj / .glb / .gltf 3D mesh");
-    auto* emptyBtn = new QPushButton("Empty Level", tb);
-    auto* clearBtn = new QPushButton("Clear Scene", tb);
-    clearBtn->setObjectName("dangerBtn");
+    auto* levelBtn = new QToolButton(tb);
+    levelBtn->setText("Level");
+    levelBtn->setPopupMode(QToolButton::InstantPopup);
+    levelBtn->setToolTip("Level presets & scene management");
+    auto* levelMenu = new QMenu(levelBtn);
+    levelMenu->addAction("New Empty Level", this, &MainWindow::onNewEmptyVoidMap);
+    levelMenu->addAction("New Studio Floor Stage", this, &MainWindow::onNewStudioFloorMap);
+    levelMenu->addAction("Reset Demo Showcase", this, &MainWindow::onResetDemo);
+    levelMenu->addSeparator();
+    levelMenu->addAction("Clear All Actors", this, &MainWindow::onClearScene);
+    levelBtn->setMenu(levelMenu);
     connect(saveBtn,   &QPushButton::clicked, this, &MainWindow::onSaveMap);
     connect(importBtn, &QPushButton::clicked, this, &MainWindow::onImportCustomMesh);
-    connect(emptyBtn,  &QPushButton::clicked, this, &MainWindow::onNewEmptyVoidMap);
-    connect(clearBtn,  &QPushButton::clicked, this, &MainWindow::onClearScene);
     tb->addWidget(saveBtn);
     tb->addWidget(importBtn);
-    tb->addWidget(emptyBtn);
-    tb->addWidget(clearBtn);
+    tb->addWidget(levelBtn);
     tb->addSeparator();
 
     /* Transport Bar (Play / Pause / Step) */
@@ -362,57 +427,65 @@ void MainWindow::setupMenusAndToolbar() {
     connect(m_pieBtn, &QPushButton::toggled, this, &MainWindow::onPieToggled);
     tb->addWidget(m_pieBtn);
 
-    m_playPauseBtn = new QPushButton("Pause Sim", tb);
+    m_playPauseBtn = new QPushButton("Sim Paused", tb);
     m_playPauseBtn->setCheckable(true);
     m_playPauseBtn->setChecked(true);
-    m_playPauseBtn->setText("Sim Paused");
+    m_playPauseBtn->setToolTip("Pause / Resume physics & AI simulation in viewport");
     connect(m_playPauseBtn, &QPushButton::toggled, this, &MainWindow::onPlayPauseToggled);
     tb->addWidget(m_playPauseBtn);
 
-    auto* stepBtn = new QPushButton("Step 16ms", tb);
+    auto* stepBtn = new QPushButton("Step", tb);
+    stepBtn->setToolTip("Advance simulation by one 16ms frame");
     connect(stepBtn, &QPushButton::clicked, this, &MainWindow::onStepFrame);
     tb->addWidget(stepBtn);
     tb->addSeparator();
 
-    tb->addWidget(new QLabel(" Renderer: ", tb));
     m_modeCombo = new QComboBox(tb);
-    m_modeCombo->addItem("Lit PBR + CSM");
-    m_modeCombo->addItem("Raytrace (BVH/RT)");
-    m_modeCombo->addItem("Path Trace (MC GI)");
+    m_modeCombo->addItem("Lit PBR");
+    m_modeCombo->addItem("Raytrace BVH");
+    m_modeCombo->addItem("Path Trace GI");
+    m_modeCombo->setToolTip("Active Renderer Pipeline");
     connect(m_modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onRenderModeChanged);
     tb->addWidget(m_modeCombo);
 
-    tb->addWidget(new QLabel(" Res: ", tb));
     m_scaleCombo = new QComboBox(tb);
     m_scaleCombo->addItem("100%", 1.0f);
     m_scaleCombo->addItem("75%",  0.75f);
     m_scaleCombo->addItem("50%",  0.50f);
     m_scaleCombo->addItem("35%",  0.35f);
     m_scaleCombo->setCurrentIndex(1);
+    m_scaleCombo->setToolTip("Viewport Render Resolution Scale");
     connect(m_scaleCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onResScaleChanged);
     tb->addWidget(m_scaleCombo);
-    tb->addSeparator();
 
-    auto* undoBtn = new QPushButton("↶ Undo", tb);
-    auto* redoBtn = new QPushButton("↷ Redo", tb);
+    auto* spacer = new QWidget(tb);
+    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    tb->addWidget(spacer);
+
+    auto* undoBtn = new QPushButton("Undo", tb);
+    undoBtn->setToolTip("Undo (Ctrl+Z)");
+    auto* redoBtn = new QPushButton("Redo", tb);
+    redoBtn->setToolTip("Redo (Ctrl+Y)");
     connect(undoBtn, &QPushButton::clicked, m_undoStack, &QUndoStack::undo);
     connect(redoBtn, &QPushButton::clicked, m_undoStack, &QUndoStack::redo);
     tb->addWidget(undoBtn);
     tb->addWidget(redoBtn);
+    tb->addSeparator();
 
-    auto* drawerBtn = new QPushButton("Content Drawer", tb);
-    drawerBtn->setToolTip("Open Content Drawer (Ctrl+Space)");
+    auto* drawerBtn = new QPushButton("Content", tb);
+    drawerBtn->setToolTip("Toggle Content Drawer (Ctrl+Space)");
     connect(drawerBtn, &QPushButton::clicked, this, &MainWindow::onToggleContentDrawer);
     tb->addWidget(drawerBtn);
 
-    auto* shaderBtn = new QPushButton("⟳ Shaders", tb);
+    auto* shaderBtn = new QPushButton("Shaders", tb);
+    shaderBtn->setToolTip("Hot-Reload GLSL Shaders (Ctrl+R)");
     connect(shaderBtn, &QPushButton::clicked, this, &MainWindow::onReloadShaders);
     tb->addWidget(shaderBtn);
 }
 
 void MainWindow::setupPlaceActorsDock() {
     m_placeDock = new QDockWidget("PLACE ACTORS", this);
-    m_placeDock->setMinimumWidth(220);
+    m_placeDock->setMinimumWidth(215);
     auto* root = new QWidget(m_placeDock);
     root->setObjectName("dockBody");
     auto* vbox = new QVBoxLayout(root);
@@ -434,6 +507,8 @@ void MainWindow::setupPlaceActorsDock() {
 
     m_placeList = new QListWidget(root);
     m_placeList->setAlternatingRowColors(true);
+    m_placeList->setIconSize(QSize(26, 26));
+    m_placeList->setSpacing(2);
     vbox->addWidget(m_placeList, 1);
 
     auto populatePlaceList = [this]() {
@@ -444,7 +519,9 @@ void MainWindow::setupPlaceActorsDock() {
             if (cat != "All Classes" && QString::fromUtf8(p.category) != cat) continue;
             QString lbl = QString::fromUtf8(p.label);
             if (!f.isEmpty() && !lbl.toLower().contains(f) && !QString::fromUtf8(p.desc).toLower().contains(f)) continue;
-            auto* it = new QListWidgetItem(QString("%1\n  %2").arg(p.label).arg(p.desc));
+            auto* it = new QListWidgetItem(makePlaceCategoryIcon(p.category, p.id), lbl);
+            it->setToolTip(QString("%1 — %2").arg(p.label).arg(p.desc));
+            it->setSizeHint(QSize(0, 34));
             it->setData(Qt::UserRole, QString::fromUtf8(p.id));
             m_placeList->addItem(it);
         }
@@ -457,8 +534,9 @@ void MainWindow::setupPlaceActorsDock() {
         if (item) onPlacePresetActor(item->data(Qt::UserRole).toString());
     });
 
-    auto* spawnBtn = new QPushButton("+ Place Selected at Camera", root);
+    auto* spawnBtn = new QPushButton("+ Place at Camera", root);
     spawnBtn->setObjectName("accentBtn");
+    spawnBtn->setToolTip("Spawn selected class in front of viewport camera");
     connect(spawnBtn, &QPushButton::clicked, this, [this]() {
         QListWidgetItem* cur = m_placeList->currentItem();
         if (cur) onPlacePresetActor(cur->data(Qt::UserRole).toString());
@@ -471,7 +549,7 @@ void MainWindow::setupPlaceActorsDock() {
 
 void MainWindow::setupOutlinerDock() {
     m_outlinerDock = new QDockWidget("WORLD OUTLINER", this);
-    m_outlinerDock->setMinimumWidth(320);
+    m_outlinerDock->setMinimumWidth(375);
     auto* root = new QWidget(m_outlinerDock);
     root->setObjectName("dockBody");
     auto* vbox = new QVBoxLayout(root);
@@ -479,11 +557,17 @@ void MainWindow::setupOutlinerDock() {
     vbox->setSpacing(6);
 
     auto* topRow = new QHBoxLayout();
+    topRow->setSpacing(4);
     m_outlinerFilter = new QLineEdit(root);
     m_outlinerFilter->setPlaceholderText("Search Outliner...");
     m_outlinerFilter->setClearButtonEnabled(true);
     connect(m_outlinerFilter, &QLineEdit::textChanged, this, &MainWindow::onOutlinerFilterChanged);
     topRow->addWidget(m_outlinerFilter, 1);
+
+    auto* dupBtn = new QPushButton("Dup", root);
+    dupBtn->setToolTip("Duplicate selected actor (Ctrl+D)");
+    connect(dupBtn, &QPushButton::clicked, this, &MainWindow::onDuplicateSelected);
+    topRow->addWidget(dupBtn);
 
     auto* delBtn = new QPushButton("Del", root);
     delBtn->setObjectName("dangerBtn");
@@ -491,22 +575,21 @@ void MainWindow::setupOutlinerDock() {
     connect(delBtn, &QPushButton::clicked, this, &MainWindow::onDeleteSelected);
     topRow->addWidget(delBtn);
 
-    auto* dupBtn = new QPushButton("Dup", root);
-    dupBtn->setToolTip("Duplicate selected actor (Ctrl+D)");
-    connect(dupBtn, &QPushButton::clicked, this, &MainWindow::onDuplicateSelected);
-    topRow->addWidget(dupBtn);
-
     vbox->addLayout(topRow);
 
     m_outlinerTree = new QTreeWidget(root);
     m_outlinerTree->setColumnCount(3);
-    m_outlinerTree->setHeaderLabels({"Actor / Label", "Type", "State"});
+    m_outlinerTree->setHeaderLabels({"Actor", "Type", "State"});
     m_outlinerTree->setAlternatingRowColors(true);
     m_outlinerTree->setRootIsDecorated(true);
+    m_outlinerTree->setTextElideMode(Qt::ElideRight);
     m_outlinerTree->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_outlinerTree->header()->setStretchLastSection(false);
     m_outlinerTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    m_outlinerTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    m_outlinerTree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    m_outlinerTree->header()->setSectionResizeMode(1, QHeaderView::Fixed);
+    m_outlinerTree->header()->setSectionResizeMode(2, QHeaderView::Fixed);
+    m_outlinerTree->setColumnWidth(1, 92);
+    m_outlinerTree->setColumnWidth(2, 64);
 
     connect(m_outlinerTree, &QTreeWidget::itemSelectionChanged, this, &MainWindow::onOutlinerItemSelected);
     connect(m_outlinerTree, &QTreeWidget::itemDoubleClicked, this, &MainWindow::onOutlinerDoubleClicked);
@@ -517,16 +600,18 @@ void MainWindow::setupOutlinerDock() {
 }
 
 void MainWindow::setupDetailsAndSystemsDock() {
-    m_detailsDock = new QDockWidget("DETAILS & WORLD SETTINGS", this);
-    m_detailsDock->setMinimumWidth(340);
+    m_detailsDock = new QDockWidget("DETAILS + WORLD SETTINGS", this);
+    m_detailsDock->setMinimumWidth(395);
 
     m_rightTabs = new QTabWidget(m_detailsDock);
 
     /* TAB 1: Context-sensitive UE5 Details Panel */
     auto* detScroll = new QScrollArea(m_rightTabs);
     detScroll->setWidgetResizable(true);
+    detScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     detScroll->setFrameShape(QFrame::NoFrame);
     m_detailsStack = new QStackedWidget(detScroll);
+    m_detailsStack->setMinimumWidth(0);
 
     /* Page 0: Empty selection */
     auto* p0 = new QWidget(m_detailsStack);
@@ -545,17 +630,29 @@ void MainWindow::setupDetailsAndSystemsDock() {
     p1v->setSpacing(8);
 
     QFormLayout* idForm = nullptr;
-    p1v->addWidget(makeCollapsibleSection(p1, "Actor Identification & Mesh", &idForm, true));
+    p1v->addWidget(makeCollapsibleSection(p1, "Actor Identification + Mesh", &idForm, true));
     m_entNameEdit = new QLineEdit(p1);
+    m_entNameEdit->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_entNameEdit->setMinimumWidth(60);
     connect(m_entNameEdit, &QLineEdit::editingFinished, this, &MainWindow::onApplyEntityInspector);
     m_entMetaLabel = new QLabel("-", p1);
+    m_entMetaLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_entMetaLabel->setMinimumWidth(60);
     m_entMetaLabel->setStyleSheet("color: #93c5fd; font-weight: 600;");
     m_entMeshAssetLabel = new QLabel("-", p1);
+    m_entMeshAssetLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_entMeshAssetLabel->setMinimumWidth(60);
     m_entMeshAssetLabel->setStyleSheet("color: #cbd5e1;");
     auto* meshBtnRow = new QHBoxLayout();
-    auto* impMeshBtn = new QPushButton("Import Mesh...", p1);
+    meshBtnRow->setSpacing(4);
+    auto* impMeshBtn = new QPushButton("Import Mesh", p1);
+    impMeshBtn->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    impMeshBtn->setMinimumWidth(60);
+    impMeshBtn->setToolTip("Import external .obj / .glb / .gltf 3D mesh");
     connect(impMeshBtn, &QPushButton::clicked, this, &MainWindow::onImportCustomMesh);
-    m_entGenLodBtn = new QPushButton("Gen 50% LOD", p1);
+    m_entGenLodBtn = new QPushButton("50% LOD", p1);
+    m_entGenLodBtn->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_entGenLodBtn->setMinimumWidth(60);
     m_entGenLodBtn->setToolTip("Generate spatially decimated 50% LOD for selected custom mesh");
     connect(m_entGenLodBtn, &QPushButton::clicked, this, &MainWindow::onGenerateSelectedLod);
     meshBtnRow->addWidget(impMeshBtn, 1);
@@ -571,21 +668,26 @@ void MainWindow::setupDetailsAndSystemsDock() {
     auto makeXyzRow = [this](QWidget* parent, QDoubleSpinBox*& sx, QDoubleSpinBox*& sy, QDoubleSpinBox*& sz,
                              double lo, double hi, double step, double resetVal) {
         auto* row = new QHBoxLayout();
-        row->setSpacing(4);
+        row->setSpacing(2);
         sx = makeAxisSpin(parent, "axisX", lo, hi, step);
         sy = makeAxisSpin(parent, "axisY", lo, hi, step);
         sz = makeAxisSpin(parent, "axisZ", lo, hi, step);
         auto* rst = new QToolButton(parent);
+        rst->setObjectName("tinyIconBtn");
         rst->setText("↺");
         rst->setToolTip("Reset axis vector");
+        rst->setFixedSize(18, 20);
         connect(rst, &QToolButton::clicked, this, [this, &sx, &sy, &sz, resetVal]() {
             sx->setValue(resetVal);
             sy->setValue(resetVal);
             sz->setValue(resetVal);
             onApplyEntityInspector();
         });
+        row->addWidget(makeAxisTag(parent, "X", "tagX"));
         row->addWidget(sx, 1);
+        row->addWidget(makeAxisTag(parent, "Y", "tagY"));
         row->addWidget(sy, 1);
+        row->addWidget(makeAxisTag(parent, "Z", "tagZ"));
         row->addWidget(sz, 1);
         row->addWidget(rst);
         return row;
@@ -600,9 +702,11 @@ void MainWindow::setupDetailsAndSystemsDock() {
     }
 
     QFormLayout* physForm = nullptr;
-    p1v->addWidget(makeCollapsibleSection(p1, "Physics & Mobility", &physForm, true));
-    m_selStaticCheck = new QCheckBox("Static Mobility (Uncheck for Movable/Dynamic)", p1);
-    m_selHasPhysCheck = new QCheckBox("Simulate Rigid Body Collision", p1);
+    p1v->addWidget(makeCollapsibleSection(p1, "Physics + Mobility", &physForm, true));
+    m_selStaticCheck = new QCheckBox("Static (Fixed)", p1);
+    m_selStaticCheck->setToolTip("Static mobility (uncheck for Movable / Dynamic)");
+    m_selHasPhysCheck = new QCheckBox("Simulate Collision", p1);
+    m_selHasPhysCheck->setToolTip("Simulate rigid-body collision & gravity");
     m_selMassSpin = makeAxisSpin(p1, nullptr, 0.1, 1000.0, 0.5);
     physForm->addRow("Mobility:", m_selStaticCheck);
     physForm->addRow("Collider:", m_selHasPhysCheck);
@@ -612,9 +716,12 @@ void MainWindow::setupDetailsAndSystemsDock() {
     connect(m_selMassSpin, &QDoubleSpinBox::editingFinished, this, &MainWindow::onApplyEntityInspector);
 
     QFormLayout* matForm = nullptr;
-    p1v->addWidget(makeCollapsibleSection(p1, "PBR Material & Textures (GGX)", &matForm, true));
+    p1v->addWidget(makeCollapsibleSection(p1, "PBR Material + Textures (GGX)", &matForm, true));
     auto* matRow = new QHBoxLayout();
+    matRow->setSpacing(4);
     m_selMatCombo = new QComboBox(p1);
+    m_selMatCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_selMatCombo->setMinimumWidth(60);
     auto* uniqBtn = new QPushButton("+ Unique", p1);
     uniqBtn->setToolTip("Clone into a unique material slot for this entity alone");
     connect(uniqBtn, &QPushButton::clicked, this, &MainWindow::onMakeMaterialUnique);
@@ -629,6 +736,8 @@ void MainWindow::setupDetailsAndSystemsDock() {
     });
 
     m_matColorBtn = new QPushButton("Base Albedo", p1);
+    m_matColorBtn->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_matColorBtn->setMinimumWidth(60);
     connect(m_matColorBtn, &QPushButton::clicked, this, &MainWindow::onPickMaterialColor);
     matForm->addRow("Albedo:", m_matColorBtn);
 
@@ -649,30 +758,40 @@ void MainWindow::setupDetailsAndSystemsDock() {
     matForm->addRow("Metallic:", mRow);
 
     auto* aoTransRow = new QHBoxLayout();
+    aoTransRow->setSpacing(4);
     m_matIorSpin = makeAxisSpin(p1, nullptr, 1.0, 3.0, 0.05);
     m_matTransmissionSpin = makeAxisSpin(p1, nullptr, 0.0, 1.0, 0.05);
     aoTransRow->addWidget(new QLabel("IOR", p1));
     aoTransRow->addWidget(m_matIorSpin, 1);
-    aoTransRow->addWidget(new QLabel("Transmission", p1));
+    aoTransRow->addWidget(new QLabel("Trans", p1));
     aoTransRow->addWidget(m_matTransmissionSpin, 1);
     matForm->addRow("Refraction:", aoTransRow);
 
     auto* uvRow = new QHBoxLayout();
+    uvRow->setSpacing(3);
     m_matUvScaleX = makeAxisSpin(p1, "axisX", 0.1, 50.0, 0.25);
     m_matUvScaleY = makeAxisSpin(p1, "axisY", 0.1, 50.0, 0.25);
+    uvRow->addWidget(makeAxisTag(p1, "U", "tagX"));
     uvRow->addWidget(m_matUvScaleX, 1);
+    uvRow->addWidget(makeAxisTag(p1, "V", "tagY"));
     uvRow->addWidget(m_matUvScaleY, 1);
     matForm->addRow("UV Tiling:", uvRow);
 
     auto* emRow = new QHBoxLayout();
+    emRow->setSpacing(2);
     m_matEmitR = makeAxisSpin(p1, "axisX", 0.0, 25.0, 0.5);
     m_matEmitG = makeAxisSpin(p1, "axisY", 0.0, 25.0, 0.5);
     m_matEmitB = makeAxisSpin(p1, "axisZ", 0.0, 25.0, 0.5);
-    emRow->addWidget(m_matEmitR); emRow->addWidget(m_matEmitG); emRow->addWidget(m_matEmitB);
+    emRow->addWidget(makeAxisTag(p1, "R", "tagX")); emRow->addWidget(m_matEmitR, 1);
+    emRow->addWidget(makeAxisTag(p1, "G", "tagY")); emRow->addWidget(m_matEmitG, 1);
+    emRow->addWidget(makeAxisTag(p1, "B", "tagZ")); emRow->addWidget(m_matEmitB, 1);
     matForm->addRow("HDR Emit:", emRow);
 
     auto* presetRow = new QHBoxLayout();
+    presetRow->setSpacing(4);
     m_matPresetCombo = new QComboBox(p1);
+    m_matPresetCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_matPresetCombo->setMinimumWidth(60);
     for (int p = 0; p < 7; ++p) {
         rmj_tex_preset tp = (rmj_tex_preset)p;
         m_matPresetCombo->addItem(QString::fromUtf8(rmj_tex_preset_name(tp)), p);
@@ -684,17 +803,23 @@ void MainWindow::setupDetailsAndSystemsDock() {
     matForm->addRow("Tex Preset:", presetRow);
 
     static const char* kTexSlotLabels[5] = {
-        "Albedo Map:", "Normal Map:", "Metal/Rough:", "AO Map:", "Emissive Map:"
+        "Albedo Map:", "Normal Map:", "Metal/Rough:", "AO Map:", "Emissive:"
     };
     for (int s = 0; s < 5; ++s) {
         auto* tRow = new QHBoxLayout();
+        tRow->setSpacing(4);
         rmj_tex_channel_kind chan = (rmj_tex_channel_kind)s;
-        m_matTexBtns[s] = new QPushButton("None (Load File...)", p1);
+        m_matTexBtns[s] = new QPushButton("None (Assign...)", p1);
+        m_matTexBtns[s]->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        m_matTexBtns[s]->setMinimumWidth(60);
+        m_matTexBtns[s]->setIconSize(QSize(16, 16));
         connect(m_matTexBtns[s], &QPushButton::clicked, this, [this, chan]() {
             onPickTextureSlot(chan);
         });
         auto* clrBtn = new QToolButton(p1);
+        clrBtn->setObjectName("tinyIconBtn");
         clrBtn->setText("×");
+        clrBtn->setFixedSize(20, 22);
         clrBtn->setToolTip("Clear Texture Slot");
         connect(clrBtn, &QToolButton::clicked, this, [this, chan]() {
             onClearTextureSlot(chan);
@@ -728,10 +853,13 @@ void MainWindow::setupDetailsAndSystemsDock() {
     lf->addRow("Actor:", m_lightTitleLabel);
 
     auto* lpRow = new QHBoxLayout();
+    lpRow->setSpacing(3);
     m_lightPosX = makeAxisSpin(p2, "axisX", -500, 500, 0.25);
     m_lightPosY = makeAxisSpin(p2, "axisY", -500, 500, 0.25);
     m_lightPosZ = makeAxisSpin(p2, "axisZ", -500, 500, 0.25);
-    lpRow->addWidget(m_lightPosX); lpRow->addWidget(m_lightPosY); lpRow->addWidget(m_lightPosZ);
+    lpRow->addWidget(makeAxisTag(p2, "X", "tagX")); lpRow->addWidget(m_lightPosX, 1);
+    lpRow->addWidget(makeAxisTag(p2, "Y", "tagY")); lpRow->addWidget(m_lightPosY, 1);
+    lpRow->addWidget(makeAxisTag(p2, "Z", "tagZ")); lpRow->addWidget(m_lightPosZ, 1);
     lf->addRow("Location:", lpRow);
 
     m_lightColorBtn = new QPushButton("Light Color", p2);
@@ -740,7 +868,8 @@ void MainWindow::setupDetailsAndSystemsDock() {
 
     m_lightIntensitySpin = makeAxisSpin(p2, nullptr, 0.0, 500.0, 2.0);
     m_lightRadiusSpin    = makeAxisSpin(p2, nullptr, 0.05, 50.0, 0.25);
-    m_lightDisableShadowsCheck = new QCheckBox("Disable Shadows (Skip 6-Face Shadow Atlas)", p2);
+    m_lightDisableShadowsCheck = new QCheckBox("Disable Shadows", p2);
+    m_lightDisableShadowsCheck->setToolTip("Skip 6-face point-light shadow atlas for this light");
     lf->addRow("Intensity (lm):", m_lightIntensitySpin);
     lf->addRow("Source Radius:", m_lightRadiusSpin);
     lf->addRow("Shadows:", m_lightDisableShadowsCheck);
@@ -768,10 +897,13 @@ void MainWindow::setupDetailsAndSystemsDock() {
     nf->addRow("Agent:", m_npcTitleLabel);
 
     auto* npRow = new QHBoxLayout();
+    npRow->setSpacing(3);
     m_npcPosX = makeAxisSpin(p3, "axisX", -500, 500, 0.25);
     m_npcPosY = makeAxisSpin(p3, "axisY", -500, 500, 0.25);
     m_npcPosZ = makeAxisSpin(p3, "axisZ", -500, 500, 0.25);
-    npRow->addWidget(m_npcPosX); npRow->addWidget(m_npcPosY); npRow->addWidget(m_npcPosZ);
+    npRow->addWidget(makeAxisTag(p3, "X", "tagX")); npRow->addWidget(m_npcPosX, 1);
+    npRow->addWidget(makeAxisTag(p3, "Y", "tagY")); npRow->addWidget(m_npcPosY, 1);
+    npRow->addWidget(makeAxisTag(p3, "Z", "tagZ")); npRow->addWidget(m_npcPosZ, 1);
     nf->addRow("Location:", npRow);
     m_npcYawSpin = makeAxisSpin(p3, nullptr, -180, 180, 5.0);
     nf->addRow("Facing Yaw°:", m_npcYawSpin);
@@ -811,7 +943,7 @@ void MainWindow::setupDetailsAndSystemsDock() {
     wv->setSpacing(8);
 
     QFormLayout* sf = nullptr;
-    wv->addWidget(makeCollapsibleSection(worldTab, "Directional Sun & Cascaded Shadow Maps", &sf, true));
+    wv->addWidget(makeCollapsibleSection(worldTab, "Directional Sun + Cascaded Shadow Maps", &sf, true));
     auto* todRow = new QHBoxLayout();
     m_todSlider = new QSlider(Qt::Horizontal, worldTab);
     m_todSlider->setRange(0, 240);
@@ -834,7 +966,7 @@ void MainWindow::setupDetailsAndSystemsDock() {
     sf->addRow("CSM Splits:", m_csmTelemetryLabel);
 
     QFormLayout* hf = nullptr;
-    wv->addWidget(makeCollapsibleSection(worldTab, "HDR Post-Process & Tonemapping", &hf, true));
+    wv->addWidget(makeCollapsibleSection(worldTab, "HDR Post-Process + Tonemapping", &hf, true));
     m_tonemapCombo = new QComboBox(worldTab);
     m_tonemapCombo->addItem("ACES Filmic (UE5 Default)", RMJ_TONEMAP_ACES_FILMIC);
     m_tonemapCombo->addItem("Reinhard", RMJ_TONEMAP_REINHARD);
@@ -854,7 +986,7 @@ void MainWindow::setupDetailsAndSystemsDock() {
     hf->addRow("HDR Luminance:", m_hdrTelemetryLabel);
 
     QFormLayout* ef = nullptr;
-    wv->addWidget(makeCollapsibleSection(worldTab, "World Physics & Landscape", &ef, true));
+    wv->addWidget(makeCollapsibleSection(worldTab, "World Physics + Landscape", &ef, true));
     auto* grRow = new QHBoxLayout();
     m_gravSlider = new QSlider(Qt::Horizontal, worldTab);
     m_gravSlider->setRange(-250, 50);
@@ -923,7 +1055,7 @@ void MainWindow::setupDetailsAndSystemsDock() {
 }
 
 void MainWindow::setupBottomDrawerDock() {
-    m_bottomDock = new QDockWidget("CONTENT DRAWER, OUTPUT LOG & PROFILER", this);
+    m_bottomDock = new QDockWidget("CONTENT DRAWER · OUTPUT LOG · PROFILER", this);
     m_bottomDock->setMinimumHeight(185);
     m_bottomTabs = new QTabWidget(m_bottomDock);
 
@@ -961,11 +1093,15 @@ void MainWindow::setupBottomDrawerDock() {
     rightV->addLayout(fRow);
 
     m_contentItems = new QListWidget(cdTab);
+    m_contentItems->setObjectName("cardGrid");
     m_contentItems->setViewMode(QListView::IconMode);
     m_contentItems->setResizeMode(QListView::Adjust);
-    m_contentItems->setSpacing(8);
-    m_contentItems->setGridSize(QSize(136, 56));
+    m_contentItems->setMovement(QListView::Static);
+    m_contentItems->setIconSize(QSize(38, 38));
+    m_contentItems->setSpacing(6);
+    m_contentItems->setGridSize(QSize(118, 92));
     m_contentItems->setWordWrap(true);
+    m_contentItems->setTextElideMode(Qt::ElideRight);
     connect(m_contentItems, &QListWidget::itemDoubleClicked, this, &MainWindow::onContentItemActivated);
     rightV->addWidget(m_contentItems, 1);
     cdH->addLayout(rightV, 1);
@@ -1011,7 +1147,7 @@ void MainWindow::setupBottomDrawerDock() {
     pv->addWidget(m_memoryStatsLabel);
     pv->addWidget(m_gpuCapsLabel);
     pv->addStretch(1);
-    m_bottomTabs->addTab(profTab, "Profiler & Stats");
+    m_bottomTabs->addTab(profTab, "Profiler · Stats");
 
     m_bottomDock->setWidget(m_bottomTabs);
     refreshContentBrowser();
@@ -1049,6 +1185,7 @@ void MainWindow::refreshAllPanels() {
     refreshPhysicsStats();
     refreshLightingAndHdrStats();
     refreshProfilerAndConsole();
+    if (m_viewport) m_viewport->requestRedraw(2);
 }
 
 void MainWindow::refreshOutliner() {
@@ -1387,11 +1524,21 @@ void MainWindow::populateMaterialInspector(u32 matId) {
         if (!m_matTexBtns[s]) continue;
         const rmj_texture_asset* ta = rmj_map_find_texture(map, texIds[s]);
         if (ta) {
-            m_matTexBtns[s]->setText(QString("%1 (%2x%3)")
-                .arg(ta->name[0] ? ta->name : "Tex").arg(ta->width).arg(ta->height));
+            if (ta->rgba8 && ta->width > 0 && ta->height > 0) {
+                QImage thumb = QImage(ta->rgba8, (int)ta->width, (int)ta->height, QImage::Format_RGBA8888)
+                                   .scaled(16, 16, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                m_matTexBtns[s]->setIcon(QIcon(QPixmap::fromImage(thumb)));
+            } else {
+                m_matTexBtns[s]->setIcon(QIcon());
+            }
+            m_matTexBtns[s]->setText(QString("%1 (%2px)")
+                .arg(ta->name[0] ? ta->name : "Tex").arg(ta->width));
+            m_matTexBtns[s]->setToolTip(QString("%1 (%2x%3)").arg(ta->name[0] ? ta->name : "Tex").arg(ta->width).arg(ta->height));
             if (s == 0 && ta->preset != RMJ_TEX_PRESET_NONE) activePreset = ta->preset;
         } else {
-            m_matTexBtns[s]->setText("None (Load File...)");
+            m_matTexBtns[s]->setIcon(QIcon());
+            m_matTexBtns[s]->setText("None (Assign...)");
+            m_matTexBtns[s]->setToolTip("Load or assign texture map");
         }
     }
     if (m_matPresetCombo) {
@@ -2163,6 +2310,7 @@ void MainWindow::onResScaleChanged(int idx) {
 void MainWindow::onPlayPauseToggled(bool checked) {
     rmj_engine_set_paused(m_engine, checked);
     m_playPauseBtn->setText(checked ? "Sim Paused" : "Sim Running");
+    if (m_viewport) m_viewport->requestRedraw(2);
 }
 
 void MainWindow::onPieToggled(bool checked) {
@@ -2216,11 +2364,13 @@ void MainWindow::onStepFrame() {
     refreshNpcTable();
     refreshPhysicsStats();
     populateInspectorForSelection();
+    if (m_viewport) m_viewport->requestRedraw(2);
 }
 
 void MainWindow::onReloadShaders() {
     bool ok = rmj_engine_reload_shaders(m_engine);
     logMessage(ok ? "Hot-reloaded GLSL shaders cleanly." : "Shader hot-reload failed.");
+    if (m_viewport) m_viewport->requestRedraw(2);
 }
 
 void MainWindow::onBudgetChanged(double ms) {
@@ -2247,6 +2397,7 @@ void MainWindow::onTimeOfDayChanged(int value) {
     if (rhi) {
         rmj_rhi_set_sun(rhi, dir, col, effInt);
         refreshLightingAndHdrStats();
+        if (m_viewport) m_viewport->requestRedraw(2);
     }
 }
 
@@ -2262,6 +2413,7 @@ void MainWindow::onTonemapChanged(int idx) {
     f32 exposure = (f32)m_exposureSlider->value() / 100.0f;
     rmj_rhi_set_tonemap(rhi, op, exposure);
     refreshLightingAndHdrStats();
+    if (m_viewport) m_viewport->requestRedraw(2);
 }
 
 void MainWindow::onExposureChanged(int value) {
@@ -2272,6 +2424,7 @@ void MainWindow::onExposureChanged(int value) {
         rmj_tonemap_op op = (rmj_tonemap_op)m_tonemapCombo->currentData().toInt();
         rmj_rhi_set_tonemap(rhi, op, exposure);
         refreshLightingAndHdrStats();
+        if (m_viewport) m_viewport->requestRedraw(2);
     }
 }
 
@@ -2458,21 +2611,70 @@ void MainWindow::refreshContentBrowser() {
     m_contentItems->clear();
     rmj_map* map = rmj_engine_get_map(m_engine);
 
+    auto makeMatCardIcon = [](rmj_vec3 albedo, f32 metallic, f32 roughness, rmj_vec3 emVec) {
+        QPixmap pm(44, 44);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        QColor base(
+            RMJ_CLAMP((int)(albedo.x * 255.0f), 0, 255),
+            RMJ_CLAMP((int)(albedo.y * 255.0f), 0, 255),
+            RMJ_CLAMP((int)(albedo.z * 255.0f), 0, 255)
+        );
+        QColor emCol(
+            RMJ_CLAMP((int)(emVec.x * 45.0f), 0, 255),
+            RMJ_CLAMP((int)(emVec.y * 45.0f), 0, 255),
+            RMJ_CLAMP((int)(emVec.z * 45.0f), 0, 255)
+        );
+        bool hasGlow = (emVec.x + emVec.y + emVec.z) > 0.1f;
+
+        p.setPen(QPen(hasGlow ? emCol.lighter(130) : QColor(44, 49, 60), 1.2));
+        p.setBrush(QColor(18, 20, 26));
+        p.drawRoundedRect(QRectF(1.0, 1.0, 42.0, 42.0), 6.0, 6.0);
+
+        QRadialGradient grad(16.0, 15.0, 17.0);
+        int specBoost = (int)((1.0f - RMJ_CLAMP(roughness, 0.05f, 1.0f)) * (110.0f + metallic * 90.0f));
+        QColor hi = base.lighter(120 + specBoost / 2);
+        QColor lo = base.darker(190);
+        grad.setColorAt(0.0, hi);
+        grad.setColorAt(0.55, base);
+        grad.setColorAt(1.0, lo);
+
+        p.setPen(QPen(QColor(255, 255, 255, 35), 1.0));
+        p.setBrush(grad);
+        p.drawEllipse(QRectF(7.0, 7.0, 30.0, 30.0));
+        return QIcon(pm);
+    };
+
+    auto makeBadgeCardIcon = [](QColor bg, QColor fg, const QString& glyph) {
+        QPixmap pm(44, 44);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(fg.darker(135), 1.2));
+        p.setBrush(bg);
+        p.drawRoundedRect(QRectF(1.5, 1.5, 41.0, 41.0), 6.0, 6.0);
+        QFont gf = p.font();
+        gf.setBold(true);
+        gf.setPointSize(glyph.size() > 2 ? 9 : 12);
+        p.setFont(gf);
+        p.setPen(fg);
+        p.drawText(QRectF(1.5, 1.5, 41.0, 41.0), Qt::AlignCenter, glyph);
+        return QIcon(pm);
+    };
+
     if (cat == 0) {
         if (map) {
             for (u32 i = 0; i < map->material_count; ++i) {
                 const rmj_material& m = map->materials[i];
                 QString mname = m.name[0] ? QString::fromUtf8(m.name) : QString("Mat_%1").arg(i);
                 if (!f.isEmpty() && !mname.toLower().contains(f)) continue;
-                QPixmap sw(28, 28);
-                sw.fill(QColor(
-                    RMJ_CLAMP((int)(m.albedo.x * 255.0f), 0, 255),
-                    RMJ_CLAMP((int)(m.albedo.y * 255.0f), 0, 255),
-                    RMJ_CLAMP((int)(m.albedo.z * 255.0f), 0, 255)
-                ));
-                auto* it = new QListWidgetItem(QIcon(sw),
-                    QString("%1 [Slot %2]\nr=%3 m=%4")
-                        .arg(mname).arg(i).arg(m.roughness, 0, 'f', 2).arg(m.metallic, 0, 'f', 2));
+                auto* it = new QListWidgetItem(
+                    makeMatCardIcon(m.albedo, m.metallic, m.roughness, m.emission),
+                    QString("%1\nS%2 · r%3").arg(mname).arg(i).arg(m.roughness, 0, 'f', 1));
+                it->setToolTip(QString("%1 [Slot %2] rough=%3 metal=%4")
+                                   .arg(mname).arg(i).arg(m.roughness, 0, 'f', 2).arg(m.metallic, 0, 'f', 2));
                 it->setData(Qt::UserRole, QString("matslot:%1").arg(i));
                 m_contentItems->addItem(it);
             }
@@ -2480,18 +2682,18 @@ void MainWindow::refreshContentBrowser() {
         for (int i = 0; i < (int)RMJ_ARRAY_COUNT(kMaterialPresets); ++i) {
             const auto& mp = kMaterialPresets[i];
             if (!f.isEmpty() && !QString::fromUtf8(mp.name).toLower().contains(f)) continue;
-            QPixmap sw(28, 28);
-            sw.fill(QColor(
-                RMJ_CLAMP((int)(mp.albedo.x * 255.0f), 0, 255),
-                RMJ_CLAMP((int)(mp.albedo.y * 255.0f), 0, 255),
-                RMJ_CLAMP((int)(mp.albedo.z * 255.0f), 0, 255)
-            ));
-            auto* it = new QListWidgetItem(QIcon(sw), QString("%1\nr=%2 m=%3").arg(mp.name).arg(mp.roughness,0,'f',2).arg(mp.metallic,0,'f',2));
+            auto* it = new QListWidgetItem(
+                makeMatCardIcon(mp.albedo, mp.metallic, mp.roughness, mp.emission),
+                QString("%1\nr%2 m%3").arg(mp.name).arg(mp.roughness, 0, 'f', 1).arg(mp.metallic, 0, 'f', 1));
+            it->setToolTip(QString("Preset %1 (double-click to apply)").arg(mp.name));
             it->setData(Qt::UserRole, QString("mat:%1").arg(i));
             m_contentItems->addItem(it);
         }
     } else if (cat == 1) {
-        auto* impIt = new QListWidgetItem("+ Import Mesh\n(.obj / .glb / .gltf)");
+        auto* impIt = new QListWidgetItem(
+            makeBadgeCardIcon(QColor(22, 52, 42), QColor(74, 222, 128), "+OBJ"),
+            "Import Mesh");
+        impIt->setToolTip("Import external .obj / .glb / .gltf 3D mesh");
         impIt->setData(Qt::UserRole, QStringLiteral("import_mesh"));
         m_contentItems->addItem(impIt);
 
@@ -2501,39 +2703,47 @@ void MainWindow::refreshContentBrowser() {
                 QString mname = cm.name[0] ? QString::fromUtf8(cm.name) : QString("Mesh_%1").arg(cm.id);
                 if (!f.isEmpty() && !mname.toLower().contains(f)) continue;
                 auto* it = new QListWidgetItem(
-                    QString("%1\n[%2v / %3t]")
-                        .arg(mname).arg(cm.vertex_count).arg(cm.index_count / 3U));
+                    makeBadgeCardIcon(QColor(34, 48, 68), QColor(125, 211, 252), "3D"),
+                    QString("%1\n%2 tris").arg(mname).arg(cm.index_count / 3U));
+                it->setToolTip(QString("%1 (%2 verts, %3 tris)").arg(mname).arg(cm.vertex_count).arg(cm.index_count / 3U));
                 it->setData(Qt::UserRole, QString("custom_mesh:%1").arg(cm.id));
                 m_contentItems->addItem(it);
             }
         }
         for (const auto& pp : kPlacePresets) {
             if (!f.isEmpty() && !QString::fromUtf8(pp.label).toLower().contains(f)) continue;
-            auto* it = new QListWidgetItem(QString("%1\n[%2]").arg(pp.label).arg(pp.category));
+            auto* it = new QListWidgetItem(
+                makeBadgeCardIcon(QColor(28, 34, 46), QColor(147, 197, 253), "ACT"),
+                QString::fromUtf8(pp.label));
+            it->setToolTip(QString("%1 — %2").arg(pp.label).arg(pp.desc));
             it->setData(Qt::UserRole, QString("spawn:%1").arg(pp.id));
             m_contentItems->addItem(it);
         }
     } else if (cat == 2) {
-        auto* impTex = new QListWidgetItem("+ Load Albedo\n(PNG / TGA / BMP)");
+        auto* impTex = new QListWidgetItem(
+            makeBadgeCardIcon(QColor(22, 52, 42), QColor(74, 222, 128), "+TEX"),
+            "Load Texture");
+        impTex->setToolTip("Load PNG / TGA / BMP / PPM texture map");
         impTex->setData(Qt::UserRole, QStringLiteral("import_tex"));
         m_contentItems->addItem(impTex);
 
         if (map) {
-            static const char* chNames[5] = {"Albedo", "Normal", "MetalRough", "AO", "Emissive"};
+            static const char* chNames[5] = {"Albedo", "Normal", "M/R", "AO", "Emit"};
             for (u32 i = 0; i < map->texture_count; ++i) {
                 const rmj_texture_asset& ta = map->textures[i];
                 QString tname = ta.name[0] ? QString::fromUtf8(ta.name) : QString("Tex_%1").arg(ta.id);
                 if (!f.isEmpty() && !tname.toLower().contains(f)) continue;
-                QImage thumb;
+                QIcon ic;
                 if (ta.rgba8 && ta.width > 0 && ta.height > 0) {
-                    thumb = QImage(ta.rgba8, (int)ta.width, (int)ta.height, QImage::Format_RGBA8888)
-                                .scaled(28, 28, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                    QImage thumb = QImage(ta.rgba8, (int)ta.width, (int)ta.height, QImage::Format_RGBA8888)
+                                       .scaled(44, 44, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                    ic = QIcon(QPixmap::fromImage(thumb));
+                } else {
+                    ic = makeBadgeCardIcon(QColor(34, 38, 48), QColor(148, 163, 184), "IMG");
                 }
                 const char* cstr = ((u32)ta.channel < 5U) ? chNames[ta.channel] : "Tex";
-                auto* it = thumb.isNull()
-                    ? new QListWidgetItem(QString("%1\n[%2 %3x%4]").arg(tname).arg(cstr).arg(ta.width).arg(ta.height))
-                    : new QListWidgetItem(QIcon(QPixmap::fromImage(thumb)),
-                                          QString("%1\n[%2 %3x%4]").arg(tname).arg(cstr).arg(ta.width).arg(ta.height));
+                auto* it = new QListWidgetItem(ic, QString("%1\n%2 %3").arg(tname).arg(cstr).arg(ta.width));
+                it->setToolTip(QString("%1 [%2 %3x%4]").arg(tname).arg(cstr).arg(ta.width).arg(ta.height));
                 it->setData(Qt::UserRole, QString("tex:%1").arg(ta.id));
                 m_contentItems->addItem(it);
             }
@@ -2543,12 +2753,16 @@ void MainWindow::refreshContentBrowser() {
         QStringList maps = d.entryList({"*.rmjmap"}, QDir::Files);
         for (const QString& mf : maps) {
             if (!f.isEmpty() && !mf.toLower().contains(f)) continue;
-            auto* it = new QListWidgetItem(QString("%1\n[Level Map]").arg(mf));
+            auto* it = new QListWidgetItem(
+                makeBadgeCardIcon(QColor(48, 38, 22), QColor(251, 191, 36), "MAP"),
+                mf);
             it->setData(Qt::UserRole, QString("map:%1").arg(d.filePath(mf)));
             m_contentItems->addItem(it);
         }
         if (m_contentItems->count() == 0) {
-            auto* info = new QListWidgetItem("No .rmjmap files\nin workspace yet\n(Use File->Save)");
+            auto* info = new QListWidgetItem(
+                makeBadgeCardIcon(QColor(30, 32, 38), QColor(113, 113, 122), "---"),
+                "No .rmjmap");
             m_contentItems->addItem(info);
         }
     } else {
@@ -2556,7 +2770,10 @@ void MainWindow::refreshContentBrowser() {
         QStringList shs = sd.entryList({"*.vert", "*.frag", "*.glsl"}, QDir::Files);
         for (const QString& sf : shs) {
             if (!f.isEmpty() && !sf.toLower().contains(f)) continue;
-            auto* it = new QListWidgetItem(QString("%1\n[GLSL Shader]").arg(sf));
+            auto* it = new QListWidgetItem(
+                makeBadgeCardIcon(QColor(42, 30, 56), QColor(192, 132, 252), "SHD"),
+                sf);
+            it->setToolTip("Double-click to hot-reload shaders");
             it->setData(Qt::UserRole, QStringLiteral("shader_reload"));
             m_contentItems->addItem(it);
         }

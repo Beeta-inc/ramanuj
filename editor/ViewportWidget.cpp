@@ -23,6 +23,7 @@ ViewportWidget::ViewportWidget(rmj_engine* engine, QWidget* parent)
     setupOverlayToolbar();
 
     connect(&m_timer, &QTimer::timeout, this, &ViewportWidget::onTick);
+    m_timer.setSingleShot(true);
     m_timer.start(16);
 }
 
@@ -30,8 +31,8 @@ void ViewportWidget::setupOverlayToolbar() {
     m_overlayBar = new QFrame(this);
     m_overlayBar->setObjectName("vpToolbar");
     auto* hb = new QHBoxLayout(m_overlayBar);
-    hb->setContentsMargins(8, 4, 8, 4);
-    hb->setSpacing(5);
+    hb->setContentsMargins(6, 3, 6, 3);
+    hb->setSpacing(4);
 
     m_vpViewCombo = new QComboBox(m_overlayBar);
     m_vpViewCombo->addItem("Perspective", (int)ViewPreset::Perspective);
@@ -45,7 +46,7 @@ void ViewportWidget::setupOverlayToolbar() {
     hb->addWidget(m_vpViewCombo);
 
     m_vpShadingCombo = new QComboBox(m_overlayBar);
-    m_vpShadingCombo->addItem("Lit (PBR+CSM)", (int)ShadingMode::Lit);
+    m_vpShadingCombo->addItem("Lit (PBR)",     (int)ShadingMode::Lit);
     m_vpShadingCombo->addItem("Wireframe",     (int)ShadingMode::Wireframe);
     m_vpShadingCombo->addItem("Raytrace BVH",  (int)ShadingMode::Raytrace);
     m_vpShadingCombo->addItem("Path Trace GI", (int)ShadingMode::PathTrace);
@@ -59,7 +60,7 @@ void ViewportWidget::setupOverlayToolbar() {
 
     m_vpGridBtn = new QPushButton("Grid", m_overlayBar);
     m_vpGridBtn->setCheckable(true);
-    m_vpGridBtn->setChecked(true);
+    m_vpGridBtn->setChecked(false);
     m_vpGridBtn->setToolTip("Toggle 1m / 5m 3D Reference Grid");
     connect(m_vpGridBtn, &QPushButton::toggled, this, &ViewportWidget::setShowGrid);
     hb->addWidget(m_vpGridBtn);
@@ -171,11 +172,22 @@ void ViewportWidget::syncOverlayToolbarUi() {
 void ViewportWidget::setResolutionScale(float scale) {
     m_resScale = RMJ_CLAMP(scale, 0.25f, 1.0f);
     syncEngineSize();
+    requestRedraw(2);
 }
 
 void ViewportWidget::setLastRaycastResult(const rmj_physics_hit& hit) {
     m_lastRayHit = hit;
     m_hasRayHit = true;
+    update();
+}
+
+void ViewportWidget::requestRedraw(int frames) {
+    if (frames < 1) frames = 1;
+    if (m_forceRenderFrames < frames) m_forceRenderFrames = frames;
+    if (m_timer.isActive() && m_timer.remainingTime() > 20) {
+        m_timer.start(1);
+    }
+    update();
 }
 
 void ViewportWidget::setSelection(EditorSelection sel) {
@@ -228,18 +240,21 @@ void ViewportWidget::setShowHud(bool show) {
 
 void ViewportWidget::setPieActive(bool active) {
     m_pieActive = active;
-    update();
+    requestRedraw(2);
 }
 
 void ViewportWidget::setShadingMode(ShadingMode mode) {
     m_shadingMode = mode;
+    m_rtFastPreviewActive = false;
+    m_rtSettleCountdown = 0;
     if (m_engine) {
         if (mode == ShadingMode::Raytrace) rmj_engine_set_render_mode(m_engine, RMJ_RENDER_RAYTRACE);
         else if (mode == ShadingMode::PathTrace) rmj_engine_set_render_mode(m_engine, RMJ_RENDER_PATHTRACE);
         else rmj_engine_set_render_mode(m_engine, RMJ_RENDER_RASTER);
     }
+    syncEngineSize();
     syncOverlayToolbarUi();
-    update();
+    requestRedraw(2);
 }
 
 void ViewportWidget::setViewPreset(ViewPreset preset) {
@@ -261,7 +276,7 @@ void ViewportWidget::setViewPreset(ViewPreset preset) {
             break;
     }
     syncOverlayToolbarUi();
-    update();
+    requestRedraw(2);
 }
 
 void ViewportWidget::resetCamera() {
@@ -291,12 +306,15 @@ void ViewportWidget::focusOnSelection() {
     rmj_engine_set_camera(m_engine, rmj_v3(pos.x, pos.y + dist * 0.42f, pos.z + dist), 0.0f, -0.35f);
     m_viewPreset = ViewPreset::Perspective;
     syncOverlayToolbarUi();
+    requestRedraw(2);
 }
 
 void ViewportWidget::syncEngineSize() {
     if (!m_engine) return;
-    u32 w = (u32)(width() * m_resScale);
-    u32 h = (u32)(height() * m_resScale);
+    bool isRtOrPt = (m_shadingMode == ShadingMode::Raytrace || m_shadingMode == ShadingMode::PathTrace);
+    float effScale = (m_rtFastPreviewActive && isRtOrPt) ? RMJ_MIN(m_resScale, 0.35f) : m_resScale;
+    u32 w = (u32)(width() * effScale);
+    u32 h = (u32)(height() * effScale);
     if (w < 64) w = 64;
     if (h < 64) h = 64;
     rmj_engine_resize(m_engine, w, h);
@@ -304,26 +322,81 @@ void ViewportWidget::syncEngineSize() {
 
 void ViewportWidget::onTick() {
     if (!m_engine) return;
-    rmj_input_state scaled = m_input;
-    scaled.mouse_dx *= m_camSpeedMult;
-    scaled.mouse_dy *= m_camSpeedMult;
-    rmj_engine_inject_input(m_engine, &scaled);
-    m_input.mouse_dx = 0.0f;
-    m_input.mouse_dy = 0.0f;
 
-    rmj_engine_step(m_engine, 0.016f);
+    bool keysHeld = false;
+    for (int k = 0; k < RMJ_KEY_COUNT; ++k) {
+        if (m_input.keys[k]) {
+            keysHeld = true;
+            break;
+        }
+    }
+    bool mouseMoved = (std::fabs(m_input.mouse_dx) > 0.01f) || (std::fabs(m_input.mouse_dy) > 0.01f);
+    bool interacting = m_input.mouse_right || m_orbitDragging || m_panDragging || (m_dragAxis >= 0) || keysHeld || mouseMoved;
+    bool isRtOrPt = (m_shadingMode == ShadingMode::Raytrace || m_shadingMode == ShadingMode::PathTrace);
 
-    if (m_shadingMode != ShadingMode::Wireframe) {
-        u32 fw = 0, fh = 0;
-        const u8* rgba = rmj_rhi_get_framebuffer_rgba8(rmj_engine_get_rhi(m_engine), &fw, &fh);
-        if (rgba && fw > 0 && fh > 0) {
-            QImage img(rgba, (int)fw, (int)fh, (int)(fw * 4), QImage::Format_RGBA8888);
-            m_frameImage = img.copy();
+    if (isRtOrPt && interacting) {
+        if (!m_rtFastPreviewActive && m_resScale > 0.36f) {
+            m_rtFastPreviewActive = true;
+            syncEngineSize();
+        }
+        m_rtSettleCountdown = 8;
+        m_forceRenderFrames = RMJ_MAX(m_forceRenderFrames, 1);
+    } else if (m_rtFastPreviewActive) {
+        if (--m_rtSettleCountdown <= 0) {
+            m_rtFastPreviewActive = false;
+            syncEngineSize();
+            m_forceRenderFrames = RMJ_MAX(m_forceRenderFrames, 2);
+        } else {
+            m_forceRenderFrames = RMJ_MAX(m_forceRenderFrames, 1);
         }
     }
 
-    emit frameStepped();
-    update();
+    rmj_engine_stats stats = rmj_engine_get_stats(m_engine);
+    bool simPlaying = !rmj_engine_is_paused(m_engine);
+    bool ptAccumulating = (m_shadingMode == ShadingMode::PathTrace) && (stats.pt_samples < 64U);
+    bool needRender = simPlaying || interacting || (m_forceRenderFrames > 0) || ptAccumulating;
+
+    if (needRender) {
+        rmj_input_state scaled = m_input;
+        scaled.mouse_dx *= m_camSpeedMult;
+        scaled.mouse_dy *= m_camSpeedMult;
+        rmj_engine_inject_input(m_engine, &scaled);
+        m_input.mouse_dx = 0.0f;
+        m_input.mouse_dy = 0.0f;
+
+        rmj_engine_step(m_engine, 0.016f);
+        if (m_forceRenderFrames > 0) m_forceRenderFrames--;
+
+        if (m_shadingMode != ShadingMode::Wireframe) {
+            u32 fw = 0, fh = 0;
+            const u8* rgba = rmj_rhi_get_framebuffer_rgba8(rmj_engine_get_rhi(m_engine), &fw, &fh);
+            if (rgba && fw > 0 && fh > 0) {
+                if (m_frameImage.width() != (int)fw || m_frameImage.height() != (int)fh ||
+                    m_frameImage.format() != QImage::Format_RGBA8888) {
+                    m_frameImage = QImage((int)fw, (int)fh, QImage::Format_RGBA8888);
+                }
+                const size_t rowBytes = (size_t)fw * 4U;
+                if ((size_t)m_frameImage.bytesPerLine() == rowBytes) {
+                    std::memcpy(m_frameImage.bits(), rgba, rowBytes * (size_t)fh);
+                } else {
+                    for (u32 y = 0; y < fh; ++y) {
+                        std::memcpy(m_frameImage.scanLine((int)y), rgba + (size_t)y * rowBytes, rowBytes);
+                    }
+                }
+            }
+        }
+
+        emit frameStepped();
+        update();
+    }
+
+    int nextDelayMs = 90;
+    if (simPlaying || interacting || m_forceRenderFrames > 0) {
+        nextDelayMs = isRtOrPt ? (m_rtFastPreviewActive ? 16 : 24) : 16;
+    } else if (ptAccumulating) {
+        nextDelayMs = 28;
+    }
+    m_timer.start(nextDelayMs);
 }
 
 void ViewportWidget::computeCameraMatrices(rmj_mat4& outView, rmj_mat4& outProj, rmj_vec3& outPos) const {
@@ -793,10 +866,25 @@ void ViewportWidget::drawLightMarkers(QPainter& p, const rmj_mat4& vp) {
             RMJ_CLAMP((int)(l.color.y * 255.0f), 0, 255),
             RMJ_CLAMP((int)(l.color.z * 255.0f), 0, 255)
         );
-        p.setBrush(QColor(lc.red(), lc.green(), lc.blue(), 190));
-        p.setPen(QPen(selected ? QColor(251, 191, 36) : QColor(245, 245, 245), selected ? 2.2 : 1.2));
-        p.drawEllipse(pt, 7.0, 7.0);
-        p.drawText(pt + QPointF(10, 4), QString("L#%1").arg(i));
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(lc.red(), lc.green(), lc.blue(), selected ? 85 : 42));
+        p.drawEllipse(pt, selected ? 14.0 : 11.0, selected ? 14.0 : 11.0);
+
+        p.setBrush(QColor(lc.red(), lc.green(), lc.blue(), 225));
+        p.setPen(QPen(selected ? QColor(251, 191, 36) : QColor(235, 240, 248, 220), selected ? 2.2 : 1.2));
+        p.drawEllipse(pt, 6.0, 6.0);
+
+        QString tag = QString("L%1").arg(i);
+        QFont tf = font();
+        tf.setPointSize(7);
+        tf.setBold(selected);
+        p.setFont(tf);
+        QRectF pill(pt.x() + 9.0, pt.y() - 8.0, 24.0, 15.0);
+        p.setPen(QPen(selected ? QColor(251, 191, 36, 200) : QColor(45, 50, 62, 180), 1.0));
+        p.setBrush(QColor(13, 15, 20, 195));
+        p.drawRoundedRect(pill, 3.0, 3.0);
+        p.setPen(selected ? QColor(253, 224, 71) : QColor(216, 222, 233));
+        p.drawText(pill, Qt::AlignCenter, tag);
     }
 }
 
@@ -971,65 +1059,78 @@ void ViewportWidget::drawHudOverlay(QPainter& p) {
     int topOffset = m_overlayBar ? (m_overlayBar->y() + m_overlayBar->height() + 8) : 12;
 
     if (m_pieActive) {
-        p.setPen(QPen(QColor(43, 182, 115), 3));
+        p.setPen(QPen(QColor(43, 182, 115), 2));
         p.setBrush(Qt::NoBrush);
         p.drawRect(rect().adjusted(1, 1, -2, -2));
 
-        QRect pieBadge(width() / 2 - 140, topOffset, 280, 24);
+        QRect pieBadge(width() / 2 - 125, topOffset, 250, 22);
         p.setPen(QPen(QColor(43, 182, 115), 1));
         p.setBrush(QColor(14, 42, 28, 220));
-        p.drawRoundedRect(pieBadge, 12, 12);
+        p.drawRoundedRect(pieBadge, 11, 11);
         p.setPen(QColor(167, 243, 208));
-        p.drawText(pieBadge, Qt::AlignCenter, "▶ PIE RUNNING — Stop to Rollback");
+        p.drawText(pieBadge, Qt::AlignCenter, "PIE RUNNING — Stop to Rollback");
     }
 
     if (!m_showHud) return;
 
-    const char* modeStr = "Lit HDR PBR+CSM";
+    const char* modeStr = "Lit PBR";
     if (m_shadingMode == ShadingMode::Wireframe) modeStr = "Wireframe";
-    else if (st.active_mode == RMJ_RENDER_RAYTRACE) modeStr = "Raytrace (BVH/RT)";
-    else if (st.active_mode == RMJ_RENDER_PATHTRACE) modeStr = "Path Trace (MC GI)";
+    else if (st.active_mode == RMJ_RENDER_RAYTRACE) modeStr = "Raytrace BVH";
+    else if (st.active_mode == RMJ_RENDER_PATHTRACE) modeStr = "Path Trace GI";
     const char* backStr = (st.active_backend == RMJ_BACKEND_VULKAN) ? "Vulkan" : "OpenGL";
 
-    QRect hudRect(12, topOffset, 420, 68);
-    p.setPen(QPen(QColor(50, 56, 68, 200), 1));
-    p.setBrush(QColor(14, 16, 20, 195));
-    p.drawRoundedRect(hudRect, 5, 5);
+    QString l1 = QString("%1 | %2 | %3 FPS (%4ms)")
+                     .arg(backStr).arg(modeStr)
+                     .arg(st.fps, 0, 'f', 1).arg(st.frame_time_ms, 0, 'f', 1);
+    if (m_rtFastPreviewActive) l1 += " [Draft]";
+    QString l2 = QString("Vis %1/%2  Bodies %3  PT %4 spp  %5")
+                     .arg(st.cull.visible_instances).arg(st.cull.total_instances)
+                     .arg(st.physics.body_count).arg(st.pt_samples)
+                     .arg(rmj_engine_is_paused(m_engine) ? "EDIT" : "LIVE");
 
     QFont f = font();
     f.setFamily("Monospace");
     f.setPointSize(8);
     p.setFont(f);
+    QFontMetrics fm(f);
+    int hudW = RMJ_MAX(fm.horizontalAdvance(l1), fm.horizontalAdvance(l2)) + 24;
 
-    QString l1 = QString("%1 | %2 | %3 FPS (%4ms)")
-                     .arg(backStr).arg(modeStr)
-                     .arg(st.fps, 0, 'f', 1).arg(st.frame_time_ms, 0, 'f', 2);
-    QString l2 = QString("Vis:%1/%2 (F:-%3 O:-%4) | Bodies:%5 | NPCs:%6")
-                     .arg(st.cull.visible_instances).arg(st.cull.total_instances)
-                     .arg(st.cull.frustum_culled).arg(st.cull.occlusion_culled)
-                     .arg(st.physics.body_count).arg(st.npc.total_npcs);
-    QString l3 = QString("Cam:(%1,%2,%3) | %4 | PT:%5 spp")
-                     .arg(cpos.x, 0, 'f', 1).arg(cpos.y, 0, 'f', 1).arg(cpos.z, 0, 'f', 1)
-                     .arg(rmj_engine_is_paused(m_engine) ? "EDIT PAUSED" : "SIM LIVE")
-                     .arg(st.pt_samples);
+    QRect hudRect(10, topOffset, RMJ_MIN(hudW, RMJ_MAX(220, width() - 24)), 44);
+    p.setPen(QPen(QColor(42, 47, 58, 215), 1));
+    p.setBrush(QColor(13, 15, 20, 215));
+    p.drawRoundedRect(hudRect, 5, 5);
 
-    p.setPen(QColor(226, 232, 240));
-    p.drawText(22, topOffset + 18, l1);
-    p.setPen(QColor(148, 163, 184));
-    p.drawText(22, topOffset + 37, l2);
-    p.setPen(rmj_engine_is_paused(m_engine) ? QColor(251, 191, 36) : QColor(52, 211, 153));
-    p.drawText(22, topOffset + 56, l3);
+    p.setPen(QColor(229, 234, 242));
+    p.drawText(hudRect.left() + 10, topOffset + 17, l1);
+    p.setPen(rmj_engine_is_paused(m_engine) ? QColor(156, 168, 186) : QColor(74, 222, 128));
+    p.drawText(hudRect.left() + 10, topOffset + 35, l2);
 
-    QString hint = "WASD+QE Fly | RMB Look | Alt+LMB Orbit | MMB Pan | Q/W/E/R Tools | G World/Local | Ctrl+Space Content";
-    p.setPen(QColor(156, 163, 175, 200));
-    p.drawText(QRect(12, height() - 26, width() - 95, 20), Qt::AlignLeft | Qt::AlignVCenter, hint);
+    QString hint = "RMB Look | WASD+QE Fly | Alt+LMB Orbit | MMB Pan | Q/W/E/R Tools | G Space | F Focus";
+    QFont hf = font();
+    hf.setPointSize(8);
+    p.setFont(hf);
+    QFontMetrics hfm(hf);
+    int maxHintW = RMJ_MAX(140, width() - 92);
+    QString elidedHint = hfm.elidedText(hint, Qt::ElideRight, maxHintW - 18);
+    int pillW = RMJ_MIN(maxHintW, hfm.horizontalAdvance(elidedHint) + 18);
+    QRect hintPill(10, height() - 30, pillW, 21);
+    p.setPen(QPen(QColor(40, 44, 54, 205), 1));
+    p.setBrush(QColor(12, 14, 18, 218));
+    p.drawRoundedRect(hintPill, 5, 5);
+    p.setPen(QColor(203, 213, 225));
+    p.drawText(hintPill, Qt::AlignCenter, elidedHint);
 
     if (m_hasRayHit) {
         QString rtxt = m_lastRayHit.hit
             ? QString("Ray Hit Body #%1 @ %2m").arg(m_lastRayHit.body_id).arg(m_lastRayHit.distance, 0, 'f', 2)
             : QString("Ray -> Miss");
+        int rw = hfm.horizontalAdvance(rtxt) + 16;
+        QRect rPill(10, height() - 56, rw, 20);
+        p.setPen(QPen(QColor(34, 197, 94, 180), 1));
+        p.setBrush(QColor(12, 22, 18, 220));
+        p.drawRoundedRect(rPill, 4, 4);
         p.setPen(QColor(110, 231, 183));
-        p.drawText(12, height() - 32, rtxt);
+        p.drawText(rPill, Qt::AlignCenter, rtxt);
     }
 }
 
@@ -1063,9 +1164,10 @@ void ViewportWidget::paintEvent(QPaintEvent* event) {
 void ViewportWidget::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
     if (m_overlayBar) {
-        m_overlayBar->setGeometry(8, 8, RMJ_MAX(300, width() - 16), 34);
+        m_overlayBar->setGeometry(8, 6, RMJ_MAX(300, width() - 16), 30);
     }
     syncEngineSize();
+    requestRedraw(2);
 }
 
 rmj_key ViewportWidget::mapQtKey(int key) const {
@@ -1121,7 +1223,10 @@ void ViewportWidget::keyPressEvent(QKeyEvent* event) {
     if (event->key() == Qt::Key_3) { setShadingMode(ShadingMode::PathTrace); emit shadingModeRequested(ShadingMode::PathTrace); }
 
     rmj_key k = mapQtKey(event->key());
-    if (k != RMJ_KEY_NONE) m_input.keys[k] = true;
+    if (k != RMJ_KEY_NONE) {
+        m_input.keys[k] = true;
+        requestRedraw(2);
+    }
     QWidget::keyPressEvent(event);
 }
 
@@ -1247,6 +1352,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
         };
         rmj_vec3 nextCam = rmj_v3_sub(m_orbitPivot, rmj_v3_scale(fwd, dist));
         rmj_engine_set_camera(m_engine, nextCam, yaw, pitch);
+        requestRedraw(1);
     } else if (m_panDragging && m_hasLastMouse && m_engine) {
         QPoint delta = event->pos() - m_lastMouse;
         m_lastMouse = event->pos();
@@ -1264,11 +1370,13 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
         cam = rmj_v3_add(cam, rmj_v3_scale(right, -(float)delta.x() * panScale));
         cam = rmj_v3_add(cam, rmj_v3_scale(up,     (float)delta.y() * panScale));
         rmj_engine_set_camera(m_engine, cam, yaw, pitch);
+        requestRedraw(1);
     } else if (m_input.mouse_right && m_hasLastMouse) {
         QPoint delta = event->pos() - m_lastMouse;
         m_input.mouse_dx += (float)delta.x();
         m_input.mouse_dy += (float)delta.y();
         m_lastMouse = event->pos();
+        requestRedraw(1);
     } else if (m_dragAxis >= 0 && m_selection.isValid()) {
         rmj_map* map = rmj_engine_get_map(m_engine);
         rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
@@ -1442,5 +1550,6 @@ void ViewportWidget::wheelEvent(QWheelEvent* event) {
     float step = (float)event->angleDelta().y() * 0.01f * m_camSpeedMult;
     cam = rmj_v3_add(cam, rmj_v3_scale(fwd, step));
     rmj_engine_set_camera(m_engine, cam, yaw, pitch);
+    requestRedraw(2);
     event->accept();
 }
