@@ -20,6 +20,10 @@
 #include "EditorCommands.hpp"
 #include "ViewportWidget.hpp"
 
+namespace rmj_ui {
+class TourOverlayWidget;
+}
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
@@ -39,6 +43,8 @@ public:
     u32 importMeshFile(const QString& path, bool spawnIntoScene = true);
 
 public slots:
+    void onOpenProjectHub();
+    void onStartTour();
     void onTimeOfDayChanged(int value);
     void onTonemapChanged(int idx);
     void onExposureChanged(int value);
@@ -57,11 +63,15 @@ public slots:
     void onGenerateSelectedLod();
     void onApplyPbrTexturePreset();
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private slots:
     void onNewStudioFloorMap();
     void onOpenMap();
     void onSaveMap();
     void onImportCustomMesh();
+    void openImportDialog(const QString& initialPath);
     void onExportPpm();
     void onResetDemo();
 
@@ -77,6 +87,7 @@ private slots:
     void onOutlinerContextMenu(const QPoint& pos);
     void onViewportSelectionPicked(EditorSelection sel);
     void onViewportActorDragging(EditorSelection sel);
+    void onViewportFileDropped(const QString& path);
     void onEntityTransformCommitted(u32 entityId, EntityTransformSnapshot before, EntityTransformSnapshot after);
     void onLightMovedCommitted(u32 lightIdx, rmj_pt_light before, rmj_pt_light after);
     void onNpcMovedCommitted(u32 npcId, rmj_vec3 beforePos, f32 beforeYaw, rmj_vec3 afterPos, f32 afterYaw);
@@ -116,6 +127,7 @@ private:
     void setupOutlinerDock();
     void setupDetailsAndSystemsDock();
     void setupBottomDrawerDock();
+    void setupTourGuide();
 
     void refreshOutliner();
     void populateInspectorForSelection();
@@ -135,6 +147,7 @@ private:
     rmj_engine* m_engine;
     ViewportWidget* m_viewport = nullptr;
     QUndoStack* m_undoStack = nullptr;
+    rmj_ui::TourOverlayWidget* m_tourOverlay = nullptr;
     rmj_map* m_pieSnapshot = nullptr;
     rmj_vec3 m_pieSavedCamPos{};
     f32 m_pieSavedCamYaw = 0.0f;
@@ -147,6 +160,9 @@ private:
     QDockWidget* m_bottomDock = nullptr;
 
     /* Main Toolbar */
+    QPushButton* m_importBtn = nullptr;
+    QToolButton* m_levelBtn = nullptr;
+    QPushButton* m_tourBtn = nullptr;
     QPushButton* m_pieBtn = nullptr;
     QPushButton* m_playPauseBtn = nullptr;
     QComboBox* m_modeCombo = nullptr;
@@ -250,6 +266,12 @@ private:
     QLabel* m_profZonesLabel = nullptr;
     QLabel* m_memoryStatsLabel = nullptr;
     QLabel* m_gpuCapsLabel = nullptr;
+
+    QLineEdit* m_detailsFilter = nullptr;
+    QList<QWidget*> m_entitySections;
+    QLabel* m_sbBackendLbl = nullptr;
+    QLabel* m_sbSceneLbl = nullptr;
+    QLabel* m_sbSelLbl = nullptr;
 
     EditorSelection m_selection{};
     int m_uiUpdateDepth = 0;

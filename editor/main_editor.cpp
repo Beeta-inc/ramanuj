@@ -5,8 +5,11 @@
 #include <cstring>
 
 #include "BrandAssets.hpp"
+#include "ImportAssetDialog.hpp"
 #include "MainWindow.hpp"
 #include "Theme.hpp"
+#include "TourOverlay.hpp"
+#include "ZeroProjectDialog.hpp"
 
 static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
     /* 0. Verify engine logo asset resolution, monogram icon crop, and splash builder */
@@ -144,6 +147,37 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
     if (!map || map->entity_count != 0 || map->light_count != 1) return 1;
     win.refreshAllPanels();
     QApplication::processEvents();
+
+    /* 9. Verify Blender-grade AssetImportDialog, ZeroProjectDialog & TourOverlay */
+    {
+        const char* impObj = "/tmp/rmj_import_test.obj";
+        FILE* f = std::fopen(impObj, "wb");
+        if (!f) return 1;
+        std::fprintf(f,
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nv 0 0 2\n"
+            "f 1 2 5\nf 2 3 5\nf 3 4 5\nf 4 1 5\nf 1 3 2\nf 1 4 3\n");
+        std::fclose(f);
+        rmj_ui::AssetImportDialog dlg(QString::fromUtf8(impObj), &win);
+        std::remove(impObj);
+        if (!dlg.hasValidMesh()) return 1;
+        rmj_ui::MeshImportOptions opts = dlg.options();
+        opts.convertZUpToYUp = false;
+        opts.unitScale = 1.0;
+        opts.pivotMode = 2; /* Ground Y=0 */
+        rmj_mesh_asset outMesh{};
+        rmj_ui::applyMeshTransformPipeline(dlg.rawMesh(), opts, &outMesh);
+        if (outMesh.vertex_count == 0U || std::fabs(outMesh.bounds.min.y) > 1e-3f) {
+            rmj_mesh_asset_free(&outMesh);
+            return 1;
+        }
+        rmj_mesh_asset_free(&outMesh);
+
+        rmj_ui::ZeroProjectDialog hub(&win);
+        Q_UNUSED(hub);
+        win.onStartTour();
+        QApplication::processEvents();
+    }
+
     u32 fw = 0, fh = 0;
     const u8* rgba = rmj_rhi_get_framebuffer_rgba8(rmj_engine_get_rhi(eng), &fw, &fh);
     return (rgba && fw > 0 && fh > 0) ? 0 : 1;
@@ -161,14 +195,23 @@ int main(int argc, char** argv) {
     bool smokeTest = false;
     const char* mapPath = nullptr;
     const char* dumpUiPath = nullptr;
+    const char* dumpImportPath = nullptr;
+    const char* dumpHubPath = nullptr;
+    const char* dumpTourPath = nullptr;
+    const char* dumpEmptyPath = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) smokeTest = true;
         else if (std::strncmp(argv[i], "--map=", 6) == 0) mapPath = argv[i] + 6;
         else if (std::strncmp(argv[i], "--dump-ui=", 10) == 0) dumpUiPath = argv[i] + 10;
+        else if (std::strncmp(argv[i], "--dump-import=", 14) == 0) dumpImportPath = argv[i] + 14;
+        else if (std::strncmp(argv[i], "--dump-hub=", 11) == 0) dumpHubPath = argv[i] + 11;
+        else if (std::strncmp(argv[i], "--dump-tour=", 12) == 0) dumpTourPath = argv[i] + 12;
+        else if (std::strncmp(argv[i], "--dump-empty=", 13) == 0) dumpEmptyPath = argv[i] + 13;
     }
 
+    const bool anyDump = dumpUiPath || dumpImportPath || dumpHubPath || dumpTourPath || dumpEmptyPath;
     QSplashScreen splash;
-    if (!smokeTest && !dumpUiPath) {
+    if (!smokeTest && !anyDump) {
         splash.setPixmap(rmj_ui::buildBrandedSplashPixmap());
         splash.show();
         splash.showMessage("  Initializing Vulkan / OpenGL RHI v2, HDR PBR, CSM Shadows & Physics...",
@@ -194,7 +237,7 @@ int main(int argc, char** argv) {
         MainWindow win(eng);
         if (smokeTest) {
             rc = runHeadlessUiSmokeTest(eng, win);
-        } else if (dumpUiPath) {
+        } else if (anyDump) {
             win.resize(1640, 960);
             win.show();
             for (int i = 0; i < 6; ++i) {
@@ -204,8 +247,52 @@ int main(int argc, char** argv) {
             win.viewport()->requestRedraw(2);
             QTimer::singleShot(150, &app, [&]() {
                 app.processEvents();
-                win.repaint();
-                bool ok = win.grab().save(QString::fromUtf8(dumpUiPath));
+                bool ok = true;
+                if (dumpUiPath) {
+                    win.repaint();
+                    ok = ok && win.grab().save(QString::fromUtf8(dumpUiPath));
+                }
+                if (dumpTourPath) {
+                    win.onStartTour();
+                    app.processEvents();
+                    win.repaint();
+                    ok = ok && win.grab().save(QString::fromUtf8(dumpTourPath));
+                }
+                if (dumpHubPath) {
+                    rmj_ui::ZeroProjectDialog hub(&win);
+                    hub.show();
+                    app.processEvents();
+                    hub.repaint();
+                    ok = ok && hub.grab().save(QString::fromUtf8(dumpHubPath));
+                }
+                if (dumpImportPath) {
+                    const char* sampleObj = "/tmp/rmj_sample_preview.obj";
+                    FILE* sf = std::fopen(sampleObj, "wb");
+                    if (sf) {
+                        std::fprintf(sf,
+                            "v -1 0 -1\nv 1 0 -1\nv 1 0 1\nv -1 0 1\nv 0 2.2 0\n"
+                            "v -0.6 2.2 -0.6\nv 0.6 2.2 -0.6\nv 0.6 2.2 0.6\nv -0.6 2.2 0.6\nv 0 3.2 0\n"
+                            "f 1 2 5\nf 2 3 5\nf 3 4 5\nf 4 1 5\nf 1 3 2\nf 1 4 3\n"
+                            "f 6 7 10\nf 7 8 10\nf 8 9 10\nf 9 6 10\n");
+                        std::fclose(sf);
+                    }
+                    rmj_ui::AssetImportDialog imp(QString::fromUtf8(sampleObj), &win);
+                    imp.show();
+                    app.processEvents();
+                    imp.repaint();
+                    ok = ok && imp.grab().save(QString::fromUtf8(dumpImportPath));
+                    std::remove(sampleObj);
+                }
+                if (dumpEmptyPath) {
+                    win.onNewEmptyVoidMap();
+                    for (int k = 0; k < 4; ++k) {
+                        rmj_engine_step(eng, 0.016f);
+                        app.processEvents();
+                    }
+                    win.viewport()->requestRedraw(2);
+                    win.repaint();
+                    ok = ok && win.grab().save(QString::fromUtf8(dumpEmptyPath));
+                }
                 app.exit(ok ? 0 : 1);
             });
             rc = app.exec();

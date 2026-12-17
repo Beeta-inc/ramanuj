@@ -1,5 +1,9 @@
 #include "MainWindow.hpp"
 #include "BrandAssets.hpp"
+#include "ImportAssetDialog.hpp"
+#include "StudioIcons.hpp"
+#include "TourOverlay.hpp"
+#include "ZeroProjectDialog.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -21,6 +25,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPixmap>
+#include <QResizeEvent>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QShortcut>
@@ -261,6 +266,7 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
     connect(m_viewport, &ViewportWidget::frameStepped, this, &MainWindow::onFrameStepped);
     connect(m_viewport, &ViewportWidget::selectionPicked, this, &MainWindow::onViewportSelectionPicked);
     connect(m_viewport, &ViewportWidget::actorDragging, this, &MainWindow::onViewportActorDragging);
+    connect(m_viewport, &ViewportWidget::fileDropped, this, &MainWindow::onViewportFileDropped);
     connect(m_viewport, &ViewportWidget::entityTransformCommitted, this, &MainWindow::onEntityTransformCommitted);
     connect(m_viewport, &ViewportWidget::lightMovedCommitted, this, &MainWindow::onLightMovedCommitted);
     connect(m_viewport, &ViewportWidget::npcMovedCommitted, this, &MainWindow::onNpcMovedCommitted);
@@ -288,12 +294,30 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
     cdShortcut->setContext(Qt::WindowShortcut);
     connect(cdShortcut, &QShortcut::activated, this, &MainWindow::onToggleContentDrawer);
 
+    auto* impShortcut = new QShortcut(QKeySequence("Ctrl+I"), this);
+    impShortcut->setContext(Qt::WindowShortcut);
+    connect(impShortcut, &QShortcut::activated, this, &MainWindow::onImportCustomMesh);
+
     setupMenusAndToolbar();
     setupPlaceActorsDock();
     setupOutlinerDock();
     setupDetailsAndSystemsDock();
     setupBottomDrawerDock();
+    setupTourGuide();
     resetLayout();
+
+    auto makeSbPill = [this](const QString& init, const QString& colorHex) {
+        auto* l = new QLabel(init, this);
+        l->setStyleSheet(
+            QString("background-color: #181c24; color: %1; border: 1px solid #282e3b; "
+                    "border-radius: 3px; padding: 1px 8px; font-size: 10px; font-weight: 600;")
+                .arg(colorHex));
+        statusBar()->addPermanentWidget(l);
+        return l;
+    };
+    m_sbSelLbl = makeSbPill("Selection: None", "#cbd5e1");
+    m_sbSceneLbl = makeSbPill("Actors: 0", "#93c5fd");
+    m_sbBackendLbl = makeSbPill("RHI: Active", "#6ee7b7");
 
     /* Default to Edit-Paused so objects stay under editor control until Play (PIE) */
     rmj_engine_set_paused(m_engine, true);
@@ -307,14 +331,131 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
         selectActor({EditorSelType::Entity, map->entities[0].id});
     }
 
-    logMessage("Ramanuj Studio ready — UE5 workspace active (Select any Entity/Light/NPC/Terrain to move, rotate, scale, or delete).");
-    statusBar()->showMessage("Edit Mode | Q Select | W Move | E Rotate | R Scale | Del Delete | Ctrl+Space Content Drawer");
+    logMessage("Ramanuj Studio ready — Blender-grade Asset Import, Zero-Project Hub & Tour active.");
+    statusBar()->showMessage("Edit Mode · Q/W/E/R Tools · Ctrl+I Import · Ctrl+N Project Hub · Drop .obj/.glb in Viewport");
 }
 
 MainWindow::~MainWindow() {
     if (m_pieSnapshot) {
         rmj_map_destroy(m_pieSnapshot);
         m_pieSnapshot = nullptr;
+    }
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    if (m_tourOverlay) m_tourOverlay->syncLayout();
+}
+
+void MainWindow::setupTourGuide() {
+    m_tourOverlay = new rmj_ui::TourOverlayWidget(this);
+    m_tourOverlay->setSteps({
+        {
+            "1. Zero-Project & Template Hub",
+            "Start with a pure 0-object Blank Zero Project, a calibrated Studio Look-Dev stage, or the full PBR Showcase.",
+            "Shortcut: Ctrl+N  |  Toolbar: Projects",
+            [this]() -> QWidget* { return m_levelBtn; },
+            nullptr
+        },
+        {
+            "2. Blender-Grade 3D Mesh Importer",
+            "Import .obj, .glb, or .gltf models with live interactive 3D turntable preview, Blender Z-Up -> Y-Up conversion, unit scaling, ground pivot alignment, FIFO cache optimization & 50% auto-LOD.",
+            "Shortcut: Ctrl+I  |  Toolbar: Import Mesh",
+            [this]() -> QWidget* { return m_importBtn; },
+            nullptr
+        },
+        {
+            "3. Interactive 3D Viewport & Raytracing",
+            "Switch seamlessly between Vulkan/OpenGL Lit PBR, Raytrace BVH, and Path Trace GI. Orbit smoothly while RT automatically drafts for responsive feedback.",
+            "RMB Look | WASD+QE Fly | Alt+LMB Orbit | MMB Pan | Q/W/E/R Tools",
+            [this]() -> QWidget* { return m_viewport; },
+            nullptr
+        },
+        {
+            "4. Place Actors Palette",
+            "Search and spawn architectural primitives, point lights, dynamic physics props, terrain, skinned bipeds, or AI NPCs directly in front of the camera.",
+            "Double-click any class item or click '+ Place at Camera'",
+            [this]() -> QWidget* { return m_placeDock; },
+            [this]() { if (m_placeDock) m_placeDock->show(); }
+        },
+        {
+            "5. Hierarchical World Outliner",
+            "Inspect, search, duplicate, or delete every Entity, Light, AI Agent, and Terrain heightfield in the active world.",
+            "Duplicate: Ctrl+D  |  Delete: Del  |  Focus: F",
+            [this]() -> QWidget* { return m_outlinerDock; },
+            [this]() { if (m_outlinerDock) m_outlinerDock->show(); }
+        },
+        {
+            "6. Details, Materials + World Settings",
+            "Edit exact X/Y/Z transforms, physics mobility, GGX PBR roughness/metalness/IOR/transmission, texture slots, and physical Sun & ACES exposure.",
+            "Tab Switch: Details | World Settings | Systems",
+            [this]() -> QWidget* { return m_detailsDock; },
+            [this]() { if (m_detailsDock) m_detailsDock->show(); }
+        },
+        {
+            "7. Content Drawer & Play-In-Editor (PIE)",
+            "Browse material orbs, imported 3D meshes, and textures in the Content Drawer. Hit Play PIE to simulate live physics & AI with one-click world rollback.",
+            "Content Drawer: Ctrl+Space  |  PIE: Click 'Play PIE'",
+            [this]() -> QWidget* { return m_pieBtn; },
+            [this]() { if (m_bottomDock) m_bottomDock->show(); }
+        }
+    });
+}
+
+void MainWindow::onStartTour() {
+    if (m_tourOverlay) m_tourOverlay->startTour();
+}
+
+void MainWindow::onOpenProjectHub() {
+    rmj_engine_stats st = rmj_engine_get_stats(m_engine);
+    QString gpuBadge = QString("%1\n%2")
+        .arg(st.active_backend == RMJ_BACKEND_VULKAN ? "Vulkan 1.4 RHI" : "OpenGL RHI")
+        .arg(st.gpu.device_name[0] ? QString::fromUtf8(st.gpu.device_name) : QStringLiteral("GPU Accelerated"));
+    rmj_ui::ZeroProjectDialog dlg(gpuBadge, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        switch (dlg.choice()) {
+            case rmj_ui::ProjectTemplateChoice::BlankZero:
+                onNewEmptyVoidMap();
+                break;
+            case rmj_ui::ProjectTemplateChoice::ZeroAndImport:
+                onNewEmptyVoidMap();
+                onImportCustomMesh();
+                break;
+            case rmj_ui::ProjectTemplateChoice::StudioLookDev:
+                onNewStudioFloorMap();
+                break;
+            case rmj_ui::ProjectTemplateChoice::DemoShowcase:
+                onResetDemo();
+                break;
+            case rmj_ui::ProjectTemplateChoice::OpenMapFile: {
+                QString mp = dlg.selectedFilePath();
+                if (!mp.isEmpty()) {
+                    if (isPieActive()) togglePiePlay(false);
+                    rmj_map* m = rmj_map_load(mp.toUtf8().constData());
+                    if (m) {
+                        m_undoStack->clear();
+                        rmj_engine_reload_world(m_engine, m);
+                        rmj_map* cur = rmj_engine_get_map(m_engine);
+                        selectActor(cur && cur->entity_count > 0 ? EditorSelection{EditorSelType::Entity, cur->entities[0].id} : EditorSelection{});
+                        refreshAllPanels();
+                        logMessage(QString("Loaded workspace map: %1").arg(mp));
+                    }
+                }
+                break;
+            }
+            case rmj_ui::ProjectTemplateChoice::DropImportFile: {
+                QString fp = dlg.selectedFilePath();
+                if (!fp.isEmpty()) {
+                    openImportDialog(fp);
+                }
+                break;
+            }
+            case rmj_ui::ProjectTemplateChoice::None:
+            default:
+                break;
+        }
+    } else if (dlg.tourRequested()) {
+        onStartTour();
     }
 }
 
@@ -338,13 +479,14 @@ void MainWindow::resetLayout() {
 
 void MainWindow::setupMenusAndToolbar() {
     QMenu* fileMenu = menuBar()->addMenu("&File");
-    fileMenu->addAction("New Empty Level (Clean Canvas)", QKeySequence::New, this, &MainWindow::onNewEmptyVoidMap);
+    fileMenu->addAction("Project Hub (Zero Project / Templates)...", QKeySequence::New, this, &MainWindow::onOpenProjectHub);
+    fileMenu->addAction("New Empty Level (Clean Canvas)", this, &MainWindow::onNewEmptyVoidMap);
     fileMenu->addAction("New Studio Floor Stage", this, &MainWindow::onNewStudioFloorMap);
     fileMenu->addAction("Reset Demo Showcase", this, &MainWindow::onResetDemo);
     fileMenu->addSeparator();
     fileMenu->addAction("Open .rmjmap...", QKeySequence::Open, this, &MainWindow::onOpenMap);
     fileMenu->addAction("Save .rmjmap...", QKeySequence::Save, this, &MainWindow::onSaveMap);
-    fileMenu->addAction("Import Mesh (.obj / .glb)...", this, &MainWindow::onImportCustomMesh);
+    fileMenu->addAction("Import 3D Mesh (.obj / .glb / .gltf)...", QKeySequence("Ctrl+I"), this, &MainWindow::onImportCustomMesh);
     fileMenu->addAction("Export Render (PPM)...", this, &MainWindow::onExportPpm);
     fileMenu->addSeparator();
     fileMenu->addAction("Exit", QKeySequence::Quit, this, &QWidget::close);
@@ -376,6 +518,7 @@ void MainWindow::setupMenusAndToolbar() {
     toolsMenu->addAction("Emit NPC Sound Stimulus", this, &MainWindow::onBroadcastSound);
 
     QMenu* helpMenu = menuBar()->addMenu("&Help");
+    helpMenu->addAction("Interactive Studio Tour Guide...", this, &MainWindow::onStartTour);
     helpMenu->addAction("About Ramanuj Engine...", this, &MainWindow::onShowAbout);
 
     QToolBar* tb = addToolBar("Studio Toolbar");
@@ -398,29 +541,44 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addSeparator();
 
     auto* saveBtn = new QPushButton("Save", tb);
+    saveBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Save));
+    saveBtn->setIconSize(QSize(14, 14));
     saveBtn->setToolTip("Save current level (.rmjmap)");
-    auto* importBtn = new QPushButton("Import Mesh", tb);
-    importBtn->setToolTip("Import external .obj / .glb / .gltf 3D mesh");
-    auto* levelBtn = new QToolButton(tb);
-    levelBtn->setText("Level");
-    levelBtn->setPopupMode(QToolButton::InstantPopup);
-    levelBtn->setToolTip("Level presets & scene management");
-    auto* levelMenu = new QMenu(levelBtn);
-    levelMenu->addAction("New Empty Level", this, &MainWindow::onNewEmptyVoidMap);
-    levelMenu->addAction("New Studio Floor Stage", this, &MainWindow::onNewStudioFloorMap);
+
+    m_importBtn = new QPushButton("Import Mesh", tb);
+    m_importBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Import, QColor(147, 197, 253)));
+    m_importBtn->setIconSize(QSize(14, 14));
+    m_importBtn->setToolTip("Open Blender-Grade 3D Mesh Importer (.obj / .glb / .gltf) (Ctrl+I)");
+
+    m_levelBtn = new QToolButton(tb);
+    m_levelBtn->setText("Projects");
+    m_levelBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Level));
+    m_levelBtn->setIconSize(QSize(14, 14));
+    m_levelBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_levelBtn->setPopupMode(QToolButton::MenuButtonPopup);
+    m_levelBtn->setToolTip("Zero-Project Hub & Level Templates (Ctrl+N)");
+    connect(m_levelBtn, &QToolButton::clicked, this, &MainWindow::onOpenProjectHub);
+    auto* levelMenu = new QMenu(m_levelBtn);
+    levelMenu->addAction("Open Project Hub (Ctrl+N)...", this, &MainWindow::onOpenProjectHub);
+    levelMenu->addSeparator();
+    levelMenu->addAction("New Blank Zero Project", this, &MainWindow::onNewEmptyVoidMap);
+    levelMenu->addAction("New Studio Look-Dev Stage", this, &MainWindow::onNewStudioFloorMap);
     levelMenu->addAction("Reset Demo Showcase", this, &MainWindow::onResetDemo);
     levelMenu->addSeparator();
     levelMenu->addAction("Clear All Actors", this, &MainWindow::onClearScene);
-    levelBtn->setMenu(levelMenu);
-    connect(saveBtn,   &QPushButton::clicked, this, &MainWindow::onSaveMap);
-    connect(importBtn, &QPushButton::clicked, this, &MainWindow::onImportCustomMesh);
+    m_levelBtn->setMenu(levelMenu);
+
+    connect(saveBtn,     &QPushButton::clicked, this, &MainWindow::onSaveMap);
+    connect(m_importBtn, &QPushButton::clicked, this, &MainWindow::onImportCustomMesh);
     tb->addWidget(saveBtn);
-    tb->addWidget(importBtn);
-    tb->addWidget(levelBtn);
+    tb->addWidget(m_importBtn);
+    tb->addWidget(m_levelBtn);
     tb->addSeparator();
 
     /* Transport Bar (Play / Pause / Step) */
-    m_pieBtn = new QPushButton("▶ Play PIE", tb);
+    m_pieBtn = new QPushButton("Play PIE", tb);
+    m_pieBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Play, Qt::white));
+    m_pieBtn->setIconSize(QSize(13, 13));
     m_pieBtn->setObjectName("piePlayBtn");
     m_pieBtn->setCheckable(true);
     m_pieBtn->setToolTip("Play In Editor: snapshots entire level and rolls back cleanly on Stop");
@@ -428,6 +586,8 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addWidget(m_pieBtn);
 
     m_playPauseBtn = new QPushButton("Sim Paused", tb);
+    m_playPauseBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Pause));
+    m_playPauseBtn->setIconSize(QSize(13, 13));
     m_playPauseBtn->setCheckable(true);
     m_playPauseBtn->setChecked(true);
     m_playPauseBtn->setToolTip("Pause / Resume physics & AI simulation in viewport");
@@ -435,6 +595,8 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addWidget(m_playPauseBtn);
 
     auto* stepBtn = new QPushButton("Step", tb);
+    stepBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Step));
+    stepBtn->setIconSize(QSize(13, 13));
     stepBtn->setToolTip("Advance simulation by one 16ms frame");
     connect(stepBtn, &QPushButton::clicked, this, &MainWindow::onStepFrame);
     tb->addWidget(stepBtn);
@@ -463,8 +625,12 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addWidget(spacer);
 
     auto* undoBtn = new QPushButton("Undo", tb);
+    undoBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Undo));
+    undoBtn->setIconSize(QSize(13, 13));
     undoBtn->setToolTip("Undo (Ctrl+Z)");
     auto* redoBtn = new QPushButton("Redo", tb);
+    redoBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Redo));
+    redoBtn->setIconSize(QSize(13, 13));
     redoBtn->setToolTip("Redo (Ctrl+Y)");
     connect(undoBtn, &QPushButton::clicked, m_undoStack, &QUndoStack::undo);
     connect(redoBtn, &QPushButton::clicked, m_undoStack, &QUndoStack::redo);
@@ -473,14 +639,25 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addSeparator();
 
     auto* drawerBtn = new QPushButton("Content", tb);
+    drawerBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Content));
+    drawerBtn->setIconSize(QSize(13, 13));
     drawerBtn->setToolTip("Toggle Content Drawer (Ctrl+Space)");
     connect(drawerBtn, &QPushButton::clicked, this, &MainWindow::onToggleContentDrawer);
     tb->addWidget(drawerBtn);
 
     auto* shaderBtn = new QPushButton("Shaders", tb);
+    shaderBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders));
+    shaderBtn->setIconSize(QSize(13, 13));
     shaderBtn->setToolTip("Hot-Reload GLSL Shaders (Ctrl+R)");
     connect(shaderBtn, &QPushButton::clicked, this, &MainWindow::onReloadShaders);
     tb->addWidget(shaderBtn);
+
+    m_tourBtn = new QPushButton("Tour", tb);
+    m_tourBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Tour, QColor(147, 197, 253)));
+    m_tourBtn->setIconSize(QSize(14, 14));
+    m_tourBtn->setToolTip("Start Interactive Studio Guided Tour");
+    connect(m_tourBtn, &QPushButton::clicked, this, &MainWindow::onStartTour);
+    tb->addWidget(m_tourBtn);
 }
 
 void MainWindow::setupPlaceActorsDock() {
@@ -606,21 +783,87 @@ void MainWindow::setupDetailsAndSystemsDock() {
     m_rightTabs = new QTabWidget(m_detailsDock);
 
     /* TAB 1: Context-sensitive UE5 Details Panel */
-    auto* detScroll = new QScrollArea(m_rightTabs);
+    auto* detailsHost = new QWidget(m_rightTabs);
+    auto* detV = new QVBoxLayout(detailsHost);
+    detV->setContentsMargins(4, 5, 4, 4);
+    detV->setSpacing(4);
+
+    m_detailsFilter = new QLineEdit(detailsHost);
+    m_detailsFilter->setPlaceholderText("Filter Details sections (Transform, Physics, Material, LOD)...");
+    m_detailsFilter->setClearButtonEnabled(true);
+    detV->addWidget(m_detailsFilter);
+
+    auto* detScroll = new QScrollArea(detailsHost);
     detScroll->setWidgetResizable(true);
     detScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     detScroll->setFrameShape(QFrame::NoFrame);
+    detV->addWidget(detScroll, 1);
+
     m_detailsStack = new QStackedWidget(detScroll);
     m_detailsStack->setMinimumWidth(0);
 
-    /* Page 0: Empty selection */
+    connect(m_detailsFilter, &QLineEdit::textChanged, this, [this](const QString& txt) {
+        QString q = txt.trimmed().toLower();
+        for (int p = 1; p < m_detailsStack->count(); ++p) {
+            QWidget* page = m_detailsStack->widget(p);
+            if (!page) continue;
+            for (QFrame* sec : page->findChildren<QFrame*>(QStringLiteral("ueSection"))) {
+                if (q.isEmpty()) { sec->setVisible(true); continue; }
+                bool hit = false;
+                for (QWidget* w : sec->findChildren<QWidget*>()) {
+                    if (auto* btn = qobject_cast<QAbstractButton*>(w)) {
+                        if (btn->text().toLower().contains(q)) { hit = true; break; }
+                    } else if (auto* lbl = qobject_cast<QLabel*>(w)) {
+                        if (lbl->text().toLower().contains(q)) { hit = true; break; }
+                    }
+                }
+                sec->setVisible(hit);
+            }
+        }
+    });
+
+    /* Page 0: Empty selection (Illustrated Quick-Start State) */
     auto* p0 = new QWidget(m_detailsStack);
     auto* p0Lay = new QVBoxLayout(p0);
-    auto* emptyLbl = new QLabel("No Actor selected.\n\nClick an Actor, Light, or NPC in the Viewport or World Outliner to inspect & transform it.", p0);
+    p0Lay->setContentsMargins(16, 26, 16, 16);
+    p0Lay->setSpacing(10);
+
+    auto* p0Ico = new QLabel(p0);
+    p0Ico->setAlignment(Qt::AlignCenter);
+    p0Ico->setPixmap(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D, QColor(96, 165, 250), 36).pixmap(36, 36));
+    p0Lay->addWidget(p0Ico);
+
+    auto* emptyTitle = new QLabel("No Actor Selected", p0);
+    emptyTitle->setAlignment(Qt::AlignCenter);
+    emptyTitle->setStyleSheet("color: #e4e6eb; font-size: 13px; font-weight: 800;");
+    p0Lay->addWidget(emptyTitle);
+
+    auto* emptyLbl = new QLabel("Click an Actor, Light, or NPC in the 3D Viewport or World Outliner, or spawn one below:", p0);
     emptyLbl->setWordWrap(true);
     emptyLbl->setAlignment(Qt::AlignCenter);
-    emptyLbl->setStyleSheet("color: #71717a; padding: 24px;");
+    emptyLbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    emptyLbl->setStyleSheet("color: #9ca3af; font-size: 11px;");
     p0Lay->addWidget(emptyLbl);
+
+    auto* qRow = new QHBoxLayout();
+    qRow->setSpacing(6);
+    auto* qCube = new QPushButton("+ Cube", p0);
+    auto* qLight = new QPushButton("+ Light", p0);
+    auto* qImp = new QPushButton("Import 3D", p0);
+    for (QPushButton* qb : {qCube, qLight, qImp}) {
+        qb->setMinimumWidth(60);
+        qb->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    }
+    qImp->setObjectName("accentBtn");
+    qImp->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Import, Qt::white));
+    connect(qCube, &QPushButton::clicked, this, [this]() { onPlacePresetActor("cube"); });
+    connect(qLight, &QPushButton::clicked, this, [this]() { onPlacePresetActor("light_warm"); });
+    connect(qImp, &QPushButton::clicked, this, &MainWindow::onImportCustomMesh);
+    qRow->addWidget(qCube);
+    qRow->addWidget(qLight);
+    qRow->addWidget(qImp);
+    p0Lay->addLayout(qRow);
+    p0Lay->addStretch(1);
     m_detailsStack->addWidget(p0);
 
     /* Page 1: Entity Details */
@@ -935,7 +1178,7 @@ void MainWindow::setupDetailsAndSystemsDock() {
     m_detailsStack->addWidget(p4);
 
     detScroll->setWidget(m_detailsStack);
-    m_rightTabs->addTab(detScroll, "Details");
+    m_rightTabs->addTab(detailsHost, "Details");
 
     /* TAB 2: World Settings (Sun / CSM / HDR / Gravity / Landscape) */
     auto* worldTab = new QWidget(m_rightTabs);
@@ -1272,6 +1515,7 @@ void MainWindow::refreshOutliner() {
 
     /* Folder 1: Geometry & Meshes */
     auto* entFolder = new QTreeWidgetItem(m_outlinerTree, {QString("Actors (%1)").arg(map->entity_count), "Folder", ""});
+    entFolder->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Folder, QColor(148, 163, 184)));
     entFolder->setExpanded(expandedState.value("Actors", true));
     for (u32 i = 0; i < map->entity_count; ++i) {
         const rmj_map_entity& ent = map->entities[i];
@@ -1289,6 +1533,9 @@ void MainWindow::refreshOutliner() {
             typeStr,
             ent.is_static ? QStringLiteral("Static") : QStringLiteral("Dynamic")
         });
+        it->setIcon(0, rmj_ui::makeStudioIcon(
+            rmj_ui::StudioIcon::Mesh3D,
+            ent.custom_mesh_id > 0U ? QColor(56, 189, 248) : QColor(147, 197, 253)));
         it->setData(0, Qt::UserRole, (int)EditorSelType::Entity);
         it->setData(0, Qt::UserRole + 1, (u32)ent.id);
         if (m_selection.type == EditorSelType::Entity && m_selection.id == ent.id) itemToSelect = it;
@@ -1296,6 +1543,7 @@ void MainWindow::refreshOutliner() {
 
     /* Folder 2: Point Lights */
     auto* lightFolder = new QTreeWidgetItem(m_outlinerTree, {QString("Lights (%1)").arg(map->light_count), "Folder", ""});
+    lightFolder->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Folder, QColor(251, 191, 36)));
     lightFolder->setExpanded(expandedState.value("Lights", true));
     for (u32 i = 0; i < map->light_count; ++i) {
         QString name = QString("PointLight_%1").arg(i);
@@ -1306,6 +1554,7 @@ void MainWindow::refreshOutliner() {
             map->lights[i].disable_shadows ? "PtLight (NoSh)" : "PointLight",
             QString("%1 lm").arg(map->lights[i].intensity, 0, 'f', 0)
         });
+        it->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::LightBulb, QColor(253, 224, 71)));
         it->setData(0, Qt::UserRole, (int)EditorSelType::Light);
         it->setData(0, Qt::UserRole + 1, i);
         if (m_selection.type == EditorSelType::Light && m_selection.id == i) itemToSelect = it;
@@ -1313,6 +1562,7 @@ void MainWindow::refreshOutliner() {
 
     /* Folder 3: AI NPCs */
     auto* npcFolder = new QTreeWidgetItem(m_outlinerTree, {QString("AI NPCs (%1)").arg(npcCnt), "Folder", ""});
+    npcFolder->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Folder, QColor(192, 132, 252)));
     npcFolder->setExpanded(expandedState.value("AI", true));
     for (u32 i = 0; i < npcCnt; ++i) {
         const rmj_npc* npc = rmj_npc_at(nw, i);
@@ -1325,6 +1575,7 @@ void MainWindow::refreshOutliner() {
             factionName(npc->faction),
             npc->alive ? lodName(npc->lod) : "Dead"
         });
+        it->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::NpcPawn, QColor(192, 132, 252)));
         it->setData(0, Qt::UserRole, (int)EditorSelType::Npc);
         it->setData(0, Qt::UserRole + 1, npc->id);
         if (m_selection.type == EditorSelType::Npc && m_selection.id == npc->id) itemToSelect = it;
@@ -1335,12 +1586,14 @@ void MainWindow::refreshOutliner() {
         QString tname = "Terrain_Heightfield";
         if (filter.isEmpty() || tname.toLower().contains(filter)) {
             auto* envFolder = new QTreeWidgetItem(m_outlinerTree, {"Environment (1)", "Folder", ""});
+            envFolder->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Folder, QColor(74, 222, 128)));
             envFolder->setExpanded(expandedState.value("Environment", true));
             auto* it = new QTreeWidgetItem(envFolder, {
                 tname,
                 QString("%1x%2 Grid").arg(map->terrain.grid_x).arg(map->terrain.grid_z),
                 "Landscape"
             });
+            it->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Terrain, QColor(74, 222, 128)));
             it->setData(0, Qt::UserRole, (int)EditorSelType::Terrain);
             it->setData(0, Qt::UserRole + 1, 0U);
             if (m_selection.type == EditorSelType::Terrain) itemToSelect = it;
@@ -1351,6 +1604,31 @@ void MainWindow::refreshOutliner() {
         m_outlinerTree->setCurrentItem(itemToSelect);
     } else if (m_outlinerTree->verticalScrollBar()) {
         m_outlinerTree->verticalScrollBar()->setValue(prevScroll);
+    }
+
+    if (m_sbSceneLbl) {
+        m_sbSceneLbl->setText(QString("Actors: %1 | Lights: %2 | Meshes: %3")
+                                  .arg(map->entity_count).arg(map->light_count).arg(map->custom_mesh_count));
+    }
+    if (m_sbSelLbl) {
+        if (!m_selection.isValid()) {
+            m_sbSelLbl->setText("Selection: None");
+        } else if (m_selection.type == EditorSelType::Entity) {
+            int idx = findEntityIndexById(map, m_selection.id);
+            m_sbSelLbl->setText(idx >= 0 ? QString("Selected: %1").arg(map->entities[idx].name) : "Selected: Entity");
+        } else if (m_selection.type == EditorSelType::Light) {
+            m_sbSelLbl->setText(QString("Selected: PointLight_%1").arg(m_selection.id));
+        } else if (m_selection.type == EditorSelType::Npc) {
+            m_sbSelLbl->setText(QString("Selected: NPC #%1").arg(m_selection.id));
+        } else {
+            m_sbSelLbl->setText("Selected: Terrain");
+        }
+    }
+    if (m_sbBackendLbl) {
+        rmj_engine_stats st = rmj_engine_get_stats(m_engine);
+        m_sbBackendLbl->setText(QString("%1 · %2 FPS")
+                                    .arg(st.active_backend == RMJ_BACKEND_VULKAN ? "Vulkan RHI" : "OpenGL RHI")
+                                    .arg(st.fps, 0, 'f', 1));
     }
 }
 
@@ -2127,8 +2405,9 @@ void MainWindow::onNewEmptyVoidMap() {
     m_selection = {};
     m_viewport->setSelection(m_selection);
     rmj_engine_reload_world(m_engine, fresh);
+    rmj_engine_set_camera(m_engine, rmj_v3(0.0f, 3.0f, 8.0f), 0.0f, -0.24f);
     refreshAllPanels();
-    logMessage("Created truly empty level canvas (0 props, 0 NPCs, 1 key light).");
+    logMessage("Created Blank Zero Project canvas (0 props, 0 NPCs, 1 key light).");
 }
 
 void MainWindow::onNewStudioFloorMap() {
@@ -2240,13 +2519,101 @@ u32 MainWindow::importMeshFile(const QString& path, bool spawnIntoScene) {
 }
 
 void MainWindow::onImportCustomMesh() {
-    QString path = QFileDialog::getOpenFileName(
-        this, "Import Custom 3D Mesh (.obj / .glb / .gltf)", QString(),
-        "3D Meshes (*.obj *.glb *.gltf);;All Files (*)");
-    if (path.isEmpty()) return;
-    if (importMeshFile(path, true) == 0U) {
+    openImportDialog(QString());
+}
+
+void MainWindow::openImportDialog(const QString& initialPath) {
+    rmj_ui::AssetImportDialog dlg(initialPath, this);
+    if (dlg.exec() != QDialog::Accepted || !dlg.hasValidMesh()) return;
+
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    if (!map) return;
+
+    const rmj_ui::MeshImportOptions opts = dlg.options();
+    rmj_mesh_asset transformed{};
+    rmj_ui::applyMeshTransformPipeline(dlg.rawMesh(), opts, &transformed);
+
+    u32 cmId = rmj_map_add_mesh(map, &transformed);
+    rmj_mesh_asset_free(&transformed);
+    if (cmId == 0U) {
         QMessageBox::warning(this, "Mesh Import Failed",
-                             "Could not parse the selected .obj/.glb/.gltf mesh.");
+                             "Failed to register transformed mesh in level asset bank.");
+        return;
+    }
+
+    if (opts.lodChainMode >= 1) rmj_map_generate_mesh_lod(map, cmId, 0.50f);
+    if (opts.lodChainMode >= 2) rmj_map_generate_mesh_lod(map, cmId, 0.25f);
+
+    u32 assignMatId = 0;
+    if (opts.materialPresetIdx > 0 && opts.materialPresetIdx <= (int)RMJ_ARRAY_COUNT(kMaterialPresets)) {
+        const auto& mp = kMaterialPresets[opts.materialPresetIdx - 1];
+        rmj_material newMat{};
+        std::snprintf(newMat.name, sizeof(newMat.name), "%s", mp.name);
+        newMat.albedo = mp.albedo;
+        newMat.roughness = mp.roughness;
+        newMat.metallic = mp.metallic;
+        newMat.uv_scale = rmj_vec2{1.0f, 1.0f};
+        newMat.emission = mp.emission;
+        newMat.ior = mp.ior;
+        assignMatId = rmj_map_add_material(map, &newMat);
+    }
+
+    const rmj_mesh_asset* cm = rmj_map_find_mesh(map, cmId);
+    if (opts.spawnInScene && cm) {
+        rmj_map_entity ent{};
+        std::snprintf(ent.name, sizeof(ent.name), "%.24s_%u",
+                      cm->name[0] ? cm->name : "Mesh", nextUniqueEntityId(map));
+        ent.mesh_kind = RMJ_MESH_CUBE;
+        ent.custom_mesh_id = cmId;
+        ent.material_id = assignMatId;
+        if (opts.spawnAtOrigin) {
+            ent.pos = rmj_v3(0.0f, 0.0f, 0.0f);
+        } else {
+            rmj_vec3 cam{}; f32 yaw = 0.0f, pitch = 0.0f;
+            rmj_engine_get_camera(m_engine, &cam, &yaw, &pitch);
+            rmj_vec3 fwd = {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
+            ent.pos = rmj_v3_add(cam, rmj_v3_scale(fwd, 5.0f));
+            ent.pos.y = RMJ_MAX(ent.pos.y, 0.0f);
+        }
+        ent.rot = rmj_quat_identity();
+        ent.scale = rmj_v3(1.0f, 1.0f, 1.0f);
+        ent.has_physics = true;
+        ent.is_static = opts.staticMobility;
+        ent.mass = 5.0f;
+        ent.restitution = 0.35f;
+        ent.friction = 0.6f;
+
+        m_undoStack->push(new CmdAddEntity(m_engine, ent, [this](EditorSelection sel) {
+            selectActor(sel);
+        }, QString("Import %1").arg(QString::fromUtf8(cm->name))));
+    } else {
+        rmj_engine_mark_scene_dirty(m_engine);
+    }
+
+    refreshContentBrowser();
+    if (cm) {
+        const char* lodStr = (opts.lodChainMode >= 2) ? ", +LOD1/LOD2" : ((opts.lodChainMode == 1) ? ", +50% LOD1" : "");
+        logMessage(QString("Imported '%1' (#%2, %3 verts, %4 tris%5).")
+                       .arg(cm->name).arg(cmId).arg(cm->vertex_count).arg(cm->index_count / 3U)
+                       .arg(lodStr));
+    }
+}
+
+void MainWindow::onViewportFileDropped(const QString& path) {
+    if (path.isEmpty()) return;
+    if (path.endsWith(".rmjmap", Qt::CaseInsensitive)) {
+        if (isPieActive()) togglePiePlay(false);
+        rmj_map* m = rmj_map_load(path.toUtf8().constData());
+        if (m) {
+            m_undoStack->clear();
+            rmj_engine_reload_world(m_engine, m);
+            rmj_map* cur = rmj_engine_get_map(m_engine);
+            selectActor(cur && cur->entity_count > 0 ? EditorSelection{EditorSelType::Entity, cur->entities[0].id} : EditorSelection{});
+            refreshAllPanels();
+            logMessage(QString("Opened dropped level map: %1").arg(path));
+        }
+    } else {
+        openImportDialog(path);
     }
 }
 
@@ -2310,6 +2677,7 @@ void MainWindow::onResScaleChanged(int idx) {
 void MainWindow::onPlayPauseToggled(bool checked) {
     rmj_engine_set_paused(m_engine, checked);
     m_playPauseBtn->setText(checked ? "Sim Paused" : "Sim Running");
+    m_playPauseBtn->setIcon(rmj_ui::makeStudioIcon(checked ? rmj_ui::StudioIcon::Pause : rmj_ui::StudioIcon::Play));
     if (m_viewport) m_viewport->requestRedraw(2);
 }
 
@@ -2327,14 +2695,16 @@ void MainWindow::togglePiePlay(bool play) {
             const QSignalBlocker bp(m_playPauseBtn);
             m_playPauseBtn->setChecked(false);
             m_playPauseBtn->setText("Sim Running");
+            m_playPauseBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Play));
         }
         {
             const QSignalBlocker bpie(m_pieBtn);
             m_pieBtn->setChecked(true);
-            m_pieBtn->setText("■ Stop PIE");
+            m_pieBtn->setText("Stop PIE");
+            m_pieBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Stop, Qt::white));
         }
         m_viewport->setPieActive(true);
-        statusBar()->showMessage("PIE RUNNING — Physics & Multi-Layer AI live! Click ■ Stop PIE to roll back.");
+        statusBar()->showMessage("PIE RUNNING — Physics & Multi-Layer AI live! Click Stop PIE to roll back.");
         logMessage("Started Play-In-Editor (PIE) session (full world snapshot stored).");
     } else if (!play && m_pieSnapshot) {
         rmj_engine_set_paused(m_engine, true);
@@ -2346,11 +2716,13 @@ void MainWindow::togglePiePlay(bool play) {
             const QSignalBlocker bp(m_playPauseBtn);
             m_playPauseBtn->setChecked(true);
             m_playPauseBtn->setText("Sim Paused");
+            m_playPauseBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Pause));
         }
         {
             const QSignalBlocker bpie(m_pieBtn);
             m_pieBtn->setChecked(false);
-            m_pieBtn->setText("▶ Play PIE");
+            m_pieBtn->setText("Play PIE");
+            m_pieBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Play, Qt::white));
         }
         m_viewport->setPieActive(false);
         refreshAllPanels();
@@ -2901,6 +3273,12 @@ void MainWindow::onFrameStepped() {
     if (m_modeCombo && m_modeCombo->currentIndex() != (int)mode) {
         const QSignalBlocker bm(m_modeCombo);
         m_modeCombo->setCurrentIndex((int)mode);
+    }
+    if (m_sbBackendLbl) {
+        rmj_engine_stats st = rmj_engine_get_stats(m_engine);
+        m_sbBackendLbl->setText(QString("%1 · %2 FPS")
+                                    .arg(st.active_backend == RMJ_BACKEND_VULKAN ? "Vulkan RHI" : "OpenGL RHI")
+                                    .arg(st.fps, 0, 'f', 1));
     }
     if ((m_uiRefreshCounter % 10) == 0) {
         refreshNpcTable();

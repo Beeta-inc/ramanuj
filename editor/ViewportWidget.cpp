@@ -1,13 +1,19 @@
 #include "ViewportWidget.hpp"
+#include "StudioIcons.hpp"
 
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
 #include <QSignalBlocker>
+#include <QUrl>
 #include <QWheelEvent>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -15,6 +21,7 @@ ViewportWidget::ViewportWidget(rmj_engine* engine, QWidget* parent)
     : QWidget(parent), m_engine(engine) {
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
+    setAcceptDrops(true);
     setMinimumSize(460, 300);
 
     std::memset(&m_input, 0, sizeof(m_input));
@@ -59,6 +66,8 @@ void ViewportWidget::setupOverlayToolbar() {
     hb->addWidget(m_vpShadingCombo);
 
     m_vpGridBtn = new QPushButton("Grid", m_overlayBar);
+    m_vpGridBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Grid));
+    m_vpGridBtn->setIconSize(QSize(13, 13));
     m_vpGridBtn->setCheckable(true);
     m_vpGridBtn->setChecked(false);
     m_vpGridBtn->setToolTip("Toggle 1m / 5m 3D Reference Grid");
@@ -66,6 +75,8 @@ void ViewportWidget::setupOverlayToolbar() {
     hb->addWidget(m_vpGridBtn);
 
     m_vpBoundsBtn = new QPushButton("Bounds", m_overlayBar);
+    m_vpBoundsBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Bounds));
+    m_vpBoundsBtn->setIconSize(QSize(13, 13));
     m_vpBoundsBtn->setCheckable(true);
     m_vpBoundsBtn->setChecked(false);
     m_vpBoundsBtn->setToolTip("Show 3D Wireframe Bounds & Colliders");
@@ -74,8 +85,12 @@ void ViewportWidget::setupOverlayToolbar() {
 
     hb->addStretch(1);
 
-    auto makeToolBtn = [this](const char* txt, const char* tip, GizmoMode gm) {
-        auto* b = new QPushButton(txt, m_overlayBar);
+    auto makeToolBtn = [this](rmj_ui::StudioIcon ic, const char* tip, GizmoMode gm) {
+        auto* b = new QPushButton(m_overlayBar);
+        b->setObjectName("segBtn");
+        b->setIcon(rmj_ui::makeStudioIcon(ic));
+        b->setIconSize(QSize(14, 14));
+        b->setFixedSize(26, 22);
         b->setCheckable(true);
         b->setToolTip(tip);
         connect(b, &QPushButton::clicked, this, [this, gm]() {
@@ -85,16 +100,18 @@ void ViewportWidget::setupOverlayToolbar() {
         return b;
     };
 
-    m_vpSelectBtn = makeToolBtn("Q", "Select Actor (Q)", GizmoMode::Select);
-    m_vpMoveBtn   = makeToolBtn("W", "Translate Gizmo (W)", GizmoMode::Move);
-    m_vpRotateBtn = makeToolBtn("E", "Rotate Gizmo (E)", GizmoMode::Rotate);
-    m_vpScaleBtn  = makeToolBtn("R", "Scale Gizmo (R)", GizmoMode::Scale);
+    m_vpSelectBtn = makeToolBtn(rmj_ui::StudioIcon::Select, "Select Actor (Q)", GizmoMode::Select);
+    m_vpMoveBtn   = makeToolBtn(rmj_ui::StudioIcon::Move,   "Translate Gizmo (W)", GizmoMode::Move);
+    m_vpRotateBtn = makeToolBtn(rmj_ui::StudioIcon::Rotate, "Rotate Gizmo (E)", GizmoMode::Rotate);
+    m_vpScaleBtn  = makeToolBtn(rmj_ui::StudioIcon::Scale,  "Scale Gizmo (R)", GizmoMode::Scale);
     hb->addWidget(m_vpSelectBtn);
     hb->addWidget(m_vpMoveBtn);
     hb->addWidget(m_vpRotateBtn);
     hb->addWidget(m_vpScaleBtn);
 
     m_vpSpaceBtn = new QPushButton("World", m_overlayBar);
+    m_vpSpaceBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::WorldSpace));
+    m_vpSpaceBtn->setIconSize(QSize(13, 13));
     m_vpSpaceBtn->setCheckable(true);
     m_vpSpaceBtn->setToolTip("Toggle World / Local Transform Space (G)");
     connect(m_vpSpaceBtn, &QPushButton::clicked, this, [this](bool local) {
@@ -104,6 +121,8 @@ void ViewportWidget::setupOverlayToolbar() {
     hb->addWidget(m_vpSpaceBtn);
 
     m_vpSnapBtn = new QPushButton("Snap", m_overlayBar);
+    m_vpSnapBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Snap));
+    m_vpSnapBtn->setIconSize(QSize(13, 13));
     m_vpSnapBtn->setCheckable(true);
     m_vpSnapBtn->setToolTip("Toggle Grid & Angle Snap");
     connect(m_vpSnapBtn, &QPushButton::toggled, this, [this](bool on) {
@@ -137,7 +156,11 @@ void ViewportWidget::setupOverlayToolbar() {
     });
     hb->addWidget(m_vpSpeedCombo);
 
-    auto* camResetBtn = new QPushButton("Cam ↺", m_overlayBar);
+    auto* camResetBtn = new QPushButton(m_overlayBar);
+    camResetBtn->setObjectName("segBtn");
+    camResetBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::CamReset));
+    camResetBtn->setIconSize(QSize(14, 14));
+    camResetBtn->setFixedSize(26, 22);
     camResetBtn->setToolTip("Reset Camera to Default Perspective");
     connect(camResetBtn, &QPushButton::clicked, this, &ViewportWidget::resetCamera);
     hb->addWidget(camResetBtn);
@@ -157,6 +180,7 @@ void ViewportWidget::syncOverlayToolbarUi() {
         bool loc = (m_gizmoSpace == GizmoSpace::Local);
         m_vpSpaceBtn->setChecked(loc);
         m_vpSpaceBtn->setText(loc ? "Local" : "World");
+        m_vpSpaceBtn->setIcon(rmj_ui::makeStudioIcon(loc ? rmj_ui::StudioIcon::LocalSpace : rmj_ui::StudioIcon::WorldSpace));
     }
 
     const QSignalBlocker bs(m_vpSnapBtn);
@@ -1033,20 +1057,52 @@ void ViewportWidget::drawSelectionAndGizmo(QPainter& p, const rmj_mat4& vp, rmj_
     p.drawEllipse(pO, 4.5, 4.5);
 }
 
+int ViewportWidget::hitTestNavGizmo(const QPoint& pt, const rmj_mat4& view) const {
+    QPointF center(width() - 48.0, height() - 48.0);
+    float bestD = 12.0f;
+    int best = -1;
+    for (int a = 0; a < 3; ++a) {
+        rmj_vec3 vx = rmj_v3(view.m[a * 4 + 0], view.m[a * 4 + 1], view.m[a * 4 + 2]);
+        QPointF tip = center + QPointF(vx.x * 22.0, -vx.y * 22.0);
+        float d = std::hypot((float)(pt.x() - tip.x()), (float)(pt.y() - tip.y()));
+        if (d < bestD) {
+            bestD = d;
+            best = a;
+        }
+    }
+    return best;
+}
+
 void ViewportWidget::drawAxisTriad(QPainter& p, const rmj_mat4& view) {
-    QPointF center(width() - 44.0, height() - 46.0);
-    p.setPen(Qt::NoPen);
-    p.setBrush(QColor(15, 17, 21, 185));
-    p.drawEllipse(center, 28.0, 28.0);
+    QPointF center(width() - 48.0, height() - 48.0);
+    p.setPen(QPen(QColor(46, 52, 66, 200), 1.0));
+    p.setBrush(QColor(14, 16, 22, 205));
+    p.drawEllipse(center, 33.0, 33.0);
 
     const QColor cols[3] = {QColor(239, 68, 68), QColor(34, 197, 94), QColor(59, 130, 246)};
     const char* labels[3] = {"X", "Y", "Z"};
-    for (int a = 0; a < 3; ++a) {
+    int order[3] = {0, 1, 2};
+    float zVals[3] = {view.m[2], view.m[6], view.m[10]};
+    std::sort(order, order + 3, [&](int a, int b) { return zVals[a] < zVals[b]; });
+
+    QFont af = font();
+    af.setPointSize(7);
+    af.setBold(true);
+    p.setFont(af);
+
+    for (int idx = 0; idx < 3; ++idx) {
+        int a = order[idx];
         rmj_vec3 vx = rmj_v3(view.m[a * 4 + 0], view.m[a * 4 + 1], view.m[a * 4 + 2]);
-        QPointF tip = center + QPointF(vx.x * 19.0, -vx.y * 19.0);
-        p.setPen(QPen(cols[a], 2.0));
+        QPointF tip = center + QPointF(vx.x * 22.0, -vx.y * 22.0);
+        bool hovered = (m_hoverNavAxis == a);
+        p.setPen(QPen(cols[a], hovered ? 2.6 : 1.8));
         p.drawLine(center, tip);
-        p.drawText(tip + QPointF(3, 4), labels[a]);
+
+        p.setPen(QPen(hovered ? QColor(255, 255, 255, 240) : cols[a].darker(130), hovered ? 1.6 : 1.0));
+        p.setBrush(hovered ? cols[a].lighter(120) : cols[a]);
+        p.drawEllipse(tip, hovered ? 8.5 : 7.2, hovered ? 8.5 : 7.2);
+        p.setPen(QColor(250, 252, 255));
+        p.drawText(QRectF(tip.x() - 8.0, tip.y() - 8.0, 16.0, 16.0), Qt::AlignCenter, labels[a]);
     }
 }
 
@@ -1071,66 +1127,142 @@ void ViewportWidget::drawHudOverlay(QPainter& p) {
         p.drawText(pieBadge, Qt::AlignCenter, "PIE RUNNING — Stop to Rollback");
     }
 
-    if (!m_showHud) return;
+    const rmj_map* map = rmj_engine_get_map(m_engine);
+    if (m_showHud) {
+        const char* modeStr = "Lit PBR";
+        if (m_shadingMode == ShadingMode::Wireframe) modeStr = "Wireframe";
+        else if (st.active_mode == RMJ_RENDER_RAYTRACE) modeStr = "Raytrace BVH";
+        else if (st.active_mode == RMJ_RENDER_PATHTRACE) modeStr = "Path Trace GI";
+        const char* backStr = (st.active_backend == RMJ_BACKEND_VULKAN) ? "Vulkan" : "OpenGL";
 
-    const char* modeStr = "Lit PBR";
-    if (m_shadingMode == ShadingMode::Wireframe) modeStr = "Wireframe";
-    else if (st.active_mode == RMJ_RENDER_RAYTRACE) modeStr = "Raytrace BVH";
-    else if (st.active_mode == RMJ_RENDER_PATHTRACE) modeStr = "Path Trace GI";
-    const char* backStr = (st.active_backend == RMJ_BACKEND_VULKAN) ? "Vulkan" : "OpenGL";
+        QString l1 = QString("%1 | %2 | %3 FPS (%4ms)")
+                         .arg(backStr).arg(modeStr)
+                         .arg(st.fps, 0, 'f', 1).arg(st.frame_time_ms, 0, 'f', 1);
+        if (m_rtFastPreviewActive) l1 += " [Draft]";
+        QString l2 = QString("Vis %1/%2  Bodies %3  PT %4 spp  %5")
+                         .arg(st.cull.visible_instances).arg(st.cull.total_instances)
+                         .arg(st.physics.body_count).arg(st.pt_samples)
+                         .arg(rmj_engine_is_paused(m_engine) ? "EDIT" : "LIVE");
 
-    QString l1 = QString("%1 | %2 | %3 FPS (%4ms)")
-                     .arg(backStr).arg(modeStr)
-                     .arg(st.fps, 0, 'f', 1).arg(st.frame_time_ms, 0, 'f', 1);
-    if (m_rtFastPreviewActive) l1 += " [Draft]";
-    QString l2 = QString("Vis %1/%2  Bodies %3  PT %4 spp  %5")
-                     .arg(st.cull.visible_instances).arg(st.cull.total_instances)
-                     .arg(st.physics.body_count).arg(st.pt_samples)
-                     .arg(rmj_engine_is_paused(m_engine) ? "EDIT" : "LIVE");
+        QFont f = font();
+        f.setFamily("Monospace");
+        f.setPointSize(8);
+        p.setFont(f);
+        QFontMetrics fm(f);
+        int hudW = RMJ_MAX(fm.horizontalAdvance(l1), fm.horizontalAdvance(l2)) + 24;
 
-    QFont f = font();
-    f.setFamily("Monospace");
-    f.setPointSize(8);
-    p.setFont(f);
-    QFontMetrics fm(f);
-    int hudW = RMJ_MAX(fm.horizontalAdvance(l1), fm.horizontalAdvance(l2)) + 24;
+        QRect hudRect(10, topOffset, RMJ_MIN(hudW, RMJ_MAX(220, width() - 24)), 44);
+        p.setPen(QPen(QColor(42, 47, 58, 215), 1));
+        p.setBrush(QColor(13, 15, 20, 215));
+        p.drawRoundedRect(hudRect, 5, 5);
 
-    QRect hudRect(10, topOffset, RMJ_MIN(hudW, RMJ_MAX(220, width() - 24)), 44);
-    p.setPen(QPen(QColor(42, 47, 58, 215), 1));
-    p.setBrush(QColor(13, 15, 20, 215));
-    p.drawRoundedRect(hudRect, 5, 5);
+        p.setPen(QColor(229, 234, 242));
+        p.drawText(hudRect.left() + 10, topOffset + 17, l1);
+        p.setPen(rmj_engine_is_paused(m_engine) ? QColor(156, 168, 186) : QColor(74, 222, 128));
+        p.drawText(hudRect.left() + 10, topOffset + 35, l2);
 
-    p.setPen(QColor(229, 234, 242));
-    p.drawText(hudRect.left() + 10, topOffset + 17, l1);
-    p.setPen(rmj_engine_is_paused(m_engine) ? QColor(156, 168, 186) : QColor(74, 222, 128));
-    p.drawText(hudRect.left() + 10, topOffset + 35, l2);
+        /* Context Hierarchy Breadcrumb Chip */
+        if (m_selection.isValid() && map) {
+            QString crumb;
+            if (m_selection.type == EditorSelType::Entity) {
+                int idx = findEntityIndexById(map, m_selection.id);
+                if (idx >= 0) {
+                    const rmj_map_entity& ent = map->entities[idx];
+                    const char* nm = ent.name[0] ? ent.name : "Actor";
+                    if (ent.custom_mesh_id > 0U) {
+                        const rmj_mesh_asset* cm = rmj_map_find_mesh(map, ent.custom_mesh_id);
+                        crumb = QString("Scene > %1 (%2t)").arg(nm).arg(cm ? (cm->index_count / 3U) : 0U);
+                    } else {
+                        crumb = QString("Scene > %1").arg(nm);
+                    }
+                }
+            } else if (m_selection.type == EditorSelType::Light) {
+                crumb = QString("Scene > PointLight_%1").arg(m_selection.id);
+            } else if (m_selection.type == EditorSelType::Npc) {
+                const rmj_npc* npc = rmj_npc_get(rmj_engine_get_npcs(m_engine), m_selection.id);
+                if (npc) crumb = QString("Scene > NPC: %1").arg(npc->name);
+            } else if (m_selection.type == EditorSelType::Terrain) {
+                crumb = "Scene > Terrain_Heightfield";
+            }
+            if (!crumb.isEmpty()) {
+                QFont bf = font();
+                bf.setPointSize(8);
+                p.setFont(bf);
+                QFontMetrics bfm(bf);
+                int cw = RMJ_MIN(width() - 40, bfm.horizontalAdvance(crumb) + 18);
+                QRect cRect(10, hudRect.bottom() + 6, cw, 20);
+                p.setPen(QPen(QColor(48, 86, 148, 195), 1));
+                p.setBrush(QColor(14, 18, 26, 212));
+                p.drawRoundedRect(cRect, 4, 4);
+                p.setPen(QColor(191, 219, 254));
+                p.drawText(cRect, Qt::AlignCenter, bfm.elidedText(crumb, Qt::ElideRight, cw - 12));
+            }
+        }
 
-    QString hint = "RMB Look | WASD+QE Fly | Alt+LMB Orbit | MMB Pan | Q/W/E/R Tools | G Space | F Focus";
-    QFont hf = font();
-    hf.setPointSize(8);
-    p.setFont(hf);
-    QFontMetrics hfm(hf);
-    int maxHintW = RMJ_MAX(140, width() - 92);
-    QString elidedHint = hfm.elidedText(hint, Qt::ElideRight, maxHintW - 18);
-    int pillW = RMJ_MIN(maxHintW, hfm.horizontalAdvance(elidedHint) + 18);
-    QRect hintPill(10, height() - 30, pillW, 21);
-    p.setPen(QPen(QColor(40, 44, 54, 205), 1));
-    p.setBrush(QColor(12, 14, 18, 218));
-    p.drawRoundedRect(hintPill, 5, 5);
-    p.setPen(QColor(203, 213, 225));
-    p.drawText(hintPill, Qt::AlignCenter, elidedHint);
+        QString hint = "RMB Look | WASD+QE Fly | Alt+LMB Orbit | MMB Pan | Q/W/E/R Tools | G Space | F Focus | Click Triad X/Y/Z";
+        QFont hf = font();
+        hf.setPointSize(8);
+        p.setFont(hf);
+        QFontMetrics hfm(hf);
+        int maxHintW = RMJ_MAX(140, width() - 96);
+        QString elidedHint = hfm.elidedText(hint, Qt::ElideRight, maxHintW - 18);
+        int pillW = RMJ_MIN(maxHintW, hfm.horizontalAdvance(elidedHint) + 18);
+        QRect hintPill(10, height() - 30, pillW, 21);
+        p.setPen(QPen(QColor(40, 44, 54, 205), 1));
+        p.setBrush(QColor(12, 14, 18, 218));
+        p.drawRoundedRect(hintPill, 5, 5);
+        p.setPen(QColor(203, 213, 225));
+        p.drawText(hintPill, Qt::AlignCenter, elidedHint);
 
-    if (m_hasRayHit) {
-        QString rtxt = m_lastRayHit.hit
-            ? QString("Ray Hit Body #%1 @ %2m").arg(m_lastRayHit.body_id).arg(m_lastRayHit.distance, 0, 'f', 2)
-            : QString("Ray -> Miss");
-        int rw = hfm.horizontalAdvance(rtxt) + 16;
-        QRect rPill(10, height() - 56, rw, 20);
-        p.setPen(QPen(QColor(34, 197, 94, 180), 1));
-        p.setBrush(QColor(12, 22, 18, 220));
-        p.drawRoundedRect(rPill, 4, 4);
-        p.setPen(QColor(110, 231, 183));
-        p.drawText(rPill, Qt::AlignCenter, rtxt);
+        if (m_hasRayHit) {
+            QString rtxt = m_lastRayHit.hit
+                ? QString("Ray Hit Body #%1 @ %2m").arg(m_lastRayHit.body_id).arg(m_lastRayHit.distance, 0, 'f', 2)
+                : QString("Ray -> Miss");
+            int rw = hfm.horizontalAdvance(rtxt) + 16;
+            QRect rPill(10, height() - 56, rw, 20);
+            p.setPen(QPen(QColor(34, 197, 94, 180), 1));
+            p.setBrush(QColor(12, 22, 18, 220));
+            p.drawRoundedRect(rPill, 4, 4);
+            p.setPen(QColor(110, 231, 183));
+            p.drawText(rPill, Qt::AlignCenter, rtxt);
+        }
+
+        if (map && map->entity_count == 0U && map->terrain_vert_count == 0U) {
+            QRect heroCard(width() / 2 - 205, height() / 2 - 48, 410, 96);
+            p.setPen(QPen(QColor(46, 86, 152, 210), 1.2));
+            p.setBrush(QColor(13, 16, 23, 222));
+            p.drawRoundedRect(heroCard, 8, 8);
+
+            QIcon cubeIco = rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D, QColor(96, 165, 250), 28);
+            cubeIco.paint(&p, QRect(heroCard.left() + 18, heroCard.center().y() - 16, 32, 32));
+
+            QFont tf = font();
+            tf.setPointSize(11);
+            tf.setBold(true);
+            p.setFont(tf);
+            p.setPen(QColor(241, 245, 249));
+            p.drawText(heroCard.adjusted(64, 14, -14, -46), Qt::AlignLeft | Qt::AlignVCenter, "Blank Zero-Project Canvas");
+
+            QFont sf = font();
+            sf.setPointSize(9);
+            p.setFont(sf);
+            p.setPen(QColor(148, 163, 184));
+            p.drawText(heroCard.adjusted(64, 40, -14, -14), Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
+                       "Drag & drop .obj / .glb / .gltf models here, press Ctrl+I to open Blender Importer, or Ctrl+N for Templates.");
+        }
+    }
+
+    if (m_dragFileHover) {
+        p.setPen(QPen(QColor(59, 130, 246, 240), 3.0, Qt::DashLine));
+        p.setBrush(QColor(12, 34, 68, 95));
+        p.drawRoundedRect(rect().adjusted(6, 6, -6, -6), 8, 8);
+
+        QRect dPill(width() / 2 - 190, height() / 2 - 20, 380, 40);
+        p.setPen(QPen(QColor(59, 130, 246), 1.5));
+        p.setBrush(QColor(14, 22, 36, 235));
+        p.drawRoundedRect(dPill, 6, 6);
+        p.setPen(QColor(219, 234, 254));
+        p.drawText(dPill, Qt::AlignCenter, "Drop 3D Mesh (.obj / .glb / .gltf) or Map (.rmjmap)");
     }
 }
 
@@ -1151,7 +1283,9 @@ void ViewportWidget::paintEvent(QPaintEvent* event) {
     rmj_mat4 vp = rmj_mat4_mul(proj, view);
 
     p.setRenderHint(QPainter::Antialiasing, true);
-    if (m_showGrid) drawEditorGrid(p, vp, camPos);
+    const rmj_map* map = rmj_engine_get_map(m_engine);
+    bool emptyCanvas = (map && map->entity_count == 0U && map->terrain_vert_count == 0U);
+    if (m_showGrid || emptyCanvas) drawEditorGrid(p, vp, camPos);
     if (m_shadingMode == ShadingMode::Wireframe || m_showBounds) {
         drawWireframeScene(p, vp);
     }
@@ -1265,6 +1399,17 @@ void ViewportWidget::mousePressEvent(QMouseEvent* event) {
         m_orbitPivot = pivot;
         setCursor(Qt::ClosedHandCursor);
     } else if (event->button() == Qt::LeftButton) {
+        if (m_engine) {
+            rmj_mat4 v{}, pr{}; rmj_vec3 cp{};
+            computeCameraMatrices(v, pr, cp);
+            int nav = hitTestNavGizmo(event->pos(), v);
+            if (nav >= 0) {
+                ViewPreset target = (nav == 0) ? ViewPreset::Side : (nav == 1 ? ViewPreset::Top : ViewPreset::Front);
+                setViewPreset(target);
+                QWidget::mousePressEvent(event);
+                return;
+            }
+        }
         m_input.mouse_left = true;
         int axis = hitTestGizmoAxis(event->pos());
         if (axis >= 0 && m_selection.isValid()) {
@@ -1526,10 +1671,17 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
             }
         }
     } else {
-        int h = hitTestGizmoAxis(event->pos());
-        if (h != m_hoverAxis) {
+        int nh = -1;
+        if (m_engine) {
+            rmj_mat4 v{}, pr{}; rmj_vec3 cp{};
+            computeCameraMatrices(v, pr, cp);
+            nh = hitTestNavGizmo(event->pos(), v);
+        }
+        int h = (nh >= 0) ? -1 : hitTestGizmoAxis(event->pos());
+        if (h != m_hoverAxis || nh != m_hoverNavAxis) {
             m_hoverAxis = h;
-            if (h >= 0) setCursor(Qt::PointingHandCursor);
+            m_hoverNavAxis = nh;
+            if (h >= 0 || nh >= 0) setCursor(Qt::PointingHandCursor);
             else unsetCursor();
             update();
         }
@@ -1552,4 +1704,41 @@ void ViewportWidget::wheelEvent(QWheelEvent* event) {
     rmj_engine_set_camera(m_engine, cam, yaw, pitch);
     requestRedraw(2);
     event->accept();
+}
+
+void ViewportWidget::dragEnterEvent(QDragEnterEvent* event) {
+    if (event->mimeData() && event->mimeData()->hasUrls()) {
+        for (const QUrl& u : event->mimeData()->urls()) {
+            QString lp = u.toLocalFile();
+            if (lp.endsWith(".obj", Qt::CaseInsensitive) ||
+                lp.endsWith(".glb", Qt::CaseInsensitive) ||
+                lp.endsWith(".gltf", Qt::CaseInsensitive) ||
+                lp.endsWith(".rmjmap", Qt::CaseInsensitive)) {
+                m_dragFileHover = true;
+                event->acceptProposedAction();
+                update();
+                return;
+            }
+        }
+    }
+}
+
+void ViewportWidget::dragLeaveEvent(QDragLeaveEvent* event) {
+    Q_UNUSED(event);
+    m_dragFileHover = false;
+    update();
+}
+
+void ViewportWidget::dropEvent(QDropEvent* event) {
+    m_dragFileHover = false;
+    update();
+    if (!event->mimeData() || !event->mimeData()->hasUrls()) return;
+    for (const QUrl& u : event->mimeData()->urls()) {
+        QString lp = u.toLocalFile();
+        if (!lp.isEmpty()) {
+            emit fileDropped(lp);
+            event->acceptProposedAction();
+            return;
+        }
+    }
 }

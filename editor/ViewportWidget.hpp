@@ -88,6 +88,7 @@ signals:
     void deleteRequested();
     void duplicateRequested();
     void contentDrawerShortcut();
+    void fileDropped(const QString& path);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -98,6 +99,9 @@ protected:
     void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dragLeaveEvent(QDragLeaveEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
 
 private slots:
     void onTick();
@@ -113,6 +117,7 @@ private:
     void computeGizmoAxes(rmj_quat& outRot, rmj_vec3 outDirs[3]) const;
     static void getEntityLocalBounds(const rmj_map* map, const rmj_map_entity& ent, rmj_vec3& bmin, rmj_vec3& bmax);
     int hitTestGizmoAxis(const QPoint& pt) const;
+    int hitTestNavGizmo(const QPoint& pt, const rmj_mat4& view) const;
 
     void drawEditorGrid(QPainter& p, const rmj_mat4& vp, rmj_vec3 camPos);
     void drawWireframeScene(QPainter& p, const rmj_mat4& vp);
@@ -137,6 +142,7 @@ private:
     float m_camSpeedMult = 1.0f;
     rmj_physics_hit m_lastRayHit{};
     bool m_hasRayHit = false;
+    bool m_dragFileHover = false;
 
     EditorSelection m_selection{};
     GizmoMode m_gizmoMode = GizmoMode::Move;
@@ -154,6 +160,7 @@ private:
     bool m_pieActive = false;
 
     int m_hoverAxis = -1;
+    int m_hoverNavAxis = -1;
     int m_dragAxis = -1;
     QPoint m_dragStartMouse{};
     float m_dragLastDeltaDeg = 0.0f;

@@ -174,55 +174,63 @@ inline void applyProStudioTheme(QApplication& app) {
         QLabel#tagX { background-color: #b93838; }
         QLabel#tagY { background-color: #2e8b57; }
         QLabel#tagZ { background-color: #2b6cb0; }
-        QPushButton, QToolButton {
-            background-color: #252830;
+        QDialog {
+            background-color: #14171d;
             color: #e4e6eb;
-            border: 1px solid #353945;
-            border-radius: 3px;
-            padding: 3px 8px;
+        }
+        QPushButton, QToolButton {
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #2c303b, stop:1 #222630);
+            color: #e4e6eb;
+            border: 1px solid #363c4a;
+            border-radius: 4px;
+            padding: 3px 9px;
             font-weight: 600;
         }
         QPushButton:hover, QToolButton:hover {
-            background-color: #30343f;
-            border-color: #495062;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #353b49, stop:1 #2b303c);
+            border-color: #4c5569;
         }
         QPushButton:pressed, QToolButton:pressed {
-            background-color: #1e2027;
+            background-color: #1b1e25;
         }
         QPushButton:checked, QToolButton:checked {
-            background-color: #0070e0;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #0b7ae8, stop:1 #0062c4);
             color: #ffffff;
-            border-color: #3b9eff;
+            border-color: #40a0ff;
+        }
+        QPushButton#segBtn {
+            padding: 2px 4px;
+            border-radius: 4px;
         }
         QPushButton#accentBtn {
-            background-color: #0066cc;
-            border-color: #2684ff;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #0d74db, stop:1 #005bb8);
+            border-color: #2c8aff;
             color: #ffffff;
         }
         QPushButton#accentBtn:hover {
-            background-color: #0077ed;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1883ed, stop:1 #0069d4);
         }
         QPushButton#piePlayBtn {
-            background-color: #1f7a4c;
-            border-color: #2fb370;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #258d58, stop:1 #1b6b42);
+            border-color: #34c279;
             color: #ffffff;
             padding: 3px 11px;
         }
         QPushButton#piePlayBtn:hover {
-            background-color: #25915b;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #2ba366, stop:1 #217d4e);
         }
         QPushButton#piePlayBtn:checked {
-            background-color: #c93b3b;
-            border-color: #ef6363;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #d94343, stop:1 #b53030);
+            border-color: #f87171;
             color: #ffffff;
         }
         QPushButton#dangerBtn {
-            background-color: #4b2326;
-            border-color: #77363c;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #5c282c, stop:1 #451d20);
+            border-color: #82383e;
             color: #fecaca;
         }
         QPushButton#dangerBtn:hover {
-            background-color: #692c30;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #733136, stop:1 #592428);
         }
         QToolButton#tinyIconBtn {
             padding: 0px;
