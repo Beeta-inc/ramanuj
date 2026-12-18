@@ -201,6 +201,10 @@ bool rmj_rhi_end_frame(rmj_rhi* rhi);
 bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene);
 const u8* rmj_rhi_get_framebuffer_rgba8(const rmj_rhi* rhi, u32* out_w, u32* out_h);
 bool rmj_rhi_hot_reload_shaders(rmj_rhi* rhi, const char* shader_dir);
+void rmj_rhi_set_legacy_override(rmj_rhi* rhi, bool enable);
+bool rmj_rhi_get_legacy_override(const rmj_rhi* rhi);
+void rmj_rhi_set_csm_params(rmj_rhi* rhi, f32 lambda, f32 depth_bias);
+void rmj_rhi_set_pt_bounces(rmj_rhi* rhi, u32 bounces);
 
 #ifdef __cplusplus
 }

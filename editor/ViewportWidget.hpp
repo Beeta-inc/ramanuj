@@ -12,6 +12,10 @@
 #include "EditorCommands.hpp"
 #include "ramanuj/engine.h"
 
+namespace rmj_ui {
+class VfxSystemManager;
+}
+
 class ViewportWidget : public QWidget {
     Q_OBJECT
 public:
@@ -45,6 +49,7 @@ public:
 
     void setResolutionScale(float scale);
     void setLastRaycastResult(const rmj_physics_hit& hit);
+    void setVfxManager(rmj_ui::VfxSystemManager* vfx) { m_vfxManager = vfx; }
     void requestRedraw(int frames = 2);
 
     void setSelection(EditorSelection sel);
@@ -127,11 +132,13 @@ private:
     void drawEditorGrid(QPainter& p, const rmj_mat4& vp, rmj_vec3 camPos);
     void drawWireframeScene(QPainter& p, const rmj_mat4& vp);
     void drawLightMarkers(QPainter& p, const rmj_mat4& vp);
+    void drawVfxParticles(QPainter& p, const rmj_mat4& vp);
     void drawSelectionAndGizmo(QPainter& p, const rmj_mat4& vp, rmj_vec3 camPos);
     void drawAxisTriad(QPainter& p, const rmj_mat4& view);
     void drawHudOverlay(QPainter& p);
 
     rmj_engine* m_engine;
+    rmj_ui::VfxSystemManager* m_vfxManager = nullptr;
     QTimer m_timer;
     rmj_input_state m_input{};
     QPoint m_lastMouse{};

@@ -251,6 +251,14 @@ void rmj_npc_sync_pose(rmj_npc* npc, rmj_physics_world* phys) {
     update_procedural_skeleton(npc, 0.0f);
 }
 
+void rmj_npc_set_custom_mesh(rmj_npc_world* nw, u32 npc_id, u32 custom_mesh_id) {
+    rmj_npc* npc = rmj_npc_get(nw, npc_id);
+    if (npc) {
+        npc->custom_mesh_id = custom_mesh_id;
+        npc->resolved_scene_mesh_id = 0U;
+    }
+}
+
 rmj_npc* rmj_npc_get(rmj_npc_world* nw, u32 npc_id) {
     if (!nw) return NULL;
     for (u32 i = 0; i < nw->count; ++i) {
@@ -717,11 +725,14 @@ u32 rmj_npc_collect_skinned_instances(
                 rmj_mat4 inv_bind = rmj_mat4_translate(rmj_v3_scale(k_bind_pos[b], -1.0f));
                 out_skin_matrices[skin_cursor + b] = rmj_mat4_mul(pose, inv_bind);
             }
+            u32 target_mesh_id = (npc->resolved_scene_mesh_id > 0U)
+                ? npc->resolved_scene_mesh_id
+                : skinned_biped_mesh_id;
             out_instances[count++] = (rmj_render_instance){
-                .mesh_id = skinned_biped_mesh_id,
+                .mesh_id = target_mesh_id,
                 .material_id = base_material_id,
                 .transform = rmj_mat4_translate(anchor),
-                .tint = npc->equip.primary_tint,
+                .tint = (npc->resolved_scene_mesh_id > 0U) ? rmj_v4(1, 1, 1, 1) : npc->equip.primary_tint,
                 .skin_offset = skin_cursor,
                 .skin_count = RMJ_BONE_COUNT
             };

@@ -248,6 +248,7 @@ rmj_map* rmj_map_create(const char* name) {
     snprintf(map->name, sizeof(map->name), "%s", name ? name : "untitled_map");
     map->world_bounds = (rmj_aabb){{-100, -20, -100}, {100, 100, 100}};
     map->time_of_day_hours = 14.0f;
+    map->sun_intensity = -1.0f;
 
     map->texture_capacity = 32;
     map->textures = (rmj_texture_asset*)rmj_calloc(RMJ_MEM_WORLD, map->texture_capacity, sizeof(rmj_texture_asset));
@@ -261,6 +262,7 @@ rmj_map* rmj_map_create(const char* name) {
     map->materials = (rmj_material*)rmj_calloc(RMJ_MEM_WORLD, map->material_capacity, sizeof(rmj_material));
     map->entity_capacity = 256;
     map->entities = (rmj_map_entity*)rmj_calloc(RMJ_MEM_WORLD, map->entity_capacity, sizeof(rmj_map_entity));
+    map->next_entity_id = 1u;
     map->light_capacity = 32;
     map->lights = (rmj_pt_light*)rmj_calloc(RMJ_MEM_WORLD, map->light_capacity, sizeof(rmj_pt_light));
     map->npc_spawn_capacity = 128;
@@ -481,8 +483,21 @@ u32 rmj_map_add_entity(rmj_map* map, const rmj_map_entity* ent) {
     }
     u32 idx = map->entity_count++;
     map->entities[idx] = *ent;
-    map->entities[idx].id = idx + 1;
-    return map->entities[idx].id;
+    u32 eid = ent->id;
+    if (eid != 0U) {
+        for (u32 i = 0; i < idx; ++i) {
+            if (map->entities[i].id == eid) { eid = 0U; break; }
+        }
+    }
+    if (eid == 0U) {
+        eid = map->next_entity_id ? map->next_entity_id : (idx + 1U);
+        for (u32 i = 0; i < idx; ++i) {
+            if (map->entities[i].id >= eid) eid = map->entities[i].id + 1U;
+        }
+    }
+    map->entities[idx].id = eid;
+    if (eid >= map->next_entity_id) map->next_entity_id = eid + 1U;
+    return eid;
 }
 
 u32 rmj_map_add_light(rmj_map* map, const rmj_pt_light* light) {
@@ -518,6 +533,10 @@ bool rmj_map_init_terrain(rmj_map* map, u32 gx, u32 gz, f32 cell_size, rmj_vec3 
     if (!map->terrain.heights) return false;
     rebuild_terrain_mesh(map);
     return true;
+}
+
+void rmj_map_rebuild_terrain_mesh(rmj_map* map) {
+    if (map) rebuild_terrain_mesh(map);
 }
 
 f32 rmj_map_sample_terrain_height(const rmj_map* map, f32 x, f32 z) {
@@ -1141,28 +1160,53 @@ rmj_map* rmj_map_load(const char* filepath) {
     return map;
 }
 
-static void configure_body_from_entity(rmj_rigid_body* rb, const rmj_map_entity* ent) {
-    rb->pos = ent->pos;
+static void configure_body_from_entity_with_map(const rmj_map* map, rmj_rigid_body* rb, const rmj_map_entity* ent) {
+    rmj_vec3 local_center = {0.0f, 0.0f, 0.0f};
+    rmj_vec3 scaled_ext = rmj_v3_scale(ent->scale, 0.5f);
+
+    if (map && ent->custom_mesh_id > 0U) {
+        const rmj_mesh_asset* cm = rmj_map_find_mesh(map, ent->custom_mesh_id);
+        if (cm && cm->vertex_count > 0U) {
+            local_center = rmj_v3_scale(rmj_v3_add(cm->bounds.min, cm->bounds.max), 0.5f);
+            rmj_vec3 half_local = rmj_v3_scale(rmj_v3_sub(cm->bounds.max, cm->bounds.min), 0.5f);
+            scaled_ext = (rmj_vec3){
+                RMJ_MAX(0.05f, half_local.x * fabsf(ent->scale.x)),
+                RMJ_MAX(0.05f, half_local.y * fabsf(ent->scale.y)),
+                RMJ_MAX(0.05f, half_local.z * fabsf(ent->scale.z))
+            };
+        }
+    }
+
+    rmj_vec3 scaled_off = {
+        local_center.x * ent->scale.x,
+        local_center.y * ent->scale.y,
+        local_center.z * ent->scale.z
+    };
+    rb->pos = rmj_v3_add(ent->pos, rmj_quat_rotate(ent->rot, scaled_off));
     rb->rot = ent->rot;
     rb->flags = ent->is_static ? RMJ_BODY_STATIC : RMJ_BODY_DYNAMIC;
     rb->mass = ent->mass > 0.0f ? ent->mass : 1.0f;
     rb->restitution = ent->restitution;
     rb->friction = ent->friction > 0.0f ? ent->friction : 0.6f;
 
-    if (ent->mesh_kind == RMJ_MESH_PLANE) {
+    if (ent->mesh_kind == RMJ_MESH_PLANE && ent->custom_mesh_id == 0U) {
         rb->collider.type = RMJ_SHAPE_PLANE;
         rb->collider.data.plane.normal = rmj_quat_rotate(ent->rot, rmj_v3(0, 1, 0));
-        rb->collider.data.plane.distance = rmj_v3_dot(ent->pos, rb->collider.data.plane.normal);
-    } else if (ent->mesh_kind == RMJ_MESH_SPHERE) {
+        rb->collider.data.plane.distance = rmj_v3_dot(rb->pos, rb->collider.data.plane.normal);
+    } else if (ent->mesh_kind == RMJ_MESH_SPHERE && ent->custom_mesh_id == 0U) {
         rb->collider.type = RMJ_SHAPE_SPHERE;
         rb->collider.data.sphere.radius = 0.5f * RMJ_MAX(ent->scale.x, RMJ_MAX(ent->scale.y, ent->scale.z));
-    } else if (ent->mesh_kind == RMJ_MESH_CAPSULE) {
+    } else if (ent->mesh_kind == RMJ_MESH_CAPSULE && ent->custom_mesh_id == 0U) {
         rb->collider.type = RMJ_SHAPE_CAPSULE;
         rb->collider.data.capsule.radius = 0.25f * ent->scale.x;
         rb->collider.data.capsule.half_height = 0.25f * ent->scale.y;
+    } else if (ent->mesh_kind == RMJ_MESH_BIPED_SKINNED && ent->custom_mesh_id == 0U) {
+        rb->collider.type = RMJ_SHAPE_CAPSULE;
+        rb->collider.data.capsule.radius = 0.36f * RMJ_MAX(ent->scale.x, ent->scale.z);
+        rb->collider.data.capsule.half_height = 0.58f * ent->scale.y;
     } else {
         rb->collider.type = RMJ_SHAPE_BOX;
-        rb->collider.data.box.half_extents = rmj_v3_scale(ent->scale, 0.5f);
+        rb->collider.data.box.half_extents = scaled_ext;
     }
 }
 
@@ -1173,12 +1217,12 @@ void rmj_map_populate_physics(rmj_map* map, rmj_physics_world* phys) {
         if (!ent->has_physics) continue;
         rmj_rigid_body rb;
         memset(&rb, 0, sizeof(rb));
-        configure_body_from_entity(&rb, ent);
+        configure_body_from_entity_with_map(map, &rb, ent);
         ent->physics_body_id = rmj_physics_add_body(phys, &rb);
     }
 }
 
-void rmj_map_sync_entity_to_physics(rmj_map_entity* ent, rmj_physics_world* phys) {
+void rmj_map_sync_entity_to_physics_ex(const rmj_map* map, rmj_map_entity* ent, rmj_physics_world* phys) {
     if (!ent || !phys) return;
     if (!ent->has_physics) {
         if (ent->physics_body_id != 0) {
@@ -1190,16 +1234,20 @@ void rmj_map_sync_entity_to_physics(rmj_map_entity* ent, rmj_physics_world* phys
     if (ent->physics_body_id == 0) {
         rmj_rigid_body rb;
         memset(&rb, 0, sizeof(rb));
-        configure_body_from_entity(&rb, ent);
+        configure_body_from_entity_with_map(map, &rb, ent);
         ent->physics_body_id = rmj_physics_add_body(phys, &rb);
         return;
     }
     rmj_rigid_body* rb = rmj_physics_get_body(phys, ent->physics_body_id);
     if (!rb) return;
-    configure_body_from_entity(rb, ent);
+    configure_body_from_entity_with_map(map, rb, ent);
     rb->vel = rmj_v3(0.0f, 0.0f, 0.0f);
     rb->ang_vel = rmj_v3(0.0f, 0.0f, 0.0f);
     rmj_physics_update_body(phys, ent->physics_body_id);
+}
+
+void rmj_map_sync_entity_to_physics(rmj_map_entity* ent, rmj_physics_world* phys) {
+    rmj_map_sync_entity_to_physics_ex(NULL, ent, phys);
 }
 
 rmj_map* rmj_map_clone(const rmj_map* src) {
@@ -1207,6 +1255,7 @@ rmj_map* rmj_map_clone(const rmj_map* src) {
     rmj_map* dst = rmj_map_create(src->name);
     if (!dst) return NULL;
     dst->time_of_day_hours = src->time_of_day_hours;
+    dst->sun_intensity = src->sun_intensity;
     dst->world_bounds = src->world_bounds;
 
     if (src->terrain.heights && src->terrain.grid_x > 0 && src->terrain.grid_z > 0) {
@@ -1289,7 +1338,19 @@ void rmj_map_sync_from_physics(rmj_map* map, const rmj_physics_world* phys) {
         if (!ent->has_physics || ent->is_static || ent->physics_body_id == 0) continue;
         const rmj_rigid_body* rb = rmj_physics_get_body_const(phys, ent->physics_body_id);
         if (rb) {
-            ent->pos = rb->pos;
+            rmj_vec3 local_center = {0.0f, 0.0f, 0.0f};
+            if (ent->custom_mesh_id > 0U) {
+                const rmj_mesh_asset* cm = rmj_map_find_mesh(map, ent->custom_mesh_id);
+                if (cm && cm->vertex_count > 0U) {
+                    local_center = rmj_v3_scale(rmj_v3_add(cm->bounds.min, cm->bounds.max), 0.5f);
+                }
+            }
+            rmj_vec3 scaled_off = {
+                local_center.x * ent->scale.x,
+                local_center.y * ent->scale.y,
+                local_center.z * ent->scale.z
+            };
+            ent->pos = rmj_v3_sub(rb->pos, rmj_quat_rotate(rb->rot, scaled_off));
             ent->rot = rb->rot;
         }
     }
@@ -1315,6 +1376,7 @@ u32 rmj_map_collect_render_instances(const rmj_map* map, rmj_render_instance* ou
     }
     for (u32 i = 0; i < map->entity_count && count < max_instances; ++i) {
         const rmj_map_entity* ent = &map->entities[i];
+        if (ent->editor_hidden) continue;
         u32 mid = (u32)ent->mesh_kind;
         if (ent->custom_mesh_id > 0u) {
             i32 cidx = find_custom_mesh_index(map, ent->custom_mesh_id);

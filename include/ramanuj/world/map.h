@@ -41,6 +41,8 @@ typedef struct rmj_map_entity {
     f32 restitution;
     f32 friction;
     u32 physics_body_id; /* Runtime link into rmj_physics_world */
+    u32 parent_id;       /* Optional parent entity id (0 = scene root) */
+    bool editor_hidden;  /* Outliner eye visibility toggle (editor-only) */
 } rmj_map_entity;
 
 typedef struct rmj_map_npc_spawn {
@@ -73,6 +75,7 @@ typedef struct rmj_map {
     char name[RMJ_MAX_MAP_NAME];
     rmj_aabb world_bounds;
     f32 time_of_day_hours; /* 0..24 for lighting & NPC schedules */
+    f32 sun_intensity;     /* <= 0: auto from time_of_day_hours, > 0: explicit sun intensity */
 
     rmj_terrain_data terrain;
     rmj_nav_layer nav_layers[RMJ_MAX_NAV_LAYERS];
@@ -89,6 +92,7 @@ typedef struct rmj_map {
     rmj_map_entity* entities;
     u32 entity_count;
     u32 entity_capacity;
+    u32 next_entity_id;
 
     rmj_pt_light* lights;
     u32 light_count;
@@ -135,6 +139,7 @@ u32 rmj_map_add_entity(rmj_map* map, const rmj_map_entity* ent);
 u32 rmj_map_add_light(rmj_map* map, const rmj_pt_light* light);
 u32 rmj_map_add_npc_spawn(rmj_map* map, const rmj_map_npc_spawn* spawn);
 bool rmj_map_init_terrain(rmj_map* map, u32 gx, u32 gz, f32 cell_size, rmj_vec3 origin);
+void rmj_map_rebuild_terrain_mesh(rmj_map* map);
 f32 rmj_map_sample_terrain_height(const rmj_map* map, f32 x, f32 z);
 bool rmj_map_init_nav_layers(rmj_map* map, u32 w, u32 h, f32 cell_size, rmj_vec3 origin);
 u8 rmj_map_sample_nav_cost(const rmj_map* map, u32 layer_idx, rmj_vec3 world_pos);
@@ -154,6 +159,7 @@ void rmj_map_clear_terrain(rmj_map* map);
 /* Populate physics world from map entities & terrain, and sync dynamic transforms back */
 void rmj_map_populate_physics(rmj_map* map, rmj_physics_world* phys);
 void rmj_map_sync_entity_to_physics(rmj_map_entity* ent, rmj_physics_world* phys);
+void rmj_map_sync_entity_to_physics_ex(const rmj_map* map, rmj_map_entity* ent, rmj_physics_world* phys);
 void rmj_map_sync_from_physics(rmj_map* map, const rmj_physics_world* phys);
 
 /* Gather render instances for RHI */

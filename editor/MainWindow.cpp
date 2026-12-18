@@ -1,10 +1,15 @@
 #include "MainWindow.hpp"
 #include "BrandAssets.hpp"
+#include "CodePanel.hpp"
 #include "CommandPalette.hpp"
 #include "ImportAssetDialog.hpp"
+#include "MeshMakerPanel.hpp"
+#include "MetaHumanPanel.hpp"
+#include "SimulationPanel.hpp"
 #include "StudioIcons.hpp"
 #include "StudioWidgets.hpp"
 #include "TourOverlay.hpp"
+#include "VfxNiagaraPanel.hpp"
 #include "ZeroProjectDialog.hpp"
 
 #include <QAction>
@@ -334,6 +339,9 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
     cmdPShortcut->setContext(Qt::WindowShortcut);
     connect(cmdPShortcut, &QShortcut::activated, this, &MainWindow::onOpenCommandPalette);
 
+    m_vfxManager = new rmj_ui::VfxSystemManager();
+    m_viewport->setVfxManager(m_vfxManager);
+
     setupMenusAndToolbar();
     setupPlaceActorsDock();
     setupOutlinerDock();
@@ -367,11 +375,14 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
         selectActor({EditorSelType::Entity, map->entities[0].id});
     }
 
-    logMessage("Ramanuj Studio ready — Blender-grade Asset Import, Zero-Project Hub & Tour active.");
-    statusBar()->showMessage("Edit Mode · Q/W/E/R Tools · Ctrl+I Import · Ctrl+N Project Hub · Drop .obj/.glb in Viewport");
+    logMessage("Ramanuj Studio ready — UE5 Modeling, MetaHuman DNA, VFX Niagara, Code IDE & Chaos Sim active.");
+    statusBar()->showMessage("Edit Mode · Q/W/E/R Tools · Ctrl+I Import · Ctrl+N Project Hub · Ctrl+Space Studio Workspace");
 }
 
 MainWindow::~MainWindow() {
+    if (m_viewport) m_viewport->setVfxManager(nullptr);
+    delete m_vfxManager;
+    m_vfxManager = nullptr;
     if (m_pieSnapshot) {
         rmj_map_destroy(m_pieSnapshot);
         m_pieSnapshot = nullptr;
@@ -422,16 +433,16 @@ void MainWindow::setupTourGuide() {
             [this]() { if (m_outlinerDock) m_outlinerDock->show(); }
         },
         {
-            "6. Details, Materials + World Settings",
-            "Edit exact X/Y/Z transforms, physics mobility, GGX PBR roughness/metalness/IOR/transmission, texture slots, and physical Sun & ACES exposure.",
-            "Tab Switch: Details | World Settings | Systems",
+            "6. Component Tree, Details + World Settings",
+            "Inspect Component hierarchies, swap Actor geometry live, edit X/Y/Z transforms, Chaos physics colliders, GGX PBR materials, and physical Sun & ACES exposure.",
+            "Tab Switch: Details | World Settings",
             [this]() -> QWidget* { return m_detailsDock; },
             [this]() { if (m_detailsDock) m_detailsDock->show(); }
         },
         {
-            "7. Content Drawer & Play-In-Editor (PIE)",
-            "Browse material orbs, imported 3D meshes, and textures in the Content Drawer. Hit Play PIE to simulate live physics & AI with one-click world rollback.",
-            "Content Drawer: Ctrl+Space  |  PIE: Click 'Play PIE'",
+            "7. UE5 Studio Workspace & Play-In-Editor",
+            "Build parametric meshes (Mesh Maker), sculpt 7-bone MetaHumans, author Niagara VFX particles, edit & compile shaders (Code), and run Chaos & AI simulation.",
+            "Bottom Tabs: Content | Mesh Maker | MetaHuman | VFX | Code | Sim",
             [this]() -> QWidget* { return m_pieBtn; },
             [this]() { if (m_bottomDock) m_bottomDock->show(); }
         }
@@ -544,6 +555,13 @@ void MainWindow::setupMenusAndToolbar() {
 
     QMenu* windowMenu = menuBar()->addMenu("&Window");
     windowMenu->addAction("Toggle Content Drawer (Ctrl+Space)", this, &MainWindow::onToggleContentDrawer);
+    windowMenu->addSeparator();
+    windowMenu->addAction("Mesh Maker Studio (Modeling)", this, [this]() { focusWorkspaceTab(1); });
+    windowMenu->addAction("MetaHuman DNA Creator", this, [this]() { focusWorkspaceTab(2); });
+    windowMenu->addAction("VFX Niagara Studio", this, [this]() { focusWorkspaceTab(3); });
+    windowMenu->addAction("Code & Live Shaders IDE", this, [this]() { focusWorkspaceTab(4); });
+    windowMenu->addAction("Simulation (Chaos & AI)", this, [this]() { focusWorkspaceTab(5); });
+    windowMenu->addSeparator();
     windowMenu->addAction("Reset Studio Dock Layout", this, &MainWindow::resetLayout);
 
     QMenu* toolsMenu = menuBar()->addMenu("&Tools");
@@ -658,11 +676,11 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addWidget(m_scaleCombo);
 
     tb->addSeparator();
-    m_cmdPaletteBtn = new QPushButton(" Search Studio...   Ctrl+K", tb);
+    m_cmdPaletteBtn = new QPushButton(" Search...  Ctrl+K", tb);
     m_cmdPaletteBtn->setObjectName("cmdTriggerBtn");
     m_cmdPaletteBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Search, QColor(148, 163, 184)));
     m_cmdPaletteBtn->setIconSize(QSize(13, 13));
-    m_cmdPaletteBtn->setMinimumWidth(185);
+    m_cmdPaletteBtn->setMinimumWidth(122);
     m_cmdPaletteBtn->setToolTip("Fuzzy Studio Command & Actor Palette (Ctrl+K or Ctrl+P)");
     connect(m_cmdPaletteBtn, &QPushButton::clicked, this, &MainWindow::onOpenCommandPalette);
     tb->addWidget(m_cmdPaletteBtn);
@@ -692,19 +710,28 @@ void MainWindow::setupMenusAndToolbar() {
     connect(drawerBtn, &QPushButton::clicked, this, &MainWindow::onToggleContentDrawer);
     tb->addWidget(drawerBtn);
 
-    auto* shaderBtn = new QPushButton("Shaders", tb);
-    shaderBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders));
-    shaderBtn->setIconSize(QSize(13, 13));
-    shaderBtn->setToolTip("Hot-Reload GLSL Shaders (Ctrl+R)");
-    connect(shaderBtn, &QPushButton::clicked, this, &MainWindow::onReloadShaders);
-    tb->addWidget(shaderBtn);
+    auto addWsBtn = [this, tb](const QString& text, rmj_ui::StudioIcon ico, const QColor& col, const QString& tip, int tabIdx) {
+        auto* b = new QPushButton(text, tb);
+        b->setIcon(rmj_ui::makeStudioIcon(ico, col));
+        b->setIconSize(QSize(13, 13));
+        b->setToolTip(tip);
+        connect(b, &QPushButton::clicked, this, [this, tabIdx]() { focusWorkspaceTab(tabIdx); });
+        tb->addWidget(b);
+    };
+    addWsBtn("Mesh", rmj_ui::StudioIcon::Mesh3D, QColor(147, 197, 253), "Open Parametric Mesh Maker Studio", 1);
+    addWsBtn("Human", rmj_ui::StudioIcon::NpcPawn, QColor(192, 132, 252), "Open MetaHuman DNA Creator", 2);
+    addWsBtn("VFX", rmj_ui::StudioIcon::Shaders, QColor(251, 146, 60), "Open Niagara VFX Particle Studio", 3);
+    addWsBtn("Code", rmj_ui::StudioIcon::Command, QColor(74, 222, 128), "Open Code & Live GLSL Shaders IDE", 4);
+    addWsBtn("Sim", rmj_ui::StudioIcon::Play, QColor(56, 189, 248), "Open Chaos Physics & AI Simulation", 5);
 
+    tb->addSeparator();
     m_tourBtn = new QPushButton("Tour", tb);
     m_tourBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Tour, QColor(147, 197, 253)));
-    m_tourBtn->setIconSize(QSize(14, 14));
+    m_tourBtn->setIconSize(QSize(13, 13));
     m_tourBtn->setToolTip("Start Interactive Studio Guided Tour");
     connect(m_tourBtn, &QPushButton::clicked, this, &MainWindow::onStartTour);
     tb->addWidget(m_tourBtn);
+    tb->setStyleSheet("QToolBar { spacing: 3px; } QToolBar QPushButton { padding: 3px 6px; }");
 }
 
 void MainWindow::setupPlaceActorsDock() {
@@ -942,6 +969,15 @@ void MainWindow::setupDetailsAndSystemsDock() {
     p1v->setContentsMargins(6, 6, 6, 6);
     p1v->setSpacing(8);
 
+    QFormLayout* compForm = nullptr;
+    p1v->addWidget(makeCollapsibleSection(p1, "Component Outliner Hierarchy", &compForm, true));
+    m_compTree = new QTreeWidget(p1);
+    m_compTree->setHeaderLabels({"Component", "Asset / Binding"});
+    m_compTree->setMaximumHeight(92);
+    m_compTree->setIndentation(14);
+    m_compTree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    compForm->addRow(m_compTree);
+
     QFormLayout* idForm = nullptr;
     p1v->addWidget(makeCollapsibleSection(p1, "Actor Identification + Mesh", &idForm, true));
     m_entNameEdit = new QLineEdit(p1);
@@ -952,6 +988,14 @@ void MainWindow::setupDetailsAndSystemsDock() {
     m_entMetaLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_entMetaLabel->setMinimumWidth(60);
     m_entMetaLabel->setStyleSheet("color: #93c5fd; font-weight: 600;");
+    m_entMeshAssetCombo = new QComboBox(p1);
+    m_entMeshAssetCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_entMeshAssetCombo->setMinimumWidth(60);
+    m_entMeshAssetCombo->setToolTip("Swap this Actor's StaticMesh / ProceduralMesh / MetaHuman Rig asset live");
+    connect(m_entMeshAssetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
+        if (m_uiUpdateDepth > 0) return;
+        onApplyEntityInspector();
+    });
     m_entMeshAssetLabel = new QLabel("-", p1);
     m_entMeshAssetLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_entMeshAssetLabel->setMinimumWidth(60);
@@ -972,7 +1016,8 @@ void MainWindow::setupDetailsAndSystemsDock() {
     meshBtnRow->addWidget(m_entGenLodBtn, 1);
     idForm->addRow("Name:", m_entNameEdit);
     idForm->addRow("Class / ID:", m_entMetaLabel);
-    idForm->addRow("Mesh Asset:", m_entMeshAssetLabel);
+    idForm->addRow("Active Mesh:", m_entMeshAssetCombo);
+    idForm->addRow("Geometry Info:", m_entMeshAssetLabel);
     idForm->addRow("Mesh Tools:", meshBtnRow);
 
     QFormLayout* trForm = nullptr;
@@ -1011,6 +1056,24 @@ void MainWindow::setupDetailsAndSystemsDock() {
     trForm->addRow("Scale:", makeXyzRow(p1, m_selScaleX, m_selScaleY, m_selScaleZ, 0.05, 100, 0.25, 1.0));
 
     for (auto* sp : {m_selPosX, m_selPosY, m_selPosZ, m_selRotYaw, m_selRotPitch, m_selRotRoll, m_selScaleX, m_selScaleY, m_selScaleZ}) {
+        connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
+            if (m_uiUpdateDepth > 0 || m_selection.type != EditorSelType::Entity) return;
+            rmj_map* map = rmj_engine_get_map(m_engine);
+            int idx = findEntityIndexById(map, m_selection.id);
+            if (idx < 0) return;
+            if (!m_hasScrubSnap || m_scrubEntityId != m_selection.id) {
+                m_scrubBeforeSnap = snapshotFromEntity(map->entities[idx]);
+                m_scrubEntityId = m_selection.id;
+                m_hasScrubSnap = true;
+            }
+            rmj_map_entity& ent = map->entities[idx];
+            ent.pos = rmj_v3((f32)m_selPosX->value(), (f32)m_selPosY->value(), (f32)m_selPosZ->value());
+            ent.rot = eulerDegToQuat(m_selRotYaw->value(), m_selRotPitch->value(), m_selRotRoll->value());
+            ent.scale = rmj_v3((f32)m_selScaleX->value(), (f32)m_selScaleY->value(), (f32)m_selScaleZ->value());
+            rmj_map_sync_entity_to_physics_ex(map, &ent, rmj_engine_get_physics(m_engine));
+            rmj_engine_mark_scene_dirty(m_engine);
+            if (m_viewport) m_viewport->requestRedraw(1);
+        });
         connect(sp, &QDoubleSpinBox::editingFinished, this, &MainWindow::onApplyEntityInspector);
     }
 
@@ -1320,59 +1383,15 @@ void MainWindow::setupDetailsAndSystemsDock() {
     wv->addStretch(1);
     m_rightTabs->addTab(worldTab, "World Settings");
 
-    /* TAB 3: Systems (AI Roster + Physics Sandbox) */
-    auto* sysTab = new QWidget(m_rightTabs);
-    auto* sv = new QVBoxLayout(sysTab);
-    m_npcTable = new QTableWidget(0, 7, sysTab);
-    m_npcTable->setHorizontalHeaderLabels({"ID", "Name", "Faction", "LOD", "HP", "Alert", "Goal"});
-    m_npcTable->horizontalHeader()->setStretchLastSection(true);
-    m_npcTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_npcTable->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_npcTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    sv->addWidget(m_npcTable, 1);
-
-    auto* nRow = new QHBoxLayout();
-    auto* dmgBtn = new QPushButton("Headshot 2.5x", sysTab);
-    auto* ragBtn = new QPushButton("Ragdoll", sysTab);
-    auto* sndBtn = new QPushButton("Sound Alert", sysTab);
-    connect(dmgBtn, &QPushButton::clicked, this, &MainWindow::onDamageSelectedNpc);
-    connect(ragBtn, &QPushButton::clicked, this, &MainWindow::onRagdollSelectedNpc);
-    connect(sndBtn, &QPushButton::clicked, this, &MainWindow::onBroadcastSound);
-    nRow->addWidget(dmgBtn); nRow->addWidget(ragBtn); nRow->addWidget(sndBtn);
-    sv->addLayout(nRow);
-
-    m_physStatsLabel = new QLabel("Bodies: 0", sysTab);
-    m_physStatsLabel->setWordWrap(true);
-    sv->addWidget(m_physStatsLabel);
-
-    m_debugDrawCheck = new QCheckBox("Show NPC Perception & Nav Debug Lines", sysTab);
-    m_debugDrawCheck->setChecked(true);
-    connect(m_debugDrawCheck, &QCheckBox::toggled, this, &MainWindow::onDebugDrawToggled);
-    sv->addWidget(m_debugDrawCheck);
-
-    auto* pRow = new QHBoxLayout();
-    auto* drpBtn = new QPushButton("Drop Crate", sysTab);
-    auto* sphBtn = new QPushButton("Launch Sphere", sysTab);
-    auto* rayBtn = new QPushButton("Raycast", sysTab);
-    connect(drpBtn, &QPushButton::clicked, this, &MainWindow::onDropCrate);
-    connect(sphBtn, &QPushButton::clicked, this, &MainWindow::onLaunchSphere);
-    connect(rayBtn, &QPushButton::clicked, this, &MainWindow::onCameraRaycast);
-    pRow->addWidget(drpBtn); pRow->addWidget(sphBtn); pRow->addWidget(rayBtn);
-    sv->addLayout(pRow);
-    m_rayResultLabel = new QLabel("Raycast: idle", sysTab);
-    sv->addWidget(m_rayResultLabel);
-
-    m_rightTabs->addTab(sysTab, "Systems");
-
     m_detailsDock->setWidget(m_rightTabs);
 }
 
 void MainWindow::setupBottomDrawerDock() {
-    m_bottomDock = new QDockWidget("CONTENT DRAWER · OUTPUT LOG · PROFILER", this);
-    m_bottomDock->setMinimumHeight(185);
+    m_bottomDock = new QDockWidget("STUDIO WORKSPACE · CONTENT · MESH MAKER · METAHUMAN · VFX · CODE · SIMULATION", this);
+    m_bottomDock->setMinimumHeight(215);
     m_bottomTabs = new QTabWidget(m_bottomDock);
 
-    /* TAB 1: UE5 Content Drawer */
+    /* TAB 0: UE5 Content Drawer */
     auto* cdTab = new QWidget(m_bottomTabs);
     auto* cdH = new QHBoxLayout(cdTab);
     cdH->setContentsMargins(6, 6, 6, 6);
@@ -1411,8 +1430,8 @@ void MainWindow::setupBottomDrawerDock() {
     m_contentItems->setResizeMode(QListView::Adjust);
     m_contentItems->setMovement(QListView::Static);
     m_contentItems->setIconSize(QSize(44, 44));
-    m_contentItems->setSpacing(5);
-    m_contentItems->setGridSize(QSize(130, 92));
+    m_contentItems->setSpacing(6);
+    m_contentItems->setGridSize(QSize(136, 94));
     m_contentItems->setWordWrap(true);
     m_contentItems->setTextElideMode(Qt::ElideRight);
     connect(m_contentItems, &QListWidget::itemDoubleClicked, this, &MainWindow::onContentItemActivated);
@@ -1420,7 +1439,203 @@ void MainWindow::setupBottomDrawerDock() {
     cdH->addLayout(rightV, 1);
     m_bottomTabs->addTab(cdTab, "Content Drawer (Ctrl+Space)");
 
-    /* TAB 2: Output Log */
+    /* TAB 1: Modeling Mode / Procedural Mesh Maker */
+    m_meshMakerPanel = new rmj_ui::MeshMakerPanel(m_bottomTabs);
+    m_meshMakerPanel->setCompileCallback([this](const rmj_ui::ProceduralMeshRequest& req) {
+        rmj_map* map = rmj_engine_get_map(m_engine);
+        if (!map) return;
+
+        u32 cmId = rmj_map_add_mesh(map, &req.mesh);
+        if (cmId == 0U) {
+            logMessage("Mesh Maker failed: custom mesh bank capacity reached or empty mesh.");
+            return;
+        }
+        if (req.lodChainMode >= 1) rmj_map_generate_mesh_lod(map, cmId, 0.50f);
+        if (req.lodChainMode >= 2) rmj_map_generate_mesh_lod(map, cmId, 0.25f);
+
+        u32 assignMatId = 0;
+        if (map->material_count == 0) {
+            rmj_material defMat{};
+            defMat.albedo = {0.72f, 0.74f, 0.78f};
+            defMat.roughness = 0.45f;
+            defMat.ior = 1.5f;
+            rmj_map_add_material(map, &defMat);
+        }
+        if (req.materialPresetIdx > 0 && req.materialPresetIdx <= (int)RMJ_ARRAY_COUNT(kMaterialPresets)) {
+            const auto& mp = kMaterialPresets[req.materialPresetIdx - 1];
+            rmj_material newMat{};
+            std::snprintf(newMat.name, sizeof(newMat.name), "%s", mp.name);
+            newMat.albedo = mp.albedo;
+            newMat.roughness = mp.roughness;
+            newMat.metallic = mp.metallic;
+            newMat.uv_scale = rmj_vec2{1.0f, 1.0f};
+            newMat.emission = mp.emission;
+            newMat.ior = mp.ior;
+            assignMatId = rmj_map_add_material(map, &newMat);
+        }
+
+        const rmj_mesh_asset* cm = rmj_map_find_mesh(map, cmId);
+        if (req.spawnIntoScene && cm) {
+            rmj_vec3 cam{}; f32 yaw = 0.0f, pitch = 0.0f;
+            rmj_engine_get_camera(m_engine, &cam, &yaw, &pitch);
+            rmj_vec3 fwd = {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
+            rmj_map_entity ent{};
+            QString base = req.assetName.isEmpty() ? QString("SM_Mesh") : req.assetName;
+            std::snprintf(ent.name, sizeof(ent.name), "%.22s_%u", base.toUtf8().constData(), nextUniqueEntityId(map));
+            ent.mesh_kind = RMJ_MESH_CUBE;
+            ent.custom_mesh_id = cmId;
+            ent.material_id = assignMatId;
+            ent.pos = rmj_v3_add(cam, rmj_v3_scale(fwd, 5.2f));
+            ent.pos.y = RMJ_MAX(ent.pos.y, 0.5f);
+            ent.rot = rmj_quat_identity();
+            ent.scale = rmj_v3(1.0f, 1.0f, 1.0f);
+            ent.has_physics = true;
+            ent.is_static = req.staticMobility;
+            ent.mass = 4.5f;
+            ent.restitution = 0.30f;
+            ent.friction = 0.65f;
+            m_undoStack->push(new CmdAddEntity(m_engine, ent, [this](EditorSelection sel) {
+                selectActor(sel);
+            }, QString("Compile & Spawn %1").arg(base)));
+        } else {
+            rmj_engine_mark_scene_dirty(m_engine);
+            populateInspectorForSelection();
+        }
+        refreshContentBrowser();
+        if (cm) {
+            logMessage(QString("Mesh Maker compiled '%1' (#%2, %3 verts, %4 tris).")
+                           .arg(cm->name).arg(cmId).arg(cm->vertex_count).arg(cm->index_count / 3U));
+        }
+    });
+    m_bottomTabs->addTab(m_meshMakerPanel, "Mesh Maker");
+
+    /* TAB 2: MetaHuman DNA Rig & Character Studio */
+    m_metaHumanPanel = new rmj_ui::MetaHumanPanel(m_bottomTabs);
+    m_metaHumanPanel->setSpawnCallback([this](const rmj_ui::MetaHumanSpawnRequest& req) {
+        rmj_map* map = rmj_engine_get_map(m_engine);
+        if (!map) return;
+
+        u32 cmId = rmj_map_add_mesh(map, &req.compiledMesh);
+        if (cmId == 0U) {
+            logMessage("MetaHuman compile failed: mesh asset bank full.");
+            return;
+        }
+        rmj_material mhMat{};
+        std::snprintf(mhMat.name, sizeof(mhMat.name), "M_%.22s", req.dna.name[0] ? req.dna.name : "MetaHuman");
+        mhMat.albedo = {req.dna.jacket_color.x, req.dna.jacket_color.y, req.dna.jacket_color.z};
+        mhMat.roughness = 0.56f;
+        mhMat.metallic = 0.08f;
+        mhMat.uv_scale = rmj_vec2{1.0f, 1.0f};
+        mhMat.ior = 1.48f;
+        u32 matId = rmj_map_add_material(map, &mhMat);
+
+        rmj_vec3 cam{}; f32 yaw = 0.0f, pitch = 0.0f;
+        rmj_engine_get_camera(m_engine, &cam, &yaw, &pitch);
+        rmj_vec3 fwd = {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
+        rmj_vec3 pos = rmj_v3_add(cam, rmj_v3_scale(fwd, 4.5f));
+        pos.y = RMJ_MAX(pos.y, 0.9f);
+
+        if (req.spawnAsAiNpc) {
+            rmj_npc_world* nw = rmj_engine_get_npcs(m_engine);
+            rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
+            if (!nw) return;
+            rmj_map_npc_spawn sp{};
+            std::snprintf(sp.name, sizeof(sp.name), "%.22s_%u", req.dna.name[0] ? req.dna.name : "MetaHuman", rmj_npc_count(nw) + 1);
+            sp.faction = req.faction;
+            sp.pos = pos;
+            sp.patrol_a = pos;
+            sp.patrol_b = rmj_v3_add(pos, rmj_v3(4.0f, 0.0f, 0.0f));
+            rmj_map_add_npc_spawn(map, &sp);
+            u32 npcId = rmj_npc_spawn(nw, &sp, phys);
+            rmj_npc_set_custom_mesh(nw, npcId, cmId);
+            rmj_engine_mark_scene_dirty(m_engine);
+            selectActor({EditorSelType::Npc, npcId});
+            refreshNpcTable();
+            logMessage(QString("Compiled & Spawned Live AI MetaHuman '%1' (NPC #%2, Mesh #%3).")
+                           .arg(sp.name).arg(npcId).arg(cmId));
+        } else {
+            rmj_map_entity ent{};
+            std::snprintf(ent.name, sizeof(ent.name), "%.22s_%u", req.dna.name[0] ? req.dna.name : "MetaHuman", nextUniqueEntityId(map));
+            ent.mesh_kind = RMJ_MESH_BIPED_SKINNED;
+            ent.custom_mesh_id = cmId;
+            ent.material_id = matId;
+            ent.pos = rmj_v3(pos.x, RMJ_MAX(pos.y - 0.9f, 0.05f), pos.z);
+            ent.rot = rmj_quat_identity();
+            ent.scale = rmj_v3(1.0f, 1.0f, 1.0f);
+            ent.has_physics = true;
+            ent.is_static = true;
+            ent.mass = 75.0f;
+            ent.restitution = 0.2f;
+            ent.friction = 0.7f;
+            m_undoStack->push(new CmdAddEntity(m_engine, ent, [this](EditorSelection sel) {
+                selectActor(sel);
+            }, QString("Spawn MetaHuman %1").arg(ent.name)));
+            logMessage(QString("Compiled & Spawned Rigged MetaHuman Actor '%1' (Mesh #%2, 7 bones).")
+                           .arg(ent.name).arg(cmId));
+        }
+        refreshContentBrowser();
+    });
+    m_bottomTabs->addTab(m_metaHumanPanel, "MetaHuman");
+
+    /* TAB 3: VFX Niagara Particle Studio */
+    if (!m_vfxManager) m_vfxManager = new rmj_ui::VfxSystemManager();
+    m_vfxPanel = new rmj_ui::VfxNiagaraPanel(m_vfxManager, m_bottomTabs);
+    m_vfxPanel->setCallbacks(
+        [this](const QString& presetId) {
+            rmj_vec3 cam{}; f32 yaw = 0.0f, pitch = 0.0f;
+            rmj_engine_get_camera(m_engine, &cam, &yaw, &pitch);
+            rmj_vec3 fwd = {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)};
+            rmj_vec3 pos = rmj_v3_add(cam, rmj_v3_scale(fwd, 4.2f));
+            pos.y = RMJ_MAX(pos.y, 1.2f);
+            m_vfxManager->addPresetEmitter(presetId, pos);
+            m_vfxPanel->refreshList();
+            if (m_viewport) {
+                m_viewport->requestRedraw(2);
+                m_viewport->update();
+            }
+            logMessage(QString("Spawned Niagara VFX emitter '%1' at (%2, %3, %4).")
+                           .arg(presetId).arg(pos.x,0,'f',1).arg(pos.y,0,'f',1).arg(pos.z,0,'f',1));
+        },
+        [this]() {
+            if (m_viewport) {
+                m_viewport->requestRedraw(1);
+                m_viewport->update();
+            }
+        }
+    );
+    m_bottomTabs->addTab(m_vfxPanel, "VFX (Niagara)");
+
+    /* TAB 4: Code & Live Shaders IDE */
+    m_codePanel = new rmj_ui::CodePanel(m_bottomTabs);
+    m_codePanel->setReloadShadersCallback([this]() { onReloadShaders(); });
+    m_bottomTabs->addTab(m_codePanel, "Code && Shaders");
+
+    /* TAB 5: Chaos Physics & AI Simulation Studio */
+    m_simPanel = new rmj_ui::SimulationPanel(m_engine, m_bottomTabs);
+    m_npcTable = m_simPanel->npcTable();
+    m_physStatsLabel = m_simPanel->physStatsLabel();
+    m_rayResultLabel = m_simPanel->rayLabel();
+    m_debugDrawCheck = m_simPanel->debugDrawCheck();
+    connect(m_simPanel->gravSlider(), &QSlider::valueChanged, this, [this](int v) {
+        if (m_gravSlider && m_gravSlider->value() != v) {
+            const QSignalBlocker bw(m_gravSlider);
+            m_gravSlider->setValue(v);
+            if (m_gravLabel) m_gravLabel->setText(QString("%1 m/s²").arg((f32)v / 10.0f, 0, 'f', 2));
+        }
+    });
+    m_simPanel->setCallbacks(
+        [this]() { onDropCrate(); },
+        [this]() { onLaunchSphere(); },
+        [this]() { onCameraRaycast(); },
+        [this]() { onDamageSelectedNpc(); },
+        [this]() { onRagdollSelectedNpc(); },
+        [this]() { onBroadcastSound(); },
+        [this]() { if (m_viewport) m_viewport->requestRedraw(2); },
+        [this](const QString& msg) { logMessage(msg); }
+    );
+    m_bottomTabs->addTab(m_simPanel, "Simulation (Chaos && AI)");
+
+    /* TAB 6: Output Log */
     auto* logTab = new QWidget(m_bottomTabs);
     auto* lv = new QVBoxLayout(logTab);
     lv->setContentsMargins(6, 6, 6, 6);
@@ -1432,7 +1647,7 @@ void MainWindow::setupBottomDrawerDock() {
     lv->addWidget(clrLogBtn, 0, Qt::AlignRight);
     m_bottomTabs->addTab(logTab, "Output Log");
 
-    /* TAB 3: Profiler & Telemetry */
+    /* TAB 7: Profiler & Telemetry */
     auto* profTab = new QWidget(m_bottomTabs);
     auto* pv = new QVBoxLayout(profTab);
     pv->setContentsMargins(8, 8, 8, 8);
@@ -1464,6 +1679,17 @@ void MainWindow::setupBottomDrawerDock() {
 
     m_bottomDock->setWidget(m_bottomTabs);
     refreshContentBrowser();
+}
+
+void MainWindow::focusWorkspaceTab(int tabIdx) {
+    if (!m_bottomDock || !m_bottomTabs) return;
+    if (tabIdx < 0 || tabIdx >= m_bottomTabs->count()) return;
+    if (!m_bottomDock->isVisible()) m_bottomDock->show();
+    if (m_bottomDock->height() < 245 && tabIdx >= 1 && tabIdx <= 5) {
+        resizeDocks({m_bottomDock}, {275}, Qt::Vertical);
+    }
+    m_bottomTabs->setCurrentIndex(tabIdx);
+    if (tabIdx == 0 && m_contentFilter) m_contentFilter->setFocus();
 }
 
 void MainWindow::onToggleContentDrawer() {
@@ -1557,6 +1783,20 @@ void MainWindow::refreshOutliner() {
     }
 
     if (sig == m_lastOutlinerSig && m_outlinerTree->topLevelItemCount() > 0) {
+        if (m_sbSelLbl) {
+            if (!m_selection.isValid()) {
+                m_sbSelLbl->setText("Selection: None");
+            } else if (m_selection.type == EditorSelType::Entity) {
+                int idx = findEntityIndexById(map, m_selection.id);
+                m_sbSelLbl->setText(idx >= 0 ? QString("Selected: %1").arg(map->entities[idx].name) : "Selected: Entity");
+            } else if (m_selection.type == EditorSelType::Light) {
+                m_sbSelLbl->setText(QString("Selected: PointLight_%1").arg(m_selection.id));
+            } else if (m_selection.type == EditorSelType::Npc) {
+                m_sbSelLbl->setText(QString("Selected: NPC #%1").arg(m_selection.id));
+            } else {
+                m_sbSelLbl->setText("Selected: Terrain");
+            }
+        }
         for (int t = 0; t < m_outlinerTree->topLevelItemCount(); ++t) {
             QTreeWidgetItem* top = m_outlinerTree->topLevelItem(t);
             for (int c = 0; c < top->childCount(); ++c) {
@@ -1793,11 +2033,14 @@ void MainWindow::populateEntityInspector(u32 entityId) {
     int idx = findEntityIndexById(map, entityId);
     if (idx < 0) return;
 
+    m_hasScrubSnap = false;
     ScopedUiLock uiLock(m_uiUpdateDepth);
     const rmj_map_entity& ent = map->entities[idx];
-    m_entNameEdit->setText(ent.name[0] ? QString::fromUtf8(ent.name) : QString("Actor_%1").arg(ent.id));
+    QString actorNm = ent.name[0] ? QString::fromUtf8(ent.name) : QString("Actor_%1").arg(ent.id);
+    m_entNameEdit->setText(actorNm);
+
+    const rmj_mesh_asset* cm = (ent.custom_mesh_id > 0U) ? rmj_map_find_mesh(map, ent.custom_mesh_id) : nullptr;
     if (ent.custom_mesh_id > 0U) {
-        const rmj_mesh_asset* cm = rmj_map_find_mesh(map, ent.custom_mesh_id);
         m_entMetaLabel->setText(QString("CustomMesh (%1)  |  ID #%2")
                                     .arg(cm && cm->name[0] ? cm->name : "Imported")
                                     .arg(ent.id));
@@ -1811,6 +2054,59 @@ void MainWindow::populateEntityInspector(u32 entityId) {
         m_entMetaLabel->setText(QString("%1  |  ID #%2").arg(meshKindLabel(ent.mesh_kind)).arg(ent.id));
         if (m_entMeshAssetLabel) m_entMeshAssetLabel->setText(meshKindLabel(ent.mesh_kind));
         if (m_entGenLodBtn) m_entGenLodBtn->setEnabled(false);
+    }
+
+    if (m_entMeshAssetCombo) {
+        const QSignalBlocker bMesh(m_entMeshAssetCombo);
+        m_entMeshAssetCombo->clear();
+        m_entMeshAssetCombo->addItem("Cube (Primitive)", QString("builtin:%1").arg((int)RMJ_MESH_CUBE));
+        m_entMeshAssetCombo->addItem("Sphere (Primitive)", QString("builtin:%1").arg((int)RMJ_MESH_SPHERE));
+        m_entMeshAssetCombo->addItem("Capsule (Primitive)", QString("builtin:%1").arg((int)RMJ_MESH_CAPSULE));
+        m_entMeshAssetCombo->addItem("Plane (Primitive)", QString("builtin:%1").arg((int)RMJ_MESH_PLANE));
+        m_entMeshAssetCombo->addItem("Biped Rig (Skinned)", QString("builtin:%1").arg((int)RMJ_MESH_BIPED_SKINNED));
+        for (u32 i = 0; i < map->custom_mesh_count; ++i) {
+            const rmj_mesh_asset& mc = map->custom_meshes[i];
+            QString mn = mc.name[0] ? QString::fromUtf8(mc.name) : QString("Mesh_%1").arg(mc.id);
+            m_entMeshAssetCombo->addItem(
+                QString("Custom #%1: %2 (%3 tris)").arg(mc.id).arg(mn).arg(mc.index_count / 3U),
+                QString("custom:%1").arg(mc.id));
+        }
+        QString curTok = (ent.custom_mesh_id > 0U)
+                             ? QString("custom:%1").arg(ent.custom_mesh_id)
+                             : QString("builtin:%1").arg((int)ent.mesh_kind);
+        int mi = m_entMeshAssetCombo->findData(curTok);
+        if (mi >= 0) m_entMeshAssetCombo->setCurrentIndex(mi);
+    }
+
+    const auto isMeshSkinned = [](const rmj_mesh_asset* m) -> bool {
+        return m && m->vertices && m->vertex_count > 0U &&
+               (m->vertices[0].weights.x + m->vertices[0].weights.y + m->vertices[0].weights.z + m->vertices[0].weights.w) > 0.1f;
+    };
+
+    if (m_compTree) {
+        m_compTree->clear();
+        auto* rootComp = new QTreeWidgetItem(m_compTree, QStringList{
+            QString("%1 (Self)").arg(actorNm),
+            QString("Actor #%1").arg(ent.id)
+        });
+        rootComp->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Level, QColor(147, 197, 253)));
+        auto* meshNode = new QTreeWidgetItem(rootComp, QStringList{
+            (isMeshSkinned(cm) || ent.mesh_kind == RMJ_MESH_BIPED_SKINNED)
+                ? QString("SkeletalMeshComponent") : QString("StaticMeshComponent"),
+            cm ? QString::fromUtf8(cm->name) : meshKindLabel(ent.mesh_kind)
+        });
+        meshNode->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D, QColor(125, 211, 252)));
+        auto* colNode = new QTreeWidgetItem(rootComp, QStringList{
+            QString("CollisionComponent"),
+            ent.has_physics ? (ent.is_static ? QString("Static RigidBody") : QString("Dynamic %1kg").arg(ent.mass, 0, 'f', 1)) : QString("Disabled")
+        });
+        colNode->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Bounds, QColor(74, 222, 128)));
+        auto* matNode = new QTreeWidgetItem(rootComp, QStringList{
+            QString("MaterialSlot"),
+            QString("Slot %1").arg(ent.material_id)
+        });
+        matNode->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(251, 191, 36)));
+        m_compTree->expandAll();
     }
 
     m_selPosX->setValue(ent.pos.x);
@@ -1987,10 +2283,29 @@ void MainWindow::onApplyEntityInspector() {
     int idx = findEntityIndexById(map, m_selection.id);
     if (idx < 0) return;
 
-    EntityTransformSnapshot before = snapshotFromEntity(map->entities[idx]);
+    EntityTransformSnapshot before = (m_hasScrubSnap && m_scrubEntityId == m_selection.id)
+                                         ? m_scrubBeforeSnap
+                                         : snapshotFromEntity(map->entities[idx]);
+    m_hasScrubSnap = false;
     EntityTransformSnapshot after = before;
     QString nm = m_entNameEdit->text().trimmed();
     if (!nm.isEmpty()) std::snprintf(after.name, sizeof(after.name), "%s", nm.toUtf8().constData());
+
+    if (m_entMeshAssetCombo && m_entMeshAssetCombo->currentIndex() >= 0) {
+        QString tok = m_entMeshAssetCombo->currentData().toString();
+        if (tok.startsWith("custom:")) {
+            u32 cmId = tok.mid(7).toUInt();
+            const rmj_mesh_asset* cm = rmj_map_find_mesh(map, cmId);
+            bool skinned = cm && cm->vertices && cm->vertex_count > 0U &&
+                           (cm->vertices[0].weights.x + cm->vertices[0].weights.y + cm->vertices[0].weights.z + cm->vertices[0].weights.w) > 0.1f;
+            after.custom_mesh_id = cmId;
+            after.mesh_kind = skinned ? RMJ_MESH_BIPED_SKINNED : RMJ_MESH_CUBE;
+        } else if (tok.startsWith("builtin:")) {
+            after.custom_mesh_id = 0U;
+            after.mesh_kind = (rmj_entity_mesh_kind)tok.mid(8).toInt();
+        }
+    }
+
     after.pos = rmj_v3((f32)m_selPosX->value(), (f32)m_selPosY->value(), (f32)m_selPosZ->value());
     after.rot = eulerDegToQuat(m_selRotYaw->value(), m_selRotPitch->value(), m_selRotRoll->value());
     after.scale = rmj_v3((f32)m_selScaleX->value(), (f32)m_selScaleY->value(), (f32)m_selScaleZ->value());
@@ -2367,6 +2682,9 @@ void MainWindow::onPlacePresetActor(const QString& presetId) {
     } else {
         ent.mesh_kind = RMJ_MESH_CUBE;
     }
+    if (presetId != "plane" && presetId != "beacon") {
+        ent.pos.y = RMJ_MAX(ent.pos.y, 0.6f);
+    }
 
     m_undoStack->push(new CmdAddEntity(m_engine, ent, [this](EditorSelection sel) {
         selectActor(sel);
@@ -2441,10 +2759,10 @@ void MainWindow::onRebuildTerrain() {
                 (r > 9.0f) ? (0.45f * std::sin(wx * 0.25f) * std::cos(wz * 0.25f) * RMJ_MIN((r - 9.0f) * 0.15f, 1.0f)) : 0.0f;
         }
     }
-    /* Reload terrain vertices cleanly through map_clone / dirty flag */
+    /* Reload terrain vertices cleanly via clone (IDs preserved) and select Terrain */
     rmj_map* rebuilt = rmj_map_clone(map);
     rmj_engine_reload_world(m_engine, rebuilt);
-    selectActor({});
+    selectActor({EditorSelType::Terrain, 0});
     refreshAllPanels();
     logMessage("Rebuilt 24x24 heightfield terrain.");
 }
@@ -2758,6 +3076,21 @@ void MainWindow::onOpenCommandPalette() {
     cmds.push_back({"Pipeline", "Hot-Reload GLSL Shaders", "Recompile & swap SPIR-V / GLSL shaders live", "Ctrl+R",
                     rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders),
                     [this]() { onReloadShaders(); }});
+    cmds.push_back({"Studio", "Open Mesh Maker (Modeling)", "Build parametric arches, stairs, cylinders & cones", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D, QColor(147, 197, 253)),
+                    [this]() { focusWorkspaceTab(1); }});
+    cmds.push_back({"Studio", "Open MetaHuman Creator", "Customize 7-bone anatomical DNA rigs & AI actors", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::NpcPawn, QColor(192, 132, 252)),
+                    [this]() { focusWorkspaceTab(2); }});
+    cmds.push_back({"Studio", "Open VFX Niagara Studio", "Spawn & tune real-time GPU particle emitters", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(251, 146, 60)),
+                    [this]() { focusWorkspaceTab(3); }});
+    cmds.push_back({"Studio", "Open Code & Live Shaders IDE", "Edit GLSL / C++ & live-compile via make -j4", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Command, QColor(74, 222, 128)),
+                    [this]() { focusWorkspaceTab(4); }});
+    cmds.push_back({"Studio", "Open Chaos Physics & AI Simulation", "Gravity presets, radial blast waves & AI roster", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Play, QColor(56, 189, 248)),
+                    [this]() { focusWorkspaceTab(5); }});
     cmds.push_back({"Window", "Toggle Content Drawer", "Show / hide bottom asset shelf", "Ctrl+Space",
                     rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Content),
                     [this]() { onToggleContentDrawer(); }});
@@ -3012,7 +3345,12 @@ void MainWindow::onBroadcastSound() {
 void MainWindow::onGravityChanged(int value) {
     f32 gy = (f32)value / 10.0f;
     rmj_physics_set_gravity(rmj_engine_get_physics(m_engine), rmj_v3(0.0f, gy, 0.0f));
-    m_gravLabel->setText(QString("%1 m/s²").arg(gy, 0, 'f', 2));
+    if (m_gravLabel) m_gravLabel->setText(QString("%1 m/s²").arg(gy, 0, 'f', 2));
+    if (m_simPanel && m_simPanel->gravSlider() && m_simPanel->gravSlider()->value() != value) {
+        const QSignalBlocker bs(m_simPanel->gravSlider());
+        m_simPanel->gravSlider()->setValue(value);
+        if (m_simPanel->gravLabel()) m_simPanel->gravLabel()->setText(QString("%1 m/s²").arg(gy, 0, 'f', 2));
+    }
 }
 
 void MainWindow::onDebugDrawToggled(bool checked) {
@@ -3047,16 +3385,19 @@ void MainWindow::onCameraRaycast() {
     rmj_ray ray{cam, fwd, 0.05f, 150.0f};
     rmj_physics_hit hit = rmj_physics_raycast(rmj_engine_get_physics(m_engine), ray, 0xFFFFFFFFu, 0);
     m_viewport->setLastRaycastResult(hit);
-    if (hit.hit) {
-        m_rayResultLabel->setText(QString("Hit Body #%1 @ %2m (%3, %4, %5)")
-                                      .arg(hit.body_id).arg(hit.distance, 0, 'f', 2)
-                                      .arg(hit.point.x, 0, 'f', 1).arg(hit.point.y, 0, 'f', 1).arg(hit.point.z, 0, 'f', 1));
-    } else {
-        m_rayResultLabel->setText("Raycast: no hit");
+    if (m_rayResultLabel) {
+        if (hit.hit) {
+            m_rayResultLabel->setText(QString("Hit Body #%1 @ %2m (%3, %4, %5)")
+                                          .arg(hit.body_id).arg(hit.distance, 0, 'f', 2)
+                                          .arg(hit.point.x, 0, 'f', 1).arg(hit.point.y, 0, 'f', 1).arg(hit.point.z, 0, 'f', 1));
+        } else {
+            m_rayResultLabel->setText("Raycast: no hit");
+        }
     }
 }
 
 void MainWindow::refreshNpcTable() {
+    if (!m_npcTable) return;
     rmj_npc_world* nw = rmj_engine_get_npcs(m_engine);
     if (!nw) return;
     u32 count = rmj_npc_count(nw);
@@ -3077,6 +3418,7 @@ void MainWindow::refreshNpcTable() {
 }
 
 void MainWindow::refreshPhysicsStats() {
+    if (!m_physStatsLabel) return;
     rmj_physics_stats ps = rmj_physics_get_stats(rmj_engine_get_physics(m_engine));
     m_physStatsLabel->setText(
         QString("Bodies: %1 (Active: %2) | Contacts: %3 | Joints: %4 | Substeps: %5 | Step: %6 ms")

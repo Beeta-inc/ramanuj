@@ -98,6 +98,8 @@ struct rmj_rhi {
     rmj_vec3 sun_dir;
     rmj_vec3 sun_color;
     f32 sun_intensity;
+    f32 csm_lambda;
+    f32 csm_bias;
     bool use_legacy_raster_override;
 
     rmj_hiz_buffer hiz;
@@ -274,6 +276,8 @@ rmj_rhi* rmj_rhi_create(const rmj_rhi_desc* desc) {
     rhi->sun_dir = rmj_v3_norm(rmj_v3(0.45f, 0.75f, 0.50f));
     rhi->sun_color = rmj_v3(1.0f, 0.96f, 0.90f);
     rhi->sun_intensity = 2.8f;
+    rhi->csm_lambda = 0.65f;
+    rhi->csm_bias = 0.0025f;
     rhi->frame_near = 0.1f;
     rhi->frame_far = 300.0f;
     rhi->frame_fov = 60.0f * (RMJ_PI / 180.0f);
@@ -728,8 +732,9 @@ bool rmj_rhi_end_frame(rmj_rhi* rhi) {
         rmj_csm_compute(
             &rhi->csm, rhi->frame_view, rhi->frame_fov, rhi->frame_aspect,
             rhi->frame_near, rhi->frame_far, rhi->sun_dir, rhi->sun_color,
-            rhi->sun_intensity, 0.65f, rhi->shadow_res
+            rhi->sun_intensity, rhi->csm_lambda > 0.01f ? rhi->csm_lambda : 0.65f, rhi->shadow_res
         );
+        if (rhi->csm_bias > 0.0f) rhi->csm.depth_bias = rhi->csm_bias;
         if (rhi->clusters) {
             rmj_cluster_assign_lights(
                 rhi->clusters, rhi->frame_view, rhi->frame_fov, rhi->frame_aspect,
@@ -948,8 +953,9 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
     rmj_csm_compute(
         &rhi->csm, scene->view, rhi->frame_fov, rhi->frame_aspect,
         rhi->frame_near, rhi->frame_far, rhi->sun_dir, rhi->sun_color,
-        rhi->sun_intensity, 0.65f, rhi->shadow_res
+        rhi->sun_intensity, rhi->csm_lambda > 0.01f ? rhi->csm_lambda : 0.65f, rhi->shadow_res
     );
+    if (rhi->csm_bias > 0.0f) rhi->csm.depth_bias = rhi->csm_bias;
     if (rhi->clusters) {
         rmj_cluster_assign_lights(
             rhi->clusters, scene->view, rhi->frame_fov, rhi->frame_aspect,
@@ -1070,4 +1076,28 @@ bool rmj_rhi_hot_reload_shaders(rmj_rhi* rhi, const char* shader_dir) {
     }
     if (ok) rhi->use_legacy_raster_override = true;
     return ok;
+}
+
+void rmj_rhi_set_legacy_override(rmj_rhi* rhi, bool enable) {
+    if (!rhi) return;
+    rhi->use_legacy_raster_override = enable;
+}
+
+bool rmj_rhi_get_legacy_override(const rmj_rhi* rhi) {
+    return rhi ? rhi->use_legacy_raster_override : false;
+}
+
+void rmj_rhi_set_csm_params(rmj_rhi* rhi, f32 lambda, f32 depth_bias) {
+    if (!rhi) return;
+    rhi->csm_lambda = RMJ_CLAMP(lambda, 0.05f, 0.99f);
+    rhi->csm_bias = RMJ_CLAMP(depth_bias, 0.0001f, 0.05f);
+}
+
+void rmj_rhi_set_pt_bounces(rmj_rhi* rhi, u32 bounces) {
+    if (!rhi) return;
+    u32 b = RMJ_CLAMP(bounces, 1U, 12U);
+    if (rhi->pt.max_bounces != b) {
+        rhi->pt.max_bounces = b;
+        rmj_pathtracer_reset(&rhi->pt);
+    }
 }

@@ -114,6 +114,8 @@ typedef struct rmj_npc {
 
     /* Layer 1: Character, Skeleton, Hitboxes, Equipment/Cloth, Ragdoll */
     u32 capsule_body_id;
+    u32 custom_mesh_id;         /* 0 = default SkinnedBiped, >0 = rmj_map custom_mesh_id */
+    u32 resolved_scene_mesh_id; /* Runtime scene_meshes[] index (0 = use default) */
     rmj_npc_bone bones[RMJ_BONE_COUNT];
     rmj_npc_equipment_layer equip;
 
@@ -160,6 +162,7 @@ void rmj_npc_populate_from_map(rmj_npc_world* nw, const rmj_map* map, rmj_physic
 bool rmj_npc_remove(rmj_npc_world* nw, u32 npc_id, rmj_physics_world* phys);
 void rmj_npc_clear(rmj_npc_world* nw, rmj_physics_world* phys);
 void rmj_npc_sync_pose(rmj_npc* npc, rmj_physics_world* phys);
+void rmj_npc_set_custom_mesh(rmj_npc_world* nw, u32 npc_id, u32 custom_mesh_id);
 
 rmj_npc* rmj_npc_get(rmj_npc_world* nw, u32 npc_id);
 u32 rmj_npc_count(const rmj_npc_world* nw);

@@ -237,6 +237,20 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
     u32 skin_count = 0U;
     u32 inst_count = rmj_map_collect_render_instances(e->map, e->inst_buf, MAX_RENDER_INSTANCES);
     if (inst_count < MAX_RENDER_INSTANCES) {
+        u32 ncnt = rmj_npc_count(e->npcs);
+        for (u32 ni = 0U; ni < ncnt; ++ni) {
+            const rmj_npc* ro = rmj_npc_at(e->npcs, ni);
+            if (!ro || ro->custom_mesh_id == 0U) continue;
+            rmj_npc* rw = rmj_npc_get(e->npcs, ro->id);
+            if (!rw) continue;
+            rw->resolved_scene_mesh_id = 0U;
+            for (u32 ci = 0U; ci < e->map->custom_mesh_count; ++ci) {
+                if (e->map->custom_meshes[ci].id == rw->custom_mesh_id) {
+                    rw->resolved_scene_mesh_id = 6U + ci;
+                    break;
+                }
+            }
+        }
         inst_count += rmj_npc_collect_skinned_instances(
             e->npcs, RMJ_MESH_BIPED_SKINNED, RMJ_MESH_CUBE, RMJ_MESH_SPHERE, RMJ_MESH_CAPSULE, 0,
             e->inst_buf + inst_count, MAX_RENDER_INSTANCES - inst_count,
@@ -264,6 +278,9 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
         } else {
             scol = rmj_v3(0.45f, 0.58f, 0.92f);
             sint = 0.55f;
+        }
+        if (e->map->sun_intensity > 0.0f) {
+            sint = e->map->sun_intensity;
         }
         rmj_rhi_set_sun(e->rhi, sdir, scol, sint);
     }

@@ -959,7 +959,341 @@ bool rmj_mesh_generate_lod(const rmj_mesh_asset* src, f32 target_ratio, rmj_mesh
 }
 
 /* ============================================================================
- * Articulated 7-Bone Procedural Humanoid Character (for Skinned NPC Rendering)
+ * Parametric Procedural Mesh Generators (UV-mapped, Normals, FIFO Optimized)
+ * ============================================================================ */
+
+static bool alloc_mesh_arrays(u32 vcap, u32 icap, rmj_vertex** out_v, u32** out_i) {
+    rmj_vertex* v = (rmj_vertex*)rmj_calloc(RMJ_MEM_RENDER, vcap, sizeof(rmj_vertex));
+    u32* idx = (u32*)rmj_alloc(RMJ_MEM_RENDER, sizeof(u32) * icap);
+    if (!v || !idx) {
+        rmj_free(RMJ_MEM_RENDER, v);
+        rmj_free(RMJ_MEM_RENDER, idx);
+        return false;
+    }
+    *out_v = v;
+    *out_i = idx;
+    return true;
+}
+
+static void push_quad_indices(u32* idxs, u32* io_i, u32 a, u32 b, u32 c, u32 d) {
+    idxs[(*io_i)++] = a; idxs[(*io_i)++] = b; idxs[(*io_i)++] = c;
+    idxs[(*io_i)++] = a; idxs[(*io_i)++] = c; idxs[(*io_i)++] = d;
+}
+
+static void append_box_part(
+    rmj_vertex* verts, u32* io_v,
+    u32* idxs, u32* io_i,
+    rmj_vec3 box_min, rmj_vec3 box_max
+) {
+    static const rmj_vec3 nrms[6] = {
+        { 0,  0,  1}, { 0,  0, -1},
+        { 1,  0,  0}, {-1,  0,  0},
+        { 0,  1,  0}, { 0, -1,  0}
+    };
+    rmj_vec3 ctr = rmj_v3_scale(rmj_v3_add(box_min, box_max), 0.5f);
+    rmj_vec3 he  = rmj_v3_scale(rmj_v3_sub(box_max, box_min), 0.5f);
+    static const rmj_vec3 tans[6] = {
+        { 1, 0, 0}, {-1, 0, 0}, {0, 0,-1}, {0, 0, 1}, {1, 0, 0}, {1, 0, 0}
+    };
+    static const rmj_vec3 bits[6] = {
+        { 0, 1, 0}, { 0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 0,-1}, {0, 0, 1}
+    };
+    static const rmj_vec2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    for (u32 f = 0; f < 6U; ++f) {
+        u32 base = *io_v;
+        rmj_vec3 n = nrms[f];
+        rmj_vec3 t = tans[f];
+        rmj_vec3 b = bits[f];
+        f32 sx[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
+        f32 sy[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
+        for (u32 k = 0; k < 4U; ++k) {
+            rmj_vec3 dir = rmj_v3_add(n, rmj_v3_add(rmj_v3_scale(t, sx[k]), rmj_v3_scale(b, sy[k])));
+            rmj_vec3 p = {ctr.x + dir.x * he.x, ctr.y + dir.y * he.y, ctr.z + dir.z * he.z};
+            verts[(*io_v)++] = (rmj_vertex){
+                .pos = p, .normal = n, .uv = uvs[k], .color = rmj_v4(1, 1, 1, 1)
+            };
+        }
+        push_quad_indices(idxs, io_i, base + 0U, base + 1U, base + 2U, base + 3U);
+    }
+}
+
+bool rmj_mesh_build_cylinder(f32 radius, f32 height, u32 segments, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    radius = RMJ_CLAMP(radius, 0.05f, 100.0f);
+    height = RMJ_CLAMP(height, 0.05f, 100.0f);
+    u32 seg = (u32)RMJ_CLAMP((i32)segments, 6, 64);
+    f32 hh = height * 0.5f;
+
+    u32 vcap = (seg + 1U) * 4U + 2U;
+    u32 icap = seg * 12U;
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(vcap, icap, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    /* Side wall */
+    for (u32 y = 0; y <= 1U; ++y) {
+        f32 py = y ? hh : -hh;
+        for (u32 i = 0; i <= seg; ++i) {
+            f32 u = (f32)i / (f32)seg;
+            f32 th = u * 2.0f * RMJ_PI;
+            f32 cx = cosf(th), sz = sinf(th);
+            verts[vc++] = (rmj_vertex){
+                .pos = {cx * radius, py, sz * radius},
+                .normal = {cx, 0.0f, sz},
+                .uv = {u, (f32)y},
+                .color = {1, 1, 1, 1}
+            };
+        }
+    }
+    for (u32 i = 0; i < seg; ++i) {
+        u32 a = i, b = i + 1U, c = (seg + 1U) + i + 1U, d = (seg + 1U) + i;
+        push_quad_indices(idxs, &ic, a, d, c, b);
+    }
+
+    /* Top & Bottom Caps */
+    for (u32 cap = 0; cap < 2U; ++cap) {
+        f32 ny = cap ? 1.0f : -1.0f;
+        f32 py = ny * hh;
+        u32 center_v = vc;
+        verts[vc++] = (rmj_vertex){.pos = {0, py, 0}, .normal = {0, ny, 0}, .uv = {0.5f, 0.5f}, .color = {1,1,1,1}};
+        u32 ring_v = vc;
+        for (u32 i = 0; i <= seg; ++i) {
+            f32 th = ((f32)i / (f32)seg) * 2.0f * RMJ_PI;
+            f32 cx = cosf(th), sz = sinf(th);
+            verts[vc++] = (rmj_vertex){
+                .pos = {cx * radius, py, sz * radius},
+                .normal = {0, ny, 0},
+                .uv = {cx * 0.5f + 0.5f, sz * 0.5f + 0.5f},
+                .color = {1, 1, 1, 1}
+            };
+        }
+        for (u32 i = 0; i < seg; ++i) {
+            if (cap == 1U) {
+                idxs[ic++] = center_v; idxs[ic++] = ring_v + i + 1U; idxs[ic++] = ring_v + i;
+            } else {
+                idxs[ic++] = center_v; idxs[ic++] = ring_v + i; idxs[ic++] = ring_v + i + 1U;
+            }
+        }
+    }
+
+    out_mesh->vertices = verts;
+    out_mesh->vertex_count = vc;
+    out_mesh->indices = idxs;
+    out_mesh->index_count = ic;
+    snprintf(out_mesh->name, sizeof(out_mesh->name), "ProcCylinder");
+    rmj_mesh_recompute_bounds(out_mesh);
+    rmj_mesh_optimize_vertex_cache(out_mesh);
+    return true;
+}
+
+bool rmj_mesh_build_cone(f32 radius, f32 height, u32 segments, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    radius = RMJ_CLAMP(radius, 0.05f, 100.0f);
+    height = RMJ_CLAMP(height, 0.05f, 100.0f);
+    u32 seg = (u32)RMJ_CLAMP((i32)segments, 6, 64);
+    f32 hh = height * 0.5f;
+
+    u32 vcap = (seg + 1U) * 3U + 1U;
+    u32 icap = seg * 6U;
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(vcap, icap, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    f32 slope = radius / RMJ_MAX(0.05f, height);
+    for (u32 i = 0; i <= seg; ++i) {
+        f32 u = (f32)i / (f32)seg;
+        f32 th = u * 2.0f * RMJ_PI;
+        f32 cx = cosf(th), sz = sinf(th);
+        rmj_vec3 n = rmj_v3_norm(rmj_v3(cx, slope, sz));
+        verts[vc++] = (rmj_vertex){.pos = {cx * radius, -hh, sz * radius}, .normal = n, .uv = {u, 0.0f}, .color = {1,1,1,1}};
+        verts[vc++] = (rmj_vertex){.pos = {0.0f, hh, 0.0f}, .normal = n, .uv = {u, 1.0f}, .color = {1,1,1,1}};
+    }
+    for (u32 i = 0; i < seg; ++i) {
+        u32 a = i * 2U, b = a + 2U, apex = a + 1U;
+        idxs[ic++] = a; idxs[ic++] = apex; idxs[ic++] = b;
+    }
+
+    u32 cbot = vc;
+    verts[vc++] = (rmj_vertex){.pos = {0, -hh, 0}, .normal = {0, -1, 0}, .uv = {0.5f, 0.5f}, .color = {1,1,1,1}};
+    u32 rbot = vc;
+    for (u32 i = 0; i <= seg; ++i) {
+        f32 th = ((f32)i / (f32)seg) * 2.0f * RMJ_PI;
+        f32 cx = cosf(th), sz = sinf(th);
+        verts[vc++] = (rmj_vertex){.pos = {cx * radius, -hh, sz * radius}, .normal = {0, -1, 0}, .uv = {cx*0.5f+0.5f, sz*0.5f+0.5f}, .color = {1,1,1,1}};
+    }
+    for (u32 i = 0; i < seg; ++i) {
+        idxs[ic++] = cbot; idxs[ic++] = rbot + i; idxs[ic++] = rbot + i + 1U;
+    }
+
+    out_mesh->vertices = verts;
+    out_mesh->vertex_count = vc;
+    out_mesh->indices = idxs;
+    out_mesh->index_count = ic;
+    snprintf(out_mesh->name, sizeof(out_mesh->name), "ProcCone");
+    rmj_mesh_recompute_bounds(out_mesh);
+    rmj_mesh_optimize_vertex_cache(out_mesh);
+    return true;
+}
+
+bool rmj_mesh_build_torus(f32 major_r, f32 minor_r, u32 major_seg, u32 minor_seg, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    major_r = RMJ_CLAMP(major_r, 0.1f, 50.0f);
+    minor_r = RMJ_CLAMP(minor_r, 0.02f, major_r * 0.85f);
+    u32 maj = (u32)RMJ_CLAMP((i32)major_seg, 8, 64);
+    u32 mnr = (u32)RMJ_CLAMP((i32)minor_seg, 6, 48);
+
+    u32 vcap = (maj + 1U) * (mnr + 1U);
+    u32 icap = maj * mnr * 6U;
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(vcap, icap, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    for (u32 i = 0; i <= maj; ++i) {
+        f32 u = (f32)i / (f32)maj;
+        f32 phi = u * 2.0f * RMJ_PI;
+        f32 cphi = cosf(phi), sphi = sinf(phi);
+        for (u32 j = 0; j <= mnr; ++j) {
+            f32 v = (f32)j / (f32)mnr;
+            f32 th = v * 2.0f * RMJ_PI;
+            f32 cth = cosf(th), sth = sinf(th);
+            f32 ring = major_r + minor_r * cth;
+            rmj_vec3 p = {ring * cphi, minor_r * sth, ring * sphi};
+            rmj_vec3 n = rmj_v3_norm(rmj_v3(cth * cphi, sth, cth * sphi));
+            verts[vc++] = (rmj_vertex){.pos = p, .normal = n, .uv = {u * 3.0f, v}, .color = {1,1,1,1}};
+        }
+    }
+    for (u32 i = 0; i < maj; ++i) {
+        for (u32 j = 0; j < mnr; ++j) {
+            u32 a = i * (mnr + 1U) + j;
+            u32 b = (i + 1U) * (mnr + 1U) + j;
+            u32 c = (i + 1U) * (mnr + 1U) + j + 1U;
+            u32 d = i * (mnr + 1U) + j + 1U;
+            push_quad_indices(idxs, &ic, a, d, c, b);
+        }
+    }
+
+    out_mesh->vertices = verts;
+    out_mesh->vertex_count = vc;
+    out_mesh->indices = idxs;
+    out_mesh->index_count = ic;
+    snprintf(out_mesh->name, sizeof(out_mesh->name), "ProcTorus");
+    rmj_mesh_recompute_bounds(out_mesh);
+    rmj_mesh_optimize_vertex_cache(out_mesh);
+    return true;
+}
+
+bool rmj_mesh_build_stairs(f32 width, f32 height, f32 depth, u32 steps, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    width  = RMJ_CLAMP(width, 0.4f, 40.0f);
+    height = RMJ_CLAMP(height, 0.2f, 40.0f);
+    depth  = RMJ_CLAMP(depth, 0.4f, 40.0f);
+    u32 st = (u32)RMJ_CLAMP((i32)steps, 2, 32);
+
+    u32 vcap = st * 24U;
+    u32 icap = st * 36U;
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(vcap, icap, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    f32 hw = width * 0.5f;
+    f32 hd = depth * 0.5f;
+    f32 step_h = height / (f32)st;
+    f32 step_d = depth / (f32)st;
+    for (u32 s = 0; s < st; ++s) {
+        f32 y0 = (f32)s * step_h;
+        f32 y1 = (f32)(s + 1U) * step_h;
+        f32 z0 = hd - (f32)s * step_d;
+        f32 z1 = z0 - step_d;
+        append_box_part(verts, &vc, idxs, &ic, rmj_v3(-hw, y0, z1), rmj_v3(hw, y1, z0));
+    }
+
+    out_mesh->vertices = verts;
+    out_mesh->vertex_count = vc;
+    out_mesh->indices = idxs;
+    out_mesh->index_count = ic;
+    snprintf(out_mesh->name, sizeof(out_mesh->name), "ProcStairs");
+    rmj_mesh_recompute_bounds(out_mesh);
+    rmj_mesh_optimize_vertex_cache(out_mesh);
+    return true;
+}
+
+bool rmj_mesh_build_arch(f32 width, f32 height, f32 thickness, u32 segments, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    width     = RMJ_CLAMP(width, 1.0f, 50.0f);
+    height    = RMJ_CLAMP(height, 1.0f, 50.0f);
+    thickness = RMJ_CLAMP(thickness, 0.15f, width * 0.4f);
+    u32 seg = (u32)RMJ_CLAMP((i32)segments, 6, 32);
+
+    /* 2 pillar jambs + seg radial arch voussoir segments */
+    u32 box_cnt = 2U + seg;
+    u32 vcap = box_cnt * 24U;
+    u32 icap = box_cnt * 36U;
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(vcap, icap, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    f32 hw = width * 0.5f;
+    f32 ht = thickness * 0.5f;
+    f32 jamb_w = RMJ_CLAMP(thickness, 0.15f, hw * 0.45f);
+    f32 inner_r = RMJ_MAX(0.25f, hw - jamb_w);
+    f32 spring_y = RMJ_MAX(0.25f, height - hw);
+
+    /* Left & Right Jamb Pillars */
+    append_box_part(verts, &vc, idxs, &ic, rmj_v3(-hw, 0.0f, -ht), rmj_v3(-inner_r, spring_y, ht));
+    append_box_part(verts, &vc, idxs, &ic, rmj_v3(inner_r, 0.0f, -ht), rmj_v3(hw, spring_y, ht));
+
+    /* Radial Arch Crown Segments from 0..PI */
+    for (u32 s = 0; s < seg; ++s) {
+        f32 a0 = ((f32)s / (f32)seg) * RMJ_PI;
+        f32 a1 = ((f32)(s + 1U) / (f32)seg) * RMJ_PI;
+        rmj_vec3 p_in0  = {cosf(a0) * inner_r, spring_y + sinf(a0) * inner_r, 0.0f};
+        rmj_vec3 p_in1  = {cosf(a1) * inner_r, spring_y + sinf(a1) * inner_r, 0.0f};
+        rmj_vec3 p_out0 = {cosf(a0) * hw,      spring_y + sinf(a0) * hw,      0.0f};
+        rmj_vec3 p_out1 = {cosf(a1) * hw,      spring_y + sinf(a1) * hw,      0.0f};
+
+        rmj_vec3 c[8] = {
+            {p_in0.x,  p_in0.y,  -ht}, {p_out0.x, p_out0.y, -ht},
+            {p_out1.x, p_out1.y, -ht}, {p_in1.x,  p_in1.y,  -ht},
+            {p_in0.x,  p_in0.y,   ht}, {p_out0.x, p_out0.y,  ht},
+            {p_out1.x, p_out1.y,  ht}, {p_in1.x,  p_in1.y,   ht}
+        };
+        static const int qf[6][4] = {
+            {4,5,6,7}, {1,0,3,2}, {1,2,6,5}, {3,0,4,7}, {0,1,5,4}, {2,3,7,6}
+        };
+        for (int f = 0; f < 6; ++f) {
+            u32 base = vc;
+            rmj_vec3 v0 = c[qf[f][0]], v1 = c[qf[f][1]], v2 = c[qf[f][2]], v3 = c[qf[f][3]];
+            rmj_vec3 n = rmj_v3_norm(rmj_v3_cross(rmj_v3_sub(v1, v0), rmj_v3_sub(v2, v0)));
+            verts[vc++] = (rmj_vertex){.pos = v0, .normal = n, .uv = {0, 0}, .color = {1,1,1,1}};
+            verts[vc++] = (rmj_vertex){.pos = v1, .normal = n, .uv = {1, 0}, .color = {1,1,1,1}};
+            verts[vc++] = (rmj_vertex){.pos = v2, .normal = n, .uv = {1, 1}, .color = {1,1,1,1}};
+            verts[vc++] = (rmj_vertex){.pos = v3, .normal = n, .uv = {0, 1}, .color = {1,1,1,1}};
+            push_quad_indices(idxs, &ic, base + 0U, base + 1U, base + 2U, base + 3U);
+        }
+    }
+
+    out_mesh->vertices = verts;
+    out_mesh->vertex_count = vc;
+    out_mesh->indices = idxs;
+    out_mesh->index_count = ic;
+    snprintf(out_mesh->name, sizeof(out_mesh->name), "ProcArch");
+    rmj_mesh_recompute_bounds(out_mesh);
+    rmj_mesh_optimize_vertex_cache(out_mesh);
+    return true;
+}
+
+/* ============================================================================
+ * Articulated 7-Bone MetaHuman / Stylized Digital Human Generator
  * Bind pose bone origins aligned with npc.c:
  *   0:Pelvis(0,0,0), 1:Spine(0,0.38,0), 2:Head(0,0.80,0),
  *   3:ArmL(-0.36,0.35,0), 4:ArmR(+0.36,0.35,0), 5:LegL(-0.16,-0.45,0), 6:LegR(+0.16,-0.45,0)
@@ -978,10 +1312,8 @@ static void append_limb_segment(
     for (int y = 0; y <= stacks; ++y) {
         f32 v = (f32)y / (f32)stacks;
         f32 phi = v * RMJ_PI;
-        /* Smooth taper capsule-ellipsoid profile */
         f32 sy = cosf(phi);
         f32 sr = sinf(phi);
-        /* Interpolate joint weight along vertical axis near top/bottom cap */
         f32 sec_w = blend_alpha * RMJ_CLAMP(1.0f - v * 1.8f, 0.0f, 1.0f);
         f32 pri_w = 1.0f - sec_w;
         for (int x = 0; x <= slices; ++x) {
@@ -1013,39 +1345,99 @@ static void append_limb_segment(
     }
 }
 
-bool rmj_mesh_build_skinned_biped(rmj_mesh_asset* out_mesh) {
+rmj_metahuman_dna rmj_metahuman_default_dna(void) {
+    rmj_metahuman_dna d;
+    memset(&d, 0, sizeof(d));
+    d.height_scale = 1.0f;
+    d.shoulder_width = 1.0f;
+    d.torso_bulk = 1.0f;
+    d.head_scale = 1.0f;
+    d.limb_thickness = 1.0f;
+    d.groom_style = 1U;
+    d.skin_color    = rmj_v4(0.92f, 0.76f, 0.66f, 1.0f);
+    d.jacket_color  = rmj_v4(0.24f, 0.34f, 0.48f, 1.0f);
+    d.trouser_color = rmj_v4(0.18f, 0.21f, 0.26f, 1.0f);
+    d.hair_color    = rmj_v4(0.16f, 0.13f, 0.11f, 1.0f);
+    d.accent_color  = rmj_v4(0.32f, 0.70f, 0.96f, 1.0f);
+    snprintf(d.name, sizeof(d.name), "MetaHuman_Hero");
+    return d;
+}
+
+bool rmj_mesh_build_metahuman(const rmj_metahuman_dna* in_dna, rmj_mesh_asset* out_mesh) {
     if (!out_mesh) return false;
     memset(out_mesh, 0, sizeof(*out_mesh));
-    const u32 segs = 7U;
+    rmj_metahuman_dna dna = in_dna ? *in_dna : rmj_metahuman_default_dna();
+
+    const f32 hs = RMJ_CLAMP(dna.height_scale,   0.75f, 1.30f);
+    const f32 sw = RMJ_CLAMP(dna.shoulder_width, 0.75f, 1.40f);
+    const f32 tb = RMJ_CLAMP(dna.torso_bulk,     0.75f, 1.45f);
+    const f32 hd = RMJ_CLAMP(dna.head_scale,     0.80f, 1.30f);
+    const f32 lt = RMJ_CLAMP(dna.limb_thickness, 0.75f, 1.40f);
+
+    /* 16 articulated anatomical segments across 7 bones */
+    const u32 segs  = 16U;
     const u32 v_per = 7U * 11U;
     const u32 i_per = 6U * 10U * 6U;
-    u32 max_v = segs * v_per;
-    u32 max_i = segs * i_per;
-
-    rmj_vertex* verts = (rmj_vertex*)rmj_calloc(RMJ_MEM_RENDER, max_v, sizeof(rmj_vertex));
-    u32* idxs = (u32*)rmj_alloc(RMJ_MEM_RENDER, sizeof(u32) * max_i);
-    if (!verts || !idxs) {
-        rmj_free(RMJ_MEM_RENDER, verts);
-        rmj_free(RMJ_MEM_RENDER, idxs);
-        return false;
-    }
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(segs * v_per, segs * i_per, &verts, &idxs)) return false;
 
     u32 vc = 0, ic = 0;
-    /* Bone IDs match rmj_npc_bone_id: 0=Pelvis, 1=Spine, 2=Head, 3=ArmL, 4=ArmR, 5=LegL, 6=LegR */
-    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3( 0.00f,  0.00f, 0.0f), 0.21f, 0.17f, 0.16f, 0, 1, 0.20f, rmj_v4(0.85f, 0.85f, 0.88f, 1.0f));
-    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3( 0.00f,  0.38f, 0.0f), 0.24f, 0.27f, 0.17f, 1, 0, 0.35f, rmj_v4(0.95f, 0.95f, 0.96f, 1.0f));
-    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3( 0.00f,  0.80f, 0.0f), 0.15f, 0.16f, 0.16f, 2, 1, 0.15f, rmj_v4(1.00f, 0.90f, 0.82f, 1.0f));
-    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(-0.36f,  0.35f, 0.0f), 0.085f, 0.26f, 0.085f, 3, 1, 0.25f, rmj_v4(0.92f, 0.92f, 0.94f, 1.0f));
-    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3( 0.36f,  0.35f, 0.0f), 0.085f, 0.26f, 0.085f, 4, 1, 0.25f, rmj_v4(0.92f, 0.92f, 0.94f, 1.0f));
-    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(-0.16f, -0.45f, 0.0f), 0.105f, 0.35f, 0.105f, 5, 0, 0.25f, rmj_v4(0.75f, 0.78f, 0.82f, 1.0f));
-    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3( 0.16f, -0.45f, 0.0f), 0.105f, 0.35f, 0.105f, 6, 0, 0.25f, rmj_v4(0.75f, 0.78f, 0.82f, 1.0f));
+    f32 arm_x = 0.31f * sw;
+    f32 hip_x = 0.14f * RMJ_CLAMP(0.85f + tb * 0.15f, 0.8f, 1.25f);
+
+    /* 0: Pelvis + Belt Accent */
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.00f * hs, 0.0f), 0.18f * tb, 0.15f * hs, 0.14f * tb, 0, 1, 0.20f, dna.trouser_color);
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.12f * hs, 0.0f), 0.17f * tb, 0.06f * hs, 0.13f * tb, 0, 1, 0.45f, dna.accent_color);
+
+    /* 1: Ribcage + Shoulders + Neck */
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.39f * hs, 0.01f), 0.22f * sw, 0.24f * hs, 0.15f * tb, 1, 0, 0.30f, dna.jacket_color);
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.62f * hs, 0.00f), 0.075f * lt, 0.09f * hs, 0.075f * lt, 2, 1, 0.45f, dna.skin_color);
+
+    /* 2: Sculpted Cranium + Jaw + Groom/Visor */
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.80f * hs, 0.01f), 0.125f * hd, 0.15f * hd, 0.135f * hd, 2, 1, 0.10f, dna.skin_color);
+    if (dna.groom_style == 3U) {
+        /* Tactical Visor + Helmet Dome */
+        append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.83f * hs, 0.00f), 0.145f * hd, 0.145f * hd, 0.155f * hd, 2, 1, 0.05f, dna.hair_color);
+        append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.80f * hs, 0.09f * hd), 0.115f * hd, 0.045f * hd, 0.08f * hd, 2, 1, 0.0f, dna.accent_color);
+    } else if (dna.groom_style == 2U) {
+        /* Sculpted Crest Hair */
+        append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.94f * hs, 0.01f), 0.055f * hd, 0.095f * hd, 0.155f * hd, 2, 1, 0.0f, dna.hair_color);
+        append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.86f * hs, -0.02f), 0.125f * hd, 0.10f * hd, 0.13f * hd, 2, 1, 0.05f, dna.hair_color);
+    } else if (dna.groom_style == 1U) {
+        /* Swept Studio Hair */
+        append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.88f * hs, -0.01f), 0.138f * hd, 0.11f * hd, 0.152f * hd, 2, 1, 0.05f, dna.hair_color);
+        append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.79f * hs, 0.12f * hd), 0.085f * hd, 0.032f * hd, 0.04f * hd, 2, 1, 0.0f, dna.accent_color);
+    } else {
+        /* Short Crop Hair */
+        append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.87f * hs, -0.01f), 0.132f * hd, 0.09f * hd, 0.14f * hd, 2, 1, 0.05f, dna.hair_color);
+        append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(0.00f, 0.79f * hs, 0.12f * hd), 0.08f * hd, 0.028f * hd, 0.035f * hd, 2, 1, 0.0f, dna.accent_color);
+    }
+
+    /* 3 & 4: Arms (Upper Arm Jacket + Forearm + Hand) */
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(-arm_x, 0.45f * hs, 0.0f), 0.082f * lt, 0.15f * hs, 0.082f * lt, 3, 1, 0.30f, dna.jacket_color);
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(-arm_x - 0.02f, 0.21f * hs, 0.03f), 0.064f * lt, 0.14f * hs, 0.064f * lt, 3, 1, 0.10f, dna.skin_color);
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3( arm_x, 0.45f * hs, 0.0f), 0.082f * lt, 0.15f * hs, 0.082f * lt, 4, 1, 0.30f, dna.jacket_color);
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3( arm_x + 0.02f, 0.21f * hs, 0.03f), 0.064f * lt, 0.14f * hs, 0.064f * lt, 4, 1, 0.10f, dna.skin_color);
+
+    /* 5 & 6: Legs (Thighs + Boots) */
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(-hip_x, -0.26f * hs, 0.0f), 0.095f * lt, 0.20f * hs, 0.095f * lt, 5, 0, 0.28f, dna.trouser_color);
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3(-hip_x, -0.62f * hs, 0.02f), 0.078f * lt, 0.18f * hs, 0.105f * lt, 5, 0, 0.08f, dna.accent_color);
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3( hip_x, -0.26f * hs, 0.0f), 0.095f * lt, 0.20f * hs, 0.095f * lt, 6, 0, 0.28f, dna.trouser_color);
+    append_limb_segment(verts, &vc, idxs, &ic, rmj_v3( hip_x, -0.62f * hs, 0.02f), 0.078f * lt, 0.18f * hs, 0.105f * lt, 6, 0, 0.08f, dna.accent_color);
 
     out_mesh->vertices = verts;
     out_mesh->vertex_count = vc;
     out_mesh->indices = idxs;
     out_mesh->index_count = ic;
-    snprintf(out_mesh->name, sizeof(out_mesh->name), "SkinnedBiped");
+    snprintf(out_mesh->name, sizeof(out_mesh->name), "%s", dna.name[0] ? dna.name : "SkinnedBiped");
     rmj_mesh_recompute_bounds(out_mesh);
     rmj_mesh_optimize_vertex_cache(out_mesh);
     return true;
+}
+
+bool rmj_mesh_build_skinned_biped(rmj_mesh_asset* out_mesh) {
+    rmj_metahuman_dna def = rmj_metahuman_default_dna();
+    snprintf(def.name, sizeof(def.name), "SkinnedBiped");
+    return rmj_mesh_build_metahuman(&def, out_mesh);
 }

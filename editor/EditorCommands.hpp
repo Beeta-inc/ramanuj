@@ -114,7 +114,7 @@ private:
         ent.is_static = s.is_static;
         ent.has_physics = s.has_physics;
         ent.mass = s.mass;
-        rmj_map_sync_entity_to_physics(&ent, phys);
+        rmj_map_sync_entity_to_physics_ex(map, &ent, phys);
         rmj_engine_mark_scene_dirty(m_engine);
         if (m_onSync) m_onSync();
     }
@@ -196,7 +196,7 @@ public:
         rmj_map_add_entity(map, &m_desc);
         u32 idx = map->entity_count - 1;
         map->entities[idx].id = savedId;
-        rmj_map_sync_entity_to_physics(&map->entities[idx], phys);
+        rmj_map_sync_entity_to_physics_ex(map, &map->entities[idx], phys);
         rmj_engine_mark_scene_dirty(m_engine);
         if (m_onSync) m_onSync({EditorSelType::Entity, savedId});
     }
@@ -274,7 +274,7 @@ public:
             }
             map->entities[insertAt] = tmp;
         }
-        rmj_map_sync_entity_to_physics(&map->entities[insertAt], phys);
+        rmj_map_sync_entity_to_physics_ex(map, &map->entities[insertAt], phys);
         rmj_engine_mark_scene_dirty(m_engine);
         if (m_onSync) m_onSync({EditorSelType::Entity, m_saved.id});
     }

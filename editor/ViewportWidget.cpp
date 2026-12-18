@@ -1,5 +1,6 @@
 #include "ViewportWidget.hpp"
 #include "StudioIcons.hpp"
+#include "VfxNiagaraPanel.hpp"
 
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -462,6 +463,11 @@ void ViewportWidget::onTick() {
         }
     }
 
+    bool vfxActive = (m_vfxManager && m_vfxManager->hasActiveParticles());
+    if (vfxActive) {
+        m_vfxManager->step(isRtOrPt ? 0.028f : 0.024f);
+    }
+
     rmj_engine_stats stats = rmj_engine_get_stats(m_engine);
     bool simPlaying = !rmj_engine_is_paused(m_engine);
     bool ptAccumulating = (m_shadingMode == ShadingMode::PathTrace) && (stats.pt_samples < 64U);
@@ -499,11 +505,15 @@ void ViewportWidget::onTick() {
 
         emit frameStepped();
         update();
+    } else if (vfxActive) {
+        update();
     }
 
     int nextDelayMs = 90;
     if (simPlaying || interacting || m_forceRenderFrames > 0) {
         nextDelayMs = isRtOrPt ? (m_rtFastPreviewActive ? 16 : 24) : 16;
+    } else if (vfxActive) {
+        nextDelayMs = 28;
     } else if (ptAccumulating) {
         nextDelayMs = 28;
     }
@@ -999,6 +1009,74 @@ void ViewportWidget::drawLightMarkers(QPainter& p, const rmj_mat4& vp) {
     }
 }
 
+void ViewportWidget::drawVfxParticles(QPainter& p, const rmj_mat4& vp) {
+    if (!m_vfxManager) return;
+    const auto& emitters = m_vfxManager->emitters();
+    if (emitters.empty()) return;
+
+    struct DrawParticle {
+        QPointF pt;
+        float depthW;
+        float radiusPx;
+        QColor color;
+        bool additive;
+    };
+    std::vector<DrawParticle> drawList;
+    drawList.reserve(256);
+
+    for (size_t ei = 0; ei < emitters.size(); ++ei) {
+        const auto& em = emitters[ei];
+        bool isSmokeOrSnow = (em.preset == "smoke" || em.preset == "snow");
+        for (const auto& pt : em.particles) {
+            QPointF scr;
+            float w = 1.0f;
+            if (!projectWorldToScreen(pt.pos, vp, scr, &w) || w <= 0.12f) continue;
+            float t = RMJ_CLAMP(pt.age / RMJ_MAX(0.05f, pt.maxAge), 0.0f, 1.0f);
+            float fade = (t < 0.15f) ? (t / 0.15f) : (1.0f - (t - 0.15f) / 0.85f);
+            fade = RMJ_CLAMP(fade, 0.0f, 1.0f);
+
+            int r = (int)((1.0f - t) * em.startColor.red() + t * em.endColor.red());
+            int g = (int)((1.0f - t) * em.startColor.green() + t * em.endColor.green());
+            int b = (int)((1.0f - t) * em.startColor.blue() + t * em.endColor.blue());
+            int a = (int)(fade * (isSmokeOrSnow ? 175.0f : 235.0f));
+            float px = RMJ_CLAMP((pt.size * (float)height() * 0.55f) / w, 2.0f, 52.0f);
+            drawList.push_back({scr, w, px, QColor(r, g, b, a), !isSmokeOrSnow});
+        }
+    }
+
+    std::sort(drawList.begin(), drawList.end(), [](const DrawParticle& a, const DrawParticle& b) {
+        return a.depthW > b.depthW;
+    });
+
+    p.save();
+    for (const auto& dp : drawList) {
+        p.setCompositionMode(dp.additive ? QPainter::CompositionMode_Plus : QPainter::CompositionMode_SourceOver);
+        QRadialGradient grad(dp.pt, dp.radiusPx);
+        grad.setColorAt(0.0, QColor(255, 255, 255, std::min(255, dp.color.alpha())));
+        grad.setColorAt(0.35, dp.color);
+        grad.setColorAt(1.0, QColor(dp.color.red(), dp.color.green(), dp.color.blue(), 0));
+        p.setPen(Qt::NoPen);
+        p.setBrush(grad);
+        p.drawEllipse(dp.pt, dp.radiusPx, dp.radiusPx);
+    }
+
+    p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    for (size_t ei = 0; ei < emitters.size(); ++ei) {
+        const auto& em = emitters[ei];
+        QPointF scr;
+        if (!projectWorldToScreen(em.pos, vp, scr)) continue;
+        QPolygonF diamond;
+        diamond << QPointF(scr.x(), scr.y() - 7.0)
+                << QPointF(scr.x() + 7.0, scr.y())
+                << QPointF(scr.x(), scr.y() + 7.0)
+                << QPointF(scr.x() - 7.0, scr.y());
+        p.setPen(QPen(em.active ? QColor(56, 189, 248) : QColor(148, 163, 184), 1.5));
+        p.setBrush(QColor(15, 23, 42, 210));
+        p.drawPolygon(diamond);
+    }
+    p.restore();
+}
+
 void ViewportWidget::drawSelectionAndGizmo(QPainter& p, const rmj_mat4& vp, rmj_vec3 camPos) {
     if (!m_selection.isValid()) return;
     rmj_vec3 origin{};
@@ -1383,6 +1461,7 @@ void ViewportWidget::paintEvent(QPaintEvent* event) {
         drawWireframeScene(p, vp);
     }
     drawLightMarkers(p, vp);
+    drawVfxParticles(p, vp);
     drawSelectionAndGizmo(p, vp, camPos);
     drawAxisTriad(p, view);
     drawHudOverlay(p);
@@ -1648,10 +1727,10 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                 m_dragLastDeltaDeg = deg;
                 rmj_quat dq = rmj_quat_from_axis_angle(dirs[m_dragAxis], deg * (RMJ_PI / 180.0f));
                 map->entities[idx].rot = rmj_quat_norm(rmj_quat_mul(dq, m_dragEntitySnap.rot));
-                rmj_map_sync_entity_to_physics(&map->entities[idx], phys);
+                rmj_map_sync_entity_to_physics_ex(map, &map->entities[idx], phys);
                 rmj_engine_mark_scene_dirty(m_engine);
                 emit actorDragging(m_selection);
-                update();
+                requestRedraw(1);
             }
         } else if (m_gizmoMode == GizmoMode::Rotate && m_selection.type == EditorSelType::Npc && m_dragAxis == 1) {
             rmj_npc* npc = rmj_npc_get(rmj_engine_get_npcs(m_engine), m_selection.id);
@@ -1663,7 +1742,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                 rmj_npc_sync_pose(npc, phys);
                 rmj_engine_mark_scene_dirty(m_engine);
                 emit actorDragging(m_selection);
-                update();
+                requestRedraw(1);
             }
         } else {
             rmj_vec3 startPos = m_dragEntitySnap.pos;
@@ -1704,7 +1783,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                             int idx = findEntityIndexById(map, m_selection.id);
                             if (idx >= 0) {
                                 map->entities[idx].pos = newPos;
-                                rmj_map_sync_entity_to_physics(&map->entities[idx], phys);
+                                rmj_map_sync_entity_to_physics_ex(map, &map->entities[idx], phys);
                             }
                         } else if (m_selection.type == EditorSelType::Light) {
                             if (map && m_selection.id < map->light_count) map->lights[m_selection.id].pos = newPos;
@@ -1719,7 +1798,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                         }
                         rmj_engine_mark_scene_dirty(m_engine);
                         emit actorDragging(m_selection);
-                        update();
+                        requestRedraw(1);
                     }
                 }
             } else if (m_dragAxis < 3) {
@@ -1747,7 +1826,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                                     c[m_dragAxis] = RMJ_MAX(0.1f, c[m_dragAxis] + worldDelta);
                                     ent.scale = sc;
                                 }
-                                rmj_map_sync_entity_to_physics(&ent, phys);
+                                rmj_map_sync_entity_to_physics_ex(map, &ent, phys);
                             }
                         } else if (m_selection.type == EditorSelType::Light && m_gizmoMode == GizmoMode::Move) {
                             if (map && m_selection.id < map->light_count) {
@@ -1764,7 +1843,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                         }
                         rmj_engine_mark_scene_dirty(m_engine);
                         emit actorDragging(m_selection);
-                        update();
+                        requestRedraw(1);
                     }
                 }
             }

@@ -22,6 +22,12 @@
 
 namespace rmj_ui {
 class TourOverlayWidget;
+class MeshMakerPanel;
+class MetaHumanPanel;
+class VfxSystemManager;
+class VfxNiagaraPanel;
+class CodePanel;
+class SimulationPanel;
 }
 
 class MainWindow : public QMainWindow {
@@ -41,6 +47,14 @@ public:
     EditorSelection currentSelection() const { return m_selection; }
     void selectActor(EditorSelection sel);
     u32 importMeshFile(const QString& path, bool spawnIntoScene = true);
+    QTabWidget* bottomTabs() const { return m_bottomTabs; }
+    QComboBox* entityMeshCombo() const { return m_entMeshAssetCombo; }
+    QTreeWidget* componentTree() const { return m_compTree; }
+    rmj_ui::MeshMakerPanel* meshMakerPanel() const { return m_meshMakerPanel; }
+    rmj_ui::MetaHumanPanel* metaHumanPanel() const { return m_metaHumanPanel; }
+    rmj_ui::VfxNiagaraPanel* vfxPanel() const { return m_vfxPanel; }
+    rmj_ui::CodePanel* codePanel() const { return m_codePanel; }
+    rmj_ui::SimulationPanel* simulationPanel() const { return m_simPanel; }
 
 public slots:
     void onOpenProjectHub();
@@ -60,6 +74,7 @@ public slots:
     void onFrameStepped();
     void onShowAbout();
     void onToggleContentDrawer();
+    void focusWorkspaceTab(int tabIdx);
     void onGenerateSelectedLod();
     void onApplyPbrTexturePreset();
     void onOpenCommandPalette();
@@ -187,6 +202,8 @@ private:
     QStackedWidget* m_detailsStack = nullptr; /* 0=None, 1=Entity, 2=Light, 3=NPC, 4=Terrain */
 
     /* Details Page 1: Entity */
+    QTreeWidget* m_compTree = nullptr;
+    QComboBox* m_entMeshAssetCombo = nullptr;
     QLineEdit* m_entNameEdit = nullptr;
     QLabel* m_entMetaLabel = nullptr;
     QLabel* m_entMeshAssetLabel = nullptr;
@@ -253,13 +270,19 @@ private:
     QSlider* m_gravSlider = nullptr;
     QLabel* m_gravLabel = nullptr;
 
-    /* Systems Tab (NPC & Physics) */
+    /* Systems & Studio Workspace Panels */
     QTableWidget* m_npcTable = nullptr;
     QLabel* m_physStatsLabel = nullptr;
     QLabel* m_rayResultLabel = nullptr;
     QCheckBox* m_debugDrawCheck = nullptr;
+    rmj_ui::VfxSystemManager* m_vfxManager = nullptr;
+    rmj_ui::MeshMakerPanel* m_meshMakerPanel = nullptr;
+    rmj_ui::MetaHumanPanel* m_metaHumanPanel = nullptr;
+    rmj_ui::VfxNiagaraPanel* m_vfxPanel = nullptr;
+    rmj_ui::CodePanel* m_codePanel = nullptr;
+    rmj_ui::SimulationPanel* m_simPanel = nullptr;
 
-    /* Bottom Dock: Content Drawer + Log + Profiler */
+    /* Bottom Dock: UE5 Studio Workspace Tabs */
     QTabWidget* m_bottomTabs = nullptr;
     QListWidget* m_contentCategories = nullptr;
     QListWidget* m_contentItems = nullptr;
@@ -278,6 +301,9 @@ private:
     QLabel* m_sbSelLbl = nullptr;
 
     EditorSelection m_selection{};
+    bool m_hasScrubSnap = false;
+    u32 m_scrubEntityId = 0;
+    EntityTransformSnapshot m_scrubBeforeSnap{};
     int m_uiUpdateDepth = 0;
     u64 m_uiRefreshCounter = 0;
 };

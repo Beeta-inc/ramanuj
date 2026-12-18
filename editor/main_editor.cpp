@@ -5,13 +5,19 @@
 #include <cstring>
 
 #include "BrandAssets.hpp"
+#include "CodePanel.hpp"
 #include "CommandPalette.hpp"
 #include "ImportAssetDialog.hpp"
 #include "MainWindow.hpp"
+#include "MeshMakerPanel.hpp"
+#include "MetaHumanPanel.hpp"
+#include "SimulationPanel.hpp"
 #include "StudioIcons.hpp"
 #include "Theme.hpp"
 #include "TourOverlay.hpp"
+#include "VfxNiagaraPanel.hpp"
 #include "ZeroProjectDialog.hpp"
+#include "ramanuj/render/mesh.h"
 
 static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
     /* 0. Verify engine logo asset resolution, monogram icon crop, and splash builder */
@@ -98,6 +104,8 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         if (cmId == 0U || map->custom_mesh_count < 1U) return 1;
         win.onGenerateSelectedLod();
         if (map->custom_mesh_count < 2U) return 1;
+        if (!win.entityMeshCombo() || win.entityMeshCombo()->count() < 6) return 1;
+        if (!win.componentTree() || win.componentTree()->topLevelItemCount() < 1) return 1;
         win.onApplyPbrTexturePreset();
         win.onPlacePresetActor("biped");
     }
@@ -187,6 +195,37 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         QApplication::processEvents();
     }
 
+    /* 10. Verify UE5 Studio Panels (Mesh Maker, MetaHuman, VFX, Code, Chaos Sim) + C11 generators */
+    {
+        if (!win.bottomTabs() || win.bottomTabs()->count() < 8) return 1;
+        if (!win.meshMakerPanel() || !win.metaHumanPanel() || !win.vfxPanel() ||
+            !win.codePanel() || !win.simulationPanel()) {
+            return 1;
+        }
+
+        rmj_mesh_asset arch{}, mh{};
+        if (!rmj_mesh_build_arch(3.2f, 3.6f, 0.8f, 12, &arch) || arch.vertex_count == 0 || arch.index_count == 0) {
+            rmj_mesh_asset_free(&arch);
+            return 1;
+        }
+        rmj_mesh_asset_free(&arch);
+
+        rmj_metahuman_dna dna = rmj_metahuman_default_dna();
+        dna.shoulder_width = 1.15f;
+        dna.groom_style = 2;
+        if (!rmj_mesh_build_metahuman(&dna, &mh) || mh.vertex_count < 100 ||
+            (mh.vertices[0].weights.x + mh.vertices[0].weights.y + mh.vertices[0].weights.z + mh.vertices[0].weights.w) <= 0.1f) {
+            rmj_mesh_asset_free(&mh);
+            return 1;
+        }
+        rmj_mesh_asset_free(&mh);
+
+        for (int t = 1; t <= 5; ++t) {
+            win.focusWorkspaceTab(t);
+            QApplication::processEvents();
+        }
+    }
+
     u32 fw = 0, fh = 0;
     const u8* rgba = rmj_rhi_get_framebuffer_rgba8(rmj_engine_get_rhi(eng), &fw, &fh);
     return (rgba && fw > 0 && fh > 0) ? 0 : 1;
@@ -209,6 +248,7 @@ int main(int argc, char** argv) {
     const char* dumpTourPath = nullptr;
     const char* dumpEmptyPath = nullptr;
     const char* dumpCmdPath = nullptr;
+    const char* dumpTabsDir = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) smokeTest = true;
         else if (std::strncmp(argv[i], "--map=", 6) == 0) mapPath = argv[i] + 6;
@@ -218,9 +258,10 @@ int main(int argc, char** argv) {
         else if (std::strncmp(argv[i], "--dump-tour=", 12) == 0) dumpTourPath = argv[i] + 12;
         else if (std::strncmp(argv[i], "--dump-empty=", 13) == 0) dumpEmptyPath = argv[i] + 13;
         else if (std::strncmp(argv[i], "--dump-cmd=", 11) == 0) dumpCmdPath = argv[i] + 11;
+        else if (std::strncmp(argv[i], "--dump-tabs=", 12) == 0) dumpTabsDir = argv[i] + 12;
     }
 
-    const bool anyDump = dumpUiPath || dumpImportPath || dumpHubPath || dumpTourPath || dumpEmptyPath || dumpCmdPath;
+    const bool anyDump = dumpUiPath || dumpImportPath || dumpHubPath || dumpTourPath || dumpEmptyPath || dumpCmdPath || dumpTabsDir;
     QSplashScreen splash;
     if (!smokeTest && !anyDump) {
         splash.setPixmap(rmj_ui::buildBrandedSplashPixmap());
@@ -322,6 +363,30 @@ int main(int argc, char** argv) {
                     app.processEvents();
                     pal.repaint();
                     ok = ok && pal.grab().save(QString::fromUtf8(dumpCmdPath));
+                }
+                if (dumpTabsDir) {
+                    QString dir = QString::fromUtf8(dumpTabsDir);
+                    struct TabDump { int idx; const char* fname; };
+                    static const TabDump kTabDumps[5] = {
+                        {1, "tab_meshmaker.png"},
+                        {2, "tab_metahuman.png"},
+                        {3, "tab_vfx.png"},
+                        {4, "tab_code.png"},
+                        {5, "tab_sim.png"}
+                    };
+                    for (const auto& td : kTabDumps) {
+                        win.focusWorkspaceTab(td.idx);
+                        if (td.idx == 3 && win.vfxPanel() && win.vfxPanel()->manager()) {
+                            win.vfxPanel()->manager()->addPresetEmitter("fire", rmj_v3(0.0f, 2.2f, 0.0f));
+                            win.vfxPanel()->manager()->addPresetEmitter("portal", rmj_v3(2.8f, 1.8f, -1.0f));
+                            for (int s = 0; s < 12; ++s) win.vfxPanel()->manager()->step(0.03f);
+                            win.vfxPanel()->refreshList();
+                        }
+                        app.processEvents();
+                        win.viewport()->repaint();
+                        win.repaint();
+                        ok = ok && win.grab().save(QString("%1/%2").arg(dir, td.fname));
+                    }
                 }
                 app.exit(ok ? 0 : 1);
             });
