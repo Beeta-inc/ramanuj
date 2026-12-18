@@ -6,8 +6,8 @@
 
 #include <string.h>
 
-#define MAX_RENDER_INSTANCES 2048
-#define MAX_DEBUG_LINES 1024
+#define MAX_RENDER_INSTANCES 8192
+#define MAX_DEBUG_LINES 2048
 
 struct rmj_engine {
     rmj_engine_config cfg;
@@ -75,8 +75,8 @@ rmj_engine* rmj_engine_create(const rmj_engine_config* cfg) {
     }
 
     rmj_physics_desc pdesc = {
-        .max_bodies = 1024,
-        .max_joints = 512,
+        .max_bodies = 4096,
+        .max_joints = 1024,
         .gravity = {0.0f, -9.81f, 0.0f},
         .solver_iterations = 10,
         .substeps = 4,
@@ -262,27 +262,40 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
         ? rmj_npc_collect_debug_lines(e->npcs, e->line_buf, MAX_DEBUG_LINES)
         : 0;
 
-    /* Sync procedural physical Sun from map time_of_day_hours (0..24) */
+    /* Sync procedural physical Sun & Atmosphere from map time_of_day_hours (0..24) + azimuth */
     {
+        if (!e->paused && e->map->auto_day_cycle) {
+            e->map->time_of_day_hours = fmodf(e->map->time_of_day_hours + dt * 0.28f, 24.0f);
+        }
         f32 hr = fmodf(e->map->time_of_day_hours, 24.0f);
         if (hr < 0.0f) hr += 24.0f;
         f32 day_angle = ((hr - 6.0f) / 12.0f) * RMJ_PI;
         f32 elev = sinf(day_angle);
-        rmj_vec3 sdir = rmj_v3_norm(rmj_v3(cosf(day_angle) * 0.85f, RMJ_MAX(elev, 0.14f), 0.42f));
+        f32 horiz = cosf(day_angle);
+        f32 az = e->map->sun_azimuth_deg * (RMJ_PI / 180.0f);
+        rmj_vec3 visual_sun = rmj_v3_norm(rmj_v3(horiz * cosf(az), elev, horiz * sinf(az)));
+        rmj_vec3 shadow_sun = rmj_v3_norm(rmj_v3(visual_sun.x, RMJ_MAX(visual_sun.y, 0.10f), visual_sun.z));
+
         rmj_vec3 scol;
         f32 sint;
-        if (elev > 0.08f) {
-            f32 horizon_t = RMJ_CLAMP((elev - 0.08f) / 0.35f, 0.0f, 1.0f);
-            scol = rmj_v3_lerp(rmj_v3(1.0f, 0.56f, 0.28f), rmj_v3(1.0f, 0.96f, 0.90f), horizon_t);
-            sint = 1.2f + 2.2f * horizon_t;
+        if (elev > 0.04f) {
+            f32 horizon_t = RMJ_CLAMP((elev - 0.04f) / 0.35f, 0.0f, 1.0f);
+            scol = rmj_v3_lerp(rmj_v3(1.0f, 0.50f, 0.22f), rmj_v3(1.0f, 0.96f, 0.90f), horizon_t);
+            sint = 1.15f + 2.25f * horizon_t;
         } else {
-            scol = rmj_v3(0.45f, 0.58f, 0.92f);
-            sint = 0.55f;
+            scol = rmj_v3(0.42f, 0.56f, 0.92f);
+            sint = 0.50f;
         }
         if (e->map->sun_intensity > 0.0f) {
             sint = e->map->sun_intensity;
         }
-        rmj_rhi_set_sun(e->rhi, sdir, scol, sint);
+        rmj_rhi_set_sun(e->rhi, shadow_sun, scol, sint);
+        rmj_rhi_set_sky_params(
+            e->rhi, visual_sun,
+            e->map->fog_density,
+            e->map->cloud_coverage,
+            (f32)e->frame_index * 0.016f
+        );
     }
 
     u32 scene_mesh_count = 0U;
@@ -302,7 +315,7 @@ bool rmj_engine_step(rmj_engine* e, f32 dt_override) {
             .aspect = aspect
         },
         .view = rmj_mat4_look_at(e->cam_pos, rmj_v3_add(e->cam_pos, fwd), up),
-        .proj = rmj_mat4_perspective(fov, aspect, 0.1f, 300.0f),
+        .proj = rmj_mat4_perspective(fov, aspect, 0.1f, 1200.0f),
         .meshes = scene_meshes,
         .mesh_count = scene_mesh_count,
         .instances = e->inst_buf,

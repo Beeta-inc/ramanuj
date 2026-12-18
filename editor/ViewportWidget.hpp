@@ -11,6 +11,8 @@
 
 #include "EditorCommands.hpp"
 #include "ramanuj/engine.h"
+#include "ramanuj/physics/physics.h"
+#include "ramanuj/world/map.h"
 
 namespace rmj_ui {
 class VfxSystemManager;
@@ -84,6 +86,14 @@ public:
     void setShadingMode(ShadingMode mode);
     void setViewPreset(ViewPreset preset);
 
+    void setActiveVehicle(u32 chassisEntId, const u32 wheelEntIds[4], const rmj_vehicle& veh);
+    void clearActiveVehicle();
+    bool autoDetectActiveVehicle();
+    void setDriveMode(bool on);
+    bool isDriveMode() const { return m_driveMode; }
+    bool hasActiveVehicle() const { return m_hasVehicle; }
+    const rmj_vehicle& activeVehicleState() const { return m_vehicle; }
+
     void resetCamera();
     void focusOnSelection();
     void focusOnEntityId(u32 entityId);
@@ -94,6 +104,7 @@ public:
 signals:
     void frameStepped();
     void selectionPicked(EditorSelection sel);
+    void driveModeToggled(bool enabled);
     void gizmoModeRequested(ViewportWidget::GizmoMode mode);
     void gizmoSpaceChanged(ViewportWidget::GizmoSpace space);
     void shadingModeRequested(ViewportWidget::ShadingMode mode);
@@ -204,6 +215,7 @@ private:
 
     /* UE5-style floating viewport header & empty-canvas quick bar */
     void updateEmptyOverlayVisibility();
+    void stepActiveVehicle(f32 dt);
     QFrame* m_overlayBar = nullptr;
     QFrame* m_emptyActionsBar = nullptr;
     QComboBox* m_vpViewCombo = nullptr;
@@ -218,4 +230,12 @@ private:
     QPushButton* m_vpSnapBtn = nullptr;
     QPushButton* m_vpGridBtn = nullptr;
     QPushButton* m_vpBoundsBtn = nullptr;
+
+    /* Chaos 4-Wheel Drivable Vehicle state */
+    bool m_hasVehicle = false;
+    bool m_driveMode = false;
+    u32 m_vehChassisId = 0;
+    u32 m_vehWheelIds[4]{};
+    rmj_vehicle m_vehicle{};
+    bool m_driveKeys[6]{}; /* 0:W/Up, 1:S/Down, 2:A/Left, 3:D/Right, 4:Space(Handbrake), 5:Shift(Nitro) */
 };

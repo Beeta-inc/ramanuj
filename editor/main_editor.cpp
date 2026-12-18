@@ -154,6 +154,7 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
     rmj_engine_step(eng, 1.0f / 60.0f);
     rmj_engine_set_render_mode(eng, RMJ_RENDER_PATHTRACE);
     rmj_engine_step(eng, 1.0f / 60.0f);
+    rmj_engine_set_render_mode(eng, RMJ_RENDER_RASTER);
 
     /* 8. Verify New Empty Void Map leaves clean 0-entity canvas */
     win.onNewEmptyVoidMap();
@@ -255,6 +256,87 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         win.focusWorkspaceTab(0);
     }
 
+    /* 11. Verify Open World Generator, Sub-Level Streaming Merge, Chaos Vehicle Physics, Sky Atmosphere & Niagara VFX */
+    {
+        win.onBuildOpenWorld("alpine_smoke", 48u, 3.0f, 0u);
+        map = rmj_engine_get_map(eng);
+        if (!map || map->terrain.grid_x != 48u || map->entity_count < 15u) {
+            std::fprintf(stderr, "[smoke] fail: openworld build\n");
+            return 1;
+        }
+        if (!win.viewport()->hasActiveVehicle()) {
+            std::fprintf(stderr, "[smoke] fail: autoDetectActiveVehicle failed\n");
+            return 1;
+        }
+
+        /* Additive UE5 Sub-Level Streaming merge test */
+        rmj_map* sub = rmj_map_create("outpost_sublevel");
+        rmj_mesh_asset twr{};
+        if (rmj_mesh_build_tower(3.5f, 12.0f, 3u, &twr)) {
+            rmj_material tm{}; tm.albedo = {0.7f, 0.7f, 0.75f}; tm.roughness = 0.4f; tm.ior = 1.5f;
+            rmj_map_entity te{};
+            std::snprintf(te.name, sizeof(te.name), "StreamedTower");
+            te.custom_mesh_id = rmj_map_add_mesh(sub, &twr);
+            te.material_id = rmj_map_add_material(sub, &tm);
+            te.pos = rmj_v3(0.0f, 0.0f, 0.0f);
+            te.rot = rmj_quat_identity();
+            te.scale = rmj_v3(1.0f, 1.0f, 1.0f);
+            rmj_map_add_entity(sub, &te);
+            rmj_mesh_asset_free(&twr);
+        }
+        u32 beforeSub = map->entity_count;
+        u32 merged = rmj_map_merge_sublevel(map, sub, rmj_v3(42.0f, 0.0f, -18.0f), rmj_engine_get_physics(eng));
+        rmj_map_destroy(sub);
+        if (merged < 1u || map->entity_count != beforeSub + merged) {
+            std::fprintf(stderr, "[smoke] fail: sublevel merge (%u)\n", merged);
+            return 1;
+        }
+
+        /* Chaos 4-wheel suspension drive step test */
+        win.onToggleDriveMode(true);
+        if (!win.viewport()->isDriveMode()) {
+            std::fprintf(stderr, "[smoke] fail: drive mode enable\n");
+            return 1;
+        }
+        rmj_vehicle veh = win.viewport()->activeVehicleState();
+        rmj_vehicle_set_input(&veh, 1.0f, 0.25f, false, true);
+        auto terrainFn = [](const void* ctx, f32 x, f32 z) -> f32 {
+            return rmj_map_sample_terrain_height(static_cast<const rmj_map*>(ctx), x, z);
+        };
+        for (int s = 0; s < 15; ++s) {
+            rmj_vehicle_step(&veh, rmj_engine_get_physics(eng), 0.016f, terrainFn, map);
+            rmj_engine_step_sim_only(eng, 0.016f);
+        }
+        if (std::fabs(veh.speed_mps) <= 0.1f) {
+            std::fprintf(stderr, "[smoke] fail: vehicle acceleration (%f)\n", veh.speed_mps);
+            return 1;
+        }
+        win.onToggleDriveMode(false);
+
+        /* Physical atmosphere + sunset + Niagara multi-style VFX */
+        win.onTimeOfDayChanged(175);
+        rmj_vec3 skySunset = rmj_rhi_eval_atmosphere(
+            rmj_v3_norm(rmj_v3(0.4f, 0.12f, 0.2f)),
+            rmj_v3_norm(rmj_v3(0.85f, 0.12f, 0.4f)),
+            rmj_v3(1.0f, 0.65f, 0.38f),
+            3.2f, 0.012f, 0.45f, 1.0f
+        );
+        if (!(skySunset.x > 0.0f && skySunset.x < 50.0f)) {
+            std::fprintf(stderr, "[smoke] fail: eval_atmosphere\n");
+            return 1;
+        }
+        if (win.vfxPanel() && win.vfxPanel()->manager()) {
+            win.vfxPanel()->manager()->addPresetEmitter("lightning", rmj_v3(0.0f, 3.0f, 0.0f));
+            win.vfxPanel()->manager()->addPresetEmitter("explosion", rmj_v3(3.0f, 1.5f, 0.0f));
+            for (int s = 0; s < 8; ++s) win.vfxPanel()->manager()->step(0.025f);
+            if (!win.vfxPanel()->manager()->hasActiveParticles()) {
+                std::fprintf(stderr, "[smoke] fail: vfx particles\n");
+                return 1;
+            }
+            win.vfxPanel()->manager()->clear();
+        }
+    }
+
     u32 fw = 0, fh = 0;
     const u8* rgba = rmj_rhi_get_framebuffer_rgba8(rmj_engine_get_rhi(eng), &fw, &fh);
     return (rgba && fw > 0 && fh > 0) ? 0 : 1;
@@ -277,6 +359,7 @@ int main(int argc, char** argv) {
     const char* dumpTourPath = nullptr;
     const char* dumpEmptyPath = nullptr;
     const char* dumpCmdPath = nullptr;
+    const char* dumpOpenWorldPath = nullptr;
     const char* dumpTabsDir = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) smokeTest = true;
@@ -287,10 +370,11 @@ int main(int argc, char** argv) {
         else if (std::strncmp(argv[i], "--dump-tour=", 12) == 0) dumpTourPath = argv[i] + 12;
         else if (std::strncmp(argv[i], "--dump-empty=", 13) == 0) dumpEmptyPath = argv[i] + 13;
         else if (std::strncmp(argv[i], "--dump-cmd=", 11) == 0) dumpCmdPath = argv[i] + 11;
+        else if (std::strncmp(argv[i], "--dump-openworld=", 17) == 0) dumpOpenWorldPath = argv[i] + 17;
         else if (std::strncmp(argv[i], "--dump-tabs=", 12) == 0) dumpTabsDir = argv[i] + 12;
     }
 
-    const bool anyDump = dumpUiPath || dumpImportPath || dumpHubPath || dumpTourPath || dumpEmptyPath || dumpCmdPath || dumpTabsDir;
+    const bool anyDump = dumpUiPath || dumpImportPath || dumpHubPath || dumpTourPath || dumpEmptyPath || dumpCmdPath || dumpOpenWorldPath || dumpTabsDir;
     QSplashScreen splash;
     if (!smokeTest && !anyDump) {
         splash.setPixmap(rmj_ui::buildBrandedSplashPixmap());
@@ -416,6 +500,22 @@ int main(int argc, char** argv) {
                         win.repaint();
                         ok = ok && win.grab().save(QString("%1/%2").arg(dir, td.fname));
                     }
+                }
+                if (dumpOpenWorldPath) {
+                    win.onBuildOpenWorld("alpine_valley", 80u, 3.2f, 0u);
+                    win.onTimeOfDayChanged(172); /* golden afternoon sun */
+                    if (win.vfxPanel() && win.vfxPanel()->manager()) {
+                        win.vfxPanel()->manager()->addPresetEmitter("lightning", rmj_v3(6.5f, 3.2f, -4.0f));
+                        win.vfxPanel()->manager()->addPresetEmitter("fire", rmj_v3(-5.0f, 1.2f, 2.0f));
+                        for (int s = 0; s < 14; ++s) win.vfxPanel()->manager()->step(0.028f);
+                    }
+                    win.onToggleDriveMode(true);
+                    rmj_engine_step_sim_only(eng, 0.016f);
+                    app.processEvents();
+                    win.viewport()->requestRedraw(2);
+                    win.repaint();
+                    win.repaint();
+                    ok = ok && win.grab().save(QString::fromUtf8(dumpOpenWorldPath));
                 }
                 app.exit(ok ? 0 : 1);
             });

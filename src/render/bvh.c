@@ -1,4 +1,5 @@
 #include "ramanuj/render/bvh.h"
+#include "ramanuj/render/rhi.h"
 #include "ramanuj/core/alloc.h"
 #include "ramanuj/core/platform.h"
 #include "ramanuj/core/log.h"
@@ -395,6 +396,10 @@ bool rmj_pathtracer_init(rmj_pathtracer* pt, u32 width, u32 height, u32 max_boun
     pt->sun_dir = rmj_v3_norm(rmj_v3(0.45f, 0.72f, 0.52f));
     pt->sun_color = rmj_v3(1.0f, 0.96f, 0.90f);
     pt->sun_intensity = 2.8f;
+    pt->sky_sun_dir = pt->sun_dir;
+    pt->fog_density = 0.18f;
+    pt->cloud_coverage = 0.35f;
+    pt->time_sec = 0.0f;
     size_t count = (size_t)width * (size_t)height;
     pt->accum_hdr = (rmj_vec4*)rmj_calloc(RMJ_MEM_BVH, count, sizeof(rmj_vec4));
     pt->rgba8_out = (u8*)rmj_calloc(RMJ_MEM_BVH, count * 4, 1);
@@ -437,6 +442,20 @@ void rmj_pathtracer_set_sun(rmj_pathtracer* pt, rmj_vec3 dir_to_sun, rmj_vec3 co
     pt->sun_dir = nd;
     pt->sun_color = color;
     pt->sun_intensity = ni;
+    if (diff > 1e-3f) rmj_pathtracer_reset(pt);
+}
+
+void rmj_pathtracer_set_sky(rmj_pathtracer* pt, rmj_vec3 sky_sun_dir, f32 fog_density, f32 cloud_coverage, f32 time_sec) {
+    if (!pt) return;
+    rmj_vec3 sd = rmj_v3_len_sq(sky_sun_dir) > 1e-6f ? rmj_v3_norm(sky_sun_dir) : pt->sky_sun_dir;
+    f32 fd = RMJ_CLAMP(fog_density, 0.0f, 1.0f);
+    f32 cc = RMJ_CLAMP(cloud_coverage, 0.0f, 1.0f);
+    f32 diff = fabsf(sd.x - pt->sky_sun_dir.x) + fabsf(sd.y - pt->sky_sun_dir.y) + fabsf(sd.z - pt->sky_sun_dir.z) +
+               fabsf(fd - pt->fog_density) + fabsf(cc - pt->cloud_coverage);
+    pt->sky_sun_dir = sd;
+    pt->fog_density = fd;
+    pt->cloud_coverage = cc;
+    pt->time_sec = time_sec;
     if (diff > 1e-3f) rmj_pathtracer_reset(pt);
 }
 
@@ -611,23 +630,15 @@ static rmj_vec3 pt_eval_cook_torrance(
 }
 
 static rmj_vec3 sky_radiance(const rmj_pathtracer* pt, rmj_vec3 dir) {
-    rmj_vec3 sdir = pt ? pt->sun_dir : rmj_v3_norm(rmj_v3(0.45f, 0.72f, 0.52f));
+    rmj_vec3 sdir = (pt && rmj_v3_len_sq(pt->sky_sun_dir) > 1e-6f)
+        ? pt->sky_sun_dir
+        : (pt ? pt->sun_dir : rmj_v3_norm(rmj_v3(0.45f, 0.72f, 0.52f)));
     rmj_vec3 scol = pt ? pt->sun_color : rmj_v3(1.0f, 0.96f, 0.90f);
     f32 sint = pt ? pt->sun_intensity : 2.8f;
-
-    f32 t = RMJ_CLAMP(0.5f * (dir.y + 1.0f), 0.0f, 1.0f);
-    f32 day_factor = RMJ_CLAMP((sint - 0.55f) / 2.2f, 0.0f, 1.0f);
-    rmj_vec3 horizon = rmj_v3_lerp(rmj_v3(0.08f, 0.11f, 0.22f), rmj_v3(0.58f, 0.72f, 0.88f), day_factor);
-    rmj_vec3 zenith  = rmj_v3_lerp(rmj_v3(0.02f, 0.04f, 0.12f), rmj_v3(0.14f, 0.28f, 0.55f), day_factor);
-    rmj_vec3 c = rmj_v3_lerp(horizon, zenith, t);
-
-    if (sint > 0.01f) {
-        f32 sun_dot = RMJ_MAX(0.0f, rmj_v3_dot(dir, sdir));
-        if (sun_dot > 0.996f) {
-            c = rmj_v3_add(c, rmj_v3_scale(scol, 4.0f * sint));
-        }
-    }
-    return c;
+    f32 fog = pt ? pt->fog_density : 0.18f;
+    f32 clouds = pt ? pt->cloud_coverage : 0.35f;
+    f32 tsec = pt ? pt->time_sec : 0.0f;
+    return rmj_rhi_eval_atmosphere(dir, sdir, scol, sint, fog, clouds, tsec);
 }
 
 static rmj_vec3 aces_tonemap(rmj_vec3 x) {

@@ -371,7 +371,7 @@ def make_tonemap_frag(builder_cls):
     lin_clamp = h.fclamp(h.t_v3, hdr, zero3, one3)
     final3 = h.op(OpSelect, h.t_v3, is_none, lin_clamp, srgb)
 
-    out4 = h.v4(h.ext(h.t_f32, final3, 0), h.ext(h.t_f32, final3, 1), h.ext(h.t_f32, final3, 2), h.cf(1.0))
+    out4 = h.v4(h.ext(h.t_f32, final3, 0), h.ext(h.t_f32, final3, 1), h.ext(h.t_f32, final3, 2), h.ext(h.t_f32, c4, 3))
     h.store(v_out, out4)
     b.inst(b.funcs, OpReturn)
     b.inst(b.funcs, OpFunctionEnd)

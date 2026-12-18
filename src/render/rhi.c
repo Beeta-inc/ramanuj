@@ -98,6 +98,16 @@ struct rmj_rhi {
     rmj_vec3 sun_dir;
     rmj_vec3 sun_color;
     f32 sun_intensity;
+    rmj_vec3 sky_sun_dir;
+    f32 fog_density;
+    f32 cloud_coverage;
+    f32 sky_time_sec;
+    bool sky_composite_ready;
+    rmj_vec3 sky_cam_fwd;
+    rmj_vec3 sky_cam_right;
+    rmj_vec3 sky_cam_up;
+    f32 sky_tan_half_fov;
+    f32 sky_aspect;
     f32 csm_lambda;
     f32 csm_bias;
     bool use_legacy_raster_override;
@@ -276,10 +286,14 @@ rmj_rhi* rmj_rhi_create(const rmj_rhi_desc* desc) {
     rhi->sun_dir = rmj_v3_norm(rmj_v3(0.45f, 0.75f, 0.50f));
     rhi->sun_color = rmj_v3(1.0f, 0.96f, 0.90f);
     rhi->sun_intensity = 2.8f;
+    rhi->sky_sun_dir = rhi->sun_dir;
+    rhi->fog_density = 0.18f;
+    rhi->cloud_coverage = 0.35f;
+    rhi->sky_time_sec = 0.0f;
     rhi->csm_lambda = 0.65f;
     rhi->csm_bias = 0.0025f;
     rhi->frame_near = 0.1f;
-    rhi->frame_far = 300.0f;
+    rhi->frame_far = 1200.0f;
     rhi->frame_fov = 60.0f * (RMJ_PI / 180.0f);
     rhi->frame_aspect = (f32)rhi->width / (f32)RMJ_MAX(1U, rhi->height);
 
@@ -586,6 +600,7 @@ bool rmj_rhi_begin_frame(rmj_rhi* rhi, rmj_vec4 clear_color) {
     if (!rhi || rhi->recording) return false;
     rhi->recording = true;
     rhi->has_scene_frame = false;
+    rhi->sky_composite_ready = false;
     rhi->clear_color = clear_color;
     rhi->draw_count = 0;
     rhi->shadow_count = 0;
@@ -938,7 +953,7 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
     }
 
     sync_scene_cache(rhi, scene);
-    if (!rmj_rhi_begin_frame(rhi, rmj_v4(0.08f, 0.11f, 0.16f, 1.0f))) return false;
+    if (!rmj_rhi_begin_frame(rhi, rmj_v4(0.0f, 0.0f, 0.0f, 0.0f))) return false;
     rhi->has_scene_frame = true;
     rhi->frame_skin_matrices = scene->skin_matrices;
     rhi->frame_skin_matrix_count = scene->skin_matrix_count;
@@ -946,7 +961,13 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
     rhi->frame_fov = scene->camera.fov_y_rad > 0.05f ? scene->camera.fov_y_rad : (60.0f * (RMJ_PI / 180.0f));
     rhi->frame_aspect = scene->camera.aspect > 0.05f ? scene->camera.aspect : ((f32)rhi->width / (f32)RMJ_MAX(1U, rhi->height));
     rhi->frame_near = 0.1f;
-    rhi->frame_far = 300.0f;
+    rhi->frame_far = 1200.0f;
+    rhi->sky_composite_ready = !rhi->use_legacy_raster_override;
+    rhi->sky_cam_fwd = rmj_v3_len_sq(scene->camera.forward) > 1e-6f ? rmj_v3_norm(scene->camera.forward) : rmj_v3(0.0f, 0.0f, -1.0f);
+    rhi->sky_cam_right = rmj_v3_len_sq(scene->camera.right) > 1e-6f ? rmj_v3_norm(scene->camera.right) : rmj_v3(1.0f, 0.0f, 0.0f);
+    rhi->sky_cam_up = rmj_v3_len_sq(scene->camera.up) > 1e-6f ? rmj_v3_norm(scene->camera.up) : rmj_v3(0.0f, 1.0f, 0.0f);
+    rhi->sky_tan_half_fov = tanf(rhi->frame_fov * 0.5f);
+    rhi->sky_aspect = rhi->frame_aspect;
     rmj_rhi_cmd_set_camera(rhi, scene->view, scene->proj);
 
     /* Compute CSM cascades and clustered forward light grid */
@@ -1039,6 +1060,192 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
     return rmj_rhi_end_frame(rhi);
 }
 
+static f32 sky_hash21(f32 x, f32 z) {
+    f32 h = sinf(x * 127.1f + z * 311.7f) * 43758.5453f;
+    return h - floorf(h);
+}
+
+static f32 sky_vnoise(f32 x, f32 z) {
+    f32 ix = floorf(x), iz = floorf(z);
+    f32 fx = x - ix, fz = z - iz;
+    f32 ux = fx * fx * (3.0f - 2.0f * fx);
+    f32 uz = fz * fz * (3.0f - 2.0f * fz);
+    f32 a = sky_hash21(ix, iz);
+    f32 b = sky_hash21(ix + 1.0f, iz);
+    f32 c = sky_hash21(ix, iz + 1.0f);
+    f32 d = sky_hash21(ix + 1.0f, iz + 1.0f);
+    return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+}
+
+static f32 sky_fbm(f32 x, f32 z) {
+    f32 v = 0.0f;
+    f32 amp = 0.5f;
+    for (int i = 0; i < 3; ++i) {
+        v += amp * sky_vnoise(x, z);
+        x = x * 2.03f + 13.1f;
+        z = z * 2.07f - 7.7f;
+        amp *= 0.5f;
+    }
+    return v;
+}
+
+rmj_vec3 rmj_rhi_eval_atmosphere(
+    rmj_vec3 ray_dir,
+    rmj_vec3 sun_dir,
+    rmj_vec3 sun_color,
+    f32 sun_intensity,
+    f32 fog_density,
+    f32 cloud_coverage,
+    f32 time_sec
+) {
+    rmj_vec3 d = rmj_v3_len_sq(ray_dir) > 1e-6f ? rmj_v3_norm(ray_dir) : rmj_v3(0.0f, 1.0f, 0.0f);
+    rmj_vec3 sd = rmj_v3_len_sq(sun_dir) > 1e-6f ? rmj_v3_norm(sun_dir) : rmj_v3(0.45f, 0.72f, 0.52f);
+
+    f32 sun_y = sd.y;
+    f32 day = RMJ_CLAMP((sun_y + 0.08f) / 0.42f, 0.0f, 1.0f);
+    f32 sunset = RMJ_CLAMP(1.0f - fabsf(sun_y - 0.06f) * 3.8f, 0.0f, 1.0f) *
+                 RMJ_CLAMP((sun_y + 0.18f) * 5.0f, 0.0f, 1.0f);
+
+    rmj_vec3 day_zen   = rmj_v3(0.11f, 0.30f, 0.72f);
+    rmj_vec3 day_hor   = rmj_v3(0.56f, 0.75f, 0.94f);
+    rmj_vec3 dusk_zen  = rmj_v3(0.06f, 0.09f, 0.24f);
+    rmj_vec3 dusk_hor  = rmj_v3(0.96f, 0.46f, 0.18f);
+    rmj_vec3 night_zen = rmj_v3(0.008f, 0.015f, 0.045f);
+    rmj_vec3 night_hor = rmj_v3(0.025f, 0.038f, 0.085f);
+
+    rmj_vec3 zenith = rmj_v3_lerp(night_zen, day_zen, day);
+    zenith = rmj_v3_lerp(zenith, dusk_zen, sunset * 0.65f);
+    rmj_vec3 horizon = rmj_v3_lerp(night_hor, day_hor, day);
+    horizon = rmj_v3_lerp(horizon, dusk_hor, sunset * 0.85f);
+
+    f32 up_t = RMJ_CLAMP(d.y, 0.0f, 1.0f);
+    f32 grad = powf(up_t, 0.52f);
+    rmj_vec3 col = rmj_v3_lerp(horizon, zenith, grad);
+
+    if (d.y < 0.0f) {
+        rmj_vec3 ground_haze = rmj_v3_scale(horizon, 0.62f);
+        col = rmj_v3_lerp(horizon, ground_haze, RMJ_CLAMP(-d.y * 3.5f, 0.0f, 1.0f));
+    }
+
+    /* Atmospheric fog / horizon mist boost */
+    f32 haze = RMJ_CLAMP(fog_density, 0.0f, 1.0f);
+    if (haze > 0.005f) {
+        f32 mist = expf(-RMJ_MAX(d.y, 0.0f) * (6.0f - haze * 3.5f));
+        rmj_vec3 mist_col = rmj_v3_lerp(horizon, sun_color, 0.18f * day);
+        col = rmj_v3_lerp(col, mist_col, RMJ_CLAMP(mist * haze * 0.9f, 0.0f, 0.92f));
+    }
+
+    /* Mie solar corona + sharp glowing Solar Disc when above horizon */
+    f32 sun_cos = RMJ_MAX(0.0f, rmj_v3_dot(d, sd));
+    f32 vis_sun = RMJ_CLAMP((sun_y + 0.06f) * 10.0f, 0.0f, 1.0f);
+    if (vis_sun > 0.001f && sun_intensity > 0.01f) {
+        f32 mie_broad = powf(sun_cos, 10.0f) * (0.28f + 0.55f * sunset);
+        f32 mie_tight = powf(sun_cos, 96.0f) * 1.15f;
+        rmj_vec3 aureole_col = rmj_v3_lerp(sun_color, rmj_v3(1.0f, 0.52f, 0.20f), sunset * 0.7f);
+        col = rmj_v3_add(col, rmj_v3_scale(aureole_col, (mie_broad + mie_tight) * vis_sun * RMJ_CLAMP(sun_intensity * 0.45f, 0.2f, 2.0f)));
+
+        if (sun_cos > 0.9982f) {
+            f32 disc_t = RMJ_CLAMP((sun_cos - 0.9982f) / (0.9994f - 0.9982f), 0.0f, 1.0f);
+            disc_t = disc_t * disc_t * (3.0f - 2.0f * disc_t);
+            rmj_vec3 disc_rad = rmj_v3_scale(sun_color, (4.5f + sun_intensity * 3.5f) * disc_t * vis_sun);
+            col = rmj_v3_add(col, disc_rad);
+        }
+    }
+
+    /* Procedural high-altitude cumulus clouds */
+    f32 ccov = RMJ_CLAMP(cloud_coverage, 0.0f, 1.0f);
+    if (ccov > 0.02f && d.y > 0.03f) {
+        f32 proj_denom = d.y + 0.16f;
+        f32 cx = (d.x / proj_denom) * 1.65f + time_sec * 0.035f;
+        f32 cz = (d.z / proj_denom) * 1.65f + time_sec * 0.018f;
+        f32 n = sky_fbm(cx, cz);
+        f32 thresh = 0.68f - ccov * 0.36f;
+        f32 cl_alpha = RMJ_CLAMP((n - thresh) * 4.0f, 0.0f, 0.88f) * RMJ_CLAMP((d.y - 0.03f) * 8.0f, 0.0f, 1.0f);
+        if (cl_alpha > 0.01f) {
+            rmj_vec3 cl_base = rmj_v3_lerp(rmj_v3(0.06f, 0.08f, 0.13f), rmj_v3(0.92f, 0.95f, 1.0f), day);
+            cl_base = rmj_v3_lerp(cl_base, rmj_v3(1.0f, 0.62f, 0.34f), sunset * 0.78f);
+            f32 silver = powf(sun_cos, 14.0f) * 0.9f * vis_sun;
+            cl_base = rmj_v3_add(cl_base, rmj_v3_scale(sun_color, silver));
+            col = rmj_v3_lerp(col, cl_base, cl_alpha);
+        }
+    }
+
+    /* Starfield & Silver Moon during twilight/night */
+    f32 night_vis = RMJ_CLAMP(1.0f - day * 1.6f, 0.0f, 1.0f);
+    if (night_vis > 0.02f && d.y > 0.02f) {
+        f32 sx = floorf(d.x * 260.0f);
+        f32 sy = floorf(d.y * 260.0f);
+        f32 sz = floorf(d.z * 260.0f);
+        f32 st = sky_hash21(sx * 1.37f + sy * 2.13f, sz * 1.91f - sy * 0.73f);
+        if (st > 0.9965f) {
+            f32 br = ((st - 0.9965f) / 0.0035f) * 1.8f * night_vis;
+            col = rmj_v3_add(col, rmj_v3(br * 0.90f, br * 0.94f, br));
+        }
+        rmj_vec3 moon_dir = rmj_v3(-sd.x, -sd.y, -sd.z);
+        f32 mcos = RMJ_MAX(0.0f, rmj_v3_dot(d, moon_dir));
+        if (mcos > 0.9985f && moon_dir.y > 0.02f) {
+            f32 mt = RMJ_CLAMP((mcos - 0.9985f) / 0.0012f, 0.0f, 1.0f);
+            col = rmj_v3_add(col, rmj_v3(1.1f * mt * night_vis, 1.18f * mt * night_vis, 1.35f * mt * night_vis));
+        }
+    }
+    return col;
+}
+
+static void composite_sky_over_rgba8(const rmj_rhi* rhi, u8* rgba, u32 w, u32 h) {
+    if (!rhi || !rgba || !rhi->sky_composite_ready || w == 0 || h == 0) return;
+    f32 exp_v = rhi->exposure > 0.0f ? rhi->exposure : 1.0f;
+    f32 tan_hf = rhi->sky_tan_half_fov;
+    f32 aspect = rhi->sky_aspect;
+    rmj_vec3 fwd = rhi->sky_cam_fwd;
+    rmj_vec3 right = rhi->sky_cam_right;
+    rmj_vec3 up = rhi->sky_cam_up;
+    rmj_vec3 sdir = rmj_v3_len_sq(rhi->sky_sun_dir) > 1e-6f ? rhi->sky_sun_dir : rhi->sun_dir;
+
+    for (u32 y = 0; y < h; ++y) {
+        f32 ndc_y = 1.0f - 2.0f * (((f32)y + 0.5f) / (f32)h);
+        rmj_vec3 up_term = rmj_v3_scale(up, ndc_y * tan_hf);
+        u8* row = rgba + ((size_t)y * (size_t)w * 4U);
+        for (u32 x = 0; x < w; ++x) {
+            u8* px = row + (size_t)x * 4U;
+            if (px[3] >= 128U) continue;
+            f32 ndc_x = 2.0f * (((f32)x + 0.5f) / (f32)w) - 1.0f;
+            rmj_vec3 r_term = rmj_v3_scale(right, ndc_x * tan_hf * aspect);
+            rmj_vec3 rdir = rmj_v3_norm(rmj_v3_add(fwd, rmj_v3_add(r_term, up_term)));
+            rmj_vec3 hdr = rmj_rhi_eval_atmosphere(
+                rdir, sdir, rhi->sun_color, rhi->sun_intensity,
+                rhi->fog_density, rhi->cloud_coverage, rhi->sky_time_sec
+            );
+            rmj_vec3 out_rgb;
+            if (rhi->tonemap_op == RMJ_TONEMAP_NONE) {
+                out_rgb = rmj_v3(RMJ_CLAMP(hdr.x, 0.0f, 1.0f), RMJ_CLAMP(hdr.y, 0.0f, 1.0f), RMJ_CLAMP(hdr.z, 0.0f, 1.0f));
+            } else {
+                rmj_vec3 hv = rmj_v3_scale(rmj_v3(RMJ_MAX(hdr.x, 0.0f), RMJ_MAX(hdr.y, 0.0f), RMJ_MAX(hdr.z, 0.0f)), exp_v);
+                rmj_vec3 tm;
+                if (rhi->tonemap_op == RMJ_TONEMAP_REINHARD) {
+                    tm = rmj_v3(hv.x / (1.0f + hv.x), hv.y / (1.0f + hv.y), hv.z / (1.0f + hv.z));
+                } else {
+                    const f32 a = 2.51f, b = 0.03f, c = 2.43f, d_ = 0.59f, e = 0.14f;
+                    tm = rmj_v3(
+                        RMJ_CLAMP((hv.x * (a * hv.x + b)) / (hv.x * (c * hv.x + d_) + e), 0.0f, 1.0f),
+                        RMJ_CLAMP((hv.y * (a * hv.y + b)) / (hv.y * (c * hv.y + d_) + e), 0.0f, 1.0f),
+                        RMJ_CLAMP((hv.z * (a * hv.z + b)) / (hv.z * (c * hv.z + d_) + e), 0.0f, 1.0f)
+                    );
+                }
+                const f32 inv_g = 1.0f / 2.2f;
+                out_rgb = rmj_v3(
+                    powf(RMJ_MAX(tm.x, 1e-6f), inv_g),
+                    powf(RMJ_MAX(tm.y, 1e-6f), inv_g),
+                    powf(RMJ_MAX(tm.z, 1e-6f), inv_g)
+                );
+            }
+            px[0] = (u8)RMJ_CLAMP((int)(out_rgb.x * 255.0f + 0.5f), 0, 255);
+            px[1] = (u8)RMJ_CLAMP((int)(out_rgb.y * 255.0f + 0.5f), 0, 255);
+            px[2] = (u8)RMJ_CLAMP((int)(out_rgb.z * 255.0f + 0.5f), 0, 255);
+            px[3] = 255U;
+        }
+    }
+}
+
 const u8* rmj_rhi_get_framebuffer_rgba8(const rmj_rhi* rhi, u32* out_w, u32* out_h) {
     if (!rhi) return NULL;
     if (rhi->mode == RMJ_RENDER_RASTER && rhi->pt.rgba8_out) {
@@ -1047,6 +1254,7 @@ const u8* rmj_rhi_get_framebuffer_rgba8(const rmj_rhi* rhi, u32* out_w, u32* out
         } else if (rhi->gl) {
             rmj_gl_backend_readback_rgba8(rhi->gl, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
         }
+        composite_sky_over_rgba8(rhi, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
     }
     if (out_w) *out_w = rhi->pt.width;
     if (out_h) *out_h = rhi->pt.height;
@@ -1100,4 +1308,13 @@ void rmj_rhi_set_pt_bounces(rmj_rhi* rhi, u32 bounces) {
         rhi->pt.max_bounces = b;
         rmj_pathtracer_reset(&rhi->pt);
     }
+}
+
+void rmj_rhi_set_sky_params(rmj_rhi* rhi, rmj_vec3 visual_sun_dir, f32 fog_density, f32 cloud_coverage, f32 time_sec) {
+    if (!rhi) return;
+    if (rmj_v3_len_sq(visual_sun_dir) > 1e-6f) rhi->sky_sun_dir = rmj_v3_norm(visual_sun_dir);
+    rhi->fog_density = RMJ_CLAMP(fog_density, 0.0f, 1.0f);
+    rhi->cloud_coverage = RMJ_CLAMP(cloud_coverage, 0.0f, 1.0f);
+    rhi->sky_time_sec = time_sec;
+    rmj_pathtracer_set_sky(&rhi->pt, rhi->sky_sun_dir, rhi->fog_density, rhi->cloud_coverage, rhi->sky_time_sec);
 }

@@ -205,6 +205,16 @@ void rmj_rhi_set_legacy_override(rmj_rhi* rhi, bool enable);
 bool rmj_rhi_get_legacy_override(const rmj_rhi* rhi);
 void rmj_rhi_set_csm_params(rmj_rhi* rhi, f32 lambda, f32 depth_bias);
 void rmj_rhi_set_pt_bounces(rmj_rhi* rhi, u32 bounces);
+void rmj_rhi_set_sky_params(rmj_rhi* rhi, rmj_vec3 visual_sun_dir, f32 fog_density, f32 cloud_coverage, f32 time_sec);
+rmj_vec3 rmj_rhi_eval_atmosphere(
+    rmj_vec3 ray_dir,
+    rmj_vec3 sun_dir,
+    rmj_vec3 sun_color,
+    f32 sun_intensity,
+    f32 fog_density,
+    f32 cloud_coverage,
+    f32 time_sec
+);
 
 #ifdef __cplusplus
 }

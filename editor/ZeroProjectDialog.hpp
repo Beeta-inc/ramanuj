@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QComboBox>
 #include <QDialog>
 #include <QDir>
 #include <QDragEnterEvent>
@@ -28,6 +29,7 @@ enum class ProjectTemplateChoice {
     ZeroAndImport,
     StudioLookDev,
     DemoShowcase,
+    OpenWorld,
     OpenMapFile,
     DropImportFile
 };
@@ -239,6 +241,62 @@ public:
 
         mainV->addLayout(grid, 1);
 
+        /* Vast Multi-Level Open World & Driving Generator Bar */
+        auto* owBox = new QFrame(this);
+        owBox->setObjectName("ueSection");
+        owBox->setStyleSheet(
+            "QFrame#ueSection { background-color: #161c28; border: 1px solid #2b4263; border-radius: 6px; padding: 8px; }"
+        );
+        auto* owLayout = new QHBoxLayout(owBox);
+        owLayout->setContentsMargins(10, 8, 10, 8);
+        owLayout->setSpacing(8);
+
+        auto* owIcon = new QLabel(owBox);
+        owIcon->setPixmap(makeStudioIcon(StudioIcon::Terrain, QColor(56, 189, 248)).pixmap(24, 24));
+        owLayout->addWidget(owIcon);
+
+        auto* owTextCol = new QVBoxLayout();
+        owTextCol->setSpacing(1);
+        auto* owTitle = new QLabel("Vast Open World + Chaos Vehicle Generator", owBox);
+        owTitle->setStyleSheet("color: #f4f4f5; font-size: 12px; font-weight: 700;");
+        auto* owSub = new QLabel("Multi-kilometer procedural terrain, physical sun/sky/clouds, forest, ramps, bridges & drivable 4-wheel car", owBox);
+        owSub->setStyleSheet("color: #94a3b8; font-size: 10px;");
+        owTextCol->addWidget(owTitle);
+        owTextCol->addWidget(owSub);
+        owLayout->addLayout(owTextCol, 1);
+
+        m_owBiomeCombo = new QComboBox(owBox);
+        m_owBiomeCombo->addItem("Alpine Valley", 0);
+        m_owBiomeCombo->addItem("Desert Dunes", 1);
+        m_owBiomeCombo->addItem("Cyber City", 2);
+        m_owBiomeCombo->addItem("Stunt Proving Grounds", 3);
+        m_owBiomeCombo->setToolTip("Choose procedural open-world biome, road network & props");
+        owLayout->addWidget(m_owBiomeCombo);
+
+        m_owSizeCombo = new QComboBox(owBox);
+        m_owSizeCombo->addItem("Small (48x48 · 115m)", 48);
+        m_owSizeCombo->addItem("Medium (80x80 · 256m)", 80);
+        m_owSizeCombo->addItem("Huge (128x128 · 512m)", 128);
+        m_owSizeCombo->setCurrentIndex(1);
+        m_owSizeCombo->setToolTip("Terrain grid resolution and physical world extent");
+        owLayout->addWidget(m_owSizeCombo);
+
+        auto* genOwBtn = new QPushButton("Generate Open World", owBox);
+        genOwBtn->setStyleSheet(
+            "QPushButton { background-color: #0284c7; color: #ffffff; font-weight: 700; "
+            "border: 1px solid #38bdf8; border-radius: 4px; padding: 6px 14px; }"
+            "QPushButton:hover { background-color: #0369a1; }"
+        );
+        connect(genOwBtn, &QPushButton::clicked, this, [this]() {
+            m_biome = (uint32_t)m_owBiomeCombo->currentData().toUInt();
+            m_worldGrid = (uint32_t)m_owSizeCombo->currentData().toUInt();
+            m_cellSize = (m_worldGrid >= 128u) ? 4.0f : (m_worldGrid >= 80u ? 3.2f : 2.4f);
+            m_choice = ProjectTemplateChoice::OpenWorld;
+            accept();
+        });
+        owLayout->addWidget(genOwBtn);
+        mainV->addWidget(owBox);
+
         auto* foot = new QHBoxLayout();
         auto* dropNote = new QLabel("Tip: Drag & drop .obj / .glb / .gltf / .rmjmap files directly onto this Hub or the 3D Viewport.", this);
         dropNote->setStyleSheet("color: #71717a; font-size: 11px;");
@@ -254,6 +312,9 @@ public:
     ProjectTemplateChoice choice() const { return m_choice; }
     QString selectedFilePath() const { return m_selectedPath; }
     bool tourRequested() const { return m_tourRequested; }
+    uint32_t selectedBiome() const { return m_biome; }
+    uint32_t selectedWorldGrid() const { return m_worldGrid; }
+    float selectedCellSize() const { return m_cellSize; }
 
 protected:
     void dragEnterEvent(QDragEnterEvent* e) override {
@@ -285,9 +346,14 @@ protected:
 
 private:
     QListWidget* m_recentMapsList = nullptr;
+    QComboBox* m_owBiomeCombo = nullptr;
+    QComboBox* m_owSizeCombo = nullptr;
     ProjectTemplateChoice m_choice = ProjectTemplateChoice::None;
     QString m_selectedPath;
     bool m_tourRequested = false;
+    uint32_t m_biome = 0;
+    uint32_t m_worldGrid = 80;
+    float m_cellSize = 3.2f;
 };
 
 } // namespace rmj_ui

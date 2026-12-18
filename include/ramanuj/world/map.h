@@ -76,6 +76,11 @@ typedef struct rmj_map {
     rmj_aabb world_bounds;
     f32 time_of_day_hours; /* 0..24 for lighting & NPC schedules */
     f32 sun_intensity;     /* <= 0: auto from time_of_day_hours, > 0: explicit sun intensity */
+    f32 sun_azimuth_deg;   /* 0..360 sun orbital azimuth */
+    f32 fog_density;       /* 0..1 horizon atmospheric scatter */
+    f32 cloud_coverage;    /* 0..1 high-altitude cumulus coverage */
+    bool auto_day_cycle;   /* advance sun continuously when playing */
+    u32 biome;             /* 0=Alpine, 1=Desert, 2=CyberCity, 3=ProvingGrounds */
 
     rmj_terrain_data terrain;
     rmj_nav_layer nav_layers[RMJ_MAX_NAV_LAYERS];
@@ -146,6 +151,22 @@ u8 rmj_map_sample_nav_cost(const rmj_map* map, u32 layer_idx, rmj_vec3 world_pos
 
 /* Builds a rich Cornell-style + outdoor terrain + physics stack + multi-layer NPC demo world */
 rmj_map* rmj_map_build_default_demo(void);
+
+/* Procedural vast open-world generator (biome: 0=Alpine, 1=Desert, 2=CyberCity, 3=ProvingGrounds) */
+rmj_map* rmj_map_build_open_world(const char* name, u32 grid_size, f32 cell_size, u32 biome, u32 seed);
+
+/* Additive UE5 Sub-Level Streaming: merges src map actors, lights, NPCs, meshes & materials into dst at world offset */
+u32 rmj_map_merge_sublevel(rmj_map* dst, const rmj_map* src, rmj_vec3 offset, rmj_physics_world* phys);
+
+/* Spawn drivable 4-wheel Chaos vehicle + 4 visual wheel entities; returns chassis entity ID */
+u32 rmj_map_spawn_vehicle_prefab(
+    rmj_map* map,
+    rmj_physics_world* phys,
+    rmj_vec3 pos,
+    bool truck_mode,
+    rmj_vehicle* out_veh,
+    u32 out_wheel_entity_ids[4]
+);
 
 /* Binary .rmjmap serialization (full map save/load, supports v1 & v2) */
 bool rmj_map_save(const rmj_map* map, const char* filepath);

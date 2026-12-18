@@ -249,6 +249,11 @@ rmj_map* rmj_map_create(const char* name) {
     map->world_bounds = (rmj_aabb){{-100, -20, -100}, {100, 100, 100}};
     map->time_of_day_hours = 14.0f;
     map->sun_intensity = -1.0f;
+    map->sun_azimuth_deg = 35.0f;
+    map->fog_density = 0.18f;
+    map->cloud_coverage = 0.35f;
+    map->auto_day_cycle = false;
+    map->biome = 0u;
 
     map->texture_capacity = 32;
     map->textures = (rmj_texture_asset*)rmj_calloc(RMJ_MEM_WORLD, map->texture_capacity, sizeof(rmj_texture_asset));
@@ -883,6 +888,17 @@ bool rmj_map_save(const rmj_map* map, const char* filepath) {
         }
     }
 
+    /* Optional trailing ATM1 atmosphere + biome chunk */
+    if (ok) {
+        ok = ok && map_write_u32(f, 0x314D5441u);
+        ok = ok && map_write_f32(f, map->sun_intensity);
+        ok = ok && map_write_f32(f, map->sun_azimuth_deg);
+        ok = ok && map_write_f32(f, map->fog_density);
+        ok = ok && map_write_f32(f, map->cloud_coverage);
+        ok = ok && map_write_u32(f, map->biome);
+        ok = ok && map_write_u8(f, map->auto_day_cycle ? 1u : 0u);
+    }
+
     fclose(f);
     return ok;
 }
@@ -1105,54 +1121,69 @@ rmj_map* rmj_map_load(const char* filepath) {
         rmj_map_add_npc_spawn(map, &s);
     }
 
-    /* Optional trailing MSH1 custom mesh chunk (backward compatible with plain v1/v2 maps) */
+    /* Optional trailing MSH1 custom mesh chunk & ATM1 atmosphere metadata chunk */
     u32 chunk_magic = 0u;
-    if (map_read_u32(f, &chunk_magic) && chunk_magic == 0x3148534Du) {
-        u32 mcnt = 0u;
-        if (!map_read_u32(f, &mcnt) || mcnt > RMJ_MAX_CUSTOM_MESHES) {
-            rmj_map_destroy(map); fclose(f); return NULL;
-        }
-        for (u32 i = 0; i < mcnt; ++i) {
-            rmj_mesh_asset cm;
-            memset(&cm, 0, sizeof(cm));
-            if (!map_read_u32(f, &cm.id) ||
-                !map_read_all(f, cm.name, sizeof(cm.name)) ||
-                !map_read_all(f, cm.source_path, sizeof(cm.source_path)) ||
-                !map_read_all(f, &cm.bounds, sizeof(cm.bounds)) ||
-                !map_read_u32(f, &cm.vertex_count) ||
-                !map_read_u32(f, &cm.index_count) ||
-                cm.vertex_count > RMJ_MAX_MESH_VERTS ||
-                cm.index_count > RMJ_MAX_MESH_INDICES) {
+    while (map_read_u32(f, &chunk_magic)) {
+        if (chunk_magic == 0x3148534Du) {
+            u32 mcnt = 0u;
+            if (!map_read_u32(f, &mcnt) || mcnt > RMJ_MAX_CUSTOM_MESHES) {
                 rmj_map_destroy(map); fclose(f); return NULL;
             }
-            cm.name[RMJ_MESH_NAME_LEN - 1] = '\0';
-            cm.source_path[RMJ_MESH_PATH_LEN - 1] = '\0';
-            if (cm.vertex_count > 0u) {
-                cm.vertices = (rmj_vertex*)rmj_alloc(RMJ_MEM_RENDER, (size_t)cm.vertex_count * sizeof(rmj_vertex));
-                if (!cm.vertices || !map_read_all(f, cm.vertices, (size_t)cm.vertex_count * sizeof(rmj_vertex))) {
-                    rmj_mesh_asset_free(&cm);
+            for (u32 i = 0; i < mcnt; ++i) {
+                rmj_mesh_asset cm;
+                memset(&cm, 0, sizeof(cm));
+                if (!map_read_u32(f, &cm.id) ||
+                    !map_read_all(f, cm.name, sizeof(cm.name)) ||
+                    !map_read_all(f, cm.source_path, sizeof(cm.source_path)) ||
+                    !map_read_all(f, &cm.bounds, sizeof(cm.bounds)) ||
+                    !map_read_u32(f, &cm.vertex_count) ||
+                    !map_read_u32(f, &cm.index_count) ||
+                    cm.vertex_count > RMJ_MAX_MESH_VERTS ||
+                    cm.index_count > RMJ_MAX_MESH_INDICES) {
                     rmj_map_destroy(map); fclose(f); return NULL;
                 }
+                cm.name[RMJ_MESH_NAME_LEN - 1] = '\0';
+                cm.source_path[RMJ_MESH_PATH_LEN - 1] = '\0';
+                if (cm.vertex_count > 0u) {
+                    cm.vertices = (rmj_vertex*)rmj_alloc(RMJ_MEM_RENDER, (size_t)cm.vertex_count * sizeof(rmj_vertex));
+                    if (!cm.vertices || !map_read_all(f, cm.vertices, (size_t)cm.vertex_count * sizeof(rmj_vertex))) {
+                        rmj_mesh_asset_free(&cm);
+                        rmj_map_destroy(map); fclose(f); return NULL;
+                    }
+                }
+                if (cm.index_count > 0u) {
+                    cm.indices = (u32*)rmj_alloc(RMJ_MEM_RENDER, (size_t)cm.index_count * sizeof(u32));
+                    if (!cm.indices || !map_read_all(f, cm.indices, (size_t)cm.index_count * sizeof(u32))) {
+                        rmj_mesh_asset_free(&cm);
+                        rmj_map_destroy(map); fclose(f); return NULL;
+                    }
+                }
+                rmj_map_add_mesh(map, &cm);
+                rmj_mesh_asset_free(&cm);
             }
-            if (cm.index_count > 0u) {
-                cm.indices = (u32*)rmj_alloc(RMJ_MEM_RENDER, (size_t)cm.index_count * sizeof(u32));
-                if (!cm.indices || !map_read_all(f, cm.indices, (size_t)cm.index_count * sizeof(u32))) {
-                    rmj_mesh_asset_free(&cm);
-                    rmj_map_destroy(map); fclose(f); return NULL;
+            u32 ecnt = 0u;
+            if (map_read_u32(f, &ecnt) && ecnt <= map->entity_count) {
+                for (u32 i = 0; i < ecnt; ++i) {
+                    u32 cm_id = 0u;
+                    if (!map_read_u32(f, &cm_id)) {
+                        rmj_map_destroy(map); fclose(f); return NULL;
+                    }
+                    map->entities[i].custom_mesh_id = cm_id;
                 }
             }
-            rmj_map_add_mesh(map, &cm);
-            rmj_mesh_asset_free(&cm);
-        }
-        u32 ecnt = 0u;
-        if (map_read_u32(f, &ecnt) && ecnt <= map->entity_count) {
-            for (u32 i = 0; i < ecnt; ++i) {
-                u32 cm_id = 0u;
-                if (!map_read_u32(f, &cm_id)) {
-                    rmj_map_destroy(map); fclose(f); return NULL;
-                }
-                map->entities[i].custom_mesh_id = cm_id;
+        } else if (chunk_magic == 0x314D5441u) {
+            u8 acyc = 0u;
+            if (!map_read_f32(f, &map->sun_intensity) ||
+                !map_read_f32(f, &map->sun_azimuth_deg) ||
+                !map_read_f32(f, &map->fog_density) ||
+                !map_read_f32(f, &map->cloud_coverage) ||
+                !map_read_u32(f, &map->biome) ||
+                !map_read_u8(f, &acyc)) {
+                rmj_map_destroy(map); fclose(f); return NULL;
             }
+            map->auto_day_cycle = (acyc != 0u);
+        } else {
+            break;
         }
     }
 
@@ -1256,6 +1287,11 @@ rmj_map* rmj_map_clone(const rmj_map* src) {
     if (!dst) return NULL;
     dst->time_of_day_hours = src->time_of_day_hours;
     dst->sun_intensity = src->sun_intensity;
+    dst->sun_azimuth_deg = src->sun_azimuth_deg;
+    dst->fog_density = src->fog_density;
+    dst->cloud_coverage = src->cloud_coverage;
+    dst->auto_day_cycle = src->auto_day_cycle;
+    dst->biome = src->biome;
     dst->world_bounds = src->world_bounds;
 
     if (src->terrain.heights && src->terrain.grid_x > 0 && src->terrain.grid_z > 0) {
@@ -1390,4 +1426,411 @@ u32 rmj_map_collect_render_instances(const rmj_map* map, rmj_render_instance* ou
         };
     }
     return count;
+}
+
+static f32 map_hash2d(i32 x, i32 z, u32 seed) {
+    u32 h = (u32)(x * 374761393 + z * 668265263) ^ (seed * 2654435761u);
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= (h >> 16);
+    return (f32)(h & 0xFFFFu) / 65535.0f;
+}
+
+static f32 map_vnoise(f32 x, f32 z, u32 seed) {
+    i32 ix = (i32)floorf(x), iz = (i32)floorf(z);
+    f32 fx = x - (f32)ix, fz = z - (f32)iz;
+    f32 ux = fx * fx * (3.0f - 2.0f * fx);
+    f32 uz = fz * fz * (3.0f - 2.0f * fz);
+    f32 a = map_hash2d(ix, iz, seed);
+    f32 b = map_hash2d(ix + 1, iz, seed);
+    f32 c = map_hash2d(ix, iz + 1, seed);
+    f32 d = map_hash2d(ix + 1, iz + 1, seed);
+    return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+}
+
+static f32 map_fbm(f32 x, f32 z, u32 seed) {
+    f32 sum = 0.0f, amp = 0.5f;
+    for (int i = 0; i < 4; ++i) {
+        sum += amp * map_vnoise(x, z, seed + (u32)i * 71u);
+        x = x * 2.02f + 17.3f;
+        z = z * 2.04f - 11.7f;
+        amp *= 0.5f;
+    }
+    return sum;
+}
+
+u32 rmj_map_spawn_vehicle_prefab(
+    rmj_map* map,
+    rmj_physics_world* phys,
+    rmj_vec3 pos,
+    bool truck_mode,
+    rmj_vehicle* out_veh,
+    u32 out_wheel_entity_ids[4]
+) {
+    if (!map) return 0U;
+
+    const char* bodyName = truck_mode ? "SM_OffroadTruck" : "SM_SportsCar";
+    u32 bodyMeshId = 0U, wheelMeshId = 0U;
+    for (u32 i = 0; i < map->custom_mesh_count; ++i) {
+        if (strcmp(map->custom_meshes[i].name, bodyName) == 0) bodyMeshId = map->custom_meshes[i].id;
+        if (strcmp(map->custom_meshes[i].name, "SM_CarWheel") == 0) wheelMeshId = map->custom_meshes[i].id;
+    }
+    if (bodyMeshId == 0U) {
+        rmj_mesh_asset m;
+        if (rmj_mesh_build_car_body(truck_mode, &m)) {
+            bodyMeshId = rmj_map_add_mesh(map, &m);
+            rmj_mesh_asset_free(&m);
+        }
+    }
+    if (wheelMeshId == 0U) {
+        rmj_mesh_asset wm;
+        if (rmj_mesh_build_wheel(truck_mode ? 0.48f : 0.38f, truck_mode ? 0.34f : 0.28f, &wm)) {
+            wheelMeshId = rmj_map_add_mesh(map, &wm);
+            rmj_mesh_asset_free(&wm);
+        }
+    }
+
+    u32 carMat = rmj_map_add_material(map, &(rmj_material){
+        .name = "M_VehiclePaint",
+        .albedo = truck_mode ? rmj_v3(0.22f, 0.48f, 0.78f) : rmj_v3(0.88f, 0.16f, 0.18f),
+        .roughness = 0.22f, .metallic = 0.78f, .ior = 1.5f
+    });
+    u32 tireMat = rmj_map_add_material(map, &(rmj_material){
+        .name = "M_VehicleTire", .albedo = {0.20f, 0.21f, 0.24f},
+        .roughness = 0.78f, .metallic = 0.18f, .ior = 1.5f
+    });
+
+    f32 ty = RMJ_MAX(pos.y, rmj_map_sample_terrain_height(map, pos.x, pos.z) + (truck_mode ? 0.95f : 0.78f));
+    rmj_map_entity ch = {0};
+    snprintf(ch.name, sizeof(ch.name), "%s_%u", truck_mode ? "Offroad4x4" : "SportsCar", map->next_entity_id);
+    ch.mesh_kind = RMJ_MESH_CUBE;
+    ch.custom_mesh_id = bodyMeshId;
+    ch.material_id = carMat;
+    ch.pos = rmj_v3(pos.x, ty, pos.z);
+    ch.rot = rmj_quat_identity();
+    ch.scale = rmj_v3(1.0f, 1.0f, 1.0f);
+    ch.has_physics = true;
+    ch.is_static = false;
+    ch.mass = truck_mode ? 1650.0f : 1180.0f;
+    ch.restitution = 0.08f;
+    ch.friction = 0.45f;
+    u32 chId = rmj_map_add_entity(map, &ch);
+    u32 chBodyId = 0U;
+    if (phys) {
+        for (u32 i = 0; i < map->entity_count; ++i) {
+            if (map->entities[i].id == chId) {
+                rmj_map_sync_entity_to_physics_ex(map, &map->entities[i], phys);
+                chBodyId = map->entities[i].physics_body_id;
+                break;
+            }
+        }
+    }
+
+    rmj_vehicle tempVeh;
+    rmj_vehicle_init(&tempVeh, chBodyId, truck_mode);
+    static const char* kWNames[4] = {"Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"};
+    for (int w = 0; w < 4; ++w) {
+        rmj_map_entity we = {0};
+        snprintf(we.name, sizeof(we.name), "%s_%u", kWNames[w], chId);
+        we.mesh_kind = RMJ_MESH_CUBE;
+        we.custom_mesh_id = wheelMeshId;
+        we.material_id = tireMat;
+        we.pos = rmj_v3_add(ch.pos, tempVeh.wheels[w].local_offset);
+        we.rot = rmj_quat_identity();
+        we.scale = rmj_v3(1.0f, 1.0f, 1.0f);
+        we.has_physics = false;
+        we.is_static = false;
+        we.parent_id = chId;
+        u32 wid = rmj_map_add_entity(map, &we);
+        if (out_wheel_entity_ids) out_wheel_entity_ids[w] = wid;
+    }
+    if (out_veh) *out_veh = tempVeh;
+    return chId;
+}
+
+rmj_map* rmj_map_build_open_world(const char* name, u32 grid_size, f32 cell_size, u32 biome, u32 seed) {
+    rmj_map* map = rmj_map_create(name && name[0] ? name : "OpenWorld_Level");
+    if (!map) return NULL;
+    u32 gs = (u32)RMJ_CLAMP((i32)grid_size, 24, 160);
+    f32 cs = RMJ_CLAMP(cell_size, 1.5f, 12.0f);
+    f32 half_span = 0.5f * (f32)(gs - 1U) * cs;
+
+    map->biome = biome;
+    map->world_bounds = (rmj_aabb){{-half_span - 40.0f, -60.0f, -half_span - 40.0f},
+                                    { half_span + 40.0f, 220.0f,  half_span + 40.0f}};
+    map->time_of_day_hours = (biome == 1U) ? 16.8f : (biome == 2U ? 19.6f : 14.5f);
+    map->sun_azimuth_deg = (biome == 1U) ? 215.0f : 42.0f;
+    map->fog_density = (biome == 2U) ? 0.34f : 0.22f;
+    map->cloud_coverage = (biome == 1U) ? 0.18f : 0.42f;
+
+    /* Biome PBR Palette */
+    rmj_material mg = {
+        .name = "TerraGrassRock",
+        .albedo = (biome == 1U) ? rmj_v3(0.92f, 0.78f, 0.56f) : (biome == 2U ? rmj_v3(0.24f, 0.26f, 0.30f) : rmj_v3(0.88f, 0.94f, 0.86f)),
+        .roughness = (biome == 2U) ? 0.72f : 0.88f, .metallic = 0.04f, .ior = 1.5f, .uv_scale = {32.0f, 32.0f}
+    };
+    u32 mat_ground = rmj_map_add_material(map, &mg);
+    u32 mat_road = rmj_map_add_material(map, &(rmj_material){
+        .name = "HighwayRoad", .albedo = {0.26f, 0.28f, 0.32f},
+        .roughness = 0.76f, .metallic = 0.08f, .ior = 1.5f, .uv_scale = {14.0f, 14.0f}
+    });
+    u32 mat_struct = rmj_map_add_material(map, &(rmj_material){
+        .name = "ArchitecturalConcrete",
+        .albedo = (biome == 1U) ? rmj_v3(0.82f, 0.62f, 0.42f) : rmj_v3(0.68f, 0.72f, 0.78f),
+        .roughness = 0.64f, .metallic = (biome == 2U) ? 0.45f : 0.10f, .ior = 1.5f, .uv_scale = {2.0f, 2.0f}
+    });
+    u32 mat_foliage = rmj_map_add_material(map, &(rmj_material){
+        .name = "OrganicFoliage", .albedo = {0.82f, 0.92f, 0.82f},
+        .roughness = 0.82f, .metallic = 0.0f, .ior = 1.45f
+    });
+    u32 mat_gold = rmj_map_add_material(map, &(rmj_material){
+        .name = "BrushedMetal", .albedo = {0.92f, 0.78f, 0.34f},
+        .roughness = 0.24f, .metallic = 0.92f, .ior = 2.4f
+    });
+    u32 mat_neon = rmj_map_add_material(map, &(rmj_material){
+        .name = "NeonBeacon", .albedo = {0.35f, 0.88f, 1.0f},
+        .roughness = 0.18f, .emission = {2.5f, 6.2f, 8.0f}, .ior = 1.5f
+    });
+    if (biome != 1U) {
+        rmj_map_apply_pbr_preset(map, mat_ground, biome == 2U ? RMJ_TEX_PRESET_SLATE_STONE : RMJ_TEX_PRESET_TERRA_GRASS_ROCK, 128u);
+    }
+    rmj_map_apply_pbr_preset(map, mat_road, RMJ_TEX_PRESET_SLATE_STONE, 128u);
+    rmj_map_apply_pbr_preset(map, mat_struct, biome == 1U ? RMJ_TEX_PRESET_RED_BRICK : RMJ_TEX_PRESET_BRUSHED_STEEL, 128u);
+
+    /* Ensure TerraGrassRock name match for terrain instance auto-binding */
+    snprintf(map->materials[mat_ground].name, sizeof(map->materials[mat_ground].name), "TerraGrassRock");
+
+    /* Generate Vast Multi-Octave Terrain with Flattened Highway & Central Plaza */
+    rmj_map_init_terrain(map, gs, gs, cs, rmj_v3(-half_span, 0.0f, -half_span));
+    for (u32 z = 0; z < gs; ++z) {
+        for (u32 x = 0; x < gs; ++x) {
+            f32 wx = map->terrain.origin.x + (f32)x * cs;
+            f32 wz = map->terrain.origin.z + (f32)z * cs;
+            f32 h = 0.0f;
+            if (biome == 0U) {
+                /* Alpine Valley + Rolling Ridges */
+                f32 ridge = map_fbm(wx * 0.015f, wz * 0.015f, seed);
+                h = (ridge - 0.35f) * 26.0f + sinf(wx * 0.03f) * cosf(wz * 0.03f) * 4.5f;
+            } else if (biome == 1U) {
+                /* Desert Wind-Carved Dunes + Mesas */
+                f32 dune = sinf(wx * 0.055f + map_fbm(wx * 0.02f, wz * 0.02f, seed) * 3.2f);
+                h = dune * 4.2f + (map_fbm(wx * 0.012f, wz * 0.012f, seed + 19u) - 0.4f) * 14.0f;
+            } else if (biome == 2U) {
+                /* Cyber City: Flat Urban Grid with Perimeter Hills */
+                f32 edge = RMJ_MAX(fabsf(wx), fabsf(wz)) / RMJ_MAX(half_span, 1.0f);
+                h = (edge > 0.72f) ? (edge - 0.72f) * 35.0f * map_fbm(wx * 0.04f, wz * 0.04f, seed) : 0.0f;
+            } else {
+                h = 0.0f;
+            }
+            /* Carve smooth flat proving plaza & cross-roads around origin & main highway */
+            f32 rCenter = sqrtf(wx * wx + wz * wz);
+            f32 plazaMask = RMJ_CLAMP((rCenter - 22.0f) / 26.0f, 0.0f, 1.0f);
+            f32 roadMask = RMJ_CLAMP((RMJ_MIN(fabsf(wx), fabsf(wz)) - 6.0f) / 14.0f, 0.0f, 1.0f);
+            map->terrain.heights[z * gs + x] = h * plazaMask * (0.25f + 0.75f * roadMask);
+        }
+    }
+    rmj_map_rebuild_terrain_mesh(map);
+    rmj_map_init_nav_layers(map, 64, 64, RMJ_MAX(2.0f, (half_span * 2.0f) / 64.0f), rmj_v3(-half_span, 0.0f, -half_span));
+
+    /* Build shared custom asset meshes */
+    u32 pineId = 0U, oakId = 0U, rockId = 0U, rampId = 0U, bridgeId = 0U, towerId = 0U;
+    {
+        rmj_mesh_asset m;
+        if (rmj_mesh_build_tree(true, 7.5f, &m))  { pineId = rmj_map_add_mesh(map, &m); rmj_mesh_asset_free(&m); }
+        if (rmj_mesh_build_tree(false, 6.2f, &m)) { oakId  = rmj_map_add_mesh(map, &m); rmj_mesh_asset_free(&m); }
+        if (rmj_mesh_build_boulder(2.4f, seed, &m)){ rockId = rmj_map_add_mesh(map, &m); rmj_mesh_asset_free(&m); }
+        if (rmj_mesh_build_ramp(6.5f, 3.2f, 14.0f, &m)) { rampId = rmj_map_add_mesh(map, &m); rmj_mesh_asset_free(&m); }
+        if (rmj_mesh_build_bridge(8.0f, 26.0f, &m))     { bridgeId = rmj_map_add_mesh(map, &m); rmj_mesh_asset_free(&m); }
+        if (rmj_mesh_build_tower(10.0f, 28.0f, 4U, &m)) { towerId = rmj_map_add_mesh(map, &m); rmj_mesh_asset_free(&m); }
+    }
+
+    /* Central Proving Roadway & Overpass Bridge + Stunt Ramps */
+    rmj_map_add_entity(map, &(rmj_map_entity){
+        .name = "MainHighway_NS", .mesh_kind = RMJ_MESH_PLANE, .material_id = mat_road,
+        .pos = {0.0f, 0.03f, 0.0f}, .rot = rmj_quat_identity(), .scale = {10.0f, 1.0f, half_span * 1.4f},
+        .has_physics = true, .is_static = true
+    });
+    rmj_map_add_entity(map, &(rmj_map_entity){
+        .name = "MainHighway_EW", .mesh_kind = RMJ_MESH_PLANE, .material_id = mat_road,
+        .pos = {0.0f, 0.04f, 0.0f}, .rot = rmj_quat_identity(), .scale = {half_span * 1.4f, 1.0f, 10.0f},
+        .has_physics = true, .is_static = true
+    });
+    if (rampId > 0U) {
+        rmj_map_add_entity(map, &(rmj_map_entity){
+            .name = "StuntRamp_North", .mesh_kind = RMJ_MESH_CUBE, .custom_mesh_id = rampId, .material_id = mat_road,
+            .pos = {0.0f, 0.0f, -26.0f}, .rot = rmj_quat_identity(), .scale = {1, 1, 1},
+            .has_physics = true, .is_static = true
+        });
+        rmj_map_add_entity(map, &(rmj_map_entity){
+            .name = "StuntRamp_East", .mesh_kind = RMJ_MESH_CUBE, .custom_mesh_id = rampId, .material_id = mat_road,
+            .pos = {26.0f, 0.0f, 0.0f}, .rot = rmj_quat_from_axis_angle(rmj_v3(0, 1, 0), RMJ_PI * 0.5f), .scale = {1, 1, 1},
+            .has_physics = true, .is_static = true
+        });
+    }
+    if (bridgeId > 0U) {
+        rmj_map_add_entity(map, &(rmj_map_entity){
+            .name = "HighwayOverpass", .mesh_kind = RMJ_MESH_CUBE, .custom_mesh_id = bridgeId, .material_id = mat_struct,
+            .pos = {0.0f, 0.0f, -52.0f}, .rot = rmj_quat_identity(), .scale = {1, 1, 1},
+            .has_physics = true, .is_static = true
+        });
+    }
+
+    /* Architectural Towers / Landmarks + City Block Skyline */
+    u32 towerCount = (biome == 2U) ? 14U : 5U;
+    for (u32 t = 0; t < towerCount && towerId > 0U; ++t) {
+        f32 ang = ((f32)t / (f32)towerCount) * 2.0f * RMJ_PI + (f32)(seed % 17U) * 0.2f;
+        f32 rad = (biome == 2U) ? (30.0f + (f32)(t % 3U) * 24.0f) : RMJ_MIN(half_span * 0.55f, 45.0f + (f32)t * 14.0f);
+        f32 px = cosf(ang) * rad;
+        f32 pz = sinf(ang) * rad;
+        if (fabsf(px) < 10.0f) px += 14.0f;
+        if (fabsf(pz) < 10.0f) pz += 14.0f;
+        f32 py = rmj_map_sample_terrain_height(map, px, pz);
+        rmj_map_entity tw = {0};
+        snprintf(tw.name, sizeof(tw.name), "LandmarkTower_%u", t);
+        tw.mesh_kind = RMJ_MESH_CUBE;
+        tw.custom_mesh_id = towerId;
+        tw.material_id = (t % 3U == 0) ? mat_gold : mat_struct;
+        tw.pos = rmj_v3(px, py, pz);
+        tw.rot = rmj_quat_from_axis_angle(rmj_v3(0, 1, 0), ang);
+        f32 sc = 0.8f + map_hash2d((i32)t, 7, seed) * 0.9f;
+        tw.scale = rmj_v3(sc, sc * (biome == 2U ? 1.4f : 0.9f), sc);
+        tw.has_physics = true;
+        tw.is_static = true;
+        rmj_map_add_entity(map, &tw);
+    }
+
+    /* Scatter Organic Trees & Cliff Boulders across the Open World */
+    u32 propCount = (biome == 2U) ? 24U : 56U;
+    for (u32 p = 0; p < propCount; ++p) {
+        f32 rx = (map_hash2d((i32)p, 11, seed) * 2.0f - 1.0f) * (half_span * 0.82f);
+        f32 rz = (map_hash2d((i32)p, 29, seed) * 2.0f - 1.0f) * (half_span * 0.82f);
+        if (fabsf(rx) < 11.0f || fabsf(rz) < 11.0f) continue;
+        f32 ry = rmj_map_sample_terrain_height(map, rx, rz);
+        bool isRock = (biome == 1U) || (p % 4U == 0);
+        rmj_map_entity pe = {0};
+        snprintf(pe.name, sizeof(pe.name), "%s_%u", isRock ? "Boulder" : "Tree", p);
+        pe.mesh_kind = RMJ_MESH_CUBE;
+        pe.custom_mesh_id = isRock ? rockId : ((p % 2U == 0) ? pineId : oakId);
+        pe.material_id = isRock ? mat_struct : mat_foliage;
+        pe.pos = rmj_v3(rx, isRock ? (ry + 0.35f) : ry, rz);
+        pe.rot = rmj_quat_from_axis_angle(rmj_v3(0, 1, 0), map_hash2d((i32)p, 43, seed) * 6.28f);
+        f32 ps = 0.75f + map_hash2d((i32)p, 59, seed) * 0.85f;
+        pe.scale = rmj_v3(ps, ps, ps);
+        pe.has_physics = isRock;
+        pe.is_static = true;
+        rmj_map_add_entity(map, &pe);
+    }
+
+    /* Dynamic Physics Destructible Crates Stack + Drivable Cars */
+    for (int i = 0; i < 6; ++i) {
+        rmj_map_entity cr = {0};
+        snprintf(cr.name, sizeof(cr.name), "TargetCrate_%d", i);
+        cr.mesh_kind = RMJ_MESH_CUBE;
+        cr.material_id = (i % 2 == 0) ? mat_gold : mat_struct;
+        cr.pos = rmj_v3(-2.0f + (f32)(i % 3) * 1.1f, 0.6f + (f32)(i / 3) * 1.1f, -15.0f);
+        cr.rot = rmj_quat_identity();
+        cr.scale = rmj_v3(1.0f, 1.0f, 1.0f);
+        cr.has_physics = true;
+        cr.is_static = false;
+        cr.mass = 2.5f;
+        cr.restitution = 0.25f;
+        cr.friction = 0.65f;
+        rmj_map_add_entity(map, &cr);
+    }
+
+    rmj_map_spawn_vehicle_prefab(map, NULL, rmj_v3(-4.5f, 1.2f, 4.0f), false, NULL, NULL);
+    rmj_map_spawn_vehicle_prefab(map, NULL, rmj_v3(5.5f, 1.4f, 6.0f), true, NULL, NULL);
+
+    /* Lighting Beacons along Main Plaza */
+    rmj_map_add_light(map, &(rmj_pt_light){.pos = {0.0f, 7.0f, 0.0f}, .radius = 1.0f, .color = {1.0f, 0.92f, 0.80f}, .intensity = 42.0f});
+    rmj_map_add_light(map, &(rmj_pt_light){.pos = {-12.0f, 6.0f, -18.0f}, .radius = 0.8f, .color = {0.42f, 0.80f, 1.0f}, .intensity = 34.0f});
+    (void)mat_neon;
+
+    /* NPC Squads across Open World */
+    rmj_map_add_npc_spawn(map, &(rmj_map_npc_spawn){
+        .name = "plaza_guard_1", .faction = 1, .pos = {-8.0f, 0.9f, -6.0f}, .yaw_rad = 0.2f,
+        .patrol_a = {-8.0f, 0.9f, -6.0f}, .patrol_b = {8.0f, 0.9f, -6.0f}, .archetype = 0
+    });
+    rmj_map_add_npc_spawn(map, &(rmj_map_npc_spawn){
+        .name = "highway_scout", .faction = 2, .pos = {14.0f, 0.9f, -28.0f}, .yaw_rad = 1.5f,
+        .patrol_a = {14.0f, 0.9f, -28.0f}, .patrol_b = {26.0f, 0.9f, -28.0f}, .archetype = 1
+    });
+    rmj_map_add_npc_spawn(map, &(rmj_map_npc_spawn){
+        .name = "explorer_npc", .faction = 3, .pos = {9.0f, 0.9f, 10.0f}, .yaw_rad = -0.8f,
+        .patrol_a = {9.0f, 0.9f, 10.0f}, .patrol_b = {-9.0f, 0.9f, 10.0f}, .archetype = 2
+    });
+    return map;
+}
+
+u32 rmj_map_merge_sublevel(rmj_map* dst, const rmj_map* src, rmj_vec3 offset, rmj_physics_world* phys) {
+    if (!dst || !src) return 0U;
+
+    /* Remap texture IDs */
+    u32* tex_ids = src->texture_count > 0 ? (u32*)rmj_calloc(RMJ_MEM_WORLD, src->texture_count, sizeof(u32)) : NULL;
+    u32* tex_old = src->texture_count > 0 ? (u32*)rmj_calloc(RMJ_MEM_WORLD, src->texture_count, sizeof(u32)) : NULL;
+    for (u32 i = 0; i < src->texture_count; ++i) {
+        if (tex_old) tex_old[i] = src->textures[i].id;
+        if (tex_ids) tex_ids[i] = rmj_map_add_texture(dst, &src->textures[i]);
+    }
+
+    /* Remap materials */
+    u32* mat_map = src->material_count > 0 ? (u32*)rmj_calloc(RMJ_MEM_WORLD, src->material_count, sizeof(u32)) : NULL;
+    for (u32 i = 0; i < src->material_count; ++i) {
+        rmj_material m = src->materials[i];
+        u32* fields[5] = {&m.albedo_tex_id, &m.normal_tex_id, &m.mr_tex_id, &m.ao_tex_id, &m.emissive_tex_id};
+        for (int f = 0; f < 5; ++f) {
+            if (*fields[f] != 0U && tex_old && tex_ids) {
+                for (u32 t = 0; t < src->texture_count; ++t) {
+                    if (tex_old[t] == *fields[f]) { *fields[f] = tex_ids[t]; break; }
+                }
+            }
+        }
+        if (mat_map) mat_map[i] = rmj_map_add_material(dst, &m);
+    }
+
+    /* Remap custom meshes */
+    u32* mesh_ids = src->custom_mesh_count > 0 ? (u32*)rmj_calloc(RMJ_MEM_WORLD, src->custom_mesh_count, sizeof(u32)) : NULL;
+    u32* mesh_old = src->custom_mesh_count > 0 ? (u32*)rmj_calloc(RMJ_MEM_WORLD, src->custom_mesh_count, sizeof(u32)) : NULL;
+    for (u32 i = 0; i < src->custom_mesh_count; ++i) {
+        if (mesh_old) mesh_old[i] = src->custom_meshes[i].id;
+        if (mesh_ids) mesh_ids[i] = rmj_map_add_mesh(dst, &src->custom_meshes[i]);
+    }
+
+    u32 merged = 0U;
+    for (u32 i = 0; i < src->entity_count; ++i) {
+        rmj_map_entity e = src->entities[i];
+        e.id = 0U;
+        e.parent_id = 0U;
+        e.physics_body_id = 0U;
+        e.pos = rmj_v3_add(e.pos, offset);
+        if (mat_map && e.material_id < src->material_count) e.material_id = mat_map[e.material_id];
+        if (e.custom_mesh_id != 0U && mesh_old && mesh_ids) {
+            for (u32 c = 0; c < src->custom_mesh_count; ++c) {
+                if (mesh_old[c] == e.custom_mesh_id) { e.custom_mesh_id = mesh_ids[c]; break; }
+            }
+        }
+        u32 nid = rmj_map_add_entity(dst, &e);
+        if (nid != 0U) {
+            merged++;
+            if (phys) rmj_map_sync_entity_to_physics_ex(dst, &dst->entities[dst->entity_count - 1], phys);
+        }
+    }
+    for (u32 i = 0; i < src->light_count; ++i) {
+        rmj_pt_light l = src->lights[i];
+        l.pos = rmj_v3_add(l.pos, offset);
+        rmj_map_add_light(dst, &l);
+    }
+    for (u32 i = 0; i < src->npc_spawn_count; ++i) {
+        rmj_map_npc_spawn sp = src->npc_spawns[i];
+        sp.pos = rmj_v3_add(sp.pos, offset);
+        sp.patrol_a = rmj_v3_add(sp.patrol_a, offset);
+        sp.patrol_b = rmj_v3_add(sp.patrol_b, offset);
+        rmj_map_add_npc_spawn(dst, &sp);
+    }
+
+    rmj_free(RMJ_MEM_WORLD, tex_ids);
+    rmj_free(RMJ_MEM_WORLD, tex_old);
+    rmj_free(RMJ_MEM_WORLD, mat_map);
+    rmj_free(RMJ_MEM_WORLD, mesh_ids);
+    rmj_free(RMJ_MEM_WORLD, mesh_old);
+    return merged;
 }

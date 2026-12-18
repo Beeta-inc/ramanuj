@@ -88,6 +88,10 @@ typedef struct rmj_pathtracer {
     rmj_vec3 sun_dir;
     rmj_vec3 sun_color;
     f32 sun_intensity;
+    rmj_vec3 sky_sun_dir;
+    f32 fog_density;
+    f32 cloud_coverage;
+    f32 time_sec;
     const rmj_texture_asset* textures;
     u32 texture_count;
 } rmj_pathtracer;
@@ -105,6 +109,7 @@ bool rmj_pathtracer_init(rmj_pathtracer* pt, u32 width, u32 height, u32 max_boun
 void rmj_pathtracer_resize(rmj_pathtracer* pt, u32 width, u32 height);
 void rmj_pathtracer_reset(rmj_pathtracer* pt);
 void rmj_pathtracer_set_sun(rmj_pathtracer* pt, rmj_vec3 dir_to_sun, rmj_vec3 color, f32 intensity);
+void rmj_pathtracer_set_sky(rmj_pathtracer* pt, rmj_vec3 sky_sun_dir, f32 fog_density, f32 cloud_coverage, f32 time_sec);
 void rmj_pathtracer_set_textures(rmj_pathtracer* pt, const rmj_texture_asset* textures, u32 texture_count);
 void rmj_pathtracer_destroy(rmj_pathtracer* pt);
 

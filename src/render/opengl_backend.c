@@ -257,9 +257,10 @@ static const char* g_gl_tonemap_fs =
     "uniform int uOp;\n"
     "out vec4 FragColor;\n"
     "void main() {\n"
-    "  vec3 hdr = texture(uHdrTex, vUv).rgb;\n"
+    "  vec4 raw4 = texture(uHdrTex, vUv);\n"
+    "  vec3 hdr = raw4.rgb;\n"
     "  if (uOp == 2) {\n"
-    "    FragColor = vec4(clamp(hdr, 0.0, 1.0), 1.0);\n"
+    "    FragColor = vec4(clamp(hdr, 0.0, 1.0), raw4.a);\n"
     "    return;\n"
     "  }\n"
     "  vec3 x = max(hdr, vec3(0.0)) * uExposure;\n"
@@ -270,7 +271,7 @@ static const char* g_gl_tonemap_fs =
     "    tm = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);\n"
     "  }\n"
     "  vec3 srgb = pow(clamp(tm, vec3(1e-6), vec3(1.0)), vec3(1.0 / 2.2));\n"
-    "  FragColor = vec4(srgb, 1.0);\n"
+    "  FragColor = vec4(srgb, raw4.a);\n"
     "}\n";
 
 static const char* g_gl_pbr_vs =

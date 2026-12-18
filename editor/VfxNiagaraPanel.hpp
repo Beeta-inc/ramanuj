@@ -26,6 +26,13 @@
 
 namespace rmj_ui {
 
+enum class VfxRenderStyle {
+    AdditiveGlow = 0,
+    MotionStreak = 1,
+    LightningArc = 2,
+    SoftCloud    = 3
+};
+
 struct VfxParticle {
     rmj_vec3 pos{};
     rmj_vec3 vel{};
@@ -45,6 +52,11 @@ struct VfxEmitter {
     float gravity = -1.2f;   /* positive = buoyant rise */
     float spread = 0.65f;
     float baseSize = 0.36f;
+    float turbulence = 0.45f;
+    float vortexStrength = 0.0f;
+    float drag = 0.25f;
+    float groundBounce = 0.0f;
+    VfxRenderStyle renderStyle = VfxRenderStyle::AdditiveGlow;
     QColor startColor = QColor(255, 195, 72);
     QColor endColor   = QColor(220, 48, 24);
     float spawnAccum = 0.0f;
@@ -53,7 +65,8 @@ struct VfxEmitter {
 
 /**
  * Self-contained Niagara-style 3D Particle Simulation System.
- * Ticked continuously when active and rendered with depth sorting & additive glow in ViewportWidget.
+ * Ticked continuously when active and rendered with curl turbulence, vortex fields,
+ * streaks, volumetric puffs, and crackling electric arcs in ViewportWidget.
  */
 class VfxSystemManager {
 public:
@@ -63,45 +76,89 @@ public:
         em.preset = presetId;
         if (presetId == "sparks") {
             em.name = QString("NS_Sparks_%1").arg(m_nextId++);
-            em.spawnRate = 48.0f; em.lifetime = 1.1f; em.speed = 4.8f; em.gravity = -9.8f;
-            em.spread = 1.4f; em.baseSize = 0.16f;
-            em.startColor = QColor(255, 240, 150); em.endColor = QColor(255, 105, 20);
+            em.spawnRate = 55.0f; em.lifetime = 1.25f; em.speed = 6.2f; em.gravity = -9.8f;
+            em.spread = 1.45f; em.baseSize = 0.16f; em.turbulence = 0.6f; em.drag = 0.35f; em.groundBounce = 0.55f;
+            em.renderStyle = VfxRenderStyle::MotionStreak;
+            em.startColor = QColor(255, 245, 175); em.endColor = QColor(255, 95, 18);
         } else if (presetId == "smoke") {
             em.name = QString("NS_SmokePlume_%1").arg(m_nextId++);
-            em.spawnRate = 16.0f; em.lifetime = 3.2f; em.speed = 1.4f; em.gravity = 0.55f;
-            em.spread = 0.45f; em.baseSize = 0.62f;
-            em.startColor = QColor(180, 190, 205); em.endColor = QColor(52, 58, 68);
+            em.spawnRate = 18.0f; em.lifetime = 3.5f; em.speed = 1.5f; em.gravity = 0.65f;
+            em.spread = 0.45f; em.baseSize = 0.78f; em.turbulence = 0.9f; em.drag = 0.65f;
+            em.renderStyle = VfxRenderStyle::SoftCloud;
+            em.startColor = QColor(175, 185, 200); em.endColor = QColor(42, 48, 58);
         } else if (presetId == "portal") {
             em.name = QString("NS_PlasmaPortal_%1").arg(m_nextId++);
-            em.spawnRate = 42.0f; em.lifetime = 1.6f; em.speed = 1.9f; em.gravity = 0.25f;
-            em.spread = 1.8f; em.baseSize = 0.30f;
-            em.startColor = QColor(80, 220, 255); em.endColor = QColor(168, 85, 247);
+            em.spawnRate = 52.0f; em.lifetime = 1.9f; em.speed = 2.0f; em.gravity = 0.1f;
+            em.spread = 1.9f; em.baseSize = 0.30f; em.vortexStrength = 5.5f; em.turbulence = 0.8f;
+            em.renderStyle = VfxRenderStyle::AdditiveGlow;
+            em.startColor = QColor(80, 225, 255); em.endColor = QColor(168, 85, 247);
         } else if (presetId == "snow") {
             em.name = QString("NS_Snowfall_%1").arg(m_nextId++);
-            em.spawnRate = 34.0f; em.lifetime = 4.0f; em.speed = 0.8f; em.gravity = -0.95f;
-            em.spread = 2.8f; em.baseSize = 0.18f;
+            em.spawnRate = 48.0f; em.lifetime = 4.2f; em.speed = 0.9f; em.gravity = -1.1f;
+            em.spread = 4.5f; em.baseSize = 0.18f; em.turbulence = 1.2f; em.drag = 0.8f;
             em.startColor = QColor(240, 248, 255); em.endColor = QColor(185, 215, 245);
+        } else if (presetId == "rain") {
+            em.name = QString("NS_StormRain_%1").arg(m_nextId++);
+            em.spawnRate = 95.0f; em.lifetime = 1.6f; em.speed = 11.5f; em.gravity = -12.0f;
+            em.spread = 6.5f; em.baseSize = 0.22f; em.turbulence = 0.15f; em.drag = 0.05f;
+            em.renderStyle = VfxRenderStyle::MotionStreak;
+            em.startColor = QColor(165, 210, 255); em.endColor = QColor(110, 165, 230);
+        } else if (presetId == "lightning") {
+            em.name = QString("NS_LightningArc_%1").arg(m_nextId++);
+            em.spawnRate = 24.0f; em.lifetime = 0.42f; em.speed = 4.8f; em.gravity = 0.0f;
+            em.spread = 2.6f; em.baseSize = 0.34f; em.turbulence = 4.5f; em.vortexStrength = 2.5f;
+            em.renderStyle = VfxRenderStyle::LightningArc;
+            em.startColor = QColor(220, 245, 255); em.endColor = QColor(56, 189, 248);
+        } else if (presetId == "explosion") {
+            em.name = QString("NS_ExplosionBlast_%1").arg(m_nextId++);
+            em.spawnRate = 45.0f; em.lifetime = 1.35f; em.speed = 8.4f; em.gravity = -3.8f;
+            em.spread = 2.8f; em.baseSize = 0.72f; em.turbulence = 1.8f; em.drag = 1.6f; em.groundBounce = 0.4f;
+            em.startColor = QColor(255, 245, 160); em.endColor = QColor(210, 48, 16);
+        } else if (presetId == "nebula") {
+            em.name = QString("NS_CosmicNebula_%1").arg(m_nextId++);
+            em.spawnRate = 60.0f; em.lifetime = 3.2f; em.speed = 1.8f; em.gravity = 0.05f;
+            em.spread = 2.4f; em.baseSize = 0.48f; em.vortexStrength = 4.8f; em.turbulence = 0.9f; em.drag = 0.5f;
+            em.startColor = QColor(236, 72, 153); em.endColor = QColor(59, 130, 246);
+        } else if (presetId == "waterfall") {
+            em.name = QString("NS_WaterfallMist_%1").arg(m_nextId++);
+            em.spawnRate = 75.0f; em.lifetime = 2.1f; em.speed = 3.4f; em.gravity = -8.5f;
+            em.spread = 0.8f; em.baseSize = 0.44f; em.turbulence = 1.1f; em.groundBounce = 0.45f;
+            em.renderStyle = VfxRenderStyle::SoftCloud;
+            em.startColor = QColor(210, 245, 255); em.endColor = QColor(96, 165, 250);
+        } else if (presetId == "nitro") {
+            em.name = QString("NS_NitroFlame_%1").arg(m_nextId++);
+            em.spawnRate = 85.0f; em.lifetime = 0.48f; em.speed = 9.5f; em.gravity = 0.8f;
+            em.spread = 0.25f; em.baseSize = 0.34f; em.turbulence = 0.6f; em.drag = 0.9f;
+            em.startColor = QColor(125, 249, 255); em.endColor = QColor(37, 99, 235);
+        } else if (presetId == "fireflies") {
+            em.name = QString("NS_Fireflies_%1").arg(m_nextId++);
+            em.spawnRate = 22.0f; em.lifetime = 4.5f; em.speed = 1.1f; em.gravity = 0.15f;
+            em.spread = 4.2f; em.baseSize = 0.22f; em.turbulence = 2.4f; em.drag = 0.9f;
+            em.startColor = QColor(217, 249, 157); em.endColor = QColor(74, 222, 128);
         } else { /* fire / torch */
             em.name = QString("NS_TorchFire_%1").arg(m_nextId++);
-            em.spawnRate = 32.0f; em.lifetime = 1.4f; em.speed = 2.1f; em.gravity = 1.45f;
-            em.spread = 0.48f; em.baseSize = 0.38f;
+            em.spawnRate = 36.0f; em.lifetime = 1.45f; em.speed = 2.4f; em.gravity = 1.55f;
+            em.spread = 0.50f; em.baseSize = 0.42f; em.turbulence = 1.2f; em.drag = 0.35f;
             em.startColor = QColor(255, 225, 95); em.endColor = QColor(235, 62, 24);
         }
         m_emitters.push_back(std::move(em));
-        burstEmitter((int)m_emitters.size() - 1, 14);
+        burstEmitter((int)m_emitters.size() - 1, (presetId == "explosion") ? 72 : 18);
         return (int)m_emitters.size() - 1;
     }
 
     void burstEmitter(int idx, int count) {
         if (idx < 0 || idx >= (int)m_emitters.size()) return;
         VfxEmitter& em = m_emitters[idx];
-        for (int i = 0; i < count && em.particles.size() < 400; ++i) {
+        for (int i = 0; i < count && em.particles.size() < 480; ++i) {
             VfxParticle pt;
             float r1 = nextRand01() * 2.0f - 1.0f;
             float r2 = nextRand01();
             float r3 = nextRand01() * 2.0f - 1.0f;
-            pt.pos = rmj_v3(em.pos.x + r1 * 0.15f, em.pos.y + r2 * 0.12f, em.pos.z + r3 * 0.15f);
-            float vy = (em.preset == "snow") ? (-0.5f - r2 * 0.4f) : (0.65f + r2 * 0.55f);
+            float spawnRad = (em.preset == "rain" || em.preset == "snow" || em.preset == "fireflies") ? 4.5f : 0.22f;
+            pt.pos = rmj_v3(em.pos.x + r1 * spawnRad, em.pos.y + r2 * 0.18f, em.pos.z + r3 * spawnRad);
+            float vy = (em.preset == "snow" || em.preset == "rain") ? (-0.75f - r2 * 0.45f)
+                     : ((em.preset == "explosion" || em.preset == "nebula" || em.preset == "lightning")
+                        ? (r2 * 2.0f - 0.65f) : (0.65f + r2 * 0.55f));
             pt.vel = rmj_v3(r1 * em.spread * em.speed * 0.45f, vy * em.speed, r3 * em.spread * em.speed * 0.45f);
             pt.maxAge = RMJ_MAX(0.15f, em.lifetime * (0.75f + nextRand01() * 0.5f));
             pt.age = 0.0f;
@@ -112,6 +169,7 @@ public:
 
     void step(float dt) {
         dt = RMJ_CLAMP(dt, 0.001f, 0.05f);
+        m_simTime += dt;
         for (int i = 0; i < (int)m_emitters.size(); ++i) {
             VfxEmitter& em = m_emitters[i];
             for (size_t k = 0; k < em.particles.size();) {
@@ -123,7 +181,36 @@ public:
                     continue;
                 }
                 pt.vel.y += em.gravity * dt;
+
+                /* Curl-style harmonic turbulence + magnetic vortex field */
+                if (em.turbulence > 0.01f) {
+                    float tx = std::sin(pt.pos.y * 2.3f + m_simTime * 3.7f + pt.pos.z);
+                    float ty = std::cos(pt.pos.x * 2.1f - m_simTime * 2.9f + pt.pos.z * 1.4f);
+                    float tz = std::cos(pt.pos.y * 2.5f + m_simTime * 3.3f - pt.pos.x);
+                    pt.vel.x += tx * em.turbulence * dt * 2.4f;
+                    pt.vel.y += ty * em.turbulence * dt * 1.4f;
+                    pt.vel.z += tz * em.turbulence * dt * 2.4f;
+                }
+                if (std::fabs(em.vortexStrength) > 0.01f) {
+                    float dx = pt.pos.x - em.pos.x;
+                    float dz = pt.pos.z - em.pos.z;
+                    float invR = 1.0f / std::max(0.45f, std::sqrt(dx * dx + dz * dz));
+                    pt.vel.x += (-dz * invR) * em.vortexStrength * dt * 1.8f;
+                    pt.vel.z += ( dx * invR) * em.vortexStrength * dt * 1.8f;
+                }
+                if (em.drag > 0.001f) {
+                    float damp = RMJ_MAX(0.0f, 1.0f - em.drag * dt);
+                    pt.vel = rmj_v3_scale(pt.vel, damp);
+                }
+
                 pt.pos = rmj_v3_add(pt.pos, rmj_v3_scale(pt.vel, dt));
+
+                if (em.groundBounce > 0.01f && pt.pos.y < 0.05f && pt.vel.y < 0.0f) {
+                    pt.pos.y = 0.05f;
+                    pt.vel.y = -pt.vel.y * em.groundBounce;
+                    pt.vel.x *= 0.85f;
+                    pt.vel.z *= 0.85f;
+                }
                 ++k;
             }
             if (em.active && em.spawnRate > 0.1f) {
@@ -131,7 +218,7 @@ public:
                 int n = (int)em.spawnAccum;
                 if (n > 0) {
                     em.spawnAccum -= (float)n;
-                    burstEmitter(i, std::min(n, 8));
+                    burstEmitter(i, std::min(n, 12));
                 }
             }
         }
@@ -169,6 +256,7 @@ private:
     std::vector<VfxEmitter> m_emitters;
     u32 m_nextId = 1;
     u32 m_rng = 0x9E3779B9U;
+    float m_simTime = 0.0f;
 };
 
 /**
@@ -316,11 +404,18 @@ public:
         auto* addRow = new QHBoxLayout();
         addRow->setSpacing(4);
         m_presetCombo = new QComboBox(leftCard);
-        m_presetCombo->addItem("Torch Fire",    "fire");
-        m_presetCombo->addItem("Sparks / Weld", "sparks");
-        m_presetCombo->addItem("Smoke Plume",   "smoke");
-        m_presetCombo->addItem("Plasma Portal", "portal");
-        m_presetCombo->addItem("Snowfall",      "snow");
+        m_presetCombo->addItem("Torch Fire",      "fire");
+        m_presetCombo->addItem("Explosion Blast", "explosion");
+        m_presetCombo->addItem("Lightning Arc",   "lightning");
+        m_presetCombo->addItem("Storm Rain",      "rain");
+        m_presetCombo->addItem("Cosmic Nebula",   "nebula");
+        m_presetCombo->addItem("Waterfall Mist",  "waterfall");
+        m_presetCombo->addItem("Nitro Exhaust",   "nitro");
+        m_presetCombo->addItem("Fireflies",       "fireflies");
+        m_presetCombo->addItem("Sparks / Weld",   "sparks");
+        m_presetCombo->addItem("Smoke Plume",     "smoke");
+        m_presetCombo->addItem("Plasma Portal",   "portal");
+        m_presetCombo->addItem("Snowfall",        "snow");
         auto* addBtn = new QPushButton("+ Spawn VFX", leftCard);
         addBtn->setObjectName("accentBtn");
         connect(addBtn, &QPushButton::clicked, this, [this]() {
@@ -395,11 +490,19 @@ public:
         connect(m_activeCheck, &QCheckBox::toggled, this, [this](bool) { applyEdits(); });
         fl->addRow("State:", m_activeCheck);
 
+        m_styleCombo = new QComboBox(rightCard);
+        m_styleCombo->addItem("Additive Glow Sprite", (int)VfxRenderStyle::AdditiveGlow);
+        m_styleCombo->addItem("Motion-Stretched Ribbon", (int)VfxRenderStyle::MotionStreak);
+        m_styleCombo->addItem("Electric Lightning Arcs", (int)VfxRenderStyle::LightningArc);
+        m_styleCombo->addItem("Volumetric Soft Cloud", (int)VfxRenderStyle::SoftCloud);
+        connect(m_styleCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { applyEdits(); });
+        fl->addRow("Renderer:", m_styleCombo);
+
         auto* posRow = new QHBoxLayout();
         posRow->setSpacing(4);
-        m_posX = new ScrubDoubleSpinBox(rightCard); m_posX->setRange(-200, 200); m_posX->setObjectName("axisX");
+        m_posX = new ScrubDoubleSpinBox(rightCard); m_posX->setRange(-500, 500); m_posX->setObjectName("axisX");
         m_posY = new ScrubDoubleSpinBox(rightCard); m_posY->setRange(-50, 200);  m_posY->setObjectName("axisY");
-        m_posZ = new ScrubDoubleSpinBox(rightCard); m_posZ->setRange(-200, 200); m_posZ->setObjectName("axisZ");
+        m_posZ = new ScrubDoubleSpinBox(rightCard); m_posZ->setRange(-500, 500); m_posZ->setObjectName("axisZ");
         for (auto* sp : {m_posX, m_posY, m_posZ}) {
             sp->setSingleStep(0.25);
             sp->setMinimumWidth(52);
@@ -410,8 +513,8 @@ public:
 
         m_rateSpin = new ScrubDoubleSpinBox(rightCard); m_rateSpin->setRange(1.0, 200.0);
         m_lifeSpin = new ScrubDoubleSpinBox(rightCard); m_lifeSpin->setRange(0.2, 10.0);
-        m_speedSpin= new ScrubDoubleSpinBox(rightCard); m_speedSpin->setRange(0.1, 20.0);
-        m_gravSpin = new ScrubDoubleSpinBox(rightCard); m_gravSpin->setRange(-20.0, 20.0);
+        m_speedSpin= new ScrubDoubleSpinBox(rightCard); m_speedSpin->setRange(0.1, 25.0);
+        m_gravSpin = new ScrubDoubleSpinBox(rightCard); m_gravSpin->setRange(-25.0, 25.0);
         for (auto* sp : {m_rateSpin, m_lifeSpin, m_speedSpin, m_gravSpin}) {
             sp->setMinimumWidth(62);
             connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { applyEdits(); });
@@ -428,8 +531,28 @@ public:
         kinRow->addWidget(new QLabel("Grav:", rightCard)); kinRow->addWidget(m_gravSpin, 1);
         fl->addRow("Forces:", kinRow);
 
+        m_turbSpin   = new ScrubDoubleSpinBox(rightCard); m_turbSpin->setRange(0.0, 10.0); m_turbSpin->setSingleStep(0.1);
+        m_vortexSpin = new ScrubDoubleSpinBox(rightCard); m_vortexSpin->setRange(-12.0, 12.0); m_vortexSpin->setSingleStep(0.25);
+        m_dragSpin   = new ScrubDoubleSpinBox(rightCard); m_dragSpin->setRange(0.0, 5.0); m_dragSpin->setSingleStep(0.1);
+        m_bounceSpin = new ScrubDoubleSpinBox(rightCard); m_bounceSpin->setRange(0.0, 1.0); m_bounceSpin->setSingleStep(0.05);
+        for (auto* sp : {m_turbSpin, m_vortexSpin, m_dragSpin, m_bounceSpin}) {
+            sp->setMinimumWidth(62);
+            connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { applyEdits(); });
+        }
+        auto* fieldRow1 = new QHBoxLayout();
+        fieldRow1->setSpacing(6);
+        fieldRow1->addWidget(new QLabel("Curl:", rightCard));   fieldRow1->addWidget(m_turbSpin, 1);
+        fieldRow1->addWidget(new QLabel("Vortex:", rightCard)); fieldRow1->addWidget(m_vortexSpin, 1);
+        fl->addRow("Fields:", fieldRow1);
+
+        auto* fieldRow2 = new QHBoxLayout();
+        fieldRow2->setSpacing(6);
+        fieldRow2->addWidget(new QLabel("Drag:", rightCard));   fieldRow2->addWidget(m_dragSpin, 1);
+        fieldRow2->addWidget(new QLabel("Bounce:", rightCard)); fieldRow2->addWidget(m_bounceSpin, 1);
+        fl->addRow("Collide:", fieldRow2);
+
         m_sizeSpin   = new ScrubDoubleSpinBox(rightCard); m_sizeSpin->setRange(0.05, 3.0); m_sizeSpin->setSingleStep(0.05);
-        m_spreadSpin = new ScrubDoubleSpinBox(rightCard); m_spreadSpin->setRange(0.0, 5.0); m_spreadSpin->setSingleStep(0.1);
+        m_spreadSpin = new ScrubDoubleSpinBox(rightCard); m_spreadSpin->setRange(0.0, 8.0); m_spreadSpin->setSingleStep(0.1);
         m_sizeSpin->setMinimumWidth(62);
         m_spreadSpin->setMinimumWidth(62);
         connect(m_sizeSpin,   QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { applyEdits(); });
@@ -493,17 +616,22 @@ private:
         m_locking = true;
         if (m_overview) m_overview->setSelectedIndex(r);
         bool valid = (m_mgr && r >= 0 && r < (int)m_mgr->emitters().size());
-        QWidget* const widgets[] = {m_activeCheck, m_posX, m_posY, m_posZ, m_rateSpin, m_lifeSpin,
-                                    m_speedSpin, m_gravSpin, m_sizeSpin, m_spreadSpin, m_colStartBtn, m_colEndBtn};
+        QWidget* const widgets[] = {m_activeCheck, m_styleCombo, m_posX, m_posY, m_posZ,
+                                    m_rateSpin, m_lifeSpin, m_speedSpin, m_gravSpin,
+                                    m_turbSpin, m_vortexSpin, m_dragSpin, m_bounceSpin,
+                                    m_sizeSpin, m_spreadSpin, m_colStartBtn, m_colEndBtn};
         for (QWidget* w : widgets) {
-            w->setEnabled(valid);
+            if (w) w->setEnabled(valid);
         }
         if (valid) {
             const VfxEmitter& em = m_mgr->emitters()[r];
             m_activeCheck->setChecked(em.active);
+            if (m_styleCombo) m_styleCombo->setCurrentIndex(std::clamp((int)em.renderStyle, 0, 3));
             m_posX->setValue(em.pos.x); m_posY->setValue(em.pos.y); m_posZ->setValue(em.pos.z);
             m_rateSpin->setValue(em.spawnRate); m_lifeSpin->setValue(em.lifetime);
             m_speedSpin->setValue(em.speed); m_gravSpin->setValue(em.gravity);
+            m_turbSpin->setValue(em.turbulence); m_vortexSpin->setValue(em.vortexStrength);
+            m_dragSpin->setValue(em.drag); m_bounceSpin->setValue(em.groundBounce);
             m_sizeSpin->setValue(em.baseSize); m_spreadSpin->setValue(em.spread);
             m_colStartBtn->setStyleSheet(QString("background:%1; color:#111; font-weight:700;").arg(em.startColor.name()));
             m_colEndBtn->setStyleSheet(QString("background:%1; color:#fff; font-weight:700;").arg(em.endColor.name()));
@@ -517,11 +645,16 @@ private:
         if (r < 0 || r >= (int)m_mgr->emitters().size()) return;
         VfxEmitter& em = m_mgr->emitters()[r];
         em.active = m_activeCheck->isChecked();
+        if (m_styleCombo) em.renderStyle = (VfxRenderStyle)m_styleCombo->currentData().toInt();
         em.pos = rmj_v3((f32)m_posX->value(), (f32)m_posY->value(), (f32)m_posZ->value());
         em.spawnRate = (float)m_rateSpin->value();
         em.lifetime  = (float)m_lifeSpin->value();
         em.speed     = (float)m_speedSpin->value();
         em.gravity   = (float)m_gravSpin->value();
+        em.turbulence = (float)m_turbSpin->value();
+        em.vortexStrength = (float)m_vortexSpin->value();
+        em.drag      = (float)m_dragSpin->value();
+        em.groundBounce = (float)m_bounceSpin->value();
         em.baseSize  = (float)m_sizeSpin->value();
         em.spread    = (float)m_spreadSpin->value();
         if (m_overview) m_overview->update();
@@ -547,6 +680,7 @@ private:
     QComboBox* m_presetCombo = nullptr;
     QListWidget* m_list = nullptr;
     QCheckBox* m_activeCheck = nullptr;
+    QComboBox* m_styleCombo = nullptr;
     QDoubleSpinBox* m_posX = nullptr;
     QDoubleSpinBox* m_posY = nullptr;
     QDoubleSpinBox* m_posZ = nullptr;
@@ -554,6 +688,10 @@ private:
     QDoubleSpinBox* m_lifeSpin = nullptr;
     QDoubleSpinBox* m_speedSpin = nullptr;
     QDoubleSpinBox* m_gravSpin = nullptr;
+    QDoubleSpinBox* m_turbSpin = nullptr;
+    QDoubleSpinBox* m_vortexSpin = nullptr;
+    QDoubleSpinBox* m_dragSpin = nullptr;
+    QDoubleSpinBox* m_bounceSpin = nullptr;
     QDoubleSpinBox* m_sizeSpin = nullptr;
     QDoubleSpinBox* m_spreadSpin = nullptr;
     QPushButton* m_colStartBtn = nullptr;

@@ -142,6 +142,48 @@ rmj_physics_stats rmj_physics_get_stats(const rmj_physics_world* world);
 void rmj_physics_set_gravity(rmj_physics_world* world, rmj_vec3 gravity);
 rmj_vec3 rmj_physics_get_gravity(const rmj_physics_world* world);
 
+/* Chaos 4-Wheel Raycast Suspension Vehicle Physics */
+typedef struct rmj_vehicle_wheel {
+    rmj_vec3 local_offset;
+    bool is_front_steer;
+    bool is_driven;
+    f32 compression;
+    f32 prev_length;
+    f32 spin_angle;
+    f32 steer_angle;
+    bool grounded;
+    rmj_vec3 contact_point;
+} rmj_vehicle_wheel;
+
+typedef struct rmj_vehicle {
+    u32 chassis_body_id;
+    rmj_vehicle_wheel wheels[4];
+    f32 wheel_radius;
+    f32 suspension_rest;
+    f32 spring_stiffness;
+    f32 spring_damping;
+    f32 max_engine_force;
+    f32 max_brake_force;
+    f32 max_steer_rad;
+    f32 throttle;
+    f32 steering;
+    bool handbrake;
+    bool nitro_boost;
+    f32 speed_mps;
+    f32 rpm;
+    i32 gear;
+} rmj_vehicle;
+
+void rmj_vehicle_init(rmj_vehicle* v, u32 chassis_body_id, bool offroad_truck);
+void rmj_vehicle_set_input(rmj_vehicle* v, f32 throttle, f32 steering, bool handbrake, bool nitro_boost);
+void rmj_vehicle_step(
+    rmj_vehicle* v,
+    rmj_physics_world* world,
+    f32 dt,
+    f32 (*sample_terrain)(const void*, f32, f32),
+    const void* terrain_ctx
+);
+
 #ifdef __cplusplus
 }
 #endif

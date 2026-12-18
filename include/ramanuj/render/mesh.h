@@ -9,7 +9,7 @@ extern "C" {
 
 #define RMJ_MESH_NAME_LEN    64
 #define RMJ_MESH_PATH_LEN    256
-#define RMJ_MAX_CUSTOM_MESHES 64u
+#define RMJ_MAX_CUSTOM_MESHES 256u
 #define RMJ_MAX_MESH_VERTS   262144u
 #define RMJ_MAX_MESH_INDICES 786432u
 
@@ -67,6 +67,15 @@ bool rmj_mesh_build_metahuman(const rmj_metahuman_dna* dna, rmj_mesh_asset* out_
 
 /* Procedural articulated 7-bone humanoid character mesh (bind pose aligned with rmj_npc_bone_id) */
 bool rmj_mesh_build_skinned_biped(rmj_mesh_asset* out_mesh);
+
+/* Open-World & Vehicle Prefab Mesh Generators */
+bool rmj_mesh_build_car_body(bool truck_mode, rmj_mesh_asset* out_mesh);
+bool rmj_mesh_build_wheel(f32 radius, f32 width, rmj_mesh_asset* out_mesh);
+bool rmj_mesh_build_tree(bool pine_mode, f32 height, rmj_mesh_asset* out_mesh);
+bool rmj_mesh_build_boulder(f32 radius, u32 seed, rmj_mesh_asset* out_mesh);
+bool rmj_mesh_build_ramp(f32 width, f32 height, f32 length, rmj_mesh_asset* out_mesh);
+bool rmj_mesh_build_bridge(f32 width, f32 length, rmj_mesh_asset* out_mesh);
+bool rmj_mesh_build_tower(f32 width, f32 height, u32 floors, rmj_mesh_asset* out_mesh);
 
 #ifdef __cplusplus
 }

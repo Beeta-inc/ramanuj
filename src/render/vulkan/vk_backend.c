@@ -363,8 +363,8 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
     /* Prepare Frame UBO, Cluster SSBO, and deduplicated per-draw descriptor sets */
     vk_mat_set_key set_cache[RMJ_VK_PBR_SETS_CAP];
     u32 set_cache_count = 0;
-    VkDescriptorSet draw_sets[256];
-    u32 draw_cap = RMJ_MIN(frame->visible_count, 256U);
+    VkDescriptorSet draw_sets[2048];
+    u32 draw_cap = RMJ_MIN(frame->visible_count, 2048U);
 
     if (!present_pt) {
         rmj_vk_frame_ubo ubo;

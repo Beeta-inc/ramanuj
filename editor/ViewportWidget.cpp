@@ -432,6 +432,130 @@ void ViewportWidget::syncEngineSize() {
     rmj_engine_resize(m_engine, w, h);
 }
 
+void ViewportWidget::setActiveVehicle(u32 chassisEntId, const u32 wheelEntIds[4], const rmj_vehicle& veh) {
+    m_vehChassisId = chassisEntId;
+    for (int i = 0; i < 4; ++i) m_vehWheelIds[i] = wheelEntIds ? wheelEntIds[i] : 0U;
+    m_vehicle = veh;
+    m_hasVehicle = (chassisEntId != 0U && m_vehicle.chassis_body_id != 0U);
+    requestRedraw(2);
+}
+
+void ViewportWidget::clearActiveVehicle() {
+    bool wasDrive = m_driveMode;
+    m_hasVehicle = false;
+    m_driveMode = false;
+    m_vehChassisId = 0U;
+    for (int i = 0; i < 4; ++i) m_vehWheelIds[i] = 0U;
+    std::memset(&m_vehicle, 0, sizeof(m_vehicle));
+    std::memset(m_driveKeys, 0, sizeof(m_driveKeys));
+    if (wasDrive) emit driveModeToggled(false);
+}
+
+bool ViewportWidget::autoDetectActiveVehicle() {
+    if (!m_engine) return false;
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
+    if (!map) return false;
+
+    u32 targetChassis = 0U;
+    if (m_selection.type == EditorSelType::Entity && m_selection.id != 0U) {
+        int sIdx = findEntityIndexById(map, m_selection.id);
+        if (sIdx >= 0) {
+            const rmj_map_entity& se = map->entities[sIdx];
+            if (std::strncmp(se.name, "SportsCar", 9) == 0 || std::strncmp(se.name, "Offroad", 7) == 0) {
+                targetChassis = se.id;
+            } else if (std::strncmp(se.name, "Wheel_", 6) == 0 && se.parent_id != 0U) {
+                targetChassis = se.parent_id;
+            }
+        }
+    }
+
+    int chIdx = (targetChassis != 0U) ? findEntityIndexById(map, targetChassis) : -1;
+    if (chIdx < 0) {
+        for (u32 i = 0; i < map->entity_count; ++i) {
+            const char* nm = map->entities[i].name;
+            if (std::strncmp(nm, "SportsCar", 9) == 0 || std::strncmp(nm, "Offroad", 7) == 0) {
+                chIdx = (int)i;
+                targetChassis = map->entities[i].id;
+                break;
+            }
+        }
+    }
+    if (chIdx < 0) return false;
+
+    rmj_map_entity& ch = map->entities[chIdx];
+    ch.has_physics = true;
+    ch.is_static = false;
+    if (ch.mass < 200.0f) ch.mass = (std::strncmp(ch.name, "Offroad", 7) == 0) ? 1650.0f : 1180.0f;
+    if (ch.physics_body_id == 0U && phys) {
+        rmj_map_sync_entity_to_physics_ex(map, &ch, phys);
+    }
+    if (ch.physics_body_id == 0U) return false;
+
+    bool isTruck = (ch.mass > 1400.0f || std::strncmp(ch.name, "Offroad", 7) == 0);
+    rmj_vehicle veh{};
+    rmj_vehicle_init(&veh, ch.physics_body_id, isTruck);
+
+    u32 wIds[4]{};
+    static const char* kWheelTags[4] = {"Wheel_FL", "Wheel_FR", "Wheel_RL", "Wheel_RR"};
+    for (u32 i = 0; i < map->entity_count; ++i) {
+        const rmj_map_entity& we = map->entities[i];
+        if (we.parent_id != ch.id) continue;
+        for (int k = 0; k < 4; ++k) {
+            if (std::strncmp(we.name, kWheelTags[k], std::strlen(kWheelTags[k])) == 0) {
+                wIds[k] = we.id;
+            }
+        }
+    }
+    setActiveVehicle(ch.id, wIds, veh);
+    return true;
+}
+
+void ViewportWidget::setDriveMode(bool on) {
+    if (on) {
+        if (!autoDetectActiveVehicle() && !m_hasVehicle) {
+            m_driveMode = false;
+            emit driveModeToggled(false);
+            return;
+        }
+        m_driveMode = true;
+        std::memset(m_driveKeys, 0, sizeof(m_driveKeys));
+        setFocus();
+        requestRedraw(3);
+    } else {
+        m_driveMode = false;
+        std::memset(m_driveKeys, 0, sizeof(m_driveKeys));
+        requestRedraw(2);
+    }
+    emit driveModeToggled(m_driveMode);
+    update();
+}
+
+void ViewportWidget::stepActiveVehicle(f32 dt) {
+    if (!m_engine || !m_hasVehicle) return;
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
+    if (!map || !phys) return;
+
+    int chIdx = findEntityIndexById(map, m_vehChassisId);
+    if (chIdx < 0) {
+        clearActiveVehicle();
+        return;
+    }
+    rmj_map_entity& ch = map->entities[chIdx];
+    if (ch.physics_body_id == 0U) rmj_map_sync_entity_to_physics_ex(map, &ch, phys);
+    m_vehicle.chassis_body_id = ch.physics_body_id;
+
+    f32 throttle = (m_driveKeys[0] ? 1.0f : 0.0f) - (m_driveKeys[1] ? 1.0f : 0.0f);
+    f32 steer    = (m_driveKeys[2] ? 1.0f : 0.0f) - (m_driveKeys[3] ? 1.0f : 0.0f);
+    rmj_vehicle_set_input(&m_vehicle, throttle, steer, m_driveKeys[4], m_driveKeys[5]);
+
+    auto sampleTerrainFn = [](const void* ctx, f32 x, f32 z) -> f32 {
+        return rmj_map_sample_terrain_height(static_cast<const rmj_map*>(ctx), x, z);
+    };
+    rmj_vehicle_step(&m_vehicle, phys, dt, sampleTerrainFn, map);
+}
+
 void ViewportWidget::onTick() {
     if (!m_engine) return;
 
@@ -441,6 +565,9 @@ void ViewportWidget::onTick() {
             keysHeld = true;
             break;
         }
+    }
+    for (int dk = 0; dk < 6; ++dk) {
+        if (m_driveKeys[dk]) { keysHeld = true; break; }
     }
     bool mouseMoved = (std::fabs(m_input.mouse_dx) > 0.01f) || (std::fabs(m_input.mouse_dy) > 0.01f);
     bool interacting = m_input.mouse_right || m_orbitDragging || m_panDragging || (m_dragAxis >= 0) || keysHeld || mouseMoved;
@@ -471,9 +598,13 @@ void ViewportWidget::onTick() {
     rmj_engine_stats stats = rmj_engine_get_stats(m_engine);
     bool simPlaying = !rmj_engine_is_paused(m_engine);
     bool ptAccumulating = (m_shadingMode == ShadingMode::PathTrace) && (stats.pt_samples < 64U);
-    bool needRender = simPlaying || interacting || (m_forceRenderFrames > 0) || ptAccumulating;
+    bool driving = (m_driveMode && m_hasVehicle);
+    bool needRender = simPlaying || driving || interacting || (m_forceRenderFrames > 0) || ptAccumulating;
 
     if (needRender) {
+        if (driving) {
+            stepActiveVehicle(0.016f);
+        }
         rmj_input_state scaled = m_input;
         scaled.mouse_dx *= m_camSpeedMult;
         scaled.mouse_dy *= m_camSpeedMult;
@@ -481,7 +612,38 @@ void ViewportWidget::onTick() {
         m_input.mouse_dx = 0.0f;
         m_input.mouse_dy = 0.0f;
 
-        rmj_engine_step(m_engine, 0.016f);
+        if (driving && !simPlaying) {
+            rmj_engine_step_sim_only(m_engine, 0.016f);
+        } else {
+            rmj_engine_step(m_engine, 0.016f);
+        }
+        if (driving) {
+            rmj_map* map = rmj_engine_get_map(m_engine);
+            int chIdx = findEntityIndexById(map, m_vehChassisId);
+            if (map && chIdx >= 0) {
+                const rmj_map_entity& ch = map->entities[chIdx];
+                for (int w = 0; w < 4; ++w) {
+                    int wIdx = findEntityIndexById(map, m_vehWheelIds[w]);
+                    if (wIdx < 0) continue;
+                    const rmj_vehicle_wheel& vw = m_vehicle.wheels[w];
+                    f32 suspDrop = m_vehicle.suspension_rest * (1.0f - vw.compression) * 0.55f;
+                    rmj_vec3 localOff = rmj_v3(vw.local_offset.x, vw.local_offset.y - suspDrop, vw.local_offset.z);
+                    map->entities[wIdx].pos = rmj_v3_add(ch.pos, rmj_quat_rotate(ch.rot, localOff));
+                    rmj_quat qSteer = rmj_quat_from_axis_angle(rmj_v3(0, 1, 0), vw.steer_angle);
+                    rmj_quat qSpin  = rmj_quat_from_axis_angle(rmj_v3(1, 0, 0), -vw.spin_angle);
+                    map->entities[wIdx].rot = rmj_quat_mul(ch.rot, rmj_quat_mul(qSteer, qSpin));
+                }
+                if (!m_input.mouse_right && !m_orbitDragging && m_viewPreset == ViewPreset::Perspective) {
+                    rmj_vec3 fwd = rmj_v3_norm(rmj_quat_rotate(ch.rot, rmj_v3(0.0f, 0.0f, -1.0f)));
+                    f32 yaw = std::atan2(-fwd.x, -fwd.z);
+                    rmj_vec3 camTarget = rmj_v3_add(rmj_v3_sub(ch.pos, rmj_v3_scale(fwd, 8.6f)), rmj_v3(0.0f, 3.4f, 0.0f));
+                    f32 minTerrainY = rmj_map_sample_terrain_height(map, camTarget.x, camTarget.z) + 1.2f;
+                    if (camTarget.y < minTerrainY) camTarget.y = minTerrainY;
+                    rmj_engine_set_camera(m_engine, camTarget, yaw, -0.24f);
+                }
+                rmj_engine_mark_scene_dirty(m_engine);
+            }
+        }
         if (m_forceRenderFrames > 0) m_forceRenderFrames--;
 
         if (m_shadingMode != ShadingMode::Wireframe) {
@@ -510,7 +672,7 @@ void ViewportWidget::onTick() {
     }
 
     int nextDelayMs = 90;
-    if (simPlaying || interacting || m_forceRenderFrames > 0) {
+    if (simPlaying || driving || interacting || m_forceRenderFrames > 0) {
         nextDelayMs = isRtOrPt ? (m_rtFastPreviewActive ? 16 : 24) : 16;
     } else if (vfxActive) {
         nextDelayMs = 28;
@@ -533,7 +695,7 @@ void ViewportWidget::computeCameraMatrices(rmj_mat4& outView, rmj_mat4& outProj,
     f32 aspect = (f32)RMJ_MAX(1, width()) / (f32)RMJ_MAX(1, height());
     f32 fov = 60.0f * (RMJ_PI / 180.0f);
     outView = rmj_mat4_look_at(outPos, rmj_v3_add(outPos, fwd), up);
-    outProj = rmj_mat4_perspective(fov, aspect, 0.1f, 300.0f);
+    outProj = rmj_mat4_perspective(fov, aspect, 0.1f, 1200.0f);
 }
 
 bool ViewportWidget::projectWorldToScreen(rmj_vec3 wp, const rmj_mat4& vp, QPointF& outPt, float* outW) const {
@@ -818,35 +980,45 @@ EditorSelection ViewportWidget::pickActorAtScreen(const QPoint& pt) const {
 }
 
 void ViewportWidget::drawEditorGrid(QPainter& p, const rmj_mat4& vp, rmj_vec3 camPos) {
-    Q_UNUSED(camPos);
-    constexpr int HALF = 18;
-    for (int i = -HALF; i <= HALF; ++i) {
-        bool major = (i % 5 == 0);
-        if (i == 0) {
-            /* World X and Z axes */
-            QPointF x0, x1, z0, z1;
-            if (projectWorldToScreen(rmj_v3(-(float)HALF, 0.0f, 0.0f), vp, x0) &&
-                projectWorldToScreen(rmj_v3( (float)HALF, 0.0f, 0.0f), vp, x1)) {
-                p.setPen(QPen(QColor(220, 68, 68, 175), 1.5));
-                p.drawLine(x0, x1);
-            }
-            if (projectWorldToScreen(rmj_v3(0.0f, 0.0f, -(float)HALF), vp, z0) &&
-                projectWorldToScreen(rmj_v3(0.0f, 0.0f,  (float)HALF), vp, z1)) {
-                p.setPen(QPen(QColor(59, 130, 246, 175), 1.5));
-                p.drawLine(z0, z1);
-            }
-            continue;
-        }
-        p.setPen(QPen(major ? QColor(86, 94, 110, 120) : QColor(58, 64, 76, 68), major ? 1.1 : 0.8));
+    float camH = RMJ_MAX(2.0f, std::fabs(camPos.y));
+    float step = (camH > 45.0f) ? 8.0f : (camH > 18.0f ? 2.0f : 1.0f);
+    int halfCells = 24;
+    float cx = std::floor(camPos.x / step) * step;
+    float cz = std::floor(camPos.z / step) * step;
+    float minX = cx - (float)halfCells * step;
+    float maxX = cx + (float)halfCells * step;
+    float minZ = cz - (float)halfCells * step;
+    float maxZ = cz + (float)halfCells * step;
+
+    for (int i = -halfCells; i <= halfCells; ++i) {
+        float wx = cx + (float)i * step;
+        float wz = cz + (float)i * step;
+        bool major = ((int)std::llround(wx / step) % 5 == 0);
+        bool majorZ = ((int)std::llround(wz / step) % 5 == 0);
+
+        p.setPen(QPen(major ? QColor(86, 94, 110, 125) : QColor(58, 64, 76, 65), major ? 1.1 : 0.8));
         QPointF a, b;
-        if (projectWorldToScreen(rmj_v3((float)i, 0.0f, -(float)HALF), vp, a) &&
-            projectWorldToScreen(rmj_v3((float)i, 0.0f,  (float)HALF), vp, b)) {
+        if (projectWorldToScreen(rmj_v3(wx, 0.0f, minZ), vp, a) &&
+            projectWorldToScreen(rmj_v3(wx, 0.0f, maxZ), vp, b)) {
             p.drawLine(a, b);
         }
-        if (projectWorldToScreen(rmj_v3(-(float)HALF, 0.0f, (float)i), vp, a) &&
-            projectWorldToScreen(rmj_v3( (float)HALF, 0.0f, (float)i), vp, b)) {
+        p.setPen(QPen(majorZ ? QColor(86, 94, 110, 125) : QColor(58, 64, 76, 65), majorZ ? 1.1 : 0.8));
+        if (projectWorldToScreen(rmj_v3(minX, 0.0f, wz), vp, a) &&
+            projectWorldToScreen(rmj_v3(maxX, 0.0f, wz), vp, b)) {
             p.drawLine(a, b);
         }
+    }
+    /* World origin X and Z axes */
+    QPointF x0, x1, z0, z1;
+    if (projectWorldToScreen(rmj_v3(minX, 0.0f, 0.0f), vp, x0) &&
+        projectWorldToScreen(rmj_v3(maxX, 0.0f, 0.0f), vp, x1)) {
+        p.setPen(QPen(QColor(220, 68, 68, 175), 1.6));
+        p.drawLine(x0, x1);
+    }
+    if (projectWorldToScreen(rmj_v3(0.0f, 0.0f, minZ), vp, z0) &&
+        projectWorldToScreen(rmj_v3(0.0f, 0.0f, maxZ), vp, z1)) {
+        p.setPen(QPen(QColor(59, 130, 246, 175), 1.6));
+        p.drawLine(z0, z1);
     }
 }
 
@@ -1023,21 +1195,33 @@ void ViewportWidget::drawVfxParticles(QPainter& p, const rmj_mat4& vp) {
 
     struct DrawParticle {
         QPointF pt;
+        QPointF prevPt;
+        bool hasPrev;
         float depthW;
         float radiusPx;
         QColor color;
-        bool additive;
+        rmj_ui::VfxRenderStyle style;
     };
     std::vector<DrawParticle> drawList;
-    drawList.reserve(256);
+    drawList.reserve(512);
 
     for (size_t ei = 0; ei < emitters.size(); ++ei) {
         const auto& em = emitters[ei];
-        bool isSmokeOrSnow = (em.preset == "smoke" || em.preset == "snow");
+        bool softCloud = (em.renderStyle == rmj_ui::VfxRenderStyle::SoftCloud);
         for (const auto& pt : em.particles) {
             QPointF scr;
             float w = 1.0f;
             if (!projectWorldToScreen(pt.pos, vp, scr, &w) || w <= 0.12f) continue;
+            QPointF prevScr = scr;
+            bool hasPrev = false;
+            if (em.renderStyle == rmj_ui::VfxRenderStyle::MotionStreak ||
+                em.renderStyle == rmj_ui::VfxRenderStyle::LightningArc) {
+                rmj_vec3 tail = rmj_v3_sub(pt.pos, rmj_v3_scale(pt.vel, 0.055f));
+                float tw = 1.0f;
+                if (projectWorldToScreen(tail, vp, prevScr, &tw) && tw > 0.12f) {
+                    hasPrev = true;
+                }
+            }
             float t = RMJ_CLAMP(pt.age / RMJ_MAX(0.05f, pt.maxAge), 0.0f, 1.0f);
             float fade = (t < 0.15f) ? (t / 0.15f) : (1.0f - (t - 0.15f) / 0.85f);
             fade = RMJ_CLAMP(fade, 0.0f, 1.0f);
@@ -1045,9 +1229,9 @@ void ViewportWidget::drawVfxParticles(QPainter& p, const rmj_mat4& vp) {
             int r = (int)((1.0f - t) * em.startColor.red() + t * em.endColor.red());
             int g = (int)((1.0f - t) * em.startColor.green() + t * em.endColor.green());
             int b = (int)((1.0f - t) * em.startColor.blue() + t * em.endColor.blue());
-            int a = (int)(fade * (isSmokeOrSnow ? 175.0f : 235.0f));
-            float px = RMJ_CLAMP((pt.size * (float)height() * 0.55f) / w, 2.0f, 52.0f);
-            drawList.push_back({scr, w, px, QColor(r, g, b, a), !isSmokeOrSnow});
+            int a = (int)(fade * (softCloud ? 165.0f : 235.0f));
+            float px = RMJ_CLAMP((pt.size * (float)height() * 0.55f) / w, 1.8f, 64.0f);
+            drawList.push_back({scr, prevScr, hasPrev, w, px, QColor(r, g, b, a), em.renderStyle});
         }
     }
 
@@ -1056,15 +1240,49 @@ void ViewportWidget::drawVfxParticles(QPainter& p, const rmj_mat4& vp) {
     });
 
     p.save();
-    for (const auto& dp : drawList) {
-        p.setCompositionMode(dp.additive ? QPainter::CompositionMode_Plus : QPainter::CompositionMode_SourceOver);
-        QRadialGradient grad(dp.pt, dp.radiusPx);
-        grad.setColorAt(0.0, QColor(255, 255, 255, std::min(255, dp.color.alpha())));
-        grad.setColorAt(0.35, dp.color);
-        grad.setColorAt(1.0, QColor(dp.color.red(), dp.color.green(), dp.color.blue(), 0));
-        p.setPen(Qt::NoPen);
-        p.setBrush(grad);
-        p.drawEllipse(dp.pt, dp.radiusPx, dp.radiusPx);
+    for (size_t idx = 0; idx < drawList.size(); ++idx) {
+        const auto& dp = drawList[idx];
+        bool isSoft = (dp.style == rmj_ui::VfxRenderStyle::SoftCloud);
+        p.setCompositionMode(isSoft ? QPainter::CompositionMode_SourceOver : QPainter::CompositionMode_Plus);
+
+        if (dp.style == rmj_ui::VfxRenderStyle::MotionStreak && dp.hasPrev) {
+            QPen glowPen(QColor(dp.color.red(), dp.color.green(), dp.color.blue(), dp.color.alpha() / 2),
+                         std::max(2.2, (double)dp.radiusPx * 0.9), Qt::SolidLine, Qt::RoundCap);
+            p.setPen(glowPen);
+            p.drawLine(dp.prevPt, dp.pt);
+            QPen corePen(QColor(255, 255, 255, std::min(255, dp.color.alpha())),
+                         std::max(1.0, (double)dp.radiusPx * 0.35), Qt::SolidLine, Qt::RoundCap);
+            p.setPen(corePen);
+            p.drawLine(dp.prevPt, dp.pt);
+        } else if (dp.style == rmj_ui::VfxRenderStyle::LightningArc) {
+            QPointF pA = dp.hasPrev ? dp.prevPt : (dp.pt + QPointF(-dp.radiusPx * 1.4, -dp.radiusPx));
+            QPointF mid = QPointF((pA.x() + dp.pt.x()) * 0.5, (pA.y() + dp.pt.y()) * 0.5);
+            double jx = ((idx % 3 == 0) ? 1.0 : -1.0) * (double)dp.radiusPx * 0.75;
+            double jy = ((idx % 2 == 0) ? -1.0 : 1.0) * (double)dp.radiusPx * 0.65;
+            QPointF kink = mid + QPointF(jx, jy);
+            QPolygonF bolt;
+            bolt << pA << kink << dp.pt;
+            p.setPen(QPen(QColor(dp.color.red(), dp.color.green(), dp.color.blue(), dp.color.alpha() / 2),
+                          std::max(3.0, (double)dp.radiusPx * 0.8), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawPolyline(bolt);
+            p.setPen(QPen(QColor(245, 252, 255, std::min(255, dp.color.alpha())),
+                          1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawPolyline(bolt);
+        } else {
+            QRadialGradient grad(dp.pt, dp.radiusPx);
+            if (isSoft) {
+                grad.setColorAt(0.0, dp.color);
+                grad.setColorAt(0.55, QColor(dp.color.red(), dp.color.green(), dp.color.blue(), dp.color.alpha() / 2));
+                grad.setColorAt(1.0, QColor(dp.color.red(), dp.color.green(), dp.color.blue(), 0));
+            } else {
+                grad.setColorAt(0.0, QColor(255, 255, 255, std::min(255, dp.color.alpha())));
+                grad.setColorAt(0.35, dp.color);
+                grad.setColorAt(1.0, QColor(dp.color.red(), dp.color.green(), dp.color.blue(), 0));
+            }
+            p.setPen(Qt::NoPen);
+            p.setBrush(grad);
+            p.drawEllipse(dp.pt, dp.radiusPx, dp.radiusPx);
+        }
     }
 
     p.setCompositionMode(QPainter::CompositionMode_SourceOver);
@@ -1405,6 +1623,61 @@ void ViewportWidget::drawHudOverlay(QPainter& p) {
             p.drawText(rPill, Qt::AlignCenter, rtxt);
         }
 
+        if (m_driveMode && m_hasVehicle) {
+            f32 kmh = std::fabs(m_vehicle.speed_mps) * 3.6f;
+            int gear = m_vehicle.gear;
+            QString gearStr = (gear < 0) ? "R" : QString::number(gear);
+            bool nitro = m_driveKeys[5];
+            bool hbrake = m_driveKeys[4];
+
+            QRect dashRect(width() - 216, height() - 96, 204, 84);
+            p.setPen(QPen(nitro ? QColor(56, 189, 248, 240) : QColor(59, 130, 246, 210), 1.5));
+            p.setBrush(QColor(11, 15, 24, 228));
+            p.drawRoundedRect(dashRect, 8, 8);
+
+            QFont sfBig = font();
+            sfBig.setFamily("Monospace");
+            sfBig.setPointSize(20);
+            sfBig.setBold(true);
+            p.setFont(sfBig);
+            p.setPen(nitro ? QColor(125, 211, 252) : QColor(248, 250, 252));
+            p.drawText(QRect(dashRect.left() + 12, dashRect.top() + 8, 92, 34),
+                       Qt::AlignLeft | Qt::AlignVCenter, QString::number((int)std::round(kmh)));
+
+            QFont uf = font();
+            uf.setPointSize(8);
+            uf.setBold(true);
+            p.setFont(uf);
+            p.setPen(QColor(148, 163, 184));
+            p.drawText(QRect(dashRect.left() + 12, dashRect.top() + 42, 60, 14), Qt::AlignLeft, "KM/H");
+
+            QRect gearPill(dashRect.right() - 52, dashRect.top() + 10, 38, 34);
+            p.setPen(QPen(QColor(251, 191, 36, 220), 1.2));
+            p.setBrush(QColor(30, 36, 48, 220));
+            p.drawRoundedRect(gearPill, 6, 6);
+            p.setPen(QColor(253, 224, 71));
+            p.drawText(gearPill, Qt::AlignCenter, gearStr);
+
+            /* RPM bar */
+            f32 rpmNorm = RMJ_CLAMP((m_vehicle.rpm - 800.0f) / 7400.0f, 0.0f, 1.0f);
+            QRect rpmBg(dashRect.left() + 12, dashRect.bottom() - 22, 180, 10);
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(30, 36, 48));
+            p.drawRoundedRect(rpmBg, 4, 4);
+            QRect rpmFill(rpmBg.left(), rpmBg.top(), (int)(rpmBg.width() * rpmNorm), rpmBg.height());
+            p.setBrush(rpmNorm > 0.82f ? QColor(239, 68, 68) : (nitro ? QColor(56, 189, 248) : QColor(34, 197, 94)));
+            p.drawRoundedRect(rpmFill, 4, 4);
+
+            QFont nf = font();
+            nf.setPointSize(7);
+            nf.setBold(true);
+            p.setFont(nf);
+            p.setPen(nitro ? QColor(56, 189, 248) : (hbrake ? QColor(248, 113, 113) : QColor(148, 163, 184)));
+            QString badge = nitro ? "NITRO BOOST" : (hbrake ? "DRIFT / HANDBRAKE" : "WASD Drive · Space Drift · Shift Nitro · Esc Exit");
+            p.drawText(QRect(dashRect.left() + 8, dashRect.top() + 56, 190, 14), Qt::AlignLeft,
+                       hfm.elidedText(badge, Qt::ElideRight, 188));
+        }
+
         if (map && map->entity_count == 0U && map->terrain_vert_count == 0U && !m_dragFileHover) {
             QRect heroCard(width() / 2 - 216, height() / 2 - 66, 432, 130);
             p.setPen(QPen(QColor(46, 86, 152, 215), 1.2));
@@ -1604,6 +1877,16 @@ void ViewportWidget::keyPressEvent(QKeyEvent* event) {
         emit duplicateRequested();
         return;
     }
+    if (m_driveMode && m_hasVehicle && !m_input.mouse_right) {
+        int ek = event->key();
+        if (ek == Qt::Key_Escape) { setDriveMode(false); return; }
+        if (ek == Qt::Key_W || ek == Qt::Key_Up)    { m_driveKeys[0] = true; requestRedraw(2); return; }
+        if (ek == Qt::Key_S || ek == Qt::Key_Down)  { m_driveKeys[1] = true; requestRedraw(2); return; }
+        if (ek == Qt::Key_A || ek == Qt::Key_Left)  { m_driveKeys[2] = true; requestRedraw(2); return; }
+        if (ek == Qt::Key_D || ek == Qt::Key_Right) { m_driveKeys[3] = true; requestRedraw(2); return; }
+        if (ek == Qt::Key_Space) { m_driveKeys[4] = true; requestRedraw(2); return; }
+        if (ek == Qt::Key_Shift) { m_driveKeys[5] = true; requestRedraw(2); return; }
+    }
     bool noMods = (event->modifiers() == Qt::NoModifier || event->modifiers() == Qt::KeypadModifier);
     if (!m_input.mouse_right && noMods) {
         if (event->key() == Qt::Key_Q) { setGizmoMode(GizmoMode::Select); emit gizmoModeRequested(GizmoMode::Select); return; }
@@ -1641,6 +1924,15 @@ void ViewportWidget::keyPressEvent(QKeyEvent* event) {
 }
 
 void ViewportWidget::keyReleaseEvent(QKeyEvent* event) {
+    if (m_driveMode) {
+        int ek = event->key();
+        if (ek == Qt::Key_W || ek == Qt::Key_Up)    m_driveKeys[0] = false;
+        if (ek == Qt::Key_S || ek == Qt::Key_Down)  m_driveKeys[1] = false;
+        if (ek == Qt::Key_A || ek == Qt::Key_Left)  m_driveKeys[2] = false;
+        if (ek == Qt::Key_D || ek == Qt::Key_Right) m_driveKeys[3] = false;
+        if (ek == Qt::Key_Space) m_driveKeys[4] = false;
+        if (ek == Qt::Key_Shift) m_driveKeys[5] = false;
+    }
     rmj_key k = mapQtKey(event->key());
     if (k != RMJ_KEY_NONE) m_input.keys[k] = false;
     QWidget::keyReleaseEvent(event);

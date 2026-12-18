@@ -122,8 +122,8 @@ rmj_physics_world* rmj_physics_create(const rmj_physics_desc* desc) {
     rmj_physics_world* w = (rmj_physics_world*)rmj_calloc(RMJ_MEM_PHYSICS, 1, sizeof(rmj_physics_world));
     if (!w) return NULL;
 
-    w->max_bodies = (desc && desc->max_bodies) ? desc->max_bodies : 1024;
-    w->max_joints = (desc && desc->max_joints) ? desc->max_joints : 512;
+    w->max_bodies = (desc && desc->max_bodies) ? desc->max_bodies : 4096;
+    w->max_joints = (desc && desc->max_joints) ? desc->max_joints : 1024;
     w->gravity = desc ? desc->gravity : rmj_v3(0.0f, -9.81f, 0.0f);
     w->solver_iterations = (desc && desc->solver_iterations) ? desc->solver_iterations : 10;
     w->substeps = (desc && desc->substeps) ? desc->substeps : 4;
@@ -978,4 +978,152 @@ void rmj_physics_set_gravity(rmj_physics_world* world, rmj_vec3 gravity) {
 
 rmj_vec3 rmj_physics_get_gravity(const rmj_physics_world* world) {
     return world ? world->gravity : rmj_v3(0.0f, -9.81f, 0.0f);
+}
+
+void rmj_vehicle_init(rmj_vehicle* v, u32 chassis_body_id, bool offroad_truck) {
+    if (!v) return;
+    memset(v, 0, sizeof(*v));
+    v->chassis_body_id = chassis_body_id;
+    v->wheel_radius = offroad_truck ? 0.50f : 0.40f;
+    v->suspension_rest = offroad_truck ? 0.65f : 0.45f;
+    v->spring_stiffness = offroad_truck ? 38000.0f : 34000.0f;
+    v->spring_damping = offroad_truck ? 4800.0f : 4200.0f;
+    v->max_engine_force = offroad_truck ? 16500.0f : 19500.0f;
+    v->max_brake_force = 24000.0f;
+    v->max_steer_rad = 0.56f;
+    v->gear = 1;
+    v->rpm = 900.0f;
+
+    f32 track_x = offroad_truck ? 1.05f : 0.96f;
+    f32 front_z = -1.42f;
+    f32 rear_z = 1.42f;
+    f32 mount_y = -0.10f;
+
+    v->wheels[0].local_offset = rmj_v3(-track_x, mount_y, front_z);
+    v->wheels[0].is_front_steer = true;  v->wheels[0].is_driven = offroad_truck;
+    v->wheels[1].local_offset = rmj_v3( track_x, mount_y, front_z);
+    v->wheels[1].is_front_steer = true;  v->wheels[1].is_driven = offroad_truck;
+    v->wheels[2].local_offset = rmj_v3(-track_x, mount_y, rear_z);
+    v->wheels[2].is_front_steer = false; v->wheels[2].is_driven = true;
+    v->wheels[3].local_offset = rmj_v3( track_x, mount_y, rear_z);
+    v->wheels[3].is_front_steer = false; v->wheels[3].is_driven = true;
+    for (int i = 0; i < 4; ++i) v->wheels[i].prev_length = v->suspension_rest;
+}
+
+void rmj_vehicle_set_input(rmj_vehicle* v, f32 throttle, f32 steering, bool handbrake, bool nitro_boost) {
+    if (!v) return;
+    v->throttle = RMJ_CLAMP(throttle, -1.0f, 1.0f);
+    v->steering = RMJ_CLAMP(steering, -1.0f, 1.0f);
+    v->handbrake = handbrake;
+    v->nitro_boost = nitro_boost;
+}
+
+void rmj_vehicle_step(
+    rmj_vehicle* v,
+    rmj_physics_world* world,
+    f32 dt,
+    f32 (*sample_terrain)(const void*, f32, f32),
+    const void* terrain_ctx
+) {
+    if (!v || !world || dt <= 0.0f) return;
+    rmj_rigid_body* ch = rmj_physics_get_body(world, v->chassis_body_id);
+    if (!ch || ch->inv_mass <= 0.0f) return;
+    ch->flags &= ~RMJ_BODY_SLEEPING;
+
+    rmj_vec3 fwd = rmj_v3_norm(rmj_quat_rotate(ch->rot, rmj_v3(0.0f, 0.0f, -1.0f)));
+    rmj_vec3 up  = rmj_v3_norm(rmj_quat_rotate(ch->rot, rmj_v3(0.0f, 1.0f,  0.0f)));
+    rmj_vec3 right = rmj_v3_norm(rmj_quat_rotate(ch->rot, rmj_v3(1.0f, 0.0f, 0.0f)));
+    rmj_vec3 ray_dir = rmj_v3_scale(up, -1.0f);
+
+    f32 fwd_speed = rmj_v3_dot(ch->vel, fwd);
+    v->speed_mps = fwd_speed;
+    f32 abs_speed = fabsf(fwd_speed);
+    f32 steer_scale = 1.0f / (1.0f + abs_speed * 0.045f);
+    f32 steer_ang = v->steering * v->max_steer_rad * steer_scale;
+    f32 ray_len = v->suspension_rest + v->wheel_radius;
+
+    for (int i = 0; i < 4; ++i) {
+        rmj_vehicle_wheel* w = &v->wheels[i];
+        rmj_vec3 mount_w = rmj_v3_add(ch->pos, rmj_quat_rotate(ch->rot, w->local_offset));
+        rmj_ray ray = {mount_w, ray_dir, 0.0f, ray_len};
+        rmj_physics_hit hit = rmj_physics_raycast(world, ray, 0U, v->chassis_body_id);
+
+        f32 hit_dist = hit.hit ? hit.distance : (ray_len + 10.0f);
+        rmj_vec3 hit_pt = hit.point;
+        if (sample_terrain && terrain_ctx) {
+            f32 th = sample_terrain(terrain_ctx, mount_w.x, mount_w.z);
+            f32 td = mount_w.y - th;
+            if (td >= -0.35f && td < hit_dist) {
+                hit_dist = RMJ_MAX(0.0f, td);
+                hit_pt = rmj_v3(mount_w.x, th, mount_w.z);
+                hit.hit = true;
+            }
+        }
+
+        if (hit.hit && hit_dist <= ray_len) {
+            w->grounded = true;
+            w->contact_point = hit_pt;
+            f32 cur_len = RMJ_CLAMP(hit_dist - v->wheel_radius, 0.0f, v->suspension_rest);
+            f32 comp = RMJ_CLAMP(1.0f - (cur_len / RMJ_MAX(v->suspension_rest, 0.05f)), 0.0f, 1.0f);
+            f32 vel_spring = (w->prev_length - cur_len) / RMJ_MAX(dt, 1e-4f);
+            w->prev_length = cur_len;
+            w->compression = comp;
+
+            f32 susp_f = v->spring_stiffness * (v->suspension_rest - cur_len) + v->spring_damping * vel_spring;
+            susp_f = RMJ_CLAMP(susp_f, 0.0f, ch->mass * 32.0f);
+            rmj_physics_apply_impulse(world, v->chassis_body_id, rmj_v3_scale(up, susp_f * dt), mount_w);
+
+            f32 w_steer = w->is_front_steer ? steer_ang : 0.0f;
+            w->steer_angle = w_steer;
+            rmj_quat sq = rmj_quat_from_axis_angle(up, w_steer);
+            rmj_vec3 w_fwd = rmj_v3_norm(rmj_quat_rotate(sq, fwd));
+            rmj_vec3 w_right = rmj_v3_norm(rmj_quat_rotate(sq, right));
+
+            rmj_vec3 r_arm = rmj_v3_sub(mount_w, ch->pos);
+            rmj_vec3 pt_vel = rmj_v3_add(ch->vel, rmj_v3_cross(ch->ang_vel, r_arm));
+
+            /* Drive / Brake / Rolling resistance */
+            f32 drive_f = 0.0f;
+            if (w->is_driven) {
+                f32 boost = v->nitro_boost ? 1.85f : 1.0f;
+                if (fabsf(v->throttle) > 0.05f) {
+                    if (v->throttle * fwd_speed < -1.5f) {
+                        drive_f = v->throttle * v->max_brake_force * 0.35f;
+                    } else {
+                        drive_f = v->throttle * v->max_engine_force * boost * 0.35f;
+                    }
+                }
+            }
+            if (v->handbrake && !w->is_front_steer) {
+                drive_f += -RMJ_CLAMP(rmj_v3_dot(pt_vel, w_fwd), -10.0f, 10.0f) * ch->mass * 2.5f;
+            }
+            drive_f -= rmj_v3_dot(pt_vel, w_fwd) * 14.0f;
+            rmj_physics_apply_impulse(world, v->chassis_body_id, rmj_v3_scale(w_fwd, drive_f * dt), hit_pt);
+
+            /* Lateral cornering grip (reduced on handbrake rear axle for drifting) */
+            f32 lat_vel = rmj_v3_dot(pt_vel, w_right);
+            f32 grip = (v->handbrake && !w->is_front_steer) ? 2.2f : 8.5f;
+            f32 lat_f = -lat_vel * (ch->mass * 0.25f) * grip;
+            lat_f = RMJ_CLAMP(lat_f, -ch->mass * 18.0f, ch->mass * 18.0f);
+            rmj_physics_apply_impulse(world, v->chassis_body_id, rmj_v3_scale(w_right, lat_f * dt), mount_w);
+        } else {
+            w->grounded = false;
+            w->compression = 0.0f;
+            w->prev_length = v->suspension_rest;
+            w->steer_angle = w->is_front_steer ? steer_ang : 0.0f;
+        }
+        w->spin_angle += (fwd_speed / RMJ_MAX(v->wheel_radius, 0.1f)) * dt;
+    }
+
+    /* Gentle anti-roll / upright stabilizing torque */
+    if (up.y < 0.75f) {
+        rmj_vec3 corr = rmj_v3_cross(up, rmj_v3(0.0f, 1.0f, 0.0f));
+        ch->ang_vel = rmj_v3_add(ch->ang_vel, rmj_v3_scale(corr, 4.0f * dt));
+    }
+    ch->ang_vel = rmj_v3_scale(ch->ang_vel, RMJ_MAX(0.0f, 1.0f - 1.4f * dt));
+
+    f32 kmh = abs_speed * 3.6f;
+    v->gear = (v->throttle < -0.1f && fwd_speed < -0.5f) ? -1 : RMJ_CLAMP(1 + (int)(kmh / 26.0f), 1, 6);
+    f32 gear_frac = fmodf(kmh, 26.0f) / 26.0f;
+    v->rpm = RMJ_CLAMP(950.0f + gear_frac * 5600.0f + fabsf(v->throttle) * 1400.0f + (v->nitro_boost ? 900.0f : 0.0f), 850.0f, 8200.0f);
 }

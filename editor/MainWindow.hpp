@@ -84,6 +84,10 @@ public slots:
     void onGenerateSelectedLod();
     void onApplyPbrTexturePreset();
     void onOpenCommandPalette();
+    void onBuildOpenWorld(const QString& name, u32 gridSize, f32 cellSize, u32 biome);
+    void onStreamSubLevel();
+    void onToggleDriveMode(bool checked);
+    void onAtmosphereSettingsChanged();
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -190,6 +194,7 @@ private:
     QPushButton* m_tourBtn = nullptr;
     QPushButton* m_cmdPaletteBtn = nullptr;
     QPushButton* m_pieBtn = nullptr;
+    QPushButton* m_driveBtn = nullptr;
     QPushButton* m_playPauseBtn = nullptr;
     QComboBox* m_modeCombo = nullptr;
     QComboBox* m_scaleCombo = nullptr;
@@ -280,6 +285,15 @@ private:
     QLabel* m_todLabel = nullptr;
     QSlider* m_sunIntSlider = nullptr;
     QLabel* m_sunIntLabel = nullptr;
+    QSlider* m_sunAzimuthSlider = nullptr;
+    QLabel* m_sunAzimuthLabel = nullptr;
+    QCheckBox* m_autoDayCycleCheck = nullptr;
+    QSlider* m_fogSlider = nullptr;
+    QLabel* m_fogLabel = nullptr;
+    QSlider* m_cloudSlider = nullptr;
+    QLabel* m_cloudLabel = nullptr;
+    QComboBox* m_worldBiomeCombo = nullptr;
+    QComboBox* m_worldSizeCombo = nullptr;
     QDoubleSpinBox* m_csmLambdaSpin = nullptr;
     QSlider* m_ptBouncesSlider = nullptr;
     QLabel* m_ptBouncesLabel = nullptr;

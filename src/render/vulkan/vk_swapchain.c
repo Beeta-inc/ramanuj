@@ -392,7 +392,7 @@ bool rmj_vk_backend_readback_rgba8(rmj_vk_backend* vk, u8* out_rgba8, u32 width,
             out_rgba8[i * 4 + 0] = src[i * 4 + 2];
             out_rgba8[i * 4 + 1] = src[i * 4 + 1];
             out_rgba8[i * 4 + 2] = src[i * 4 + 0];
-            out_rgba8[i * 4 + 3] = 255;
+            out_rgba8[i * 4 + 3] = src[i * 4 + 3];
         }
     } else {
         memcpy(out_rgba8, src, sz);

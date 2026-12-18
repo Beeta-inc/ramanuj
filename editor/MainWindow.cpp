@@ -27,6 +27,7 @@
 #include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QKeySequence>
 #include <QMenu>
 #include <QMenuBar>
@@ -85,19 +86,27 @@ struct PlacePresetDef {
 };
 
 static const PlacePresetDef kPlacePresets[] = {
-    {"cube",        "Basic Shapes", "Static Cube",       "Textured architectural block (Static)"},
-    {"sphere",      "Basic Shapes", "Static Sphere",     "Smooth PBR UV sphere (Static)"},
-    {"capsule",     "Basic Shapes", "Capsule Primitive", "Humanoid / collision capsule"},
-    {"biped",       "Basic Shapes", "Skinned Biped Mesh","7-bone articulated biped mesh (Static)"},
-    {"plane",       "Basic Shapes", "Floor Plane Slab",  "Flat 10x10m ground plane slab"},
-    {"beacon",      "Lights",       "Emissive Beacon",   "HDR glowing studio panel"},
-    {"light_warm",  "Lights",       "Point Light (Warm)","36lm warm indoor tungsten light"},
-    {"light_cool",  "Lights",       "Point Light (Cool)","28lm cool rim/fill point light"},
-    {"crate_dyn",   "Physics Props","Dynamic Crate",     "2.5kg falling physics rigid box"},
-    {"chrome_dyn",  "Physics Props","Chrome Orb (Dyn)",  "8.0kg reflective rolling metallic sphere"},
-    {"npc_guard",   "AI & Pawns",   "AI Guard NPC",      "Multi-layer LOD patrol Guard"},
-    {"npc_raider",  "AI & Pawns",   "AI Raider NPC",     "Hostile Raider AI agent"},
-    {"npc_civ",     "AI & Pawns",   "AI Civilian NPC",   "Neutral town artisan AI"}
+    {"cube",        "Basic Shapes",    "Static Cube",          "Textured architectural block (Static)"},
+    {"sphere",      "Basic Shapes",    "Static Sphere",        "Smooth PBR UV sphere (Static)"},
+    {"capsule",     "Basic Shapes",    "Capsule Primitive",    "Humanoid / collision capsule"},
+    {"biped",       "Basic Shapes",    "Skinned Biped Mesh",   "7-bone articulated biped mesh (Static)"},
+    {"plane",       "Basic Shapes",    "Floor Plane Slab",     "Flat 10x10m ground plane slab"},
+    {"beacon",      "Lights",          "Emissive Beacon",      "HDR glowing studio panel"},
+    {"light_warm",  "Lights",          "Point Light (Warm)",   "36lm warm indoor tungsten light"},
+    {"light_cool",  "Lights",          "Point Light (Cool)",   "28lm cool rim/fill point light"},
+    {"crate_dyn",   "Physics Props",   "Dynamic Crate",        "2.5kg falling physics rigid box"},
+    {"chrome_dyn",  "Physics Props",   "Chrome Orb (Dyn)",     "8.0kg reflective rolling metallic sphere"},
+    {"car_sports",  "Vehicles & Stunts","Sports Car (Drivable)","Chaos 4-wheel suspension RWD/nitro car"},
+    {"car_truck",   "Vehicles & Stunts","Offroad 4x4 Truck",    "Lifted 4WD suspension offroad vehicle"},
+    {"ramp",        "Vehicles & Stunts","Stunt Jump Ramp",      "Inclined jump launch ramp prefab"},
+    {"bridge",      "Vehicles & Stunts","Truss Bridge Span",    "Arch truss roadway bridge deck"},
+    {"tower",       "Nature & Props",  "Watchtower Spire",     "Landmark lookout / beacon spire"},
+    {"tree_pine",   "Nature & Props",  "Pine Conifer Tree",    "Procedural multi-tier conifer tree"},
+    {"tree_oak",    "Nature & Props",  "Broadleaf Oak Tree",   "Branching broadleaf canopy tree"},
+    {"boulder",     "Nature & Props",  "Faceted Boulder",      "Natural hillside rock outcrop"},
+    {"npc_guard",   "AI & Pawns",      "AI Guard NPC",         "Multi-layer LOD patrol Guard"},
+    {"npc_raider",  "AI & Pawns",      "AI Raider NPC",        "Hostile Raider AI agent"},
+    {"npc_civ",     "AI & Pawns",      "AI Civilian NPC",      "Neutral town artisan AI"}
 };
 
 struct MaterialPresetDef {
@@ -219,6 +228,14 @@ QIcon makePlaceCategoryIcon(const char* category, const char* presetId) {
         bg = QColor(24, 58, 44);
         fg = QColor(52, 211, 153);
         glyph = "P";
+    } else if (std::strcmp(category, "Vehicles & Stunts") == 0) {
+        bg = QColor(68, 28, 36);
+        fg = QColor(248, 113, 113);
+        glyph = "CAR";
+    } else if (std::strcmp(category, "Nature & Props") == 0) {
+        bg = QColor(22, 54, 34);
+        fg = QColor(74, 222, 128);
+        glyph = "ENV";
     } else if (std::strcmp(category, "AI & Pawns") == 0) {
         bg = QColor(52, 34, 72);
         fg = QColor(192, 132, 252);
@@ -336,6 +353,16 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
     });
     connect(m_viewport, &ViewportWidget::contentDrawerShortcut, this, &MainWindow::onToggleContentDrawer);
     connect(m_viewport, &ViewportWidget::commandPaletteShortcut, this, &MainWindow::onOpenCommandPalette);
+    connect(m_viewport, &ViewportWidget::driveModeToggled, this, [this](bool on) {
+        if (m_driveBtn) {
+            const QSignalBlocker bd(m_driveBtn);
+            m_driveBtn->setChecked(on);
+            m_driveBtn->setText(on ? "Exit Car (Esc)" : "Drive Car");
+        }
+        statusBar()->showMessage(on
+            ? "DRIVING CHAOS VEHICLE — WASD/Arrows Steer · Space Handbrake/Drift · Shift Nitro · Esc Exit"
+            : "Edit Mode · Q/W/E/R · End Floor · Ctrl+Space Drawer");
+    });
     connect(m_viewport, &ViewportWidget::shadingModeRequested, this, [this](ViewportWidget::ShadingMode sm) {
         if (!m_modeCombo) return;
         const QSignalBlocker b(m_modeCombo);
@@ -546,6 +573,13 @@ void MainWindow::onOpenProjectHub() {
             case rmj_ui::ProjectTemplateChoice::DemoShowcase:
                 onResetDemo();
                 break;
+            case rmj_ui::ProjectTemplateChoice::OpenWorld: {
+                static const char* kBiomeNames[4] = {"alpine_valley", "desert_dunes", "cyber_city", "proving_grounds"};
+                uint32_t biome = dlg.selectedBiome();
+                QString wName = QString::fromUtf8(kBiomeNames[biome < 4u ? biome : 0u]);
+                onBuildOpenWorld(wName, dlg.selectedWorldGrid(), dlg.selectedCellSize(), biome);
+                break;
+            }
             case rmj_ui::ProjectTemplateChoice::OpenMapFile: {
                 QString mp = dlg.selectedFilePath();
                 if (!mp.isEmpty()) {
@@ -602,9 +636,13 @@ void MainWindow::setupMenusAndToolbar() {
     fileMenu->addAction("Project Hub (Zero Project / Templates)...", QKeySequence::New, this, &MainWindow::onOpenProjectHub);
     fileMenu->addAction("New Empty Level (Clean Canvas)", this, &MainWindow::onNewEmptyVoidMap);
     fileMenu->addAction("New Studio Floor Stage", this, &MainWindow::onNewStudioFloorMap);
+    fileMenu->addAction("Generate Vast Open World (Alpine 80x80)", this, [this]() {
+        onBuildOpenWorld("alpine_valley", 80u, 3.2f, 0u);
+    });
     fileMenu->addAction("Reset Demo Showcase", this, &MainWindow::onResetDemo);
     fileMenu->addSeparator();
     fileMenu->addAction("Open .rmjmap...", QKeySequence::Open, this, &MainWindow::onOpenMap);
+    fileMenu->addAction("Stream Sub-Level (.rmjmap additive)...", this, &MainWindow::onStreamSubLevel);
     fileMenu->addAction("Save .rmjmap...", QKeySequence::Save, this, &MainWindow::onSaveMap);
     fileMenu->addAction("Import 3D Mesh (.obj / .glb / .gltf)...", QKeySequence("Ctrl+I"), this, &MainWindow::onImportCustomMesh);
     fileMenu->addAction("Export Render (PPM)...", this, &MainWindow::onExportPpm);
@@ -693,8 +731,13 @@ void MainWindow::setupMenusAndToolbar() {
     levelMenu->addSeparator();
     levelMenu->addAction("New Blank Zero Project", this, &MainWindow::onNewEmptyVoidMap);
     levelMenu->addAction("New Studio Look-Dev Stage", this, &MainWindow::onNewStudioFloorMap);
+    levelMenu->addAction("Generate Open World: Alpine Valley (80x80)", this, [this]() { onBuildOpenWorld("alpine_valley", 80u, 3.2f, 0u); });
+    levelMenu->addAction("Generate Open World: Desert Dunes (80x80)", this, [this]() { onBuildOpenWorld("desert_dunes", 80u, 3.2f, 1u); });
+    levelMenu->addAction("Generate Open World: Cyber City (80x80)", this, [this]() { onBuildOpenWorld("cyber_city", 80u, 3.2f, 2u); });
+    levelMenu->addAction("Generate Open World: Stunt Proving Grounds (Huge 128x128)", this, [this]() { onBuildOpenWorld("proving_grounds", 128u, 4.0f, 3u); });
     levelMenu->addAction("Reset Demo Showcase", this, &MainWindow::onResetDemo);
     levelMenu->addSeparator();
+    levelMenu->addAction("Stream Sub-Level (.rmjmap additive)...", this, &MainWindow::onStreamSubLevel);
     levelMenu->addAction("Clear All Actors", this, &MainWindow::onClearScene);
     m_levelBtn->setMenu(levelMenu);
 
@@ -735,7 +778,7 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addWidget(m_editorModeCombo);
     tb->addSeparator();
 
-    /* Transport Bar (Play / Pause / Step) */
+    /* Transport Bar (Play / Drive Car / Pause / Step) */
     m_pieBtn = new QPushButton("Play PIE", tb);
     m_pieBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Play, Qt::white));
     m_pieBtn->setIconSize(QSize(13, 13));
@@ -744,6 +787,18 @@ void MainWindow::setupMenusAndToolbar() {
     m_pieBtn->setToolTip("Play In Editor: snapshots entire level and rolls back cleanly on Stop");
     connect(m_pieBtn, &QPushButton::toggled, this, &MainWindow::onPieToggled);
     tb->addWidget(m_pieBtn);
+
+    m_driveBtn = new QPushButton("Drive Car", tb);
+    m_driveBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Move, Qt::white));
+    m_driveBtn->setIconSize(QSize(13, 13));
+    m_driveBtn->setCheckable(true);
+    m_driveBtn->setStyleSheet(
+        "QPushButton { background-color: #1e3a5f; color: #e0f2fe; border: 1px solid #38bdf8; border-radius: 4px; padding: 3px 9px; font-weight: 600; }"
+        "QPushButton:checked { background-color: #0284c7; color: #ffffff; border: 1px solid #7dd3fc; }"
+    );
+    m_driveBtn->setToolTip("Possess selected or nearest Chaos 4-wheel Vehicle (WASD/Arrows Steer · Space Drift · Shift Nitro · Esc Exit)");
+    connect(m_driveBtn, &QPushButton::toggled, this, &MainWindow::onToggleDriveMode);
+    tb->addWidget(m_driveBtn);
 
     m_playPauseBtn = new QPushButton("Sim Paused", tb);
     m_playPauseBtn->setObjectName("canvasActionBtn");
@@ -840,6 +895,8 @@ void MainWindow::setupPlaceActorsDock() {
     m_placeCategoryCombo->addItem("Basic Shapes");
     m_placeCategoryCombo->addItem("Lights");
     m_placeCategoryCombo->addItem("Physics Props");
+    m_placeCategoryCombo->addItem("Vehicles & Stunts");
+    m_placeCategoryCombo->addItem("Nature & Props");
     m_placeCategoryCombo->addItem("AI & Pawns");
     vbox->addWidget(m_placeCategoryCombo);
 
@@ -1541,6 +1598,46 @@ void MainWindow::setupDetailsAndSystemsDock() {
     siRow->addWidget(m_sunIntSlider, 1); siRow->addWidget(m_sunIntLabel);
     sf->addRow("Sun Intensity:", siRow);
 
+    auto* azRow = new QHBoxLayout();
+    m_sunAzimuthSlider = new QSlider(Qt::Horizontal, worldTab);
+    m_sunAzimuthSlider->setRange(0, 360);
+    m_sunAzimuthSlider->setValue(25);
+    m_sunAzimuthLabel = new QLabel("25°", worldTab);
+    connect(m_sunAzimuthSlider, &QSlider::valueChanged, this, [this](int val) {
+        if (m_sunAzimuthLabel) m_sunAzimuthLabel->setText(QString("%1°").arg(val));
+        onAtmosphereSettingsChanged();
+    });
+    azRow->addWidget(m_sunAzimuthSlider, 1); azRow->addWidget(m_sunAzimuthLabel);
+    sf->addRow("Sun Azimuth:", azRow);
+
+    auto* fogRow = new QHBoxLayout();
+    m_fogSlider = new QSlider(Qt::Horizontal, worldTab);
+    m_fogSlider->setRange(0, 100);
+    m_fogSlider->setValue(24);
+    m_fogLabel = new QLabel("0.012", worldTab);
+    connect(m_fogSlider, &QSlider::valueChanged, this, [this](int val) {
+        if (m_fogLabel) m_fogLabel->setText(QString::number((double)val * 0.0005, 'f', 3));
+        onAtmosphereSettingsChanged();
+    });
+    fogRow->addWidget(m_fogSlider, 1); fogRow->addWidget(m_fogLabel);
+    sf->addRow("Atmospheric Fog:", fogRow);
+
+    auto* cldRow = new QHBoxLayout();
+    m_cloudSlider = new QSlider(Qt::Horizontal, worldTab);
+    m_cloudSlider->setRange(0, 100);
+    m_cloudSlider->setValue(45);
+    m_cloudLabel = new QLabel("45%", worldTab);
+    connect(m_cloudSlider, &QSlider::valueChanged, this, [this](int val) {
+        if (m_cloudLabel) m_cloudLabel->setText(QString("%1%").arg(val));
+        onAtmosphereSettingsChanged();
+    });
+    cldRow->addWidget(m_cloudSlider, 1); cldRow->addWidget(m_cloudLabel);
+    sf->addRow("Volumetric Clouds:", cldRow);
+
+    m_autoDayCycleCheck = new QCheckBox("Enable Dynamic Day/Night Cycle", worldTab);
+    connect(m_autoDayCycleCheck, &QCheckBox::toggled, this, [this](bool) { onAtmosphereSettingsChanged(); });
+    sf->addRow("Auto Sun Cycle:", m_autoDayCycleCheck);
+
     m_csmLambdaSpin = makeAxisSpin(worldTab, nullptr, 0.10, 0.95, 0.05);
     m_csmLambdaSpin->setValue(0.65);
     m_csmLambdaSpin->setToolTip("Practical CSM cascade split blend (0.1 linear .. 0.95 logarithmic)");
@@ -1554,6 +1651,38 @@ void MainWindow::setupDetailsAndSystemsDock() {
     m_csmTelemetryLabel = new QLabel("-", worldTab);
     m_csmTelemetryLabel->setWordWrap(true);
     sf->addRow("CSM Splits:", m_csmTelemetryLabel);
+
+    QFormLayout* owf = nullptr;
+    wv->addWidget(makeCollapsibleSection(worldTab, "Open World & Multi-Level Streaming", &owf, true));
+    m_worldBiomeCombo = new QComboBox(worldTab);
+    m_worldBiomeCombo->addItem("Alpine Valley (Forest + River)", 0);
+    m_worldBiomeCombo->addItem("Desert Dunes (Canyons + Bridges)", 1);
+    m_worldBiomeCombo->addItem("Cyber City (Towers + Neon Ramps)", 2);
+    m_worldBiomeCombo->addItem("Stunt Proving Grounds (Loops + Hills)", 3);
+    owf->addRow("World Biome:", m_worldBiomeCombo);
+
+    m_worldSizeCombo = new QComboBox(worldTab);
+    m_worldSizeCombo->addItem("Small (48x48 · 115m)", 48);
+    m_worldSizeCombo->addItem("Medium (80x80 · 256m)", 80);
+    m_worldSizeCombo->addItem("Huge (128x128 · 512m)", 128);
+    m_worldSizeCombo->setCurrentIndex(1);
+    owf->addRow("World Extent:", m_worldSizeCombo);
+
+    auto* owBtnsRow = new QHBoxLayout();
+    auto* genWorldBtn = new QPushButton("Generate World", worldTab);
+    genWorldBtn->setStyleSheet("background-color: #0284c7; color: #ffffff; font-weight: 700;");
+    auto* streamLvlBtn = new QPushButton("Stream Sub-Level...", worldTab);
+    connect(genWorldBtn, &QPushButton::clicked, this, [this]() {
+        static const char* kBiomes[4] = {"alpine_valley", "desert_dunes", "cyber_city", "proving_grounds"};
+        u32 biome = (u32)m_worldBiomeCombo->currentData().toUInt();
+        u32 gs = (u32)m_worldSizeCombo->currentData().toUInt();
+        f32 cs = (gs >= 128u) ? 4.0f : (gs >= 80u ? 3.2f : 2.4f);
+        onBuildOpenWorld(QString::fromUtf8(kBiomes[biome < 4u ? biome : 0u]), gs, cs, biome);
+    });
+    connect(streamLvlBtn, &QPushButton::clicked, this, &MainWindow::onStreamSubLevel);
+    owBtnsRow->addWidget(genWorldBtn);
+    owBtnsRow->addWidget(streamLvlBtn);
+    owf->addRow("Level Actions:", owBtnsRow);
 
     QFormLayout* hf = nullptr;
     wv->addWidget(makeCollapsibleSection(worldTab, "HDR Post-Process + Path Tracer", &hf, true));
@@ -2018,9 +2147,42 @@ void MainWindow::refreshAllPanels() {
     refreshPhysicsStats();
     refreshLightingAndHdrStats();
     refreshProfilerAndConsole();
+    if (rmj_map* map = rmj_engine_get_map(m_engine)) {
+        if (m_todSlider) {
+            const QSignalBlocker b(m_todSlider);
+            m_todSlider->setValue((int)std::round(RMJ_CLAMP(map->time_of_day_hours, 0.0f, 24.0f) * 10.0f));
+        }
+        if (m_sunAzimuthSlider) {
+            const QSignalBlocker b(m_sunAzimuthSlider);
+            int az = (int)std::round(map->sun_azimuth_deg) % 360;
+            if (az < 0) az += 360;
+            m_sunAzimuthSlider->setValue(az);
+            if (m_sunAzimuthLabel) m_sunAzimuthLabel->setText(QString("%1°").arg(az));
+        }
+        if (m_fogSlider) {
+            const QSignalBlocker b(m_fogSlider);
+            int fv = RMJ_CLAMP((int)std::round(map->fog_density / 0.0005f), 0, 100);
+            m_fogSlider->setValue(fv);
+            if (m_fogLabel) m_fogLabel->setText(QString::number((double)map->fog_density, 'f', 3));
+        }
+        if (m_cloudSlider) {
+            const QSignalBlocker b(m_cloudSlider);
+            int cv = RMJ_CLAMP((int)std::round(map->cloud_coverage * 100.0f), 0, 100);
+            m_cloudSlider->setValue(cv);
+            if (m_cloudLabel) m_cloudLabel->setText(QString("%1%").arg(cv));
+        }
+        if (m_autoDayCycleCheck) {
+            const QSignalBlocker b(m_autoDayCycleCheck);
+            m_autoDayCycleCheck->setChecked(map->auto_day_cycle);
+        }
+        if (m_todSlider) onTimeOfDayChanged(m_todSlider->value());
+    }
     if (m_materialGraphPanel) m_materialGraphPanel->refreshSlots();
     if (m_simPanel) m_simPanel->refreshEntityCombos();
-    if (m_viewport) m_viewport->requestRedraw(2);
+    if (m_viewport) {
+        if (!m_viewport->hasActiveVehicle()) m_viewport->autoDetectActiveVehicle();
+        m_viewport->requestRedraw(2);
+    }
 }
 
 void MainWindow::refreshOutliner() {
@@ -2935,6 +3097,25 @@ void MainWindow::onPlacePresetActor(const QString& presetId) {
         return;
     }
 
+    if (presetId == "car_sports" || presetId == "car_truck") {
+        bool isTruck = (presetId == "car_truck");
+        rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
+        rmj_vehicle veh{};
+        u32 wheelIds[4]{};
+        f32 gy = rmj_map_sample_terrain_height(map, pos.x, pos.z);
+        rmj_vec3 spawnP = rmj_v3(pos.x, RMJ_MAX(pos.y, gy + 1.0f), pos.z);
+        u32 chId = rmj_map_spawn_vehicle_prefab(map, phys, spawnP, isTruck, &veh, wheelIds);
+        if (chId != 0U) {
+            if (m_viewport) m_viewport->setActiveVehicle(chId, wheelIds, veh);
+            rmj_engine_mark_scene_dirty(m_engine);
+            selectActor({EditorSelType::Entity, chId});
+            refreshAllPanels();
+            logMessage(QString("Spawned drivable %1 (#%2) with 4-wheel Chaos suspension.")
+                           .arg(isTruck ? "Offroad 4x4 Truck" : "Sports Car").arg(chId));
+        }
+        return;
+    }
+
     rmj_map_entity ent{};
     std::snprintf(ent.name, sizeof(ent.name), "%s_%u", presetId.toUtf8().constData(), nextUniqueEntityId(map));
     ent.pos = pos;
@@ -2982,11 +3163,50 @@ void MainWindow::onPlacePresetActor(const QString& presetId) {
         ch.metallic = 0.96f;
         ch.ior = 2.4f;
         ent.material_id = rmj_map_add_material(map, &ch);
+    } else if (presetId == "ramp" || presetId == "bridge" || presetId == "tower" ||
+               presetId == "tree_pine" || presetId == "tree_oak" || presetId == "boulder") {
+        rmj_mesh_asset pm{};
+        bool built = false;
+        rmj_material mat{};
+        mat.ior = 1.5f;
+        if (presetId == "ramp") {
+            built = rmj_mesh_build_ramp(5.2f, 2.2f, 8.5f, &pm);
+            mat.albedo = {0.88f, 0.42f, 0.14f}; mat.roughness = 0.48f; mat.metallic = 0.22f;
+            std::snprintf(mat.name, sizeof(mat.name), "M_StuntRamp");
+        } else if (presetId == "bridge") {
+            built = rmj_mesh_build_bridge(4.8f, 16.0f, &pm);
+            mat.albedo = {0.52f, 0.56f, 0.62f}; mat.roughness = 0.42f; mat.metallic = 0.68f;
+            std::snprintf(mat.name, sizeof(mat.name), "M_TrussBridge");
+        } else if (presetId == "tower") {
+            built = rmj_mesh_build_tower(4.2f, 18.0f, 5u, &pm);
+            mat.albedo = {0.66f, 0.70f, 0.76f}; mat.roughness = 0.35f; mat.metallic = 0.72f;
+            std::snprintf(mat.name, sizeof(mat.name), "M_Watchtower");
+        } else if (presetId == "tree_pine" || presetId == "tree_oak") {
+            bool pine = (presetId == "tree_pine");
+            built = rmj_mesh_build_tree(pine, pine ? 7.2f : 6.0f, &pm);
+            mat.albedo = pine ? rmj_v3(0.14f, 0.36f, 0.18f) : rmj_v3(0.22f, 0.46f, 0.16f);
+            mat.roughness = 0.85f; mat.metallic = 0.0f;
+            std::snprintf(mat.name, sizeof(mat.name), pine ? "M_PineFoliage" : "M_OakFoliage");
+        } else {
+            built = rmj_mesh_build_boulder(1.8f, nextUniqueEntityId(map) * 73u + 19u, &pm);
+            mat.albedo = {0.42f, 0.40f, 0.38f}; mat.roughness = 0.88f; mat.metallic = 0.02f;
+            std::snprintf(mat.name, sizeof(mat.name), "M_RockBoulder");
+        }
+        if (built) {
+            ent.mesh_kind = RMJ_MESH_CUBE;
+            ent.custom_mesh_id = rmj_map_add_mesh(map, &pm);
+            ent.material_id = rmj_map_add_material(map, &mat);
+            rmj_mesh_asset_free(&pm);
+            f32 gy = rmj_map_sample_terrain_height(map, pos.x, pos.z);
+            ent.pos.y = RMJ_MAX(gy, 0.0f);
+        }
     } else {
         ent.mesh_kind = RMJ_MESH_CUBE;
     }
-    if (presetId != "plane" && presetId != "beacon") {
-        ent.pos.y = RMJ_MAX(ent.pos.y, 0.6f);
+    if (presetId != "plane" && presetId != "beacon" &&
+        presetId != "ramp" && presetId != "bridge" && presetId != "tower" &&
+        presetId != "tree_pine" && presetId != "tree_oak" && presetId != "boulder") {
+        ent.pos.y = RMJ_MAX(ent.pos.y, rmj_map_sample_terrain_height(map, ent.pos.x, ent.pos.z) + 0.6f);
     }
 
     m_undoStack->push(new CmdAddEntity(m_engine, ent, [this](EditorSelection sel) {
@@ -3138,12 +3358,107 @@ void MainWindow::onNewStudioFloorMap() {
 
 void MainWindow::onResetDemo() {
     if (isPieActive()) togglePiePlay(false);
+    if (m_viewport && m_viewport->isDriveMode()) m_viewport->setDriveMode(false);
     m_undoStack->clear();
     rmj_engine_reload_world(m_engine, rmj_map_build_default_demo());
     rmj_map* cur = rmj_engine_get_map(m_engine);
     selectActor(cur && cur->entity_count > 1 ? EditorSelection{EditorSelType::Entity, cur->entities[1].id} : EditorSelection{});
     refreshAllPanels();
     logMessage("Reset demo showcase arena.");
+}
+
+void MainWindow::onBuildOpenWorld(const QString& name, u32 gridSize, f32 cellSize, u32 biome) {
+    if (isPieActive()) togglePiePlay(false);
+    if (m_viewport) m_viewport->clearActiveVehicle();
+    m_undoStack->clear();
+
+    rmj_map* worldMap = rmj_map_build_open_world(
+        name.toUtf8().constData(),
+        gridSize,
+        cellSize,
+        biome,
+        0x52414D4Au + biome * 977u
+    );
+    if (!worldMap) return;
+
+    rmj_engine_reload_world(m_engine, worldMap);
+    rmj_map* cur = rmj_engine_get_map(m_engine);
+    rmj_engine_set_camera(m_engine, rmj_v3(0.0f, 8.5f, 22.0f), 0.0f, -0.22f);
+
+    if (m_viewport) {
+        m_viewport->autoDetectActiveVehicle();
+    }
+    u32 firstSel = (cur && cur->entity_count > 0) ? cur->entities[0].id : 0U;
+    if (cur) {
+        for (u32 i = 0; i < cur->entity_count; ++i) {
+            if (std::strncmp(cur->entities[i].name, "SportsCar", 9) == 0) {
+                firstSel = cur->entities[i].id;
+                break;
+            }
+        }
+    }
+    selectActor(firstSel != 0U ? EditorSelection{EditorSelType::Entity, firstSel} : EditorSelection{});
+    if (m_worldBiomeCombo) {
+        const QSignalBlocker bb(m_worldBiomeCombo);
+        int bi = m_worldBiomeCombo->findData((uint)biome);
+        if (bi >= 0) m_worldBiomeCombo->setCurrentIndex(bi);
+    }
+    refreshAllPanels();
+    f32 extentM = (f32)gridSize * cellSize;
+    logMessage(QString("Generated Vast Open World '%1' (%2x%2 grid · %3m · %4 actors) + Chaos 4-wheel vehicles. Click 'Drive Car' to drive!")
+                   .arg(name).arg(gridSize).arg(extentM, 0, 'f', 0).arg(cur ? cur->entity_count : 0U));
+}
+
+void MainWindow::onStreamSubLevel() {
+    rmj_map* dst = rmj_engine_get_map(m_engine);
+    rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
+    if (!dst) return;
+
+    QString path = QFileDialog::getOpenFileName(this, "Stream Sub-Level (.rmjmap additive)", QString(), "Ramanuj Map (*.rmjmap);;All Files (*)");
+    if (path.isEmpty()) return;
+
+    rmj_map* src = rmj_map_load(path.toUtf8().constData());
+    if (!src) {
+        QMessageBox::warning(this, "Stream Failed", "Could not load sub-level .rmjmap file.");
+        return;
+    }
+
+    bool okX = false, okZ = false;
+    double offX = QInputDialog::getDouble(this, "Sub-Level Streaming Offset", "World Offset X (meters):", 45.0, -500.0, 500.0, 1, &okX);
+    if (!okX) { rmj_map_destroy(src); return; }
+    double offZ = QInputDialog::getDouble(this, "Sub-Level Streaming Offset", "World Offset Z (meters):", 0.0, -500.0, 500.0, 1, &okZ);
+    if (!okZ) { rmj_map_destroy(src); return; }
+
+    u32 merged = rmj_map_merge_sublevel(dst, src, rmj_v3((f32)offX, 0.0f, (f32)offZ), phys);
+    rmj_map_destroy(src);
+    rmj_engine_mark_scene_dirty(m_engine);
+    refreshAllPanels();
+    logMessage(QString("Streamed Sub-Level '%1' at (%2m, %3m) -> merged %4 actors + lights/meshes.")
+                   .arg(QFileInfo(path).fileName()).arg(offX, 0, 'f', 1).arg(offZ, 0, 'f', 1).arg(merged));
+}
+
+void MainWindow::onToggleDriveMode(bool checked) {
+    if (!m_viewport) return;
+    if (checked && !m_viewport->autoDetectActiveVehicle()) {
+        onPlacePresetActor("car_sports");
+    }
+    m_viewport->setDriveMode(checked);
+    if (m_driveBtn) {
+        const QSignalBlocker bd(m_driveBtn);
+        m_driveBtn->setChecked(m_viewport->isDriveMode());
+        m_driveBtn->setText(m_viewport->isDriveMode() ? "Exit Car (Esc)" : "Drive Car");
+    }
+}
+
+void MainWindow::onAtmosphereSettingsChanged() {
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    if (map) {
+        if (m_sunAzimuthSlider) map->sun_azimuth_deg = (f32)m_sunAzimuthSlider->value();
+        if (m_fogSlider) map->fog_density = (f32)m_fogSlider->value() * 0.0005f;
+        if (m_cloudSlider) map->cloud_coverage = (f32)m_cloudSlider->value() * 0.01f;
+        if (m_autoDayCycleCheck) map->auto_day_cycle = m_autoDayCycleCheck->isChecked();
+    }
+    if (m_todSlider) onTimeOfDayChanged(m_todSlider->value());
 }
 
 void MainWindow::onOpenMap() {
@@ -3660,18 +3975,31 @@ void MainWindow::onTimeOfDayChanged(int value) {
     if (mm >= 60) { mm = 0; hh = (hh + 1) % 24; }
     m_todLabel->setText(QString("%1:%2").arg(hh, 2, 10, QChar('0')).arg(mm, 2, 10, QChar('0')));
 
+    f32 azDeg = m_sunAzimuthSlider ? (f32)m_sunAzimuthSlider->value() : (map ? map->sun_azimuth_deg : 25.0f);
+    f32 azRad = azDeg * (RMJ_PI / 180.0f);
     f32 sunAngle = ((hour - 6.0f) / 12.0f) * RMJ_PI;
     f32 elev = std::sin(sunAngle);
     f32 elevAbs = RMJ_MAX(0.08f, std::fabs(elev));
-    rmj_vec3 dir = rmj_v3_norm(rmj_v3(std::cos(sunAngle) * 0.85f, elevAbs, 0.42f));
+    rmj_vec3 visualDir = rmj_v3_norm(rmj_v3(
+        std::cos(sunAngle) * std::cos(azRad),
+        elev,
+        std::cos(sunAngle) * std::sin(azRad)
+    ));
+    rmj_vec3 dir = rmj_v3_norm(rmj_v3(visualDir.x, elevAbs, visualDir.z));
     f32 warmth = RMJ_CLAMP(1.0f - (elevAbs * 0.7f), 0.0f, 1.0f);
-    rmj_vec3 col = rmj_v3(1.0f, 0.96f - 0.24f * warmth, 0.92f - 0.44f * warmth);
-    f32 baseInt = (f32)m_sunIntSlider->value() / 10.0f;
-    f32 effInt = (elev > 0.0f) ? baseInt * (0.35f + 0.65f * elevAbs) : baseInt * 0.15f;
+    rmj_vec3 col = (elev > 0.0f)
+        ? rmj_v3(1.0f, 0.96f - 0.24f * warmth, 0.92f - 0.44f * warmth)
+        : rmj_v3(0.45f, 0.56f, 0.85f);
+    f32 baseInt = m_sunIntSlider ? ((f32)m_sunIntSlider->value() / 10.0f) : 3.2f;
+    f32 effInt = (elev > 0.0f) ? baseInt * (0.35f + 0.65f * elevAbs) : baseInt * 0.16f;
+
+    f32 fog = m_fogSlider ? ((f32)m_fogSlider->value() * 0.0005f) : (map ? map->fog_density : 0.012f);
+    f32 cloud = m_cloudSlider ? ((f32)m_cloudSlider->value() * 0.01f) : (map ? map->cloud_coverage : 0.45f);
 
     rmj_rhi* rhi = rmj_engine_get_rhi(m_engine);
     if (rhi) {
         rmj_rhi_set_sun(rhi, dir, col, effInt);
+        rmj_rhi_set_sky_params(rhi, visualDir, fog, cloud, (f32)m_uiRefreshCounter * 0.016f + hour * 20.0f);
         refreshLightingAndHdrStats();
         if (m_viewport) m_viewport->requestRedraw(2);
     }
@@ -4254,6 +4582,13 @@ void MainWindow::onContentItemActivated(QListWidgetItem* item) {
 
 void MainWindow::onFrameStepped() {
     m_uiRefreshCounter++;
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    if (map && map->auto_day_cycle && (m_uiRefreshCounter % 4) == 0) {
+        f32 nextHr = map->time_of_day_hours + 0.025f;
+        if (nextHr >= 24.0f) nextHr -= 24.0f;
+        map->time_of_day_hours = nextHr;
+        onTimeOfDayChanged((int)std::round(nextHr * 10.0f));
+    }
     rmj_render_mode mode = rmj_rhi_get_mode(rmj_engine_get_rhi(m_engine));
     if (m_modeCombo && m_modeCombo->currentIndex() != (int)mode) {
         const QSignalBlocker bm(m_modeCombo);

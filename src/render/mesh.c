@@ -1441,3 +1441,323 @@ bool rmj_mesh_build_skinned_biped(rmj_mesh_asset* out_mesh) {
     snprintf(def.name, sizeof(def.name), "SkinnedBiped");
     return rmj_mesh_build_metahuman(&def, out_mesh);
 }
+
+static void append_colored_box(
+    rmj_vertex* verts, u32* io_v,
+    u32* idxs, u32* io_i,
+    rmj_vec3 box_min, rmj_vec3 box_max,
+    rmj_vec4 color
+) {
+    u32 v_start = *io_v;
+    append_box_part(verts, io_v, idxs, io_i, box_min, box_max);
+    for (u32 v = v_start; v < *io_v; ++v) verts[v].color = color;
+}
+
+static void finalize_custom_mesh(rmj_mesh_asset* out_mesh, const char* name, rmj_vertex* verts, u32 vc, u32* idxs, u32 ic) {
+    out_mesh->vertices = (rmj_vertex*)rmj_realloc(RMJ_MEM_RENDER, verts, sizeof(rmj_vertex) * vc);
+    out_mesh->vertex_count = vc;
+    out_mesh->indices = (u32*)rmj_realloc(RMJ_MEM_RENDER, idxs, sizeof(u32) * ic);
+    out_mesh->index_count = ic;
+    snprintf(out_mesh->name, sizeof(out_mesh->name), "%s", name);
+    rmj_mesh_recompute_bounds(out_mesh);
+    rmj_mesh_optimize_vertex_cache(out_mesh);
+}
+
+bool rmj_mesh_build_car_body(bool truck_mode, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(384, 576, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    rmj_vec4 bodyCol = truck_mode ? rmj_v4(0.18f, 0.42f, 0.68f, 1.0f) : rmj_v4(0.86f, 0.16f, 0.18f, 1.0f);
+    rmj_vec4 trimCol = rmj_v4(0.10f, 0.11f, 0.13f, 1.0f);
+    rmj_vec4 glassCol = rmj_v4(0.24f, 0.36f, 0.48f, 1.0f);
+    rmj_vec4 headCol = rmj_v4(1.0f, 0.96f, 0.80f, 1.0f);
+    rmj_vec4 tailCol = rmj_v4(1.0f, 0.14f, 0.12f, 1.0f);
+
+    if (truck_mode) {
+        /* 4x4 Lifted Truck Chassis, Cab, Bed, Bullbar & Lights (forward = -Z) */
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.98f, -0.18f, -2.35f), rmj_v3(0.98f,  0.42f,  2.35f), bodyCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.90f,  0.42f, -1.10f), rmj_v3(0.90f,  1.15f,  0.45f), bodyCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.84f,  0.48f, -1.12f), rmj_v3(0.84f,  1.06f, -0.60f), glassCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.86f,  0.42f,  0.50f), rmj_v3(0.86f,  0.52f,  2.25f), trimCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-1.02f, -0.26f, -2.44f), rmj_v3(1.02f, -0.05f, -2.26f), trimCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-1.02f, -0.26f,  2.26f), rmj_v3(1.02f, -0.05f,  2.44f), trimCol);
+    } else {
+        /* Sleek Sports Coupe: Low Splitter, Sculpted Hull, Teardrop Canopy, Wing Spoiler */
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.96f, -0.22f, -2.28f), rmj_v3(0.96f, -0.06f,  2.24f), trimCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.94f, -0.06f, -2.22f), rmj_v3(0.94f,  0.34f,  2.18f), bodyCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.82f,  0.34f, -0.82f), rmj_v3(0.82f,  0.80f,  0.95f), glassCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.76f,  0.76f, -0.45f), rmj_v3(0.76f,  0.84f,  0.65f), bodyCol);
+        /* Rear GT Wing + Pylons */
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.92f,  0.54f,  1.88f), rmj_v3(0.92f,  0.62f,  2.20f), trimCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.48f,  0.34f,  1.95f), rmj_v3(-0.40f, 0.54f,  2.10f), trimCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3( 0.40f,  0.34f,  1.95f), rmj_v3( 0.48f, 0.54f,  2.10f), trimCol);
+    }
+    /* Headlights (-Z) & Taillights (+Z) */
+    append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.84f, 0.06f, -2.25f), rmj_v3(-0.50f, 0.22f, -2.19f), headCol);
+    append_colored_box(verts, &vc, idxs, &ic, rmj_v3( 0.50f, 0.06f, -2.25f), rmj_v3( 0.84f, 0.22f, -2.19f), headCol);
+    append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.84f, 0.12f,  2.18f), rmj_v3(-0.44f, 0.26f,  2.24f), tailCol);
+    append_colored_box(verts, &vc, idxs, &ic, rmj_v3( 0.44f, 0.12f,  2.18f), rmj_v3( 0.84f, 0.26f,  2.24f), tailCol);
+
+    finalize_custom_mesh(out_mesh, truck_mode ? "SM_OffroadTruck" : "SM_SportsCar", verts, vc, idxs, ic);
+    return true;
+}
+
+bool rmj_mesh_build_wheel(f32 radius, f32 width, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    radius = RMJ_CLAMP(radius, 0.15f, 3.0f);
+    width = RMJ_CLAMP(width, 0.10f, 2.0f);
+    const u32 seg = 20U;
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays((seg + 1U) * 6U + 4U, seg * 18U, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    f32 hw = width * 0.5f;
+    rmj_vec4 tireCol = rmj_v4(0.11f, 0.12f, 0.14f, 1.0f);
+    rmj_vec4 rimCol  = rmj_v4(0.76f, 0.78f, 0.82f, 1.0f);
+
+    /* Wheel rolls around local X axis (axle along X) */
+    for (u32 s = 0; s <= 1U; ++s) {
+        f32 px = s ? hw : -hw;
+        for (u32 i = 0; i <= seg; ++i) {
+            f32 u = (f32)i / (f32)seg;
+            f32 th = u * 2.0f * RMJ_PI;
+            f32 cy = cosf(th), cz = sinf(th);
+            verts[vc++] = (rmj_vertex){
+                .pos = {px, cy * radius, cz * radius},
+                .normal = {0.0f, cy, cz},
+                .uv = {u, (f32)s},
+                .color = tireCol
+            };
+        }
+    }
+    for (u32 i = 0; i < seg; ++i) {
+        u32 a = i, b = i + 1U, c = (seg + 1U) + i + 1U, d = (seg + 1U) + i;
+        push_quad_indices(idxs, &ic, a, b, c, d);
+    }
+    for (u32 cap = 0; cap < 2U; ++cap) {
+        f32 nx = cap ? 1.0f : -1.0f;
+        f32 px = nx * hw;
+        u32 ctr = vc;
+        verts[vc++] = (rmj_vertex){.pos = {px, 0, 0}, .normal = {nx, 0, 0}, .uv = {0.5f, 0.5f}, .color = rimCol};
+        u32 ring = vc;
+        for (u32 i = 0; i <= seg; ++i) {
+            f32 th = ((f32)i / (f32)seg) * 2.0f * RMJ_PI;
+            f32 cy = cosf(th), cz = sinf(th);
+            verts[vc++] = (rmj_vertex){
+                .pos = {px, cy * radius, cz * radius},
+                .normal = {nx, 0, 0},
+                .uv = {0.5f + 0.5f * cy, 0.5f + 0.5f * cz},
+                .color = (i % 2U == 0) ? rimCol : tireCol
+            };
+        }
+        for (u32 i = 0; i < seg; ++i) {
+            idxs[ic++] = ctr;
+            idxs[ic++] = cap ? (ring + i) : (ring + i + 1U);
+            idxs[ic++] = cap ? (ring + i + 1U) : (ring + i);
+        }
+    }
+    finalize_custom_mesh(out_mesh, "SM_CarWheel", verts, vc, idxs, ic);
+    return true;
+}
+
+static void append_tapered_ring(
+    rmj_vertex* verts, u32* io_v,
+    u32* idxs, u32* io_i,
+    f32 y0, f32 y1, f32 r0, f32 r1, u32 seg, rmj_vec4 col
+) {
+    u32 base = *io_v;
+    for (u32 y = 0; y <= 1U; ++y) {
+        f32 py = y ? y1 : y0;
+        f32 rr = y ? r1 : r0;
+        for (u32 i = 0; i <= seg; ++i) {
+            f32 u = (f32)i / (f32)seg;
+            f32 th = u * 2.0f * RMJ_PI;
+            f32 cx = cosf(th), cz = sinf(th);
+            rmj_vec3 n = rmj_v3_norm(rmj_v3(cx, (r0 - r1) / RMJ_MAX(y1 - y0, 0.1f), cz));
+            verts[(*io_v)++] = (rmj_vertex){
+                .pos = {cx * rr, py, cz * rr},
+                .normal = n,
+                .uv = {u, (f32)y},
+                .color = col
+            };
+        }
+    }
+    for (u32 i = 0; i < seg; ++i) {
+        u32 a = base + i, b = base + i + 1U, c = base + (seg + 1U) + i + 1U, d = base + (seg + 1U) + i;
+        push_quad_indices(idxs, io_i, a, d, c, b);
+    }
+    if (r1 <= 0.02f) return;
+    /* Cap underside or top nicely */
+    u32 ctr = *io_v;
+    verts[(*io_v)++] = (rmj_vertex){.pos = {0.0f, y0, 0.0f}, .normal = {0, -1, 0}, .uv = {0.5f, 0.5f}, .color = col};
+    u32 ring = *io_v;
+    for (u32 i = 0; i <= seg; ++i) {
+        f32 th = ((f32)i / (f32)seg) * 2.0f * RMJ_PI;
+        verts[(*io_v)++] = (rmj_vertex){
+            .pos = {cosf(th) * r0, y0, sinf(th) * r0}, .normal = {0, -1, 0}, .uv = {0.5f, 0.5f}, .color = col
+        };
+    }
+    for (u32 i = 0; i < seg; ++i) {
+        idxs[(*io_i)++] = ctr;
+        idxs[(*io_i)++] = ring + i;
+        idxs[(*io_i)++] = ring + i + 1U;
+    }
+}
+
+bool rmj_mesh_build_tree(bool pine_mode, f32 height, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    height = RMJ_CLAMP(height, 2.0f, 30.0f);
+    const u32 seg = 10U;
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(260, 480, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    rmj_vec4 barkCol = rmj_v4(0.32f, 0.20f, 0.12f, 1.0f);
+    rmj_vec4 leafA   = pine_mode ? rmj_v4(0.11f, 0.34f, 0.16f, 1.0f) : rmj_v4(0.16f, 0.45f, 0.18f, 1.0f);
+    rmj_vec4 leafB   = pine_mode ? rmj_v4(0.14f, 0.42f, 0.20f, 1.0f) : rmj_v4(0.22f, 0.52f, 0.22f, 1.0f);
+
+    f32 tr_r = height * 0.045f;
+    f32 tr_h = pine_mode ? height * 0.38f : height * 0.52f;
+    append_tapered_ring(verts, &vc, idxs, &ic, 0.0f, tr_h, tr_r * 1.35f, tr_r * 0.72f, seg, barkCol);
+
+    if (pine_mode) {
+        append_tapered_ring(verts, &vc, idxs, &ic, height * 0.24f, height * 0.56f, height * 0.28f, 0.01f, seg, leafA);
+        append_tapered_ring(verts, &vc, idxs, &ic, height * 0.44f, height * 0.78f, height * 0.22f, 0.01f, seg, leafB);
+        append_tapered_ring(verts, &vc, idxs, &ic, height * 0.66f, height,         height * 0.15f, 0.005f, seg, leafA);
+    } else {
+        /* Multi-tiered organic Oak crown */
+        f32 cy = height * 0.68f;
+        f32 r = height * 0.30f;
+        append_tapered_ring(verts, &vc, idxs, &ic, cy - r * 0.65f, cy, r * 0.65f, r, seg, leafA);
+        append_tapered_ring(verts, &vc, idxs, &ic, cy, cy + r * 0.75f, r, r * 0.25f, seg, leafB);
+    }
+    finalize_custom_mesh(out_mesh, pine_mode ? "SM_PineTree" : "SM_OakTree", verts, vc, idxs, ic);
+    return true;
+}
+
+bool rmj_mesh_build_boulder(f32 radius, u32 seed, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    radius = RMJ_CLAMP(radius, 0.25f, 20.0f);
+    const u32 slices = 12U, stacks = 8U;
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays((slices + 1U) * (stacks + 1U), slices * stacks * 6U, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    f32 s1 = (f32)(seed % 97U) * 0.37f;
+    for (u32 y = 0; y <= stacks; ++y) {
+        f32 v = (f32)y / (f32)stacks;
+        f32 phi = v * RMJ_PI;
+        for (u32 x = 0; x <= slices; ++x) {
+            f32 u = (f32)x / (f32)slices;
+            f32 th = u * 2.0f * RMJ_PI;
+            rmj_vec3 n = {sinf(phi) * cosf(th), cosf(phi), sinf(phi) * sinf(th)};
+            f32 disp = 0.78f + 0.24f * sinf(n.x * 3.7f + s1) * cosf(n.z * 4.1f - s1) + 0.14f * cosf(n.y * 5.3f + s1);
+            rmj_vec3 p = {n.x * radius * disp, n.y * radius * disp * 0.78f, n.z * radius * disp};
+            verts[vc++] = (rmj_vertex){
+                .pos = p, .normal = n, .uv = {u, v},
+                .color = rmj_v4(0.46f + 0.08f * n.y, 0.44f + 0.06f * n.y, 0.42f + 0.05f * n.y, 1.0f)
+            };
+        }
+    }
+    for (u32 y = 0; y < stacks; ++y) {
+        for (u32 x = 0; x < slices; ++x) {
+            u32 a = y * (slices + 1U) + x, b = a + slices + 1U;
+            idxs[ic++] = a; idxs[ic++] = a + 1U; idxs[ic++] = b;
+            idxs[ic++] = a + 1U; idxs[ic++] = b + 1U; idxs[ic++] = b;
+        }
+    }
+    finalize_custom_mesh(out_mesh, "SM_Boulder", verts, vc, idxs, ic);
+    return true;
+}
+
+bool rmj_mesh_build_ramp(f32 width, f32 height, f32 length, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    width = RMJ_CLAMP(width, 1.0f, 30.0f);
+    height = RMJ_CLAMP(height, 0.4f, 15.0f);
+    length = RMJ_CLAMP(length, 2.0f, 60.0f);
+    const u32 seg = 10U;
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(seg * 72U + 64U, seg * 108U + 96U, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    f32 hw = width * 0.5f, hl = length * 0.5f;
+    rmj_vec4 roadCol = rmj_v4(0.24f, 0.26f, 0.30f, 1.0f);
+    rmj_vec4 stripeCol = rmj_v4(0.95f, 0.62f, 0.14f, 1.0f);
+    for (u32 s = 0; s < seg; ++s) {
+        f32 t0 = (f32)s / (f32)seg;
+        f32 t1 = (f32)(s + 1U) / (f32)seg;
+        f32 z0 = hl - t0 * length;
+        f32 z1 = hl - t1 * length;
+        f32 h0 = t0 * t0 * height;
+        f32 h1 = t1 * t1 * height;
+        f32 ym = 0.5f * (h0 + h1);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-hw, 0.0f, z1), rmj_v3(hw, RMJ_MAX(ym, 0.15f), z0), roadCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-hw - 0.15f, 0.0f, z1), rmj_v3(-hw, ym + 0.35f, z0), stripeCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(hw, 0.0f, z1), rmj_v3(hw + 0.15f, ym + 0.35f, z0), stripeCol);
+    }
+    finalize_custom_mesh(out_mesh, "SM_JumpRamp", verts, vc, idxs, ic);
+    return true;
+}
+
+bool rmj_mesh_build_bridge(f32 width, f32 length, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    width = RMJ_CLAMP(width, 2.0f, 30.0f);
+    length = RMJ_CLAMP(length, 6.0f, 80.0f);
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(320, 480, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    f32 hw = width * 0.5f, hl = length * 0.5f;
+    rmj_vec4 deckCol = rmj_v4(0.38f, 0.40f, 0.44f, 1.0f);
+    rmj_vec4 railCol = rmj_v4(0.68f, 0.72f, 0.78f, 1.0f);
+    /* Main Deck + Guardrails + Support Piers */
+    append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-hw, 2.2f, -hl), rmj_v3(hw, 2.75f, hl), deckCol);
+    append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-hw, 2.75f, -hl), rmj_v3(-hw + 0.28f, 3.65f, hl), railCol);
+    append_colored_box(verts, &vc, idxs, &ic, rmj_v3(hw - 0.28f, 2.75f, -hl), rmj_v3(hw, 3.65f, hl), railCol);
+    for (int p = -1; p <= 1; p += 2) {
+        f32 pz = (f32)p * (hl * 0.65f);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-hw * 0.85f, 0.0f, pz - 0.6f), rmj_v3(-hw * 0.45f, 2.2f, pz + 0.6f), deckCol);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3( hw * 0.45f, 0.0f, pz - 0.6f), rmj_v3( hw * 0.85f, 2.2f, pz + 0.6f), deckCol);
+    }
+    finalize_custom_mesh(out_mesh, "SM_Bridge", verts, vc, idxs, ic);
+    return true;
+}
+
+bool rmj_mesh_build_tower(f32 width, f32 height, u32 floors, rmj_mesh_asset* out_mesh) {
+    if (!out_mesh) return false;
+    memset(out_mesh, 0, sizeof(*out_mesh));
+    width = RMJ_CLAMP(width, 2.0f, 40.0f);
+    height = RMJ_CLAMP(height, 4.0f, 120.0f);
+    u32 tiers = (u32)RMJ_CLAMP((i32)floors, 2, 6);
+    rmj_vertex* verts = NULL;
+    u32* idxs = NULL;
+    if (!alloc_mesh_arrays(320, 480, &verts, &idxs)) return false;
+
+    u32 vc = 0, ic = 0;
+    f32 curH = 0.0f;
+    f32 tierH = height / (f32)tiers;
+    for (u32 t = 0; t < tiers; ++t) {
+        f32 shrink = 1.0f - (f32)t * 0.12f;
+        f32 hw = width * 0.5f * shrink;
+        rmj_vec4 wallCol = (t % 2U == 0) ? rmj_v4(0.24f, 0.28f, 0.36f, 1.0f) : rmj_v4(0.32f, 0.42f, 0.54f, 1.0f);
+        append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-hw, curH, -hw), rmj_v3(hw, curH + tierH, hw), wallCol);
+        curH += tierH;
+    }
+    append_colored_box(verts, &vc, idxs, &ic, rmj_v3(-0.2f, curH, -0.2f), rmj_v3(0.2f, curH + height * 0.18f, 0.2f), rmj_v4(0.8f, 0.9f, 1.0f, 1.0f));
+    finalize_custom_mesh(out_mesh, "SM_Tower", verts, vc, idxs, ic);
+    return true;
+}
