@@ -5,8 +5,10 @@
 #include <cstring>
 
 #include "BrandAssets.hpp"
+#include "CommandPalette.hpp"
 #include "ImportAssetDialog.hpp"
 #include "MainWindow.hpp"
+#include "StudioIcons.hpp"
 #include "Theme.hpp"
 #include "TourOverlay.hpp"
 #include "ZeroProjectDialog.hpp"
@@ -175,6 +177,13 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         rmj_ui::ZeroProjectDialog hub(&win);
         Q_UNUSED(hub);
         win.onStartTour();
+
+        rmj_ui::CommandPaletteDialog pal(&win);
+        pal.setCommands({
+            {"Project", "Blank Zero", "", "", QIcon(), nullptr},
+            {"Asset", "Import 3D Mesh", "", "Ctrl+I", QIcon(), nullptr}
+        });
+        if (pal.visibleCommandCount() != 2) return 1;
         QApplication::processEvents();
     }
 
@@ -199,6 +208,7 @@ int main(int argc, char** argv) {
     const char* dumpHubPath = nullptr;
     const char* dumpTourPath = nullptr;
     const char* dumpEmptyPath = nullptr;
+    const char* dumpCmdPath = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) smokeTest = true;
         else if (std::strncmp(argv[i], "--map=", 6) == 0) mapPath = argv[i] + 6;
@@ -207,9 +217,10 @@ int main(int argc, char** argv) {
         else if (std::strncmp(argv[i], "--dump-hub=", 11) == 0) dumpHubPath = argv[i] + 11;
         else if (std::strncmp(argv[i], "--dump-tour=", 12) == 0) dumpTourPath = argv[i] + 12;
         else if (std::strncmp(argv[i], "--dump-empty=", 13) == 0) dumpEmptyPath = argv[i] + 13;
+        else if (std::strncmp(argv[i], "--dump-cmd=", 11) == 0) dumpCmdPath = argv[i] + 11;
     }
 
-    const bool anyDump = dumpUiPath || dumpImportPath || dumpHubPath || dumpTourPath || dumpEmptyPath;
+    const bool anyDump = dumpUiPath || dumpImportPath || dumpHubPath || dumpTourPath || dumpEmptyPath || dumpCmdPath;
     QSplashScreen splash;
     if (!smokeTest && !anyDump) {
         splash.setPixmap(rmj_ui::buildBrandedSplashPixmap());
@@ -292,6 +303,25 @@ int main(int argc, char** argv) {
                     win.viewport()->requestRedraw(2);
                     win.repaint();
                     ok = ok && win.grab().save(QString::fromUtf8(dumpEmptyPath));
+                }
+                if (dumpCmdPath) {
+                    rmj_ui::CommandPaletteDialog pal(&win);
+                    pal.setCommands({
+                        {"Project", "Open Project & Template Hub", "Zero Project / Look-Dev / Showcase", "Ctrl+N",
+                         rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Level, QColor(147, 197, 253)), nullptr},
+                        {"Asset", "Import 3D Mesh (.obj / .glb / .gltf)", "Blender/glTF pipeline + LODs + Collider", "Ctrl+I",
+                         rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Import, QColor(147, 197, 253)), nullptr},
+                        {"Viewport", "Shading: Path Trace GI", "Monte Carlo progressive Global Illumination", "",
+                         rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(192, 132, 252)), nullptr},
+                        {"PIE", "Start Play-In-Editor (PIE)", "Physics & AI simulation with rollback", "",
+                         rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Play, QColor(74, 222, 128)), nullptr},
+                        {"Select Actor", "pillar_red", "Focus & inspect entity", "",
+                         rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D, QColor(147, 197, 253)), nullptr}
+                    });
+                    pal.show();
+                    app.processEvents();
+                    pal.repaint();
+                    ok = ok && pal.grab().save(QString::fromUtf8(dumpCmdPath));
                 }
                 app.exit(ok ? 0 : 1);
             });

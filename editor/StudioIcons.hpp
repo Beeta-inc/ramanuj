@@ -38,7 +38,9 @@ enum class StudioIcon {
     LightBulb,
     NpcPawn,
     Terrain,
-    Folder
+    Folder,
+    Search,
+    Command
 };
 
 inline QIcon makeStudioIcon(StudioIcon kind, QColor color = QColor(224, 229, 238), int size = 16) {
@@ -300,6 +302,23 @@ inline QIcon makeStudioIcon(StudioIcon kind, QColor color = QColor(224, 229, 238
             hill.lineTo(s - m, s - m);
             hill.closeSubpath();
             p.drawPath(hill);
+            break;
+        }
+        case StudioIcon::Search: {
+            p.drawEllipse(QRectF(m, m, s * 0.52, s * 0.52));
+            p.drawLine(QPointF(s * 0.58, s * 0.58), QPointF(s - m, s - m));
+            break;
+        }
+        case StudioIcon::Command: {
+            QPolygonF bolt;
+            bolt << QPointF(s * 0.56, m)
+                 << QPointF(s * 0.24, s * 0.54)
+                 << QPointF(s * 0.50, s * 0.54)
+                 << QPointF(s * 0.44, s - m)
+                 << QPointF(s * 0.76, s * 0.46)
+                 << QPointF(s * 0.50, s * 0.46);
+            p.setBrush(color);
+            p.drawPolygon(bolt);
             break;
         }
     }

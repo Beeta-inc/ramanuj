@@ -1,7 +1,9 @@
 #include "MainWindow.hpp"
 #include "BrandAssets.hpp"
+#include "CommandPalette.hpp"
 #include "ImportAssetDialog.hpp"
 #include "StudioIcons.hpp"
+#include "StudioWidgets.hpp"
 #include "TourOverlay.hpp"
 #include "ZeroProjectDialog.hpp"
 
@@ -23,7 +25,9 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
 #include <QResizeEvent>
 #include <QScrollArea>
@@ -40,6 +44,25 @@
 #include <cstring>
 
 namespace {
+
+class ContentAssetListWidget : public QListWidget {
+public:
+    explicit ContentAssetListWidget(QWidget* parent = nullptr) : QListWidget(parent) {
+        setDragEnabled(true);
+        setDragDropMode(QAbstractItemView::DragOnly);
+    }
+
+protected:
+    QMimeData* mimeData(const QList<QListWidgetItem*>& items) const override {
+        QMimeData* md = QListWidget::mimeData(items);
+        if (!md) md = new QMimeData();
+        if (!items.isEmpty() && items.first()->data(Qt::UserRole).isValid()) {
+            md->setData("application/x-ramanuj-asset",
+                        items.first()->data(Qt::UserRole).toString().toUtf8());
+        }
+        return md;
+    }
+};
 
 struct ScopedUiLock {
     int& depth;
@@ -152,7 +175,7 @@ void quatToEulerDeg(rmj_quat q, double& outYaw, double& outPitch, double& outRol
 }
 
 QDoubleSpinBox* makeAxisSpin(QWidget* parent, const char* axisObjName, double lo, double hi, double step) {
-    auto* s = new QDoubleSpinBox(parent);
+    auto* s = new rmj_ui::ScrubDoubleSpinBox(parent);
     if (axisObjName) s->setObjectName(axisObjName);
     s->setRange(lo, hi);
     s->setSingleStep(step);
@@ -267,12 +290,17 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
     connect(m_viewport, &ViewportWidget::selectionPicked, this, &MainWindow::onViewportSelectionPicked);
     connect(m_viewport, &ViewportWidget::actorDragging, this, &MainWindow::onViewportActorDragging);
     connect(m_viewport, &ViewportWidget::fileDropped, this, &MainWindow::onViewportFileDropped);
+    connect(m_viewport, &ViewportWidget::contentAssetDropped, this, &MainWindow::onContentAssetDropped);
+    connect(m_viewport, &ViewportWidget::importRequested, this, &MainWindow::onImportCustomMesh);
+    connect(m_viewport, &ViewportWidget::projectHubRequested, this, &MainWindow::onOpenProjectHub);
+    connect(m_viewport, &ViewportWidget::quickSpawnRequested, this, &MainWindow::onPlacePresetActor);
     connect(m_viewport, &ViewportWidget::entityTransformCommitted, this, &MainWindow::onEntityTransformCommitted);
     connect(m_viewport, &ViewportWidget::lightMovedCommitted, this, &MainWindow::onLightMovedCommitted);
     connect(m_viewport, &ViewportWidget::npcMovedCommitted, this, &MainWindow::onNpcMovedCommitted);
     connect(m_viewport, &ViewportWidget::deleteRequested, this, &MainWindow::onDeleteSelected);
     connect(m_viewport, &ViewportWidget::duplicateRequested, this, &MainWindow::onDuplicateSelected);
     connect(m_viewport, &ViewportWidget::contentDrawerShortcut, this, &MainWindow::onToggleContentDrawer);
+    connect(m_viewport, &ViewportWidget::commandPaletteShortcut, this, &MainWindow::onOpenCommandPalette);
     connect(m_viewport, &ViewportWidget::shadingModeRequested, this, [this](ViewportWidget::ShadingMode sm) {
         if (!m_modeCombo) return;
         const QSignalBlocker b(m_modeCombo);
@@ -297,6 +325,14 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
     auto* impShortcut = new QShortcut(QKeySequence("Ctrl+I"), this);
     impShortcut->setContext(Qt::WindowShortcut);
     connect(impShortcut, &QShortcut::activated, this, &MainWindow::onImportCustomMesh);
+
+    auto* cmdKShortcut = new QShortcut(QKeySequence("Ctrl+K"), this);
+    cmdKShortcut->setContext(Qt::WindowShortcut);
+    connect(cmdKShortcut, &QShortcut::activated, this, &MainWindow::onOpenCommandPalette);
+
+    auto* cmdPShortcut = new QShortcut(QKeySequence("Ctrl+P"), this);
+    cmdPShortcut->setContext(Qt::WindowShortcut);
+    connect(cmdPShortcut, &QShortcut::activated, this, &MainWindow::onOpenCommandPalette);
 
     setupMenusAndToolbar();
     setupPlaceActorsDock();
@@ -586,6 +622,7 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addWidget(m_pieBtn);
 
     m_playPauseBtn = new QPushButton("Sim Paused", tb);
+    m_playPauseBtn->setObjectName("canvasActionBtn");
     m_playPauseBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Pause));
     m_playPauseBtn->setIconSize(QSize(13, 13));
     m_playPauseBtn->setCheckable(true);
@@ -619,6 +656,16 @@ void MainWindow::setupMenusAndToolbar() {
     m_scaleCombo->setToolTip("Viewport Render Resolution Scale");
     connect(m_scaleCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onResScaleChanged);
     tb->addWidget(m_scaleCombo);
+
+    tb->addSeparator();
+    m_cmdPaletteBtn = new QPushButton(" Search Studio...   Ctrl+K", tb);
+    m_cmdPaletteBtn->setObjectName("cmdTriggerBtn");
+    m_cmdPaletteBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Search, QColor(148, 163, 184)));
+    m_cmdPaletteBtn->setIconSize(QSize(13, 13));
+    m_cmdPaletteBtn->setMinimumWidth(185);
+    m_cmdPaletteBtn->setToolTip("Fuzzy Studio Command & Actor Palette (Ctrl+K or Ctrl+P)");
+    connect(m_cmdPaletteBtn, &QPushButton::clicked, this, &MainWindow::onOpenCommandPalette);
+    tb->addWidget(m_cmdPaletteBtn);
 
     auto* spacer = new QWidget(tb);
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
@@ -712,7 +759,7 @@ void MainWindow::setupPlaceActorsDock() {
     });
 
     auto* spawnBtn = new QPushButton("+ Place at Camera", root);
-    spawnBtn->setObjectName("accentBtn");
+    spawnBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D, QColor(147, 197, 253)));
     spawnBtn->setToolTip("Spawn selected class in front of viewport camera");
     connect(spawnBtn, &QPushButton::clicked, this, [this]() {
         QListWidgetItem* cur = m_placeList->currentItem();
@@ -731,7 +778,7 @@ void MainWindow::setupOutlinerDock() {
     root->setObjectName("dockBody");
     auto* vbox = new QVBoxLayout(root);
     vbox->setContentsMargins(6, 6, 6, 6);
-    vbox->setSpacing(6);
+    vbox->setSpacing(5);
 
     auto* topRow = new QHBoxLayout();
     topRow->setSpacing(4);
@@ -753,6 +800,29 @@ void MainWindow::setupOutlinerDock() {
     topRow->addWidget(delBtn);
 
     vbox->addLayout(topRow);
+
+    /* Type Filter Pills (All | Meshes | Lights | NPCs) */
+    auto* pillRow = new QHBoxLayout();
+    pillRow->setSpacing(4);
+    auto* pAll    = new QPushButton("All", root);
+    auto* pMeshes = new QPushButton("Meshes", root);
+    auto* pLights = new QPushButton("Lights", root);
+    auto* pNpcs   = new QPushButton("NPCs", root);
+    QList<QPushButton*> fpills = {pAll, pMeshes, pLights, pNpcs};
+    for (int i = 0; i < fpills.size(); ++i) {
+        fpills[i]->setObjectName("filterPill");
+        fpills[i]->setCheckable(true);
+        fpills[i]->setChecked(i == 0);
+        connect(fpills[i], &QPushButton::clicked, this, [this, i, fpills]() {
+            m_outlinerCategoryFilter = i;
+            for (int j = 0; j < fpills.size(); ++j) {
+                fpills[j]->setChecked(j == i);
+            }
+            refreshOutliner();
+        });
+        pillRow->addWidget(fpills[i], 1);
+    }
+    vbox->addLayout(pillRow);
 
     m_outlinerTree = new QTreeWidget(root);
     m_outlinerTree->setColumnCount(3);
@@ -1322,27 +1392,27 @@ void MainWindow::setupBottomDrawerDock() {
     auto* rightV = new QVBoxLayout();
     auto* fRow = new QHBoxLayout();
     m_contentFilter = new QLineEdit(cdTab);
-    m_contentFilter->setPlaceholderText("Filter Content Browser assets (Double-Click asset to apply / spawn / open)...");
+    m_contentFilter->setPlaceholderText("Filter Content Browser (Double-Click or Drag onto 3D Viewport to apply / spawn)...");
     m_contentFilter->setClearButtonEnabled(true);
     connect(m_contentFilter, &QLineEdit::textChanged, this, [this]() { refreshContentBrowser(); });
     fRow->addWidget(m_contentFilter, 1);
 
     auto* applyAssetBtn = new QPushButton("Use Selected Asset", cdTab);
-    applyAssetBtn->setObjectName("accentBtn");
+    applyAssetBtn->setIcon(rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Command, QColor(147, 197, 253)));
     connect(applyAssetBtn, &QPushButton::clicked, this, [this]() {
         if (m_contentItems->currentItem()) onContentItemActivated(m_contentItems->currentItem());
     });
     fRow->addWidget(applyAssetBtn);
     rightV->addLayout(fRow);
 
-    m_contentItems = new QListWidget(cdTab);
+    m_contentItems = new ContentAssetListWidget(cdTab);
     m_contentItems->setObjectName("cardGrid");
     m_contentItems->setViewMode(QListView::IconMode);
     m_contentItems->setResizeMode(QListView::Adjust);
     m_contentItems->setMovement(QListView::Static);
-    m_contentItems->setIconSize(QSize(38, 38));
-    m_contentItems->setSpacing(6);
-    m_contentItems->setGridSize(QSize(118, 92));
+    m_contentItems->setIconSize(QSize(44, 44));
+    m_contentItems->setSpacing(5);
+    m_contentItems->setGridSize(QSize(130, 92));
     m_contentItems->setWordWrap(true);
     m_contentItems->setTextElideMode(Qt::ElideRight);
     connect(m_contentItems, &QListWidget::itemDoubleClicked, this, &MainWindow::onContentItemActivated);
@@ -1466,8 +1536,9 @@ void MainWindow::refreshOutliner() {
     QString filter = m_outlinerFilter ? m_outlinerFilter->text().trimmed().toLower() : QString();
     u32 npcCnt = nw ? rmj_npc_count(nw) : 0;
 
-    QString sig = QString("%1|%2|%3|%4|%5|%6")
+    QString sig = QString("%1|%2|%3|%4|%5|%6|%7")
                       .arg(filter)
+                      .arg(m_outlinerCategoryFilter)
                       .arg(map->entity_count)
                       .arg(map->light_count)
                       .arg(npcCnt)
@@ -1514,75 +1585,81 @@ void MainWindow::refreshOutliner() {
     QTreeWidgetItem* itemToSelect = nullptr;
 
     /* Folder 1: Geometry & Meshes */
-    auto* entFolder = new QTreeWidgetItem(m_outlinerTree, {QString("Actors (%1)").arg(map->entity_count), "Folder", ""});
-    entFolder->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Folder, QColor(148, 163, 184)));
-    entFolder->setExpanded(expandedState.value("Actors", true));
-    for (u32 i = 0; i < map->entity_count; ++i) {
-        const rmj_map_entity& ent = map->entities[i];
-        QString name = ent.name[0] ? QString::fromUtf8(ent.name) : QString("Actor_%1").arg(ent.id);
-        if (!filter.isEmpty() && !name.toLower().contains(filter)) continue;
+    if (m_outlinerCategoryFilter == 0 || m_outlinerCategoryFilter == 1) {
+        auto* entFolder = new QTreeWidgetItem(m_outlinerTree, {QString("Actors (%1)").arg(map->entity_count), "Folder", ""});
+        entFolder->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Folder, QColor(148, 163, 184)));
+        entFolder->setExpanded(expandedState.value("Actors", true));
+        for (u32 i = 0; i < map->entity_count; ++i) {
+            const rmj_map_entity& ent = map->entities[i];
+            QString name = ent.name[0] ? QString::fromUtf8(ent.name) : QString("Actor_%1").arg(ent.id);
+            if (!filter.isEmpty() && !name.toLower().contains(filter)) continue;
 
-        QString typeStr = QString::fromUtf8(meshKindLabel(ent.mesh_kind)).replace("StaticMesh ", "");
-        if (ent.custom_mesh_id > 0U) {
-            const rmj_mesh_asset* cm = rmj_map_find_mesh(map, ent.custom_mesh_id);
-            typeStr = cm ? QString("Custom (%1)").arg(cm->name) : QString("Custom#%1").arg(ent.custom_mesh_id);
+            QString typeStr = QString::fromUtf8(meshKindLabel(ent.mesh_kind)).replace("StaticMesh ", "");
+            if (ent.custom_mesh_id > 0U) {
+                const rmj_mesh_asset* cm = rmj_map_find_mesh(map, ent.custom_mesh_id);
+                typeStr = cm ? QString("Custom (%1)").arg(cm->name) : QString("Custom#%1").arg(ent.custom_mesh_id);
+            }
+
+            auto* it = new QTreeWidgetItem(entFolder, {
+                name,
+                typeStr,
+                ent.is_static ? QStringLiteral("Static") : QStringLiteral("Dynamic")
+            });
+            it->setIcon(0, rmj_ui::makeStudioIcon(
+                rmj_ui::StudioIcon::Mesh3D,
+                ent.custom_mesh_id > 0U ? QColor(56, 189, 248) : QColor(147, 197, 253)));
+            it->setData(0, Qt::UserRole, (int)EditorSelType::Entity);
+            it->setData(0, Qt::UserRole + 1, (u32)ent.id);
+            if (m_selection.type == EditorSelType::Entity && m_selection.id == ent.id) itemToSelect = it;
         }
-
-        auto* it = new QTreeWidgetItem(entFolder, {
-            name,
-            typeStr,
-            ent.is_static ? QStringLiteral("Static") : QStringLiteral("Dynamic")
-        });
-        it->setIcon(0, rmj_ui::makeStudioIcon(
-            rmj_ui::StudioIcon::Mesh3D,
-            ent.custom_mesh_id > 0U ? QColor(56, 189, 248) : QColor(147, 197, 253)));
-        it->setData(0, Qt::UserRole, (int)EditorSelType::Entity);
-        it->setData(0, Qt::UserRole + 1, (u32)ent.id);
-        if (m_selection.type == EditorSelType::Entity && m_selection.id == ent.id) itemToSelect = it;
     }
 
     /* Folder 2: Point Lights */
-    auto* lightFolder = new QTreeWidgetItem(m_outlinerTree, {QString("Lights (%1)").arg(map->light_count), "Folder", ""});
-    lightFolder->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Folder, QColor(251, 191, 36)));
-    lightFolder->setExpanded(expandedState.value("Lights", true));
-    for (u32 i = 0; i < map->light_count; ++i) {
-        QString name = QString("PointLight_%1").arg(i);
-        if (!filter.isEmpty() && !name.toLower().contains(filter)) continue;
+    if (m_outlinerCategoryFilter == 0 || m_outlinerCategoryFilter == 2) {
+        auto* lightFolder = new QTreeWidgetItem(m_outlinerTree, {QString("Lights (%1)").arg(map->light_count), "Folder", ""});
+        lightFolder->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Folder, QColor(251, 191, 36)));
+        lightFolder->setExpanded(expandedState.value("Lights", true));
+        for (u32 i = 0; i < map->light_count; ++i) {
+            QString name = QString("PointLight_%1").arg(i);
+            if (!filter.isEmpty() && !name.toLower().contains(filter)) continue;
 
-        auto* it = new QTreeWidgetItem(lightFolder, {
-            name,
-            map->lights[i].disable_shadows ? "PtLight (NoSh)" : "PointLight",
-            QString("%1 lm").arg(map->lights[i].intensity, 0, 'f', 0)
-        });
-        it->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::LightBulb, QColor(253, 224, 71)));
-        it->setData(0, Qt::UserRole, (int)EditorSelType::Light);
-        it->setData(0, Qt::UserRole + 1, i);
-        if (m_selection.type == EditorSelType::Light && m_selection.id == i) itemToSelect = it;
+            auto* it = new QTreeWidgetItem(lightFolder, {
+                name,
+                map->lights[i].disable_shadows ? "PtLight (NoSh)" : "PointLight",
+                QString("%1 lm").arg(map->lights[i].intensity, 0, 'f', 0)
+            });
+            it->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::LightBulb, QColor(253, 224, 71)));
+            it->setData(0, Qt::UserRole, (int)EditorSelType::Light);
+            it->setData(0, Qt::UserRole + 1, i);
+            if (m_selection.type == EditorSelType::Light && m_selection.id == i) itemToSelect = it;
+        }
     }
 
     /* Folder 3: AI NPCs */
-    auto* npcFolder = new QTreeWidgetItem(m_outlinerTree, {QString("AI NPCs (%1)").arg(npcCnt), "Folder", ""});
-    npcFolder->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Folder, QColor(192, 132, 252)));
-    npcFolder->setExpanded(expandedState.value("AI", true));
-    for (u32 i = 0; i < npcCnt; ++i) {
-        const rmj_npc* npc = rmj_npc_at(nw, i);
-        if (!npc) continue;
-        QString name = QString::fromUtf8(npc->name);
-        if (!filter.isEmpty() && !name.toLower().contains(filter)) continue;
+    if (m_outlinerCategoryFilter == 0 || m_outlinerCategoryFilter == 3) {
+        auto* npcFolder = new QTreeWidgetItem(m_outlinerTree, {QString("AI NPCs (%1)").arg(npcCnt), "Folder", ""});
+        npcFolder->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Folder, QColor(192, 132, 252)));
+        npcFolder->setExpanded(expandedState.value("AI", true));
+        for (u32 i = 0; i < npcCnt; ++i) {
+            const rmj_npc* npc = rmj_npc_at(nw, i);
+            if (!npc) continue;
+            QString name = QString::fromUtf8(npc->name);
+            if (!filter.isEmpty() && !name.toLower().contains(filter)) continue;
 
-        auto* it = new QTreeWidgetItem(npcFolder, {
-            name,
-            factionName(npc->faction),
-            npc->alive ? lodName(npc->lod) : "Dead"
-        });
-        it->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::NpcPawn, QColor(192, 132, 252)));
-        it->setData(0, Qt::UserRole, (int)EditorSelType::Npc);
-        it->setData(0, Qt::UserRole + 1, npc->id);
-        if (m_selection.type == EditorSelType::Npc && m_selection.id == npc->id) itemToSelect = it;
+            auto* it = new QTreeWidgetItem(npcFolder, {
+                name,
+                factionName(npc->faction),
+                npc->alive ? lodName(npc->lod) : "Dead"
+            });
+            it->setIcon(0, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::NpcPawn, QColor(192, 132, 252)));
+            it->setData(0, Qt::UserRole, (int)EditorSelType::Npc);
+            it->setData(0, Qt::UserRole + 1, npc->id);
+            if (m_selection.type == EditorSelType::Npc && m_selection.id == npc->id) itemToSelect = it;
+        }
     }
 
     /* Folder 4: Environment / Terrain */
-    if (map->terrain_vert_count > 0) {
+    if ((m_outlinerCategoryFilter == 0 || m_outlinerCategoryFilter == 1) && map->terrain_vert_count > 0) {
         QString tname = "Terrain_Heightfield";
         if (filter.isEmpty() || tname.toLower().contains(filter)) {
             auto* envFolder = new QTreeWidgetItem(m_outlinerTree, {"Environment (1)", "Folder", ""});
@@ -2577,7 +2654,7 @@ void MainWindow::openImportDialog(const QString& initialPath) {
         }
         ent.rot = rmj_quat_identity();
         ent.scale = rmj_v3(1.0f, 1.0f, 1.0f);
-        ent.has_physics = true;
+        ent.has_physics = opts.generateCollider;
         ent.is_static = opts.staticMobility;
         ent.mass = 5.0f;
         ent.restitution = 0.35f;
@@ -2615,6 +2692,104 @@ void MainWindow::onViewportFileDropped(const QString& path) {
     } else {
         openImportDialog(path);
     }
+}
+
+void MainWindow::onContentAssetDropped(const QString& token, const QPoint& pos) {
+    if (token.isEmpty()) return;
+    if ((token.startsWith("mat:") || token.startsWith("matslot:") || token.startsWith("tex:")) && m_viewport) {
+        EditorSelection picked = m_viewport->pickActorAtScreen(pos);
+        if (picked.type == EditorSelType::Entity && picked.isValid()) {
+            selectActor(picked);
+        }
+    }
+    auto* dummy = new QListWidgetItem();
+    dummy->setData(Qt::UserRole, token);
+    onContentItemActivated(dummy);
+    delete dummy;
+}
+
+void MainWindow::onOpenCommandPalette() {
+    rmj_ui::CommandPaletteDialog pal(this);
+    std::vector<rmj_ui::StudioCommandEntry> cmds;
+
+    cmds.push_back({"Project", "Open Project & Template Hub", "Zero Project / Look-Dev / Showcase", "Ctrl+N",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Level, QColor(147, 197, 253)),
+                    [this]() { onOpenProjectHub(); }});
+    cmds.push_back({"Project", "New Blank Zero Project", "Pure 0-mesh empty canvas", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Grid),
+                    [this]() { onNewEmptyVoidMap(); }});
+    cmds.push_back({"Asset", "Import 3D Mesh (.obj / .glb / .gltf)", "Blender/glTF pipeline + LODs + Collider", "Ctrl+I",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Import, QColor(147, 197, 253)),
+                    [this]() { onImportCustomMesh(); }});
+    cmds.push_back({"Level", "Save Current Level (.rmjmap)", "Persist scene geometry, lights & NPCs", "Ctrl+S",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Save),
+                    [this]() { onSaveMap(); }});
+    cmds.push_back({"PIE", isPieActive() ? "Stop Play-In-Editor" : "Start Play-In-Editor (PIE)",
+                    "Physics & AI simulation with rollback", "",
+                    rmj_ui::makeStudioIcon(isPieActive() ? rmj_ui::StudioIcon::Stop : rmj_ui::StudioIcon::Play, QColor(74, 222, 128)),
+                    [this]() { togglePiePlay(!isPieActive()); }});
+    cmds.push_back({"Viewport", "Shading: Lit PBR", "Deferred/Clustered Vulkan GGX PBR", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D),
+                    [this]() { m_viewport->setShadingMode(ViewportWidget::ShadingMode::Lit); }});
+    cmds.push_back({"Viewport", "Shading: Wireframe Overlay", "Inspect scene polygon topology", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Grid),
+                    [this]() { m_viewport->setShadingMode(ViewportWidget::ShadingMode::Wireframe); }});
+    cmds.push_back({"Viewport", "Shading: Raytrace BVH", "Real-time SAH-BVH raytraced reflections & shadows", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(56, 189, 248)),
+                    [this]() { m_viewport->setShadingMode(ViewportWidget::ShadingMode::Raytrace); }});
+    cmds.push_back({"Viewport", "Shading: Path Trace GI", "Monte Carlo progressive Global Illumination", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(192, 132, 252)),
+                    [this]() { m_viewport->setShadingMode(ViewportWidget::ShadingMode::PathTrace); }});
+    cmds.push_back({"Viewport", "Focus Selected Actor", "Frame camera around current selection", "F",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Bounds),
+                    [this]() { onFocusSelected(); }});
+    cmds.push_back({"Viewport", "Reset Camera Perspective", "Return camera to default overview", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::CamReset),
+                    [this]() { m_viewport->resetCamera(); }});
+    cmds.push_back({"Spawn", "Spawn Static Cube", "Add cube actor in front of camera", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D),
+                    [this]() { onPlacePresetActor("cube"); }});
+    cmds.push_back({"Spawn", "Spawn Warm Point Light", "Add shadow-casting warm point light", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::LightBulb, QColor(253, 224, 71)),
+                    [this]() { onPlacePresetActor("light_warm"); }});
+    cmds.push_back({"Spawn", "Spawn Dynamic Physics Crate", "Drop rigid-body crate into scene", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D, QColor(52, 211, 153)),
+                    [this]() { onDropCrate(); }});
+    cmds.push_back({"Pipeline", "Hot-Reload GLSL Shaders", "Recompile & swap SPIR-V / GLSL shaders live", "Ctrl+R",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders),
+                    [this]() { onReloadShaders(); }});
+    cmds.push_back({"Window", "Toggle Content Drawer", "Show / hide bottom asset shelf", "Ctrl+Space",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Content),
+                    [this]() { onToggleContentDrawer(); }});
+    cmds.push_back({"Help", "Start Interactive Guided Tour", "7-step spotlight walkthrough", "",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Tour, QColor(147, 197, 253)),
+                    [this]() { onStartTour(); }});
+
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    if (map) {
+        for (u32 i = 0; i < map->entity_count; ++i) {
+            const rmj_map_entity& ent = map->entities[i];
+            QString nm = ent.name[0] ? QString::fromUtf8(ent.name) : QString("Actor_%1").arg(ent.id);
+            u32 eid = ent.id;
+            cmds.push_back({"Select Actor", nm, "Focus & inspect entity", "",
+                            rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D, QColor(147, 197, 253)),
+                            [this, eid]() {
+                                selectActor({EditorSelType::Entity, eid});
+                                onFocusSelected();
+                            }});
+        }
+        for (u32 i = 0; i < map->light_count; ++i) {
+            cmds.push_back({"Select Light", QString("PointLight_%1").arg(i), "Focus & inspect light", "",
+                            rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::LightBulb, QColor(253, 224, 71)),
+                            [this, i]() {
+                                selectActor({EditorSelType::Light, i});
+                                onFocusSelected();
+                            }});
+        }
+    }
+
+    pal.setCommands(std::move(cmds));
+    pal.openPalette();
 }
 
 void MainWindow::onGenerateSelectedLod() {
@@ -2983,7 +3158,8 @@ void MainWindow::refreshContentBrowser() {
     m_contentItems->clear();
     rmj_map* map = rmj_engine_get_map(m_engine);
 
-    auto makeMatCardIcon = [](rmj_vec3 albedo, f32 metallic, f32 roughness, rmj_vec3 emVec) {
+    auto makeMatCardIcon = [map](rmj_vec3 albedo, f32 metallic, f32 roughness, rmj_vec3 emVec,
+                               u32 texAlbedoId, f32 transmission) {
         QPixmap pm(44, 44);
         pm.fill(Qt::transparent);
         QPainter p(&pm);
@@ -3001,21 +3177,63 @@ void MainWindow::refreshContentBrowser() {
         );
         bool hasGlow = (emVec.x + emVec.y + emVec.z) > 0.1f;
 
-        p.setPen(QPen(hasGlow ? emCol.lighter(130) : QColor(44, 49, 60), 1.2));
-        p.setBrush(QColor(18, 20, 26));
+        p.setPen(QPen(hasGlow ? emCol.lighter(130) : QColor(42, 49, 62), 1.2));
+        p.setBrush(QColor(15, 18, 24));
         p.drawRoundedRect(QRectF(1.0, 1.0, 42.0, 42.0), 6.0, 6.0);
 
-        QRadialGradient grad(16.0, 15.0, 17.0);
-        int specBoost = (int)((1.0f - RMJ_CLAMP(roughness, 0.05f, 1.0f)) * (110.0f + metallic * 90.0f));
-        QColor hi = base.lighter(120 + specBoost / 2);
-        QColor lo = base.darker(190);
-        grad.setColorAt(0.0, hi);
-        grad.setColorAt(0.55, base);
-        grad.setColorAt(1.0, lo);
+        QRectF sphRect(8.0, 5.0, 28.0, 28.0);
+        p.save();
+        QPainterPath clipPath;
+        clipPath.addEllipse(sphRect);
+        p.setClipPath(clipPath);
 
-        p.setPen(QPen(QColor(255, 255, 255, 35), 1.0));
-        p.setBrush(grad);
-        p.drawEllipse(QRectF(7.0, 7.0, 30.0, 30.0));
+        const rmj_texture_asset* ta = (map && texAlbedoId > 0U) ? rmj_map_find_texture(map, texAlbedoId) : nullptr;
+        if (ta && ta->rgba8 && ta->width > 0 && ta->height > 0) {
+            QImage img(ta->rgba8, (int)ta->width, (int)ta->height, QImage::Format_RGBA8888);
+            p.drawImage(sphRect, img);
+            QRadialGradient shade(17.0, 13.0, 18.0);
+            shade.setColorAt(0.0, QColor(255, 255, 255, hasGlow ? 80 : 48));
+            shade.setColorAt(0.55, QColor(0, 0, 0, 15));
+            shade.setColorAt(1.0, QColor(6, 8, 12, 165));
+            p.fillRect(sphRect, shade);
+        } else if (transmission > 0.25f) {
+            for (int cy = 0; cy < 6; ++cy) {
+                for (int cx = 0; cx < 6; ++cx) {
+                    p.fillRect(QRectF(8.0 + cx * 5.0, 5.0 + cy * 5.0, 5.0, 5.0),
+                               ((cx + cy) & 1) ? QColor(36, 46, 62) : QColor(66, 84, 110));
+                }
+            }
+            QRadialGradient glassGrad(16.0, 13.0, 16.0);
+            glassGrad.setColorAt(0.0, QColor(230, 246, 255, 195));
+            glassGrad.setColorAt(0.6, QColor(140, 195, 230, 70));
+            glassGrad.setColorAt(1.0, QColor(180, 225, 255, 165));
+            p.fillRect(sphRect, glassGrad);
+        } else {
+            QRadialGradient grad(16.0, 13.0, 16.5);
+            int specBoost = (int)((1.0f - RMJ_CLAMP(roughness, 0.05f, 1.0f)) * (115.0f + metallic * 95.0f));
+            QColor hi = base.lighter(120 + specBoost / 2);
+            QColor lo = base.darker(200);
+            grad.setColorAt(0.0, hi);
+            grad.setColorAt(0.55, base);
+            grad.setColorAt(1.0, lo);
+            p.fillRect(sphRect, grad);
+        }
+        p.restore();
+
+        p.setPen(QPen(QColor(255, 255, 255, 42), 1.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawEllipse(sphRect);
+
+        /* Bottom PBR Roughness (Amber) + Metallic (Cyan) micro-bars */
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(28, 33, 42));
+        p.drawRoundedRect(QRectF(6.0, 36.5, 15.0, 2.5), 1.0, 1.0);
+        p.drawRoundedRect(QRectF(23.0, 36.5, 15.0, 2.5), 1.0, 1.0);
+        p.setBrush(QColor(245, 158, 11));
+        p.drawRoundedRect(QRectF(6.0, 36.5, 15.0 * RMJ_CLAMP(roughness, 0.05f, 1.0f), 2.5), 1.0, 1.0);
+        p.setBrush(QColor(56, 189, 248));
+        p.drawRoundedRect(QRectF(23.0, 36.5, 15.0 * RMJ_CLAMP(metallic, 0.0f, 1.0f), 2.5), 1.0, 1.0);
+
         return QIcon(pm);
     };
 
@@ -3043,9 +3261,9 @@ void MainWindow::refreshContentBrowser() {
                 QString mname = m.name[0] ? QString::fromUtf8(m.name) : QString("Mat_%1").arg(i);
                 if (!f.isEmpty() && !mname.toLower().contains(f)) continue;
                 auto* it = new QListWidgetItem(
-                    makeMatCardIcon(m.albedo, m.metallic, m.roughness, m.emission),
+                    makeMatCardIcon(m.albedo, m.metallic, m.roughness, m.emission, m.albedo_tex_id, m.transmission),
                     QString("%1\nS%2 · r%3").arg(mname).arg(i).arg(m.roughness, 0, 'f', 1));
-                it->setToolTip(QString("%1 [Slot %2] rough=%3 metal=%4")
+                it->setToolTip(QString("%1 [Slot %2] rough=%3 metal=%4 (Drag onto Viewport or Double-Click)")
                                    .arg(mname).arg(i).arg(m.roughness, 0, 'f', 2).arg(m.metallic, 0, 'f', 2));
                 it->setData(Qt::UserRole, QString("matslot:%1").arg(i));
                 m_contentItems->addItem(it);
@@ -3055,9 +3273,9 @@ void MainWindow::refreshContentBrowser() {
             const auto& mp = kMaterialPresets[i];
             if (!f.isEmpty() && !QString::fromUtf8(mp.name).toLower().contains(f)) continue;
             auto* it = new QListWidgetItem(
-                makeMatCardIcon(mp.albedo, mp.metallic, mp.roughness, mp.emission),
+                makeMatCardIcon(mp.albedo, mp.metallic, mp.roughness, mp.emission, 0U, 0.0f),
                 QString("%1\nr%2 m%3").arg(mp.name).arg(mp.roughness, 0, 'f', 1).arg(mp.metallic, 0, 'f', 1));
-            it->setToolTip(QString("Preset %1 (double-click to apply)").arg(mp.name));
+            it->setToolTip(QString("Preset %1 (Drag onto Viewport or Double-Click)").arg(mp.name));
             it->setData(Qt::UserRole, QString("mat:%1").arg(i));
             m_contentItems->addItem(it);
         }

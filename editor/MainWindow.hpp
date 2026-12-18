@@ -62,6 +62,7 @@ public slots:
     void onToggleContentDrawer();
     void onGenerateSelectedLod();
     void onApplyPbrTexturePreset();
+    void onOpenCommandPalette();
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -88,6 +89,7 @@ private slots:
     void onViewportSelectionPicked(EditorSelection sel);
     void onViewportActorDragging(EditorSelection sel);
     void onViewportFileDropped(const QString& path);
+    void onContentAssetDropped(const QString& token, const QPoint& pos);
     void onEntityTransformCommitted(u32 entityId, EntityTransformSnapshot before, EntityTransformSnapshot after);
     void onLightMovedCommitted(u32 lightIdx, rmj_pt_light before, rmj_pt_light after);
     void onNpcMovedCommitted(u32 npcId, rmj_vec3 beforePos, f32 beforeYaw, rmj_vec3 afterPos, f32 afterYaw);
@@ -163,6 +165,7 @@ private:
     QPushButton* m_importBtn = nullptr;
     QToolButton* m_levelBtn = nullptr;
     QPushButton* m_tourBtn = nullptr;
+    QPushButton* m_cmdPaletteBtn = nullptr;
     QPushButton* m_pieBtn = nullptr;
     QPushButton* m_playPauseBtn = nullptr;
     QComboBox* m_modeCombo = nullptr;
@@ -177,6 +180,7 @@ private:
     QLineEdit* m_outlinerFilter = nullptr;
     QTreeWidget* m_outlinerTree = nullptr;
     QString m_lastOutlinerSig;
+    int m_outlinerCategoryFilter = 0;
 
     /* Right Bottom Dock: Details Stack + World Settings + Systems */
     QTabWidget* m_rightTabs = nullptr;

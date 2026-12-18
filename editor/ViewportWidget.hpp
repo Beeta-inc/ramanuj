@@ -88,6 +88,11 @@ signals:
     void deleteRequested();
     void duplicateRequested();
     void contentDrawerShortcut();
+    void commandPaletteShortcut();
+    void importRequested();
+    void projectHubRequested();
+    void quickSpawnRequested(const QString& presetId);
+    void contentAssetDropped(const QString& token, const QPoint& pos);
     void fileDropped(const QString& path);
 
 protected:
@@ -169,8 +174,10 @@ private:
     rmj_vec3 m_dragNpcStartPos{};
     f32 m_dragNpcStartYaw = 0.0f;
 
-    /* UE5-style floating viewport header toolbar */
+    /* UE5-style floating viewport header & empty-canvas quick bar */
+    void updateEmptyOverlayVisibility();
     QFrame* m_overlayBar = nullptr;
+    QFrame* m_emptyActionsBar = nullptr;
     QComboBox* m_vpViewCombo = nullptr;
     QComboBox* m_vpShadingCombo = nullptr;
     QComboBox* m_vpSpeedCombo = nullptr;
