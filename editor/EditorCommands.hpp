@@ -52,6 +52,8 @@ struct EntityTransformSnapshot {
     bool is_static = false;
     bool has_physics = true;
     f32 mass = 1.0f;
+    f32 restitution = 0.35f;
+    f32 friction = 0.6f;
 };
 
 inline EntityTransformSnapshot snapshotFromEntity(const rmj_map_entity& ent) {
@@ -66,6 +68,8 @@ inline EntityTransformSnapshot snapshotFromEntity(const rmj_map_entity& ent) {
     s.is_static = ent.is_static;
     s.has_physics = ent.has_physics;
     s.mass = ent.mass > 0.0f ? ent.mass : 1.0f;
+    s.restitution = ent.restitution;
+    s.friction = ent.friction;
     return s;
 }
 
@@ -114,6 +118,8 @@ private:
         ent.is_static = s.is_static;
         ent.has_physics = s.has_physics;
         ent.mass = s.mass;
+        ent.restitution = s.restitution;
+        ent.friction = s.friction;
         rmj_map_sync_entity_to_physics_ex(map, &ent, phys);
         rmj_engine_mark_scene_dirty(m_engine);
         if (m_onSync) m_onSync();
@@ -449,6 +455,7 @@ private:
     void apply(rmj_vec3 p, f32 yaw) {
         rmj_npc_world* nw = rmj_engine_get_npcs(m_engine);
         rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
+        rmj_map* map = rmj_engine_get_map(m_engine);
         rmj_npc* npc = rmj_npc_get(nw, m_npcId);
         if (!npc) return;
         npc->pos = p;
@@ -456,6 +463,17 @@ private:
         npc->patrol_a = p;
         npc->patrol_b = rmj_v3_add(p, rmj_v3(4.0f, 0.0f, 0.0f));
         rmj_npc_sync_pose(npc, phys);
+        if (map) {
+            for (u32 i = 0; i < map->npc_spawn_count; ++i) {
+                if (std::strcmp(map->npc_spawns[i].name, npc->name) == 0) {
+                    map->npc_spawns[i].pos = p;
+                    map->npc_spawns[i].yaw_rad = yaw;
+                    map->npc_spawns[i].patrol_a = npc->patrol_a;
+                    map->npc_spawns[i].patrol_b = npc->patrol_b;
+                    break;
+                }
+            }
+        }
         rmj_engine_mark_scene_dirty(m_engine);
         if (m_onSync) m_onSync();
     }

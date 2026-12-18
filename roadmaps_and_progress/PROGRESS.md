@@ -5,7 +5,7 @@
 ## Live Codebase Telemetry
 
 - **Baseline (commit `442d502`)**: 8,750 LOC across 31 files
-- **Current Workspace**: 31,271 LOC across 70 C/C++ source & header files
+- **Current Workspace**: 32,884 LOC across 71 C/C++ source & header files
 - **Bare `malloc`/`calloc`/`realloc` calls outside `src/core/alloc.c`**: `0`
 
 ## Capability Scorecard (0–5 Rubric)

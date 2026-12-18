@@ -10,7 +10,9 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <algorithm>
@@ -170,6 +172,122 @@ private:
 };
 
 /**
+ * UE5 Niagara System Overview Node Diagram: renders System properties & Emitter
+ * Simulation Stages (Emitter Update -> Particle Spawn -> Particle Update -> Sprite Renderer).
+ */
+class NiagaraOverviewCanvas : public QWidget {
+public:
+    explicit NiagaraOverviewCanvas(VfxSystemManager* mgr, QWidget* parent = nullptr)
+        : QWidget(parent), m_mgr(mgr) {
+        setMinimumSize(320, 220);
+    }
+
+    void setSelectedIndex(int idx) {
+        m_selectedIdx = idx;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.fillRect(rect(), QColor(13, 16, 22));
+
+        p.setPen(QPen(QColor(24, 29, 39), 1.0));
+        for (int x = 0; x < width(); x += 26) p.drawLine(x, 0, x, height());
+        for (int y = 0; y < height(); y += 26) p.drawLine(0, y, width(), y);
+
+        QFont tf = font();
+        tf.setPointSize(8);
+        tf.setBold(true);
+        QFont sf = font();
+        sf.setPointSize(7);
+
+        /* System Root Node */
+        QRectF sysBox(20, 26, 170, 88);
+        p.setPen(QPen(QColor(56, 189, 248), 1.5));
+        p.setBrush(QColor(22, 27, 37, 235));
+        p.drawRoundedRect(sysBox, 6, 6);
+        p.fillRect(QRectF(sysBox.left(), sysBox.top(), sysBox.width(), 22), QColor(24, 96, 152));
+        p.setFont(tf);
+        p.setPen(Qt::white);
+        p.drawText(sysBox.adjusted(8, 2, -6, -64), Qt::AlignVCenter, "NS_LevelVFXSystem");
+        p.setFont(sf);
+        p.setPen(QColor(185, 205, 228));
+        p.drawText(sysBox.adjusted(8, 28, -8, -8), Qt::TextWordWrap,
+                   QString("Sim Target: CPU Additive\nEmitters: %1\nLive Particles: %2")
+                       .arg(m_mgr ? m_mgr->emitters().size() : 0)
+                       .arg(m_mgr ? m_mgr->totalParticles() : 0));
+
+        if (!m_mgr || m_mgr->emitters().empty()) {
+            p.setPen(QColor(148, 163, 184));
+            p.drawText(rect().adjusted(210, 0, -20, 0), Qt::AlignCenter,
+                       "Click '+ Spawn VFX' on the left to add a Niagara Emitter Stack.\n"
+                       "Active emitters render live in the 3D Level Viewport.");
+            return;
+        }
+
+        const auto& ems = m_mgr->emitters();
+        int maxShow = std::min((int)ems.size(), 4);
+        for (int i = 0; i < maxShow; ++i) {
+            const VfxEmitter& em = ems[i];
+            double nx = 228.0 + (double)i * 212.0;
+            QRectF eBox(nx, 20, 194, height() - 40);
+            bool sel = (i == m_selectedIdx);
+
+            /* Connecting Bezier wire from System Root */
+            QPainterPath wire;
+            QPointF a(sysBox.right(), sysBox.center().y());
+            QPointF b(eBox.left(), eBox.top() + 14.0);
+            wire.moveTo(a);
+            wire.cubicTo(a + QPointF(40, 0), b - QPointF(40, 0), b);
+            p.setPen(QPen(sel ? QColor(251, 191, 36) : QColor(72, 130, 180), sel ? 2.0 : 1.3));
+            p.drawPath(wire);
+
+            p.setPen(QPen(sel ? QColor(251, 191, 36) : QColor(48, 56, 72), sel ? 2.0 : 1.2));
+            p.setBrush(QColor(21, 25, 34, 240));
+            p.drawRoundedRect(eBox, 6, 6);
+            p.fillRect(QRectF(eBox.left(), eBox.top(), eBox.width(), 24),
+                       em.active ? QColor(180, 92, 24) : QColor(58, 65, 80));
+            p.setFont(tf);
+            p.setPen(Qt::white);
+            p.drawText(QRectF(eBox.left() + 8, eBox.top(), eBox.width() - 14, 24),
+                       Qt::AlignVCenter, em.name);
+
+            struct StageRow { QString title; QString sub; QColor dot; };
+            StageRow rows[4] = {
+                {"Emitter Update", QString("Rate %1/s · %2").arg(em.spawnRate, 0, 'f', 0).arg(em.active ? "ON" : "PAUSED"), QColor(56, 189, 248)},
+                {"Particle Spawn", QString("Vel %1 · Cone %2").arg(em.speed, 0, 'f', 1).arg(em.spread, 0, 'f', 2), QColor(74, 222, 128)},
+                {"Particle Update", QString("Grav %1 · Life %2s").arg(em.gravity, 0, 'f', 1).arg(em.lifetime, 0, 'f', 1), QColor(192, 132, 252)},
+                {"Sprite Renderer", QString("Size %1m · %2 pts").arg(em.baseSize, 0, 'f', 2).arg(em.particles.size()), em.startColor}
+            };
+            double ry = eBox.top() + 32.0;
+            for (const auto& sr : rows) {
+                QRectF sb(eBox.left() + 8, ry, eBox.width() - 16, 40);
+                p.setPen(QPen(QColor(42, 49, 64), 1.0));
+                p.setBrush(QColor(15, 19, 26));
+                p.drawRoundedRect(sb, 4, 4);
+                p.setPen(Qt::NoPen);
+                p.setBrush(sr.dot);
+                p.drawEllipse(QPointF(sb.left() + 10, sb.top() + 14), 4.0, 4.0);
+                p.setFont(tf);
+                p.setPen(QColor(226, 232, 240));
+                p.drawText(QRectF(sb.left() + 20, sb.top() + 3, sb.width() - 24, 16), Qt::AlignVCenter, sr.title);
+                p.setFont(sf);
+                p.setPen(QColor(148, 163, 184));
+                p.drawText(QRectF(sb.left() + 20, sb.top() + 20, sb.width() - 24, 16), Qt::AlignVCenter, sr.sub);
+                ry += 46.0;
+                if (ry + 42.0 > eBox.bottom()) break;
+            }
+        }
+    }
+
+private:
+    VfxSystemManager* m_mgr = nullptr;
+    int m_selectedIdx = -1;
+};
+
+/**
  * Unreal Niagara-Style VFX Particle & Atmospheric Emitter Studio Panel.
  */
 class VfxNiagaraPanel : public QWidget {
@@ -179,13 +297,14 @@ public:
     explicit VfxNiagaraPanel(VfxSystemManager* mgr, QWidget* parent = nullptr)
         : QWidget(parent), m_mgr(mgr) {
         auto* h = new QHBoxLayout(this);
-        h->setContentsMargins(6, 6, 6, 6);
+        h->setContentsMargins(8, 8, 8, 8);
         h->setSpacing(10);
 
         /* Left: Emitter Stack */
         auto* leftCard = new QFrame(this);
         leftCard->setObjectName("ueSection");
-        leftCard->setFixedWidth(290);
+        leftCard->setMinimumWidth(240);
+        leftCard->setMaximumWidth(300);
         auto* lv = new QVBoxLayout(leftCard);
         lv->setContentsMargins(8, 8, 8, 8);
         lv->setSpacing(6);
@@ -222,6 +341,7 @@ public:
         connect(burstBtn, &QPushButton::clicked, this, [this]() {
             int r = m_list->currentRow();
             if (m_mgr && r >= 0) m_mgr->burstEmitter(r, 25);
+            if (m_overview) m_overview->update();
             if (m_onDirty) m_onDirty();
         });
         connect(delBtn, &QPushButton::clicked, this, [this]() {
@@ -237,8 +357,27 @@ public:
         lv->addLayout(bRow);
         h->addWidget(leftCard);
 
+        /* Center: Niagara System Overview Stage Diagram */
+        auto* midCard = new QFrame(this);
+        midCard->setObjectName("ueSection");
+        auto* mv = new QVBoxLayout(midCard);
+        mv->setContentsMargins(6, 6, 6, 6);
+        mv->setSpacing(4);
+        auto* mh = new QLabel("NIAGARA SYSTEM OVERVIEW & SIMULATION STAGES", midCard);
+        mh->setStyleSheet("color: #cbd5e1; font-weight: 800; font-size: 10px;");
+        mv->addWidget(mh);
+        m_overview = new NiagaraOverviewCanvas(m_mgr, midCard);
+        mv->addWidget(m_overview, 1);
+        h->addWidget(midCard, 1);
+
         /* Right: Niagara Module Parameters */
-        auto* rightCard = new QFrame(this);
+        auto* rightScroll = new QScrollArea(this);
+        rightScroll->setWidgetResizable(true);
+        rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        rightScroll->setFrameShape(QFrame::NoFrame);
+        rightScroll->setMinimumWidth(340);
+        rightScroll->setMaximumWidth(450);
+        auto* rightCard = new QFrame(rightScroll);
         rightCard->setObjectName("ueSection");
         auto* rv = new QVBoxLayout(rightCard);
         rv->setContentsMargins(10, 8, 10, 8);
@@ -250,7 +389,7 @@ public:
 
         auto* fl = new QFormLayout();
         fl->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-        fl->setSpacing(5);
+        fl->setSpacing(6);
 
         m_activeCheck = new QCheckBox("Emitter Active (Continuous Spawn)", rightCard);
         connect(m_activeCheck, &QCheckBox::toggled, this, [this](bool) { applyEdits(); });
@@ -263,48 +402,61 @@ public:
         m_posZ = new ScrubDoubleSpinBox(rightCard); m_posZ->setRange(-200, 200); m_posZ->setObjectName("axisZ");
         for (auto* sp : {m_posX, m_posY, m_posZ}) {
             sp->setSingleStep(0.25);
+            sp->setMinimumWidth(52);
             connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { applyEdits(); });
         }
         posRow->addWidget(m_posX, 1); posRow->addWidget(m_posY, 1); posRow->addWidget(m_posZ, 1);
         fl->addRow("Origin XYZ:", posRow);
 
-        auto* simRow = new QHBoxLayout();
-        simRow->setSpacing(4);
         m_rateSpin = new ScrubDoubleSpinBox(rightCard); m_rateSpin->setRange(1.0, 200.0);
         m_lifeSpin = new ScrubDoubleSpinBox(rightCard); m_lifeSpin->setRange(0.2, 10.0);
         m_speedSpin= new ScrubDoubleSpinBox(rightCard); m_speedSpin->setRange(0.1, 20.0);
         m_gravSpin = new ScrubDoubleSpinBox(rightCard); m_gravSpin->setRange(-20.0, 20.0);
         for (auto* sp : {m_rateSpin, m_lifeSpin, m_speedSpin, m_gravSpin}) {
+            sp->setMinimumWidth(62);
             connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { applyEdits(); });
         }
-        simRow->addWidget(new QLabel("Rate:", rightCard));  simRow->addWidget(m_rateSpin, 1);
-        simRow->addWidget(new QLabel("Life:", rightCard));  simRow->addWidget(m_lifeSpin, 1);
-        simRow->addWidget(new QLabel("Vel:", rightCard));   simRow->addWidget(m_speedSpin, 1);
-        simRow->addWidget(new QLabel("Grav:", rightCard));  simRow->addWidget(m_gravSpin, 1);
-        fl->addRow("Dynamics:", simRow);
+        auto* spawnRow = new QHBoxLayout();
+        spawnRow->setSpacing(6);
+        spawnRow->addWidget(new QLabel("Rate:", rightCard)); spawnRow->addWidget(m_rateSpin, 1);
+        spawnRow->addWidget(new QLabel("Life:", rightCard)); spawnRow->addWidget(m_lifeSpin, 1);
+        fl->addRow("Spawn:", spawnRow);
 
-        auto* rendRow = new QHBoxLayout();
-        rendRow->setSpacing(6);
+        auto* kinRow = new QHBoxLayout();
+        kinRow->setSpacing(6);
+        kinRow->addWidget(new QLabel("Vel:", rightCard));  kinRow->addWidget(m_speedSpin, 1);
+        kinRow->addWidget(new QLabel("Grav:", rightCard)); kinRow->addWidget(m_gravSpin, 1);
+        fl->addRow("Forces:", kinRow);
+
         m_sizeSpin   = new ScrubDoubleSpinBox(rightCard); m_sizeSpin->setRange(0.05, 3.0); m_sizeSpin->setSingleStep(0.05);
         m_spreadSpin = new ScrubDoubleSpinBox(rightCard); m_spreadSpin->setRange(0.0, 5.0); m_spreadSpin->setSingleStep(0.1);
+        m_sizeSpin->setMinimumWidth(62);
+        m_spreadSpin->setMinimumWidth(62);
         connect(m_sizeSpin,   QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { applyEdits(); });
         connect(m_spreadSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { applyEdits(); });
+        auto* geomRow = new QHBoxLayout();
+        geomRow->setSpacing(6);
+        geomRow->addWidget(new QLabel("Size:", rightCard)); geomRow->addWidget(m_sizeSpin, 1);
+        geomRow->addWidget(new QLabel("Cone:", rightCard)); geomRow->addWidget(m_spreadSpin, 1);
+        fl->addRow("Sprite:", geomRow);
+
         m_colStartBtn = new QPushButton("Core Color", rightCard);
         m_colEndBtn   = new QPushButton("Fade Color", rightCard);
         connect(m_colStartBtn, &QPushButton::clicked, this, [this]() { pickColor(true); });
         connect(m_colEndBtn,   &QPushButton::clicked, this, [this]() { pickColor(false); });
-        rendRow->addWidget(new QLabel("Size:", rightCard));   rendRow->addWidget(m_sizeSpin, 1);
-        rendRow->addWidget(new QLabel("Cone:", rightCard));   rendRow->addWidget(m_spreadSpin, 1);
-        rendRow->addWidget(m_colStartBtn);
-        rendRow->addWidget(m_colEndBtn);
-        fl->addRow("Render:", rendRow);
+        auto* colRow = new QHBoxLayout();
+        colRow->setSpacing(6);
+        colRow->addWidget(m_colStartBtn, 1);
+        colRow->addWidget(m_colEndBtn, 1);
+        fl->addRow("Color:", colRow);
 
         rv->addLayout(fl);
         m_statusLbl = new QLabel("0 emitters · 0 active particles", rightCard);
         m_statusLbl->setStyleSheet("color: #9ca3af; font-size: 11px;");
         rv->addWidget(m_statusLbl);
         rv->addStretch(1);
-        h->addWidget(rightCard, 1);
+        rightScroll->setWidget(rightCard);
+        h->addWidget(rightScroll);
 
         refreshList();
     }
@@ -333,11 +485,13 @@ public:
         }
         m_statusLbl->setText(QString("%1 emitters · %2 live particles")
                                  .arg(m_mgr->emitters().size()).arg(m_mgr->totalParticles()));
+        if (m_overview) m_overview->update();
     }
 
 private:
     void populateInspector(int r) {
         m_locking = true;
+        if (m_overview) m_overview->setSelectedIndex(r);
         bool valid = (m_mgr && r >= 0 && r < (int)m_mgr->emitters().size());
         QWidget* const widgets[] = {m_activeCheck, m_posX, m_posY, m_posZ, m_rateSpin, m_lifeSpin,
                                     m_speedSpin, m_gravSpin, m_sizeSpin, m_spreadSpin, m_colStartBtn, m_colEndBtn};
@@ -370,6 +524,7 @@ private:
         em.gravity   = (float)m_gravSpin->value();
         em.baseSize  = (float)m_sizeSpin->value();
         em.spread    = (float)m_spreadSpin->value();
+        if (m_overview) m_overview->update();
         if (m_onDirty) m_onDirty();
     }
 
@@ -388,6 +543,7 @@ private:
     }
 
     VfxSystemManager* m_mgr;
+    NiagaraOverviewCanvas* m_overview = nullptr;
     QComboBox* m_presetCombo = nullptr;
     QListWidget* m_list = nullptr;
     QCheckBox* m_activeCheck = nullptr;

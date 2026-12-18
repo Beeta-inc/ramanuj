@@ -9,6 +9,7 @@
 #include "CommandPalette.hpp"
 #include "ImportAssetDialog.hpp"
 #include "MainWindow.hpp"
+#include "MaterialGraphPanel.hpp"
 #include "MeshMakerPanel.hpp"
 #include "MetaHumanPanel.hpp"
 #include "SimulationPanel.hpp"
@@ -131,20 +132,23 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
     /* 6. Verify PIE Play -> physics sim -> Stop exact rollback */
     u32 preEntityCount = map->entity_count;
     win.togglePiePlay(true);
-    if (!win.isPieActive()) return 1;
+    if (!win.isPieActive()) { std::fprintf(stderr, "[smoke] fail: pie start\n"); return 1; }
     for (int i = 0; i < 10; ++i) {
         rmj_engine_step(eng, 1.0f / 60.0f);
         win.onFrameStepped();
     }
     win.togglePiePlay(false);
-    if (win.isPieActive()) return 1;
+    if (win.isPieActive()) { std::fprintf(stderr, "[smoke] fail: pie stop\n"); return 1; }
     map = rmj_engine_get_map(eng);
-    if (!map || map->entity_count != preEntityCount) return 1;
+    if (!map || map->entity_count != preEntityCount) { std::fprintf(stderr, "[smoke] fail: pie rollback\n"); return 1; }
 
     /* 7. Verify Clear Scene removes ALL Entities, Lights, NPCs & Terrain (no permanent objects!) */
     win.onClearScene();
-    if (map->entity_count != 0 || map->light_count != 0 || map->terrain_vert_count != 0) return 1;
-    if (rmj_npc_count(rmj_engine_get_npcs(eng)) != 0) return 1;
+    if (map->entity_count != 0 || map->light_count != 0 || map->terrain_vert_count != 0) {
+        std::fprintf(stderr, "[smoke] fail: clear scene (%u/%u/%u)\n", map->entity_count, map->light_count, map->terrain_vert_count);
+        return 1;
+    }
+    if (rmj_npc_count(rmj_engine_get_npcs(eng)) != 0) { std::fprintf(stderr, "[smoke] fail: clear npcs\n"); return 1; }
 
     /* Step Raster -> Switch to Path Trace after scene clear (tests BVH/AS invalidation!) */
     rmj_engine_step(eng, 1.0f / 60.0f);
@@ -154,7 +158,10 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
     /* 8. Verify New Empty Void Map leaves clean 0-entity canvas */
     win.onNewEmptyVoidMap();
     map = rmj_engine_get_map(eng);
-    if (!map || map->entity_count != 0 || map->light_count != 1) return 1;
+    if (!map || map->entity_count != 0 || map->light_count != 1) {
+        std::fprintf(stderr, "[smoke] fail: empty void map (%u/%u)\n", map ? map->entity_count : 99, map ? map->light_count : 99);
+        return 1;
+    }
     win.refreshAllPanels();
     QApplication::processEvents();
 
@@ -169,7 +176,7 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         std::fclose(f);
         rmj_ui::AssetImportDialog dlg(QString::fromUtf8(impObj), &win);
         std::remove(impObj);
-        if (!dlg.hasValidMesh()) return 1;
+        if (!dlg.hasValidMesh()) { std::fprintf(stderr, "[smoke] fail: import dlg\n"); return 1; }
         rmj_ui::MeshImportOptions opts = dlg.options();
         opts.convertZUpToYUp = false;
         opts.unitScale = 1.0;
@@ -177,6 +184,7 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         rmj_mesh_asset outMesh{};
         rmj_ui::applyMeshTransformPipeline(dlg.rawMesh(), opts, &outMesh);
         if (outMesh.vertex_count == 0U || std::fabs(outMesh.bounds.min.y) > 1e-3f) {
+            std::fprintf(stderr, "[smoke] fail: ground align\n");
             rmj_mesh_asset_free(&outMesh);
             return 1;
         }
@@ -191,20 +199,39 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
             {"Project", "Blank Zero", "", "", QIcon(), nullptr},
             {"Asset", "Import 3D Mesh", "", "Ctrl+I", QIcon(), nullptr}
         });
-        if (pal.visibleCommandCount() != 2) return 1;
+        if (pal.visibleCommandCount() != 2) { std::fprintf(stderr, "[smoke] fail: palette\n"); return 1; }
         QApplication::processEvents();
     }
 
-    /* 10. Verify UE5 Studio Panels (Mesh Maker, MetaHuman, VFX, Code, Chaos Sim) + C11 generators */
+    /* 10. Verify UE5 Major Document Tabs (7 tabs), Bottom Drawer (3 tabs), Material Graph, Sun persistence & End Floor Snap */
     {
-        if (!win.bottomTabs() || win.bottomTabs()->count() < 8) return 1;
-        if (!win.meshMakerPanel() || !win.metaHumanPanel() || !win.vfxPanel() ||
-            !win.codePanel() || !win.simulationPanel()) {
+        if (!win.bottomTabs() || win.bottomTabs()->count() < 3) {
+            std::fprintf(stderr, "[smoke] fail: bottomTabs=%d\n", win.bottomTabs() ? win.bottomTabs()->count() : -1);
+            return 1;
+        }
+        if (!win.workspaceTabs() || win.workspaceTabs()->count() < 7) {
+            std::fprintf(stderr, "[smoke] fail: workspaceTabs=%d\n", win.workspaceTabs() ? win.workspaceTabs()->count() : -1);
+            return 1;
+        }
+        if (!win.meshMakerPanel() || !win.materialGraphPanel() || !win.metaHumanPanel() ||
+            !win.vfxPanel() || !win.codePanel() || !win.simulationPanel()) {
+            std::fprintf(stderr, "[smoke] fail: null panel\n");
             return 1;
         }
 
+        win.onTimeOfDayChanged(120);
+        win.onSunIntensityChanged(55);
+        if (!map || std::fabs(map->sun_intensity - 5.5f) > 1e-2f) {
+            std::fprintf(stderr, "[smoke] fail: sun_intensity=%f\n", map ? map->sun_intensity : -1.0f);
+            return 1;
+        }
+
+        win.onPlacePresetActor("cube");
+        win.onSnapSelectedToFloor();
+
         rmj_mesh_asset arch{}, mh{};
         if (!rmj_mesh_build_arch(3.2f, 3.6f, 0.8f, 12, &arch) || arch.vertex_count == 0 || arch.index_count == 0) {
+            std::fprintf(stderr, "[smoke] fail: arch\n");
             rmj_mesh_asset_free(&arch);
             return 1;
         }
@@ -215,15 +242,17 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         dna.groom_style = 2;
         if (!rmj_mesh_build_metahuman(&dna, &mh) || mh.vertex_count < 100 ||
             (mh.vertices[0].weights.x + mh.vertices[0].weights.y + mh.vertices[0].weights.z + mh.vertices[0].weights.w) <= 0.1f) {
+            std::fprintf(stderr, "[smoke] fail: metahuman\n");
             rmj_mesh_asset_free(&mh);
             return 1;
         }
         rmj_mesh_asset_free(&mh);
 
-        for (int t = 1; t <= 5; ++t) {
+        for (int t = 1; t <= 6; ++t) {
             win.focusWorkspaceTab(t);
             QApplication::processEvents();
         }
+        win.focusWorkspaceTab(0);
     }
 
     u32 fw = 0, fh = 0;
@@ -367,23 +396,23 @@ int main(int argc, char** argv) {
                 if (dumpTabsDir) {
                     QString dir = QString::fromUtf8(dumpTabsDir);
                     struct TabDump { int idx; const char* fname; };
-                    static const TabDump kTabDumps[5] = {
+                    static const TabDump kTabDumps[6] = {
                         {1, "tab_meshmaker.png"},
-                        {2, "tab_metahuman.png"},
-                        {3, "tab_vfx.png"},
-                        {4, "tab_code.png"},
-                        {5, "tab_sim.png"}
+                        {2, "tab_matgraph.png"},
+                        {3, "tab_metahuman.png"},
+                        {4, "tab_vfx.png"},
+                        {5, "tab_code.png"},
+                        {6, "tab_sim.png"}
                     };
                     for (const auto& td : kTabDumps) {
                         win.focusWorkspaceTab(td.idx);
-                        if (td.idx == 3 && win.vfxPanel() && win.vfxPanel()->manager()) {
+                        if (td.idx == 4 && win.vfxPanel() && win.vfxPanel()->manager()) {
                             win.vfxPanel()->manager()->addPresetEmitter("fire", rmj_v3(0.0f, 2.2f, 0.0f));
                             win.vfxPanel()->manager()->addPresetEmitter("portal", rmj_v3(2.8f, 1.8f, -1.0f));
                             for (int s = 0; s < 12; ++s) win.vfxPanel()->manager()->step(0.03f);
                             win.vfxPanel()->refreshList();
                         }
                         app.processEvents();
-                        win.viewport()->repaint();
                         win.repaint();
                         ok = ok && win.grab().save(QString("%1/%2").arg(dir, td.fname));
                     }

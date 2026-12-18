@@ -12,6 +12,7 @@
 #include <QPainter>
 #include <QPolygonF>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSlider>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -310,13 +311,17 @@ public:
         lv->addWidget(m_statsLbl);
         mainH->addWidget(leftCard, 1);
 
-        /* Right: DNA Morphology, Groom & Rig Controls */
-        auto* rightCard = new QFrame(this);
+        /* Right: Scrollable DNA Morphology, Groom & Rig Controls */
+        auto* rightScroll = new QScrollArea(this);
+        rightScroll->setWidgetResizable(true);
+        rightScroll->setFrameShape(QFrame::NoFrame);
+        rightScroll->setMinimumWidth(370);
+        rightScroll->setMaximumWidth(510);
+        auto* rightCard = new QFrame(rightScroll);
         rightCard->setObjectName("ueSection");
-        rightCard->setFixedWidth(480);
         auto* rv = new QVBoxLayout(rightCard);
-        rv->setContentsMargins(10, 8, 10, 8);
-        rv->setSpacing(6);
+        rv->setContentsMargins(12, 10, 12, 10);
+        rv->setSpacing(8);
 
         auto* rHdrRow = new QHBoxLayout();
         auto* rHdr = new QLabel("MetaHuman DNA & Surface Composer", rightCard);
@@ -417,7 +422,8 @@ public:
         spawnRow->addWidget(spMeshBtn);
         spawnRow->addWidget(spNpcBtn, 1);
         rv->addLayout(spawnRow);
-        mainH->addWidget(rightCard);
+        rightScroll->setWidget(rightCard);
+        mainH->addWidget(rightScroll);
 
         rebuildMetaHuman();
     }

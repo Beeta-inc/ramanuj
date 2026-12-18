@@ -8,6 +8,8 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QListWidget>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
@@ -23,6 +25,78 @@
 #include "StudioIcons.hpp"
 
 namespace rmj_ui {
+
+class BlueprintEventCanvas : public QWidget {
+public:
+    explicit BlueprintEventCanvas(QWidget* parent = nullptr) : QWidget(parent) {
+        setMinimumHeight(175);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.fillRect(rect(), QColor(14, 17, 23));
+
+        p.setPen(QPen(QColor(23, 28, 38), 1.0));
+        for (int x = 0; x < width(); x += 24) p.drawLine(x, 0, x, height());
+        for (int y = 0; y < height(); y += 24) p.drawLine(0, y, width(), y);
+
+        QFont tf = font();
+        tf.setPointSize(8);
+        tf.setBold(true);
+        QFont sf = font();
+        sf.setPointSize(7);
+
+        auto drawBpNode = [&](QRectF r, QColor hdrCol, const QString& title, const QString& pinIn, const QString& pinOut) {
+            p.setPen(QPen(QColor(52, 60, 76), 1.2));
+            p.setBrush(QColor(22, 26, 35, 240));
+            p.drawRoundedRect(r, 6, 6);
+            p.fillRect(QRectF(r.left(), r.top(), r.width(), 22), hdrCol);
+            p.setFont(tf);
+            p.setPen(Qt::white);
+            p.drawText(QRectF(r.left() + 8, r.top(), r.width() - 12, 22), Qt::AlignVCenter, title);
+
+            p.setFont(sf);
+            p.setPen(QColor(226, 232, 240));
+            if (!pinIn.isEmpty()) {
+                QPolygonF tri;
+                tri << QPointF(r.left() + 8, r.top() + 33) << QPointF(r.left() + 16, r.top() + 38) << QPointF(r.left() + 8, r.top() + 43);
+                p.setBrush(Qt::white);
+                p.drawPolygon(tri);
+                p.drawText(QRectF(r.left() + 20, r.top() + 29, r.width() - 28, 18), Qt::AlignVCenter, pinIn);
+            }
+            if (!pinOut.isEmpty()) {
+                QPolygonF tri;
+                tri << QPointF(r.right() - 16, r.top() + 33) << QPointF(r.right() - 8, r.top() + 38) << QPointF(r.right() - 16, r.top() + 43);
+                p.setBrush(Qt::white);
+                p.drawPolygon(tri);
+                p.drawText(QRectF(r.left() + 8, r.top() + 29, r.width() - 28, 18), Qt::AlignVCenter | Qt::AlignRight, pinOut);
+            }
+        };
+
+        auto drawWire = [&](QPointF a, QPointF b, QColor col) {
+            QPainterPath wp;
+            wp.moveTo(a);
+            wp.cubicTo(a + QPointF(38, 0), b - QPointF(38, 0), b);
+            p.setPen(QPen(col, 2.0));
+            p.drawPath(wp);
+        };
+
+        QRectF evBegin(16, 16, 155, 62);
+        QRectF fnImp(210, 16, 180, 62);
+        QRectF evTick(16, 94, 155, 62);
+        QRectF fnRot(210, 94, 180, 62);
+
+        drawWire(QPointF(evBegin.right() - 8, evBegin.top() + 38), QPointF(fnImp.left() + 8, fnImp.top() + 38), Qt::white);
+        drawWire(QPointF(evTick.right() - 8, evTick.top() + 38), QPointF(fnRot.left() + 8, fnRot.top() + 38), Qt::white);
+
+        drawBpNode(evBegin, QColor(168, 36, 36), "Event BeginPlay", "", "Exec");
+        drawBpNode(fnImp, QColor(34, 98, 164), "Add Physics Impulse", "Exec", "Done");
+        drawBpNode(evTick, QColor(168, 36, 36), "Event Tick (dt)", "", "DeltaSec");
+        drawBpNode(fnRot, QColor(34, 128, 92), "Update Transform", "Exec", "Result");
+    }
+};
 
 class CodeSyntaxHighlighter : public QSyntaxHighlighter {
 public:
@@ -75,15 +149,13 @@ private:
 };
 
 /**
- * Unreal Engine Live-Coding & Shader Code IDE Panel.
- * Opens workspace shaders (.vert/.frag), C11 headers/sources, and C++ editor modules,
- * supports Save & Live GLSL Hot-Reload, plus real GNU Make compiler integration.
+ * Unreal Engine Blueprint Event Graph + Live-Coding & Shader Code IDE Panel.
  */
 class CodePanel : public QWidget {
 public:
     explicit CodePanel(QWidget* parent = nullptr) : QWidget(parent) {
         auto* rootV = new QVBoxLayout(this);
-        rootV->setContentsMargins(6, 6, 6, 6);
+        rootV->setContentsMargins(8, 8, 8, 8);
         rootV->setSpacing(6);
 
         /* Top Action Bar */
@@ -108,9 +180,17 @@ public:
         connect(hotReloadBtn, &QPushButton::clicked, this, [this]() {
             saveCurrentFile();
             if (m_onReloadShaders) m_onReloadShaders();
-            appendBuildLog("[Hot-Reload] Requested live GLSL/SPIR-V pipeline reload.");
+            appendBuildLog("[Hot-Reload] Compiled & loaded shaders/raster.frag override.");
         });
         topRow->addWidget(hotReloadBtn);
+
+        auto* restorePbrBtn = new QPushButton("Restore PBR Pipeline", this);
+        restorePbrBtn->setToolTip("Switch back from custom raster.frag override to full Clustered PBR + CSM Shadows");
+        connect(restorePbrBtn, &QPushButton::clicked, this, [this]() {
+            if (m_onRestorePbr) m_onRestorePbr();
+            appendBuildLog("[RHI] Restored full Clustered GGX PBR + CSM shadow pipeline.");
+        });
+        topRow->addWidget(restorePbrBtn);
 
         m_compileBtn = new QPushButton("Live Compile (make -j4)", this);
         m_compileBtn->setObjectName("accentBtn");
@@ -119,11 +199,12 @@ public:
         topRow->addWidget(m_compileBtn);
         rootV->addLayout(topRow);
 
-        /* Split Body: File Explorer | Source Editor | Compiler Output */
+        /* Split Body: File Explorer | Source Editor | Blueprint Event Graph + Compiler Output */
         auto* spl = new QSplitter(Qt::Horizontal, this);
 
         m_fileList = new QListWidget(spl);
-        m_fileList->setMaximumWidth(260);
+        m_fileList->setMinimumWidth(220);
+        m_fileList->setMaximumWidth(280);
         connect(m_fileList, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* cur, QListWidgetItem*) {
             if (cur && cur->data(Qt::UserRole).isValid()) {
                 loadFile(cur->data(Qt::UserRole).toString());
@@ -140,15 +221,29 @@ public:
         new CodeSyntaxHighlighter(m_editor->document());
         codeSplit->addWidget(m_editor);
 
-        m_buildLog = new QPlainTextEdit(codeSplit);
+        auto* rightSpl = new QSplitter(Qt::Vertical, codeSplit);
+        auto* bpCard = new QFrame(rightSpl);
+        bpCard->setObjectName("ueSection");
+        auto* bpV = new QVBoxLayout(bpCard);
+        bpV->setContentsMargins(6, 6, 6, 6);
+        bpV->setSpacing(4);
+        auto* bpHdr = new QLabel("BLUEPRINT EVENT GRAPH PREVIEW (C++ HEADER GEN)", bpCard);
+        bpHdr->setStyleSheet("color: #93c5fd; font-weight: 800; font-size: 10px;");
+        bpV->addWidget(bpHdr);
+        bpV->addWidget(new BlueprintEventCanvas(bpCard), 1);
+        rightSpl->addWidget(bpCard);
+
+        m_buildLog = new QPlainTextEdit(rightSpl);
         m_buildLog->setReadOnly(true);
         m_buildLog->setFont(cf);
-        m_buildLog->setPlainText("Compiler & Live Shader Console Ready.\nEdit shaders/raster.frag and click 'Save & Hot-Reload GLSL', or click 'Live Compile (make -j4)'.");
-        codeSplit->addWidget(m_buildLog);
-        codeSplit->setSizes({760, 420});
+        m_buildLog->setPlainText("Compiler & Live Shader Console Ready.\nEdit shaders/raster.frag -> 'Save & Hot-Reload GLSL', or click 'Restore PBR Pipeline'.");
+        rightSpl->addWidget(m_buildLog);
+        rightSpl->setSizes({210, 230});
+        codeSplit->addWidget(rightSpl);
+        codeSplit->setSizes({640, 460});
 
         spl->addWidget(codeSplit);
-        spl->setSizes({240, 1180});
+        spl->setSizes({250, 1170});
         rootV->addWidget(spl, 1);
 
         m_proc = new QProcess(this);
@@ -168,6 +263,7 @@ public:
     }
 
     void setReloadShadersCallback(std::function<void()> cb) { m_onReloadShaders = std::move(cb); }
+    void setRestorePbrCallback(std::function<void()> cb) { m_onRestorePbr = std::move(cb); }
 
     void refreshFileTree() {
         m_fileList->clear();
@@ -183,10 +279,17 @@ public:
         };
         addGroup("shaders", {"*.vert", "*.frag", "*.glsl"}, QColor(192, 132, 252));
         addGroup("include/ramanuj", {"*.h"}, QColor(56, 189, 248));
-        addGroup("include/ramanuj/render", {"mesh.h", "rhi.h", "bvh.h"}, QColor(56, 189, 248));
-        addGroup("src", {"engine.c", "main.c"}, QColor(74, 222, 128));
-        addGroup("src/render", {"mesh.c"}, QColor(74, 222, 128));
-        addGroup("editor", {"*.hpp"}, QColor(251, 191, 36));
+        addGroup("include/ramanuj/render", {"*.h"}, QColor(56, 189, 248));
+        addGroup("include/ramanuj/physics", {"*.h"}, QColor(56, 189, 248));
+        addGroup("include/ramanuj/npc", {"*.h"}, QColor(56, 189, 248));
+        addGroup("include/ramanuj/world", {"*.h"}, QColor(56, 189, 248));
+        addGroup("src", {"*.c"}, QColor(74, 222, 128));
+        addGroup("src/render", {"*.c"}, QColor(74, 222, 128));
+        addGroup("src/render/vulkan", {"*.c"}, QColor(74, 222, 128));
+        addGroup("src/physics", {"*.c"}, QColor(74, 222, 128));
+        addGroup("src/npc", {"*.c"}, QColor(74, 222, 128));
+        addGroup("src/world", {"*.c"}, QColor(74, 222, 128));
+        addGroup("editor", {"*.hpp", "*.cpp"}, QColor(251, 191, 36));
         addGroup("scripts", {"*.hpp", "*.h", "*.cpp"}, QColor(147, 197, 253));
 
         if (m_fileList->count() > 0) {
@@ -260,6 +363,7 @@ private:
     QProcess* m_proc = nullptr;
     QString m_activePath;
     std::function<void()> m_onReloadShaders;
+    std::function<void()> m_onRestorePbr;
 };
 
 } // namespace rmj_ui

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QFrame>
@@ -8,32 +9,46 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSlider>
 #include <QTableWidget>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <cmath>
 #include <functional>
 
 #include "StudioIcons.hpp"
+#include "StudioWidgets.hpp"
 #include "ramanuj/engine.h"
 
 namespace rmj_ui {
 
 /**
- * Unreal Engine Chaos Physics & AI Simulation Studio Panel.
+ * Full-Height Unreal Engine Chaos Physics (Joints/Impulses) & Multi-Layer AI Studio Panel.
  */
 class SimulationPanel : public QWidget {
 public:
     explicit SimulationPanel(rmj_engine* engine, QWidget* parent = nullptr)
         : QWidget(parent), m_engine(engine) {
         auto* h = new QHBoxLayout(this);
-        h->setContentsMargins(6, 6, 6, 6);
+        h->setContentsMargins(8, 8, 8, 8);
         h->setSpacing(10);
 
-        /* Left: Chaos Physics Solver & Force Impulse Controls */
-        auto* physCard = new QFrame(this);
+        /* Left Scrollable Column: Chaos Solver + Constraints + AI Factions */
+        auto* leftScroll = new QScrollArea(this);
+        leftScroll->setWidgetResizable(true);
+        leftScroll->setFrameShape(QFrame::NoFrame);
+        leftScroll->setMinimumWidth(370);
+        leftScroll->setMaximumWidth(470);
+
+        auto* leftHost = new QWidget(leftScroll);
+        auto* lv = new QVBoxLayout(leftHost);
+        lv->setContentsMargins(0, 0, 4, 0);
+        lv->setSpacing(8);
+
+        /* 1. Chaos Solver */
+        auto* physCard = new QFrame(leftHost);
         physCard->setObjectName("ueSection");
-        physCard->setFixedWidth(430);
         auto* pv = new QVBoxLayout(physCard);
         pv->setContentsMargins(10, 8, 10, 8);
         pv->setSpacing(6);
@@ -72,7 +87,7 @@ public:
         gpRow->addWidget(gEarth, 1); gpRow->addWidget(gMoon, 1); gpRow->addWidget(gZero, 1);
         fl->addRow("Presets:", gpRow);
 
-        m_debugDrawCheck = new QCheckBox("Render Skeleton Bones, Vision Cones & Nav Debug", physCard);
+        m_debugDrawCheck = new QCheckBox("Render Skeleton Bones, Vision Cones && Nav Debug", physCard);
         m_debugDrawCheck->setChecked(true);
         connect(m_debugDrawCheck, &QCheckBox::toggled, this, [this](bool on) {
             rmj_engine_set_debug_draw(m_engine, on);
@@ -83,21 +98,19 @@ public:
 
         auto* actRow1 = new QHBoxLayout();
         auto* drpBtn = new QPushButton("Drop Crate", physCard);
-        auto* sphBtn = new QPushButton("Launch Chrome Orb", physCard);
-        auto* rayBtn = new QPushButton("Camera Raycast", physCard);
+        auto* sphBtn = new QPushButton("Launch Orb", physCard);
+        auto* rayBtn = new QPushButton("Raycast", physCard);
         connect(drpBtn, &QPushButton::clicked, this, [this]() { if (m_onDropCrate) m_onDropCrate(); });
         connect(sphBtn, &QPushButton::clicked, this, [this]() { if (m_onLaunchSphere) m_onLaunchSphere(); });
         connect(rayBtn, &QPushButton::clicked, this, [this]() { if (m_onRaycast) m_onRaycast(); });
         actRow1->addWidget(drpBtn, 1); actRow1->addWidget(sphBtn, 1); actRow1->addWidget(rayBtn, 1);
         pv->addLayout(actRow1);
 
-        auto* actRow2 = new QHBoxLayout();
         auto* blastBtn = new QPushButton("Radial Impulse Wave (Camera Focus)", physCard);
         blastBtn->setObjectName("accentBtn");
         blastBtn->setIcon(makeStudioIcon(StudioIcon::Command, Qt::white));
         connect(blastBtn, &QPushButton::clicked, this, [this]() { triggerRadialBlast(); });
-        actRow2->addWidget(blastBtn, 1);
-        pv->addLayout(actRow2);
+        pv->addWidget(blastBtn);
 
         m_physStatsLabel = new QLabel("Bodies: 0", physCard);
         m_physStatsLabel->setWordWrap(true);
@@ -107,8 +120,82 @@ public:
         m_rayLabel = new QLabel("Raycast: idle", physCard);
         m_rayLabel->setStyleSheet("color: #6ee7b7; font-size: 10px;");
         pv->addWidget(m_rayLabel);
-        pv->addStretch(1);
-        h->addWidget(physCard);
+        lv->addWidget(physCard);
+
+        /* 2. Chaos Constraints / PhAT Joints (rmj_joint) */
+        auto* jntCard = new QFrame(leftHost);
+        jntCard->setObjectName("ueSection");
+        auto* jv = new QVBoxLayout(jntCard);
+        jv->setContentsMargins(10, 8, 10, 8);
+        jv->setSpacing(6);
+        auto* jh = new QLabel("PHYSICS CONSTRAINTS (CHAOS JOINTS)", jntCard);
+        jh->setStyleSheet("color: #93c5fd; font-weight: 800; font-size: 10px;");
+        jv->addWidget(jh);
+
+        auto* jfl = new QFormLayout();
+        jfl->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        jfl->setSpacing(5);
+        m_jointTypeCombo = new QComboBox(jntCard);
+        m_jointTypeCombo->addItem("Ball & Socket", (int)RMJ_JOINT_BALL_SOCKET);
+        m_jointTypeCombo->addItem("Fixed Distance", (int)RMJ_JOINT_DISTANCE);
+        m_jointTypeCombo->addItem("Hinge Axis Y", (int)RMJ_JOINT_HINGE);
+        jfl->addRow("Joint Type:", m_jointTypeCombo);
+
+        m_jointEntA = new QComboBox(jntCard);
+        m_jointEntB = new QComboBox(jntCard);
+        jfl->addRow("Actor A:", m_jointEntA);
+        jfl->addRow("Actor B:", m_jointEntB);
+
+        m_jointStiffSpin = new ScrubDoubleSpinBox(jntCard);
+        m_jointStiffSpin->setRange(0.05, 1.0);
+        m_jointStiffSpin->setSingleStep(0.05);
+        m_jointStiffSpin->setValue(0.85);
+        jfl->addRow("Stiffness:", m_jointStiffSpin);
+        jv->addLayout(jfl);
+
+        auto* addJntBtn = new QPushButton("+ Add Physics Constraint", jntCard);
+        connect(addJntBtn, &QPushButton::clicked, this, [this]() { createPhysicsJoint(); });
+        jv->addWidget(addJntBtn);
+        lv->addWidget(jntCard);
+
+        /* 3. Multi-Layer AI Faction Relation Matrix */
+        auto* facCard = new QFrame(leftHost);
+        facCard->setObjectName("ueSection");
+        auto* fv = new QVBoxLayout(facCard);
+        fv->setContentsMargins(10, 8, 10, 8);
+        fv->setSpacing(6);
+        auto* fh = new QLabel("AI FACTION RELATION MATRIX", facCard);
+        fh->setStyleSheet("color: #93c5fd; font-weight: 800; font-size: 10px;");
+        fv->addWidget(fh);
+
+        auto makeRelCombo = [this, facCard](rmj_npc_faction a, rmj_npc_faction b, int initIdx) {
+            auto* cb = new QComboBox(facCard);
+            cb->addItem("Hostile (-1.0)", -1.0f);
+            cb->addItem("Neutral (0.0)", 0.0f);
+            cb->addItem("Allied (+1.0)", 1.0f);
+            cb->setCurrentIndex(initIdx);
+            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, cb, a, b](int) {
+                rmj_npc_world* nw = rmj_engine_get_npcs(m_engine);
+                if (!nw) return;
+                f32 rel = cb->currentData().toFloat();
+                rmj_npc_set_faction_relation(nw, a, b, rel);
+                rmj_npc_set_faction_relation(nw, b, a, rel);
+                if (m_onLog) m_onLog(QString("Updated Faction Relation -> %1").arg(cb->currentText()));
+            });
+            return cb;
+        };
+
+        auto* rfl = new QFormLayout();
+        rfl->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        rfl->addRow("Guard <-> Raider:",   makeRelCombo(RMJ_FACTION_GUARD, RMJ_FACTION_RAIDER, 0));
+        rfl->addRow("Guard <-> Civilian:", makeRelCombo(RMJ_FACTION_GUARD, RMJ_FACTION_CIVILIAN, 2));
+        rfl->addRow("Raider <-> Civilian:", makeRelCombo(RMJ_FACTION_RAIDER, RMJ_FACTION_CIVILIAN, 1));
+        fv->addLayout(rfl);
+        lv->addWidget(facCard);
+
+        lv->addStretch(1);
+        leftScroll->setWidget(leftHost);
+        h->addWidget(leftScroll);
 
         /* Right: Multi-Layer AI & Crowd Simulation Roster */
         auto* npcCard = new QFrame(this);
@@ -117,7 +204,7 @@ public:
         nv->setContentsMargins(10, 8, 10, 8);
         nv->setSpacing(6);
 
-        auto* nh = new QLabel("AI CROWD, LOD & PERCEPTION ROSTER", npcCard);
+        auto* nh = new QLabel("AI CROWD, LOD, VISION PERCEPTION & COGNITION ROSTER", npcCard);
         nh->setStyleSheet("color: #93c5fd; font-weight: 800; font-size: 10px;");
         nv->addWidget(nh);
 
@@ -139,6 +226,8 @@ public:
         nRow->addWidget(dmgBtn, 1); nRow->addWidget(ragBtn, 1); nRow->addWidget(sndBtn, 1);
         nv->addLayout(nRow);
         h->addWidget(npcCard, 1);
+
+        refreshEntityCombos();
     }
 
     QTableWidget* npcTable() const { return m_npcTable; }
@@ -147,6 +236,23 @@ public:
     QSlider* gravSlider() const { return m_gravSlider; }
     QLabel* gravLabel() const { return m_gravLabel; }
     QCheckBox* debugDrawCheck() const { return m_debugDrawCheck; }
+
+    void refreshEntityCombos() {
+        if (!m_engine || !m_jointEntA || !m_jointEntB) return;
+        const rmj_map* map = rmj_engine_get_map(m_engine);
+        if (!map) return;
+        m_jointEntA->clear();
+        m_jointEntB->clear();
+        for (u32 i = 0; i < map->entity_count; ++i) {
+            const rmj_map_entity& e = map->entities[i];
+            if (!e.has_physics || e.physics_body_id == 0U) continue;
+            QString lbl = QString("#%1 %2 (Body %3)")
+                .arg(e.id).arg(e.name[0] ? QString::fromUtf8(e.name) : "Actor").arg(e.physics_body_id);
+            m_jointEntA->addItem(lbl, e.physics_body_id);
+            m_jointEntB->addItem(lbl, e.physics_body_id);
+        }
+        if (m_jointEntB->count() > 1) m_jointEntB->setCurrentIndex(1);
+    }
 
     void setCallbacks(
         std::function<void()> onDropCrate,
@@ -169,6 +275,34 @@ public:
     }
 
 private:
+    void createPhysicsJoint() {
+        rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
+        if (!phys || m_jointEntA->count() == 0 || m_jointEntB->count() == 0) return;
+        u32 ba = m_jointEntA->currentData().toUInt();
+        u32 bb = m_jointEntB->currentData().toUInt();
+        if (ba == 0U || bb == 0U || ba == bb) {
+            if (m_onLog) m_onLog("Select two distinct physics actors to link with a Chaos Joint.");
+            return;
+        }
+        rmj_rigid_body* rba = rmj_physics_get_body(phys, ba);
+        rmj_rigid_body* rbb = rmj_physics_get_body(phys, bb);
+        f32 dist = (rba && rbb) ? rmj_v3_len(rmj_v3_sub(rbb->pos, rba->pos)) : 2.0f;
+
+        rmj_joint j{};
+        j.type = (rmj_joint_type)m_jointTypeCombo->currentData().toInt();
+        j.body_a = ba;
+        j.body_b = bb;
+        j.local_axis_a = rmj_v3(0.0f, 1.0f, 0.0f);
+        j.target_distance = RMJ_MAX(0.25f, dist);
+        j.stiffness = (f32)m_jointStiffSpin->value();
+        j.max_impulse = 120.0f;
+        j.disable_self_collision = true;
+        u32 jid = rmj_physics_add_joint(phys, &j);
+        if (m_onRedraw) m_onRedraw();
+        if (m_onLog) m_onLog(QString("Created Chaos Joint #%1 (%2) linking Body %3 <-> Body %4.")
+                                 .arg(jid).arg(m_jointTypeCombo->currentText()).arg(ba).arg(bb));
+    }
+
     void triggerRadialBlast() {
         if (!m_engine) return;
         rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
@@ -208,6 +342,10 @@ private:
     QTableWidget* m_npcTable = nullptr;
     QLabel* m_physStatsLabel = nullptr;
     QLabel* m_rayLabel = nullptr;
+    QComboBox* m_jointTypeCombo = nullptr;
+    QComboBox* m_jointEntA = nullptr;
+    QComboBox* m_jointEntB = nullptr;
+    QDoubleSpinBox* m_jointStiffSpin = nullptr;
 
     std::function<void()> m_onDropCrate;
     std::function<void()> m_onLaunchSphere;

@@ -45,11 +45,23 @@ public:
         PathTrace = 3
     };
 
+    enum class EditorMode {
+        Selection = 0,
+        Landscape = 1,
+        Modeling = 2,
+        Chaos = 3
+    };
+
     explicit ViewportWidget(rmj_engine* engine, QWidget* parent = nullptr);
 
     void setResolutionScale(float scale);
     void setLastRaycastResult(const rmj_physics_hit& hit);
     void setVfxManager(rmj_ui::VfxSystemManager* vfx) { m_vfxManager = vfx; }
+    void setEditorMode(EditorMode m) { m_editorMode = m; update(); }
+    EditorMode editorMode() const { return m_editorMode; }
+    void setLandscapeBrush(int op, float radius, float strength) {
+        m_brushOp = op; m_brushRadius = radius; m_brushStrength = strength;
+    }
     void requestRedraw(int frames = 2);
 
     void setSelection(EditorSelection sel);
@@ -92,6 +104,8 @@ signals:
     void npcMovedCommitted(u32 npcId, rmj_vec3 beforePos, f32 beforeYaw, rmj_vec3 afterPos, f32 afterYaw);
     void deleteRequested();
     void duplicateRequested();
+    void snapFloorRequested();
+    void terrainSculpted();
     void contentDrawerShortcut();
     void commandPaletteShortcut();
     void importRequested();
@@ -103,6 +117,7 @@ signals:
 protected:
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void focusOutEvent(QFocusEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void keyReleaseEvent(QKeyEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
@@ -120,6 +135,7 @@ private:
     void setupOverlayToolbar();
     void syncOverlayToolbarUi();
     void syncEngineSize();
+    bool applyLandscapeBrushAt(const QPoint& pt);
     rmj_key mapQtKey(int key) const;
     void computeCameraMatrices(rmj_mat4& outView, rmj_mat4& outProj, rmj_vec3& outPos) const;
     bool projectWorldToScreen(rmj_vec3 wp, const rmj_mat4& vp, QPointF& outPt, float* outW = nullptr) const;
@@ -145,6 +161,7 @@ private:
     bool m_hasLastMouse = false;
     bool m_orbitDragging = false;
     bool m_panDragging = false;
+    bool m_sculptDragging = false;
     rmj_vec3 m_orbitPivot{};
     QImage m_frameImage;
     float m_resScale = 0.75f;
@@ -157,6 +174,10 @@ private:
     bool m_dragFileHover = false;
 
     EditorSelection m_selection{};
+    EditorMode m_editorMode = EditorMode::Selection;
+    int m_brushOp = 0;
+    float m_brushRadius = 4.0f;
+    float m_brushStrength = 0.25f;
     GizmoMode m_gizmoMode = GizmoMode::Move;
     GizmoSpace m_gizmoSpace = GizmoSpace::World;
     ViewPreset m_viewPreset = ViewPreset::Perspective;

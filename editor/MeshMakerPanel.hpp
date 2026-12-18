@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSpinBox>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -91,13 +92,17 @@ public:
         lv->addWidget(m_statsLbl);
         mainH->addWidget(leftCard, 1);
 
-        /* Right: Generator Controls */
-        auto* rightCard = new QFrame(this);
+        /* Right: Scrollable Generator & Build Controls */
+        auto* rightScroll = new QScrollArea(this);
+        rightScroll->setWidgetResizable(true);
+        rightScroll->setFrameShape(QFrame::NoFrame);
+        rightScroll->setMinimumWidth(360);
+        rightScroll->setMaximumWidth(500);
+        auto* rightCard = new QFrame(rightScroll);
         rightCard->setObjectName("ueSection");
-        rightCard->setFixedWidth(480);
         auto* rv = new QVBoxLayout(rightCard);
-        rv->setContentsMargins(10, 8, 10, 8);
-        rv->setSpacing(6);
+        rv->setContentsMargins(12, 10, 12, 10);
+        rv->setSpacing(8);
 
         auto* rHdr = new QLabel("Parametric Geometry Generator (C11 Indexed Mesh)", rightCard);
         rHdr->setStyleSheet("color: #e2e8f0; font-weight: 800; font-size: 11px;");
@@ -172,7 +177,8 @@ public:
         btnRow->addWidget(regBtn);
         btnRow->addWidget(spawnBtn, 1);
         rv->addLayout(btnRow);
-        mainH->addWidget(rightCard);
+        rightScroll->setWidget(rightCard);
+        mainH->addWidget(rightScroll);
 
         connect(m_typeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
             static const char* names[5] = {"SM_Archway", "SM_Staircase", "SM_Cylinder", "SM_Cone", "SM_Torus"};

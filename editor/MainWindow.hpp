@@ -23,6 +23,7 @@
 namespace rmj_ui {
 class TourOverlayWidget;
 class MeshMakerPanel;
+class MaterialGraphPanel;
 class MetaHumanPanel;
 class VfxSystemManager;
 class VfxNiagaraPanel;
@@ -47,10 +48,12 @@ public:
     EditorSelection currentSelection() const { return m_selection; }
     void selectActor(EditorSelection sel);
     u32 importMeshFile(const QString& path, bool spawnIntoScene = true);
+    QTabWidget* workspaceTabs() const { return m_workspaceTabs; }
     QTabWidget* bottomTabs() const { return m_bottomTabs; }
     QComboBox* entityMeshCombo() const { return m_entMeshAssetCombo; }
     QTreeWidget* componentTree() const { return m_compTree; }
     rmj_ui::MeshMakerPanel* meshMakerPanel() const { return m_meshMakerPanel; }
+    rmj_ui::MaterialGraphPanel* materialGraphPanel() const { return m_materialGraphPanel; }
     rmj_ui::MetaHumanPanel* metaHumanPanel() const { return m_metaHumanPanel; }
     rmj_ui::VfxNiagaraPanel* vfxPanel() const { return m_vfxPanel; }
     rmj_ui::CodePanel* codePanel() const { return m_codePanel; }
@@ -60,12 +63,15 @@ public slots:
     void onOpenProjectHub();
     void onStartTour();
     void onTimeOfDayChanged(int value);
+    void onSunIntensityChanged(int value);
     void onTonemapChanged(int idx);
     void onExposureChanged(int value);
     void onOutlinerFilterChanged(const QString& text);
     void onPlacePresetActor(const QString& presetId);
     void onDuplicateSelected();
     void onDeleteSelected();
+    void onSnapSelectedToFloor();
+    void onExecuteConsoleCommand();
     void onClearScene();
     void onNewEmptyVoidMap();
     void onClearTerrain();
@@ -123,7 +129,6 @@ private slots:
     void onDeleteNpcDirect();
 
     void onFocusSelected();
-    void onSunIntensityChanged(int value);
     void onRebuildTerrain();
 
     void onDamageSelectedNpc();
@@ -170,13 +175,16 @@ private:
     f32 m_pieSavedCamYaw = 0.0f;
     f32 m_pieSavedCamPitch = 0.0f;
 
-    /* UE5 5-Dock Topology */
+    /* UE5 Top-Level Major Document Tabs & Inner Level Dock Shell */
+    QTabWidget* m_workspaceTabs = nullptr;
+    QMainWindow* m_levelWindow = nullptr;
     QDockWidget* m_placeDock = nullptr;
     QDockWidget* m_outlinerDock = nullptr;
     QDockWidget* m_detailsDock = nullptr;
     QDockWidget* m_bottomDock = nullptr;
 
     /* Main Toolbar */
+    QComboBox* m_editorModeCombo = nullptr;
     QPushButton* m_importBtn = nullptr;
     QToolButton* m_levelBtn = nullptr;
     QPushButton* m_tourBtn = nullptr;
@@ -186,10 +194,14 @@ private:
     QComboBox* m_modeCombo = nullptr;
     QComboBox* m_scaleCombo = nullptr;
 
-    /* Left Dock: Place Actors Palette */
+    /* Left Dock: Mode Palette (Place Actors / Landscape Sculpt) */
+    QStackedWidget* m_leftModeStack = nullptr;
     QLineEdit* m_placeFilter = nullptr;
     QComboBox* m_placeCategoryCombo = nullptr;
     QListWidget* m_placeList = nullptr;
+    QComboBox* m_landscapeOpCombo = nullptr;
+    QSlider* m_brushRadSlider = nullptr;
+    QSlider* m_brushStrSlider = nullptr;
 
     /* Right Top Dock: Hierarchical World Outliner */
     QLineEdit* m_outlinerFilter = nullptr;
@@ -197,12 +209,16 @@ private:
     QString m_lastOutlinerSig;
     int m_outlinerCategoryFilter = 0;
 
-    /* Right Bottom Dock: Details Stack + World Settings + Systems */
+    /* Right Bottom Dock: Details Stack + World Settings */
     QTabWidget* m_rightTabs = nullptr;
     QStackedWidget* m_detailsStack = nullptr; /* 0=None, 1=Entity, 2=Light, 3=NPC, 4=Terrain */
 
     /* Details Page 1: Entity */
     QTreeWidget* m_compTree = nullptr;
+    QWidget* m_secMesh = nullptr;
+    QWidget* m_secTransform = nullptr;
+    QWidget* m_secPhysics = nullptr;
+    QWidget* m_secMaterial = nullptr;
     QComboBox* m_entMeshAssetCombo = nullptr;
     QLineEdit* m_entNameEdit = nullptr;
     QLabel* m_entMetaLabel = nullptr;
@@ -220,6 +236,8 @@ private:
     QCheckBox* m_selHasPhysCheck = nullptr;
     QCheckBox* m_selStaticCheck = nullptr;
     QDoubleSpinBox* m_selMassSpin = nullptr;
+    QDoubleSpinBox* m_selRestSpin = nullptr;
+    QDoubleSpinBox* m_selFrictionSpin = nullptr;
     QComboBox* m_selMatCombo = nullptr;
     QPushButton* m_matColorBtn = nullptr;
     QSlider* m_matRoughSlider = nullptr;
@@ -262,6 +280,9 @@ private:
     QLabel* m_todLabel = nullptr;
     QSlider* m_sunIntSlider = nullptr;
     QLabel* m_sunIntLabel = nullptr;
+    QDoubleSpinBox* m_csmLambdaSpin = nullptr;
+    QSlider* m_ptBouncesSlider = nullptr;
+    QLabel* m_ptBouncesLabel = nullptr;
     QComboBox* m_tonemapCombo = nullptr;
     QSlider* m_exposureSlider = nullptr;
     QLabel* m_exposureLabel = nullptr;
@@ -270,24 +291,26 @@ private:
     QSlider* m_gravSlider = nullptr;
     QLabel* m_gravLabel = nullptr;
 
-    /* Systems & Studio Workspace Panels */
+    /* Dedicated Full-Height Studio Asset Editor Tabs */
     QTableWidget* m_npcTable = nullptr;
     QLabel* m_physStatsLabel = nullptr;
     QLabel* m_rayResultLabel = nullptr;
     QCheckBox* m_debugDrawCheck = nullptr;
     rmj_ui::VfxSystemManager* m_vfxManager = nullptr;
     rmj_ui::MeshMakerPanel* m_meshMakerPanel = nullptr;
+    rmj_ui::MaterialGraphPanel* m_materialGraphPanel = nullptr;
     rmj_ui::MetaHumanPanel* m_metaHumanPanel = nullptr;
     rmj_ui::VfxNiagaraPanel* m_vfxPanel = nullptr;
     rmj_ui::CodePanel* m_codePanel = nullptr;
     rmj_ui::SimulationPanel* m_simPanel = nullptr;
 
-    /* Bottom Dock: UE5 Studio Workspace Tabs */
+    /* Bottom Utility Tray: Content Drawer + Output Log + Full Profiler */
     QTabWidget* m_bottomTabs = nullptr;
     QListWidget* m_contentCategories = nullptr;
     QListWidget* m_contentItems = nullptr;
     QLineEdit* m_contentFilter = nullptr;
     QPlainTextEdit* m_console = nullptr;
+    QLineEdit* m_consoleCmdEdit = nullptr;
     QProgressBar* m_budgetBar = nullptr;
     QDoubleSpinBox* m_budgetSpin = nullptr;
     QLabel* m_profZonesLabel = nullptr;

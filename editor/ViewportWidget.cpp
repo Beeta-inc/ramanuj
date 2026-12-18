@@ -774,6 +774,7 @@ EditorSelection ViewportWidget::pickActorAtScreen(const QPoint& pt) const {
     if (map) {
         for (u32 i = 0; i < map->entity_count; ++i) {
             const rmj_map_entity& ent = map->entities[i];
+            if (ent.editor_hidden) continue;
             rmj_mat4 invM = rmj_mat4_inverse(rmj_mat4_trs(ent.pos, ent.rot, ent.scale));
             rmj_vec4 lo = rmj_mat4_mul_v4(invM, rmj_v4(camPos.x, camPos.y, camPos.z, 1.0f));
             rmj_vec4 ld = rmj_mat4_mul_v4(invM, rmj_v4(rayDir.x, rayDir.y, rayDir.z, 0.0f));
@@ -808,7 +809,12 @@ EditorSelection ViewportWidget::pickActorAtScreen(const QPoint& pt) const {
         }
     }
 
-    return bestSolid.isValid() ? bestSolid : bestPlane;
+    if (bestSolid.isValid()) return bestSolid;
+    if (bestPlane.isValid()) return bestPlane;
+    if (map && map->terrain_vert_count > 0 && rayDir.y < -0.02f) {
+        return {EditorSelType::Terrain, 0U};
+    }
+    return {};
 }
 
 void ViewportWidget::drawEditorGrid(QPainter& p, const rmj_mat4& vp, rmj_vec3 camPos) {
@@ -882,6 +888,7 @@ void ViewportWidget::drawWireframeScene(QPainter& p, const rmj_mat4& vp) {
         };
         for (u32 i = 0; i < map->entity_count; ++i) {
             const rmj_map_entity& ent = map->entities[i];
+            if (ent.editor_hidden) continue;
             rmj_mat4 model = rmj_mat4_trs(ent.pos, ent.rot, ent.scale);
             QColor wireCol = ent.is_static ? QColor(88, 166, 255, 175) : QColor(74, 222, 128, 190);
 
@@ -1493,6 +1500,96 @@ rmj_key ViewportWidget::mapQtKey(int key) const {
     }
 }
 
+void ViewportWidget::focusOutEvent(QFocusEvent* event) {
+    std::memset(&m_input, 0, sizeof(m_input));
+    m_orbitDragging = false;
+    m_panDragging = false;
+    m_sculptDragging = false;
+    m_dragAxis = -1;
+    unsetCursor();
+    QWidget::focusOutEvent(event);
+}
+
+bool ViewportWidget::applyLandscapeBrushAt(const QPoint& pt) {
+    rmj_map* map = rmj_engine_get_map(m_engine);
+    if (!map || !map->terrain.heights || map->terrain.grid_x < 2 || map->terrain.grid_z < 2) return false;
+
+    rmj_mat4 view{}, proj{}; rmj_vec3 camPos{};
+    computeCameraMatrices(view, proj, camPos);
+    rmj_mat4 invVP = rmj_mat4_inverse(rmj_mat4_mul(proj, view));
+
+    float nx = 2.0f * ((float)pt.x() / (float)RMJ_MAX(1, width())) - 1.0f;
+    float ny = 1.0f - 2.0f * ((float)pt.y() / (float)RMJ_MAX(1, height()));
+    rmj_vec4 farW = rmj_mat4_mul_v4(invVP, rmj_v4(nx, ny, 1.0f, 1.0f));
+    if (std::fabs(farW.w) < 1e-6f) return false;
+    rmj_vec3 farP = rmj_v3(farW.x / farW.w, farW.y / farW.w, farW.z / farW.w);
+    rmj_vec3 rayDir = rmj_v3_norm(rmj_v3_sub(farP, camPos));
+
+    /* March along camera ray until intersecting terrain heightfield */
+    bool hit = false;
+    rmj_vec3 hitPt{};
+    for (float t = 1.0f; t < 160.0f; t += 0.45f) {
+        rmj_vec3 p = rmj_v3_add(camPos, rmj_v3_scale(rayDir, t));
+        float th = rmj_map_sample_terrain_height(map, p.x, p.z);
+        if (p.y <= th) {
+            hitPt = rmj_v3(p.x, th, p.z);
+            hit = true;
+            break;
+        }
+    }
+    if (!hit) {
+        if (std::fabs(rayDir.y) > 1e-4f) {
+            float t0 = -camPos.y / rayDir.y;
+            if (t0 > 0.5f && t0 < 200.0f) {
+                hitPt = rmj_v3_add(camPos, rmj_v3_scale(rayDir, t0));
+                hit = true;
+            }
+        }
+    }
+    if (!hit) return false;
+
+    u32 gx = map->terrain.grid_x;
+    u32 gz = map->terrain.grid_z;
+    f32 cs = map->terrain.cell_size;
+    f32 ox = map->terrain.origin.x;
+    f32 oz = map->terrain.origin.z;
+    f32 rad = RMJ_MAX(1.0f, m_brushRadius);
+    f32 centerH = rmj_map_sample_terrain_height(map, hitPt.x, hitPt.z);
+
+    for (u32 z = 0; z < gz; ++z) {
+        for (u32 x = 0; x < gx; ++x) {
+            f32 wx = ox + (f32)x * cs;
+            f32 wz = oz + (f32)z * cs;
+            f32 d = std::hypot(wx - hitPt.x, wz - hitPt.z);
+            if (d > rad) continue;
+            f32 falloff = 0.5f * (1.0f + std::cos((d / rad) * RMJ_PI));
+            f32& hRef = map->terrain.heights[z * gx + x];
+            if (m_brushOp == 0) {
+                hRef += m_brushStrength * falloff;
+            } else if (m_brushOp == 1) {
+                hRef -= m_brushStrength * falloff;
+            } else if (m_brushOp == 2) {
+                /* Average neighbors for smooth */
+                f32 sum = hRef;
+                int cnt = 1;
+                if (x > 0) { sum += map->terrain.heights[z * gx + (x - 1)]; ++cnt; }
+                if (x + 1 < gx) { sum += map->terrain.heights[z * gx + (x + 1)]; ++cnt; }
+                if (z > 0) { sum += map->terrain.heights[(z - 1) * gx + x]; ++cnt; }
+                if (z + 1 < gz) { sum += map->terrain.heights[(z + 1) * gx + x]; ++cnt; }
+                f32 avg = sum / (f32)cnt;
+                hRef += (avg - hRef) * RMJ_CLAMP(m_brushStrength * 1.5f * falloff, 0.0f, 0.9f);
+            } else {
+                hRef += (centerH - hRef) * RMJ_CLAMP(m_brushStrength * 1.5f * falloff, 0.0f, 0.9f);
+            }
+        }
+    }
+    rmj_map_rebuild_terrain_mesh(map);
+    rmj_engine_mark_scene_dirty(m_engine);
+    requestRedraw(2);
+    emit terrainSculpted();
+    return true;
+}
+
 void ViewportWidget::keyPressEvent(QKeyEvent* event) {
     if ((event->modifiers() & Qt::ControlModifier) && event->key() == Qt::Key_Space) {
         emit contentDrawerShortcut();
@@ -1527,12 +1624,13 @@ void ViewportWidget::keyPressEvent(QKeyEvent* event) {
             emit gizmoModeRequested(next);
             return;
         }
+        if (event->key() == Qt::Key_End) { emit snapFloorRequested(); return; }
         if (event->key() == Qt::Key_F) { focusOnSelection(); return; }
         if (event->key() == Qt::Key_Delete) { emit deleteRequested(); return; }
+        if (event->key() == Qt::Key_1) { setShadingMode(ShadingMode::Lit);       emit shadingModeRequested(ShadingMode::Lit); return; }
+        if (event->key() == Qt::Key_2) { setShadingMode(ShadingMode::Raytrace);  emit shadingModeRequested(ShadingMode::Raytrace); return; }
+        if (event->key() == Qt::Key_3) { setShadingMode(ShadingMode::PathTrace); emit shadingModeRequested(ShadingMode::PathTrace); return; }
     }
-    if (event->key() == Qt::Key_1) { setShadingMode(ShadingMode::Lit);       emit shadingModeRequested(ShadingMode::Lit); }
-    if (event->key() == Qt::Key_2) { setShadingMode(ShadingMode::Raytrace);  emit shadingModeRequested(ShadingMode::Raytrace); }
-    if (event->key() == Qt::Key_3) { setShadingMode(ShadingMode::PathTrace); emit shadingModeRequested(ShadingMode::PathTrace); }
 
     rmj_key k = mapQtKey(event->key());
     if (k != RMJ_KEY_NONE) {
@@ -1577,6 +1675,13 @@ void ViewportWidget::mousePressEvent(QMouseEvent* event) {
         m_orbitPivot = pivot;
         setCursor(Qt::ClosedHandCursor);
     } else if (event->button() == Qt::LeftButton) {
+        if (m_editorMode == EditorMode::Landscape) {
+            m_sculptDragging = true;
+            if (applyLandscapeBrushAt(event->pos())) {
+                QWidget::mousePressEvent(event);
+                return;
+            }
+        }
         if (m_engine) {
             rmj_mat4 v{}, pr{}; rmj_vec3 cp{};
             computeCameraMatrices(v, pr, cp);
@@ -1628,6 +1733,7 @@ void ViewportWidget::mouseReleaseEvent(QMouseEvent* event) {
         unsetCursor();
     } else if (event->button() == Qt::LeftButton) {
         m_input.mouse_left = false;
+        m_sculptDragging = false;
         if (m_orbitDragging) {
             m_orbitDragging = false;
             m_hasLastMouse = false;
@@ -1659,7 +1765,9 @@ void ViewportWidget::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
-    if (m_orbitDragging && m_hasLastMouse && m_engine) {
+    if (m_sculptDragging && (event->buttons() & Qt::LeftButton)) {
+        applyLandscapeBrushAt(event->pos());
+    } else if (m_orbitDragging && m_hasLastMouse && m_engine) {
         QPoint delta = event->pos() - m_lastMouse;
         m_lastMouse = event->pos();
         rmj_vec3 cam{};
