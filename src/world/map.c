@@ -1429,7 +1429,7 @@ u32 rmj_map_collect_render_instances(const rmj_map* map, rmj_render_instance* ou
 }
 
 static f32 map_hash2d(i32 x, i32 z, u32 seed) {
-    u32 h = (u32)(x * 374761393 + z * 668265263) ^ (seed * 2654435761u);
+    u32 h = ((u32)x * 374761393u + (u32)z * 668265263u) ^ (seed * 2654435761u);
     h = (h ^ (h >> 13)) * 1274126177u;
     h ^= (h >> 16);
     return (f32)(h & 0xFFFFu) / 65535.0f;
@@ -1737,8 +1737,8 @@ rmj_map* rmj_map_build_open_world(const char* name, u32 grid_size, f32 cell_size
         rmj_map_add_entity(map, &cr);
     }
 
-    rmj_map_spawn_vehicle_prefab(map, NULL, rmj_v3(-4.5f, 1.2f, 4.0f), false, NULL, NULL);
-    rmj_map_spawn_vehicle_prefab(map, NULL, rmj_v3(5.5f, 1.4f, 6.0f), true, NULL, NULL);
+    rmj_map_spawn_vehicle_prefab(map, NULL, rmj_v3(-4.5f, 0.0f, 4.0f), false, NULL, NULL);
+    rmj_map_spawn_vehicle_prefab(map, NULL, rmj_v3(5.5f, 0.0f, 6.0f), true, NULL, NULL);
 
     /* Lighting Beacons along Main Plaza */
     rmj_map_add_light(map, &(rmj_pt_light){.pos = {0.0f, 7.0f, 0.0f}, .radius = 1.0f, .color = {1.0f, 0.92f, 0.80f}, .intensity = 42.0f});

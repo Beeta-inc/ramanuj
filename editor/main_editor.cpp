@@ -303,7 +303,7 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         auto terrainFn = [](const void* ctx, f32 x, f32 z) -> f32 {
             return rmj_map_sample_terrain_height(static_cast<const rmj_map*>(ctx), x, z);
         };
-        for (int s = 0; s < 15; ++s) {
+        for (int s = 0; s < 25; ++s) {
             rmj_vehicle_step(&veh, rmj_engine_get_physics(eng), 0.016f, terrainFn, map);
             rmj_engine_step_sim_only(eng, 0.016f);
         }
