@@ -108,6 +108,7 @@ void rmj_vk_backend_destroy(rmj_vk_backend* vk) {
     if (vk->device) vkDeviceWaitIdle(vk->device);
 
     rmj_vk_rt_destroy_as(vk);
+    rmj_vk_buffer_destroy(vk, &vk->particle_ssbo);
     rmj_vk_buffer_destroy(vk, &vk->vbo);
     rmj_vk_buffer_destroy(vk, &vk->ibo);
     rmj_free(RMJ_MEM_VULKAN, vk->mesh_v_offsets);
@@ -254,6 +255,9 @@ bool rmj_vk_backend_render(
     }
 
     vkCmdEndRenderPass(vk->cmd_buf);
+    if (vk->headless) {
+        vk->offscreen_color.layout = VK_IMAGE_LAYOUT_GENERAL;
+    }
     vkEndCommandBuffer(vk->cmd_buf);
 
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -701,6 +705,7 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
             }
         }
         vkCmdEndRenderPass(vk->cmd_buf);
+        vk->hdr_color.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
         /* Pass 3: ACES / Reinhard HDR -> LDR Tonemap Pass */
         VkClearValue ldr_clears[2];
@@ -729,6 +734,9 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
         vkCmdPushConstants(vk->cmd_buf, vk->tonemap_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(tpc), &tpc);
         vkCmdDraw(vk->cmd_buf, 3, 1, 0, 0);
         vkCmdEndRenderPass(vk->cmd_buf);
+    }
+    if (vk->headless) {
+        vk->offscreen_color.layout = VK_IMAGE_LAYOUT_GENERAL;
     }
 
     vkEndCommandBuffer(vk->cmd_buf);
@@ -787,6 +795,91 @@ bool rmj_vk_backend_execute_cmds(
     fp.mode = mode;
     fp.pt_rgba8_if_fallback = pt_rgba8_if_fallback;
     return rmj_vk_backend_execute_frame(vk, &fp);
+}
+
+bool rmj_vk_particles_dispatch(
+    rmj_vk_backend* vk,
+    rmj_gpu_particle* io_particles,
+    u32 count,
+    const rmj_gpu_particle_params* params
+) {
+    if (!vk || !io_particles || !params || count == 0 || !vk->particle_pipeline || !vk->particle_desc_set) {
+        return false;
+    }
+    vkWaitForFences(vk->device, 1, &vk->fence_frame, VK_TRUE, UINT64_MAX);
+
+    VkDeviceSize req_bytes = (VkDeviceSize)count * sizeof(rmj_gpu_particle);
+    if (count > vk->particle_capacity || !vk->particle_ssbo.handle) {
+        rmj_vk_buffer_destroy(vk, &vk->particle_ssbo);
+        u32 cap = RMJ_MAX(count, 1024U);
+        VkDeviceSize alloc_bytes = (VkDeviceSize)cap * sizeof(rmj_gpu_particle);
+        VkMemoryPropertyFlags host_vis =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (!rmj_vk_buffer_create(vk, alloc_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host_vis, false, &vk->particle_ssbo)) {
+            vk->particle_capacity = 0;
+            return false;
+        }
+        vk->particle_capacity = cap;
+
+        VkDescriptorBufferInfo dbi = {
+            .buffer = vk->particle_ssbo.handle,
+            .offset = 0,
+            .range = alloc_bytes
+        };
+        VkWriteDescriptorSet wds = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = vk->particle_desc_set,
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &dbi
+        };
+        vkUpdateDescriptorSets(vk->device, 1, &wds, 0, NULL);
+    }
+
+    if (!vk->particle_ssbo.alloc.mapped) return false;
+    memcpy(vk->particle_ssbo.alloc.mapped, io_particles, (size_t)req_bytes);
+
+    rmj_gpu_particle_params pc = *params;
+    pc.count_f = (f32)count;
+
+    vkResetCommandBuffer(vk->cmd_buf, 0);
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    vkBeginCommandBuffer(vk->cmd_buf, &cbbi);
+
+    vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, vk->particle_pipeline);
+    vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, vk->particle_layout,
+                            0, 1, &vk->particle_desc_set, 0, NULL);
+    vkCmdPushConstants(vk->cmd_buf, vk->particle_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(vk->cmd_buf, (count + 63U) / 64U, 1, 1);
+
+    VkBufferMemoryBarrier bar = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = vk->particle_ssbo.handle,
+        .offset = 0,
+        .size = req_bytes
+    };
+    vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &bar, 0, NULL);
+    vkEndCommandBuffer(vk->cmd_buf);
+
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &vk->cmd_buf
+    };
+    if (vkQueueSubmit(vk->graphics_queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+    vkQueueWaitIdle(vk->graphics_queue);
+
+    memcpy(io_particles, vk->particle_ssbo.alloc.mapped, (size_t)req_bytes);
+    return true;
 }
 
 void rmj_vk_backend_invalidate_as(rmj_vk_backend* vk) {

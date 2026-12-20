@@ -254,18 +254,22 @@ rmj_hdr_stats rmj_vk_backend_get_hdr_stats(const rmj_vk_backend* c_vk) {
     };
     vkBeginCommandBuffer(vk->cmd_buf, &cbbi);
 
+    VkImageLayout cur_hdr = vk->hdr_color.layout;
+    if (cur_hdr == VK_IMAGE_LAYOUT_UNDEFINED) return st;
+
     VkImageMemoryBarrier to_src = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .oldLayout = cur_hdr,
         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = vk->hdr_color.handle,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-        .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .srcAccessMask = (cur_hdr == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_MEMORY_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT
     };
-    vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+    vkCmdPipelineBarrier(vk->cmd_buf,
+                         (cur_hdr == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_src);
 
     VkBufferImageCopy reg = {
@@ -288,6 +292,7 @@ rmj_hdr_stats rmj_vk_backend_get_hdr_stats(const rmj_vk_backend* c_vk) {
     };
     vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &back_ro);
+    vk->hdr_color.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
     vkEndCommandBuffer(vk->cmd_buf);
 
@@ -327,6 +332,8 @@ bool rmj_vk_backend_readback_rgba8(rmj_vk_backend* vk, u8* out_rgba8, u32 width,
         return false;
     }
     if (width != vk->width || height != vk->height) return false;
+    VkImageLayout cur_off = vk->offscreen_color.layout;
+    if (cur_off == VK_IMAGE_LAYOUT_UNDEFINED) return false;
 
     vkWaitForFences(vk->device, 1, &vk->fence_frame, VK_TRUE, UINT64_MAX);
     vkResetCommandBuffer(vk->cmd_buf, 0);
@@ -339,7 +346,7 @@ bool rmj_vk_backend_readback_rgba8(rmj_vk_backend* vk, u8* out_rgba8, u32 width,
 
     VkImageMemoryBarrier to_src = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .oldLayout = cur_off,
         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -371,6 +378,7 @@ bool rmj_vk_backend_readback_rgba8(rmj_vk_backend* vk, u8* out_rgba8, u32 width,
     };
     vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &back_gen);
+    vk->offscreen_color.layout = VK_IMAGE_LAYOUT_GENERAL;
 
     vkEndCommandBuffer(vk->cmd_buf);
 

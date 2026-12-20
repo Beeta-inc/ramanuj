@@ -53,8 +53,9 @@ static int score_physical_device(VkPhysicalDevice pd, VkSurfaceKHR surface,
     rmj_free(RMJ_MEM_VULKAN, exts);
 
     int score = 10;
-    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 1000;
-    else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 500;
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score += 10000;
+    else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score += 5000;
+    else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) score += 1000;
     else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) score += 50;
 
     if (has_as && has_rt && has_dho && has_bda) score += 400;

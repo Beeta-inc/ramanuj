@@ -270,6 +270,7 @@ bool rmj_vk_image_create(rmj_vk_backend* vk, u32 w, u32 h, VkFormat fmt,
     out->width = w;
     out->height = h;
     out->format = fmt;
+    out->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }
 

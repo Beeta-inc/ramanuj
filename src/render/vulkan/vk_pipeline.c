@@ -447,6 +447,76 @@ bool rmj_vk_pipelines_create(rmj_vk_backend* vk) {
     if (!vk->fs_pipeline || !vk->tonemap_pipeline) return false;
 
     vk->comp_clear_mod = create_shader_mod(vk->device, rmj_spv_get_compute_clear_comp());
+
+    /* 5. GPU Compute Particle Simulation Pipeline (when compute queue supported) */
+    if (vk->caps.supports_compute) {
+        VkDescriptorSetLayoutBinding pbind = {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
+        };
+        VkDescriptorSetLayoutCreateInfo pdlci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1,
+            .pBindings = &pbind
+        };
+        if (vkCreateDescriptorSetLayout(vk->device, &pdlci, NULL, &vk->particle_desc_layout) == VK_SUCCESS) {
+            VkDescriptorPoolSize pps = {
+                .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorCount = 1
+            };
+            VkDescriptorPoolCreateInfo ppci = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                .maxSets = 1,
+                .poolSizeCount = 1,
+                .pPoolSizes = &pps
+            };
+            vkCreateDescriptorPool(vk->device, &ppci, NULL, &vk->particle_desc_pool);
+            VkDescriptorSetAllocateInfo pdsai = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = vk->particle_desc_pool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &vk->particle_desc_layout
+            };
+            if (vk->particle_desc_pool) {
+                vkAllocateDescriptorSets(vk->device, &pdsai, &vk->particle_desc_set);
+            }
+            VkPushConstantRange ppc = {
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                .offset = 0,
+                .size = sizeof(rmj_gpu_particle_params)
+            };
+            VkPipelineLayoutCreateInfo pplci = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                .setLayoutCount = 1,
+                .pSetLayouts = &vk->particle_desc_layout,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &ppc
+            };
+            if (vkCreatePipelineLayout(vk->device, &pplci, NULL, &vk->particle_layout) == VK_SUCCESS) {
+                VkShaderModule cmod = create_shader_mod(vk->device, rmj_spv_get_particle_sim_comp());
+                if (cmod) {
+                    VkComputePipelineCreateInfo cpci = {
+                        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                        .stage = {
+                            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                            .module = cmod,
+                            .pName = "main"
+                        },
+                        .layout = vk->particle_layout
+                    };
+                    if (vkCreateComputePipelines(vk->device, VK_NULL_HANDLE, 1, &cpci, NULL, &vk->particle_pipeline) == VK_SUCCESS) {
+                        RMJ_LOGI("vulkan", "Created GPU compute particle simulation pipeline");
+                    } else {
+                        RMJ_LOGW("vulkan", "Failed to create GPU compute particle pipeline");
+                    }
+                    vkDestroyShaderModule(vk->device, cmod, NULL);
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -483,6 +553,10 @@ bool rmj_vk_backend_reload_frag_spv(rmj_vk_backend* vk, const u32* frag_words, s
 }
 
 void rmj_vk_pipelines_destroy(rmj_vk_backend* vk) {
+    if (vk->particle_pipeline) vkDestroyPipeline(vk->device, vk->particle_pipeline, NULL);
+    if (vk->particle_layout) vkDestroyPipelineLayout(vk->device, vk->particle_layout, NULL);
+    if (vk->particle_desc_pool) vkDestroyDescriptorPool(vk->device, vk->particle_desc_pool, NULL);
+    if (vk->particle_desc_layout) vkDestroyDescriptorSetLayout(vk->device, vk->particle_desc_layout, NULL);
     if (vk->comp_clear_mod) vkDestroyShaderModule(vk->device, vk->comp_clear_mod, NULL);
     if (vk->tonemap_pipeline) vkDestroyPipeline(vk->device, vk->tonemap_pipeline, NULL);
     if (vk->tonemap_layout) vkDestroyPipelineLayout(vk->device, vk->tonemap_layout, NULL);

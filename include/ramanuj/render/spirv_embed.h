@@ -24,6 +24,7 @@ rmj_spv_blob rmj_spv_get_shadow_frag(void);
 rmj_spv_blob rmj_spv_get_hdr_pbr_vert(void);
 rmj_spv_blob rmj_spv_get_hdr_pbr_frag(void);
 rmj_spv_blob rmj_spv_get_tonemap_frag(void);
+rmj_spv_blob rmj_spv_get_particle_sim_comp(void);
 
 /* Optional: load external .spv file compiled via glslc if present */
 bool rmj_spv_load_file(const char* path, u32** out_words, size_t* out_byte_size);

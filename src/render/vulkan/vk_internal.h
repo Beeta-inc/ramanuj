@@ -59,6 +59,7 @@ typedef struct rmj_vk_image {
     u32 width;
     u32 height;
     VkFormat format;
+    VkImageLayout layout;
 } rmj_vk_image;
 
 typedef struct rmj_vk_blas_entry {
@@ -196,6 +197,15 @@ struct rmj_vk_backend {
     rmj_vk_cached_tex tex_cache[RMJ_VK_TEX_CACHE_CAP];
 
     VkShaderModule comp_clear_mod;
+
+    /* GPU Compute Particle Simulation Pipeline & SSBO */
+    VkDescriptorSetLayout particle_desc_layout;
+    VkDescriptorPool particle_desc_pool;
+    VkDescriptorSet particle_desc_set;
+    VkPipelineLayout particle_layout;
+    VkPipeline particle_pipeline;
+    rmj_vk_buffer particle_ssbo;
+    u32 particle_capacity;
 
     /* Dynamic geometry buffers */
     rmj_vk_buffer vbo;

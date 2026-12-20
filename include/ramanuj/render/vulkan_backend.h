@@ -92,6 +92,32 @@ bool rmj_vk_backend_render(
 );
 bool rmj_vk_backend_readback_rgba8(rmj_vk_backend* vk, u8* out_rgba8, u32 width, u32 height);
 rmj_hdr_stats rmj_vk_backend_get_hdr_stats(const rmj_vk_backend* vk);
+typedef struct rmj_gpu_particle {
+    f32 px, py, pz, age;
+    f32 vx, vy, vz, max_age;
+    f32 r, g, b, size;
+} rmj_gpu_particle;
+
+typedef struct rmj_gpu_particle_params {
+    f32 dt;
+    f32 sim_time;
+    f32 gravity;
+    f32 drag;
+    f32 vortex;
+    f32 bounce;
+    f32 count_f;
+    f32 floor_y;
+    f32 emitter_x, emitter_y, emitter_z, speed;
+    f32 spread, base_life, base_size, turbulence;
+} rmj_gpu_particle_params;
+
+bool rmj_vk_particles_dispatch(
+    rmj_vk_backend* vk,
+    rmj_gpu_particle* io_particles,
+    u32 count,
+    const rmj_gpu_particle_params* params
+);
+
 bool rmj_vk_backend_reload_frag_spv(rmj_vk_backend* vk, const u32* frag_words, size_t frag_bytes);
 void rmj_vk_backend_invalidate_as(rmj_vk_backend* vk);
 
