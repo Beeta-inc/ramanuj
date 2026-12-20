@@ -11,12 +11,12 @@
 #include "MainWindow.hpp"
 #include "MaterialGraphPanel.hpp"
 #include "MeshMakerPanel.hpp"
-#include "MetaHumanPanel.hpp"
+#include "CharacterRigPanel.hpp"
 #include "SimulationPanel.hpp"
 #include "StudioIcons.hpp"
 #include "Theme.hpp"
 #include "TourOverlay.hpp"
-#include "VfxNiagaraPanel.hpp"
+#include "ParticleFxPanel.hpp"
 #include "ZeroProjectDialog.hpp"
 #include "ramanuj/render/mesh.h"
 
@@ -214,7 +214,7 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
             std::fprintf(stderr, "[smoke] fail: workspaceTabs=%d\n", win.workspaceTabs() ? win.workspaceTabs()->count() : -1);
             return 1;
         }
-        if (!win.meshMakerPanel() || !win.materialGraphPanel() || !win.metaHumanPanel() ||
+        if (!win.meshMakerPanel() || !win.materialGraphPanel() || !win.characterRigPanel() ||
             !win.vfxPanel() || !win.codePanel() || !win.simulationPanel()) {
             std::fprintf(stderr, "[smoke] fail: null panel\n");
             return 1;
@@ -256,7 +256,7 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         win.focusWorkspaceTab(0);
     }
 
-    /* 11. Verify Open World Generator, Sub-Level Streaming Merge, Chaos Vehicle Physics, Sky Atmosphere & Niagara VFX */
+    /* 11. Verify Open World Generator, Sub-Level Streaming Merge, Vehicle Physics, Sky Atmosphere & CPU Particle FX */
     {
         win.onBuildOpenWorld("alpine_smoke", 48u, 3.0f, 0u);
         map = rmj_engine_get_map(eng);
@@ -313,7 +313,7 @@ static int runHeadlessUiSmokeTest(rmj_engine* eng, MainWindow& win) {
         }
         win.onToggleDriveMode(false);
 
-        /* Physical atmosphere + sunset + Niagara multi-style VFX */
+        /* Physical atmosphere + sunset + CPU multi-style Particle FX */
         win.onTimeOfDayChanged(175);
         rmj_vec3 skySunset = rmj_rhi_eval_atmosphere(
             rmj_v3_norm(rmj_v3(0.4f, 0.12f, 0.2f)),

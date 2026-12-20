@@ -29,7 +29,7 @@
 namespace rmj_ui {
 
 /**
- * Interactive UE5-style Material Node Graph Canvas:
+ * Interactive PBR Material Parameter Layout Canvas (drives rmj_material fields):
  * Renders draggable expression nodes connected with cubic Bezier splines into
  * M_MasterOutput (BaseColor, Metallic, Roughness, Emissive, IOR, Transmission, UVScale).
  */
@@ -109,7 +109,7 @@ protected:
         p.setRenderHint(QPainter::Antialiasing, true);
         p.fillRect(rect(), QColor(14, 17, 23));
 
-        /* Subtle UE5 Material Graph dot + major grid */
+        /* Subtle parameter canvas dot + major grid */
         p.setPen(QPen(QColor(24, 29, 39), 1.0));
         for (int x = 0; x < width(); x += 28) p.drawLine(x, 0, x, height());
         for (int y = 0; y < height(); y += 28) p.drawLine(0, y, width(), y);
@@ -298,7 +298,7 @@ private:
 };
 
 /**
- * Full-Height UE5 Material Graph Editor Major Document Tab.
+ * Ramanuj PBR Material Parameter Editor Tab (direct rmj_material bindings).
  */
 class MaterialGraphPanel : public QWidget {
 public:
@@ -334,7 +334,7 @@ public:
 
         auto* btnRow = new QHBoxLayout();
         auto* newBtn = new QPushButton("+ New Slot", leftCard);
-        auto* applyBtn = new QPushButton("Compile -> Scene", leftCard);
+        auto* applyBtn = new QPushButton("Apply -> Scene", leftCard);
         applyBtn->setObjectName("accentBtn");
         applyBtn->setIcon(makeStudioIcon(StudioIcon::Shaders, Qt::white));
         connect(newBtn, &QPushButton::clicked, this, [this]() { commitMaterial(true); });
@@ -344,14 +344,14 @@ public:
         lv->addLayout(btnRow);
         rootH->addWidget(leftCard);
 
-        /* Center: Node Graph */
+        /* Center: PBR Parameter Layout */
         auto* midCard = new QFrame(this);
         midCard->setObjectName("ueSection");
         auto* mv = new QVBoxLayout(midCard);
         mv->setContentsMargins(6, 6, 6, 6);
         mv->setSpacing(4);
         auto* mhRow = new QHBoxLayout();
-        auto* mHdr = new QLabel("MATERIAL GRAPH EDITOR (DRAG NODES · GGX PBR PIPELINE)", midCard);
+        auto* mHdr = new QLabel("PBR MATERIAL PARAMETERS (DIRECT GGX BINDINGS)", midCard);
         mHdr->setStyleSheet("color: #cbd5e1; font-weight: 800; font-size: 10px;");
         auto* resetNodesBtn = new QPushButton("Reset Graph Layout", midCard);
         resetNodesBtn->setObjectName("filterPill");

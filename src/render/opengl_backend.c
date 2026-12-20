@@ -1499,26 +1499,38 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
         }
 
         /* Pass 1: CSM 4-cascade shadow depth buffers */
+        if (gl->shadow_res > 0) {
+            size_t spx = (size_t)gl->shadow_res * (size_t)gl->shadow_res;
+            for (u32 c = 0; c < RMJ_CSM_MAX_CASCADES; ++c) {
+                f32* sbuf = gl->shadow_depths[c];
+                if (sbuf) {
+                    for (size_t k = 0; k < spx; ++k) sbuf[k] = 1.0f;
+                }
+            }
+        }
         if (!frame->use_legacy_raster_override && frame->csm && frame->shadow_items && frame->shadow_count > 0) {
             u32 sres = frame->csm->shadow_res ? frame->csm->shadow_res : gl->shadow_res;
             if (sres == gl->shadow_res) {
-                size_t spx = (size_t)sres * sres;
                 for (u32 c = 0; c < RMJ_CSM_MAX_CASCADES; ++c) {
                     f32* sbuf = gl->shadow_depths[c];
                     if (!sbuf) continue;
-                    for (size_t k = 0; k < spx; ++k) sbuf[k] = 1.0f;
                     for (u32 i = 0; i < frame->shadow_count; ++i) {
                         const rmj_vk_draw_item* it = &frame->shadow_items[i];
                         const rmj_gl_buf* vbo = (const rmj_gl_buf*)it->vbo_backend_handle;
                         const rmj_gl_buf* ibo = (const rmj_gl_buf*)it->ibo_backend_handle;
                         if (!vbo || !ibo || !vbo->cpu_mirror || !ibo->cpu_mirror) continue;
+                        u32 v_cap = (u32)(vbo->size / sizeof(rmj_vertex));
+                        u32 i_cap = (u32)(ibo->size / sizeof(u32));
+                        if (it->first_index >= i_cap) continue;
                         const rmj_vertex* verts = (const rmj_vertex*)vbo->cpu_mirror;
                         const u32* idxs = (const u32*)ibo->cpu_mirror;
+                        u32 draw_ic = RMJ_MIN(it->index_count, i_cap - it->first_index);
                         rmj_mat4 lmvp = rmj_mat4_mul(frame->csm->light_view_proj[c], it->model);
-                        for (u32 k = 0; k + 2 < it->index_count; k += 3) {
+                        for (u32 k = 0; k + 2 < draw_ic; k += 3) {
                             u32 i0 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 0]);
                             u32 i1 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 1]);
                             u32 i2 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 2]);
+                            if (i0 >= v_cap || i1 >= v_cap || i2 >= v_cap) continue;
                             rmj_vertex sv0 = sw_skin_vertex(&verts[i0], frame, it);
                             rmj_vertex sv1 = sw_skin_vertex(&verts[i1], frame, it);
                             rmj_vertex sv2 = sw_skin_vertex(&verts[i2], frame, it);
@@ -1530,14 +1542,17 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
         }
 
         /* Pass 1B: Point-Light 6x4 Shadow Atlas (SW) */
+        if (gl->pt_shadow_atlas_cpu && gl->pt_shadow_res > 0) {
+            u32 atlas_w = gl->pt_shadow_res * RMJ_PT_SHADOW_FACES;
+            u32 atlas_h = gl->pt_shadow_res * RMJ_PT_SHADOW_MAX_LIGHTS;
+            size_t ppx = (size_t)atlas_w * (size_t)atlas_h;
+            for (size_t k = 0; k < ppx; ++k) gl->pt_shadow_atlas_cpu[k] = 1.0f;
+        }
         if (!frame->use_legacy_raster_override && frame->pt_shadows && frame->pt_shadows->count > 0 &&
             gl->pt_shadow_atlas_cpu && gl->pt_shadow_res > 0) {
             u32 pres = frame->pt_shadows->face_res ? frame->pt_shadows->face_res : gl->pt_shadow_res;
             if (pres == gl->pt_shadow_res) {
                 u32 atlas_w = pres * RMJ_PT_SHADOW_FACES;
-                u32 atlas_h = pres * RMJ_PT_SHADOW_MAX_LIGHTS;
-                size_t ppx = (size_t)atlas_w * (size_t)atlas_h;
-                for (size_t k = 0; k < ppx; ++k) gl->pt_shadow_atlas_cpu[k] = 1.0f;
                 if (frame->shadow_items && frame->shadow_count > 0) {
                     for (u32 s = 0; s < frame->pt_shadows->count && s < RMJ_PT_SHADOW_MAX_LIGHTS; ++s) {
                         for (u32 f = 0; f < RMJ_PT_SHADOW_FACES; ++f) {
@@ -1547,13 +1562,18 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
                                 const rmj_gl_buf* vbo = (const rmj_gl_buf*)it->vbo_backend_handle;
                                 const rmj_gl_buf* ibo = (const rmj_gl_buf*)it->ibo_backend_handle;
                                 if (!vbo || !ibo || !vbo->cpu_mirror || !ibo->cpu_mirror) continue;
+                                u32 v_cap = (u32)(vbo->size / sizeof(rmj_vertex));
+                                u32 i_cap = (u32)(ibo->size / sizeof(u32));
+                                if (it->first_index >= i_cap) continue;
                                 const rmj_vertex* verts = (const rmj_vertex*)vbo->cpu_mirror;
                                 const u32* idxs = (const u32*)ibo->cpu_mirror;
+                                u32 draw_ic = RMJ_MIN(it->index_count, i_cap - it->first_index);
                                 rmj_mat4 lmvp = rmj_mat4_mul(vp_face, it->model);
-                                for (u32 k = 0; k + 2 < it->index_count; k += 3) {
+                                for (u32 k = 0; k + 2 < draw_ic; k += 3) {
                                     u32 i0 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 0]);
                                     u32 i1 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 1]);
                                     u32 i2 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 2]);
+                                    if (i0 >= v_cap || i1 >= v_cap || i2 >= v_cap) continue;
                                     rmj_vertex sv0 = sw_skin_vertex(&verts[i0], frame, it);
                                     rmj_vertex sv1 = sw_skin_vertex(&verts[i1], frame, it);
                                     rmj_vertex sv2 = sw_skin_vertex(&verts[i2], frame, it);
@@ -1582,14 +1602,19 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
             const rmj_gl_buf* vbo = (const rmj_gl_buf*)it->vbo_backend_handle;
             const rmj_gl_buf* ibo = (const rmj_gl_buf*)it->ibo_backend_handle;
             if (!vbo || !ibo || !vbo->cpu_mirror || !ibo->cpu_mirror) continue;
+            u32 v_cap = (u32)(vbo->size / sizeof(rmj_vertex));
+            u32 i_cap = (u32)(ibo->size / sizeof(u32));
+            if (it->first_index >= i_cap) continue;
             const rmj_vertex* verts = (const rmj_vertex*)vbo->cpu_mirror;
             const u32* idxs = (const u32*)ibo->cpu_mirror;
+            u32 draw_ic = RMJ_MIN(it->index_count, i_cap - it->first_index);
             rmj_mat4 mvp = rmj_mat4_mul(vp, it->model);
 
-            for (u32 k = 0; k + 2 < it->index_count; k += 3) {
+            for (u32 k = 0; k + 2 < draw_ic; k += 3) {
                 u32 i0 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 0]);
                 u32 i1 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 1]);
                 u32 i2 = (u32)(it->vertex_offset + (i32)idxs[it->first_index + k + 2]);
+                if (i0 >= v_cap || i1 >= v_cap || i2 >= v_cap) continue;
                 rmj_vertex sv0 = sw_skin_vertex(&verts[i0], frame, it);
                 rmj_vertex sv1 = sw_skin_vertex(&verts[i1], frame, it);
                 rmj_vertex sv2 = sw_skin_vertex(&verts[i2], frame, it);

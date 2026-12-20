@@ -64,7 +64,7 @@ struct VfxEmitter {
 };
 
 /**
- * Self-contained Niagara-style 3D Particle Simulation System.
+ * Self-contained CPU 3D Particle Simulation System (additive viewport overlay).
  * Ticked continuously when active and rendered with curl turbulence, vortex fields,
  * streaks, volumetric puffs, and crackling electric arcs in ViewportWidget.
  */
@@ -260,12 +260,12 @@ private:
 };
 
 /**
- * UE5 Niagara System Overview Node Diagram: renders System properties & Emitter
+ * Particle FX System Overview Diagram: renders active CPU emitter stages
  * Simulation Stages (Emitter Update -> Particle Spawn -> Particle Update -> Sprite Renderer).
  */
-class NiagaraOverviewCanvas : public QWidget {
+class ParticleOverviewCanvas : public QWidget {
 public:
-    explicit NiagaraOverviewCanvas(VfxSystemManager* mgr, QWidget* parent = nullptr)
+    explicit ParticleOverviewCanvas(VfxSystemManager* mgr, QWidget* parent = nullptr)
         : QWidget(parent), m_mgr(mgr) {
         setMinimumSize(320, 220);
     }
@@ -376,13 +376,13 @@ private:
 };
 
 /**
- * Unreal Niagara-Style VFX Particle & Atmospheric Emitter Studio Panel.
+ * Ramanuj CPU Particle FX & Emitter Studio Panel.
  */
-class VfxNiagaraPanel : public QWidget {
+class ParticleFxPanel : public QWidget {
 public:
     using ActionCallback = std::function<void()>;
 
-    explicit VfxNiagaraPanel(VfxSystemManager* mgr, QWidget* parent = nullptr)
+    explicit ParticleFxPanel(VfxSystemManager* mgr, QWidget* parent = nullptr)
         : QWidget(parent), m_mgr(mgr) {
         auto* h = new QHBoxLayout(this);
         h->setContentsMargins(8, 8, 8, 8);
@@ -452,7 +452,7 @@ public:
         lv->addLayout(bRow);
         h->addWidget(leftCard);
 
-        /* Center: Niagara System Overview Stage Diagram */
+        /* Center: Particle FX Emitter Overview Diagram */
         auto* midCard = new QFrame(this);
         midCard->setObjectName("ueSection");
         auto* mv = new QVBoxLayout(midCard);
@@ -461,11 +461,11 @@ public:
         auto* mh = new QLabel("NIAGARA SYSTEM OVERVIEW & SIMULATION STAGES", midCard);
         mh->setStyleSheet("color: #cbd5e1; font-weight: 800; font-size: 10px;");
         mv->addWidget(mh);
-        m_overview = new NiagaraOverviewCanvas(m_mgr, midCard);
+        m_overview = new ParticleOverviewCanvas(m_mgr, midCard);
         mv->addWidget(m_overview, 1);
         h->addWidget(midCard, 1);
 
-        /* Right: Niagara Module Parameters */
+        /* Right: Emitter Module Parameters */
         auto* rightScroll = new QScrollArea(this);
         rightScroll->setWidgetResizable(true);
         rightScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -676,7 +676,7 @@ private:
     }
 
     VfxSystemManager* m_mgr;
-    NiagaraOverviewCanvas* m_overview = nullptr;
+    ParticleOverviewCanvas* m_overview = nullptr;
     QComboBox* m_presetCombo = nullptr;
     QListWidget* m_list = nullptr;
     QCheckBox* m_activeCheck = nullptr;

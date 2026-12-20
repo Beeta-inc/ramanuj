@@ -183,9 +183,9 @@ static void refresh_body_mass_and_bounds(rmj_rigid_body* b) {
         b->flags &= ~RMJ_BODY_SLEEPING;
     }
 
-    if (b->linear_damping <= 0.0f) b->linear_damping = 0.02f;
-    if (b->angular_damping <= 0.0f) b->angular_damping = 0.04f;
-    if (b->friction <= 0.0f) b->friction = 0.55f;
+    if (b->linear_damping < 0.0f) b->linear_damping = 0.02f;
+    if (b->angular_damping < 0.0f) b->angular_damping = 0.04f;
+    if (b->friction < 0.0f) b->friction = 0.55f;
     update_body_aabb(b);
 }
 
@@ -591,13 +591,21 @@ static bool detect_collision(const rmj_rigid_body* a, const rmj_rigid_body* b, c
     if (a->collider.type == RMJ_SHAPE_CAPSULE && b->collider.type == RMJ_SHAPE_BOX) {
         rmj_vec3 a0, a1;
         capsule_endpoints(a, &a0, &a1);
-        rmj_vec3 cl = closest_pt_on_segment(a0, a1, b->pos);
+        rmj_vec3 cl = rmj_v3_lerp(a0, a1, 0.5f);
+        for (int iter = 0; iter < 8; ++iter) {
+            rmj_vec3 box_pt = closest_pt_obb(b, cl);
+            cl = closest_pt_on_segment(a0, a1, box_pt);
+        }
         return collide_sphere_box(cl, a->collider.data.capsule.radius, b, cp, false);
     }
     if (a->collider.type == RMJ_SHAPE_BOX && b->collider.type == RMJ_SHAPE_CAPSULE) {
         rmj_vec3 b0, b1;
         capsule_endpoints(b, &b0, &b1);
-        rmj_vec3 cl = closest_pt_on_segment(b0, b1, a->pos);
+        rmj_vec3 cl = rmj_v3_lerp(b0, b1, 0.5f);
+        for (int iter = 0; iter < 8; ++iter) {
+            rmj_vec3 box_pt = closest_pt_obb(a, cl);
+            cl = closest_pt_on_segment(b0, b1, box_pt);
+        }
         return collide_sphere_box(cl, b->collider.data.capsule.radius, a, cp, true);
     }
     return false;
@@ -863,6 +871,67 @@ static bool ray_sphere(rmj_ray ray, rmj_vec3 center, f32 radius, f32* out_t, rmj
     return true;
 }
 
+static bool ray_capsule(rmj_ray ray, rmj_vec3 p0, rmj_vec3 p1, f32 radius, f32* out_t, rmj_vec3* out_n) {
+    rmj_vec3 ba = rmj_v3_sub(p1, p0);
+    f32 ba_len2 = rmj_v3_len_sq(ba);
+    if (ba_len2 < 1e-8f) {
+        return ray_sphere(ray, p0, radius, out_t, out_n);
+    }
+    rmj_vec3 oa = rmj_v3_sub(ray.origin, p0);
+    f32 baba = ba_len2;
+    f32 bard = rmj_v3_dot(ba, ray.dir);
+    f32 baoa = rmj_v3_dot(ba, oa);
+    f32 rdoa = rmj_v3_dot(ray.dir, oa);
+    f32 oaoa = rmj_v3_dot(oa, oa);
+
+    bool hit = false;
+    f32 best_t = ray.t_max + 1.0f;
+    rmj_vec3 best_n = {0.0f, 1.0f, 0.0f};
+
+    /* Infinite cylinder clipped to [0, baba] */
+    f32 a = baba - bard * bard;
+    f32 b = baba * rdoa - baoa * bard;
+    f32 c = baba * oaoa - baoa * baoa - radius * radius * baba;
+    if (fabsf(a) > 1e-6f) {
+        f32 disc = b * b - a * c;
+        if (disc >= 0.0f) {
+            f32 sq = sqrtf(disc);
+            f32 ts[2] = {(-b - sq) / a, (-b + sq) / a};
+            for (int k = 0; k < 2; ++k) {
+                f32 t = ts[k];
+                if (t < ray.t_min || t > ray.t_max || t >= best_t) continue;
+                f32 y = baoa + t * bard;
+                if (y >= 0.0f && y <= baba) {
+                    rmj_vec3 hp = rmj_v3_add(ray.origin, rmj_v3_scale(ray.dir, t));
+                    rmj_vec3 axis_pt = rmj_v3_add(p0, rmj_v3_scale(ba, y / baba));
+                    best_t = t;
+                    best_n = rmj_v3_norm(rmj_v3_sub(hp, axis_pt));
+                    hit = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    /* End caps */
+    rmj_vec3 caps[2] = {p0, p1};
+    for (int k = 0; k < 2; ++k) {
+        f32 ct = 0.0f;
+        rmj_vec3 cn = {0.0f, 1.0f, 0.0f};
+        if (ray_sphere(ray, caps[k], radius, &ct, &cn) && ct < best_t) {
+            best_t = ct;
+            best_n = cn;
+            hit = true;
+        }
+    }
+
+    if (hit) {
+        *out_t = best_t;
+        *out_n = best_n;
+    }
+    return hit;
+}
+
 static bool ray_obb(rmj_ray ray, const rmj_rigid_body* box, f32 pad_radius, f32* out_t, rmj_vec3* out_n) {
     rmj_quat inv_q = {-box->rot.x, -box->rot.y, -box->rot.z, box->rot.w};
     rmj_vec3 lo = rmj_quat_rotate(inv_q, rmj_v3_sub(ray.origin, box->pos));
@@ -930,9 +999,7 @@ static rmj_physics_hit sphere_sweep_range(
             case RMJ_SHAPE_CAPSULE: {
                 rmj_vec3 p0, p1;
                 capsule_endpoints(b, &p0, &p1);
-                rmj_vec3 mid = rmj_v3_lerp(p0, p1, 0.5f);
-                f32 eff_r = b->collider.data.capsule.radius + b->collider.data.capsule.half_height * 0.5f + radius;
-                hit = ray_sphere(ray, mid, eff_r, &t, &n);
+                hit = ray_capsule(ray, p0, p1, b->collider.data.capsule.radius + radius, &t, &n);
                 break;
             }
             case RMJ_SHAPE_PLANE: {

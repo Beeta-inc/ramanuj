@@ -24,9 +24,9 @@ namespace rmj_ui {
 class TourOverlayWidget;
 class MeshMakerPanel;
 class MaterialGraphPanel;
-class MetaHumanPanel;
+class CharacterRigPanel;
 class VfxSystemManager;
-class VfxNiagaraPanel;
+class ParticleFxPanel;
 class CodePanel;
 class SimulationPanel;
 }
@@ -54,8 +54,8 @@ public:
     QTreeWidget* componentTree() const { return m_compTree; }
     rmj_ui::MeshMakerPanel* meshMakerPanel() const { return m_meshMakerPanel; }
     rmj_ui::MaterialGraphPanel* materialGraphPanel() const { return m_materialGraphPanel; }
-    rmj_ui::MetaHumanPanel* metaHumanPanel() const { return m_metaHumanPanel; }
-    rmj_ui::VfxNiagaraPanel* vfxPanel() const { return m_vfxPanel; }
+    rmj_ui::CharacterRigPanel* characterRigPanel() const { return m_metaHumanPanel; }
+    rmj_ui::ParticleFxPanel* vfxPanel() const { return m_vfxPanel; }
     rmj_ui::CodePanel* codePanel() const { return m_codePanel; }
     rmj_ui::SimulationPanel* simulationPanel() const { return m_simPanel; }
 
@@ -314,8 +314,8 @@ private:
     rmj_ui::VfxSystemManager* m_vfxManager = nullptr;
     rmj_ui::MeshMakerPanel* m_meshMakerPanel = nullptr;
     rmj_ui::MaterialGraphPanel* m_materialGraphPanel = nullptr;
-    rmj_ui::MetaHumanPanel* m_metaHumanPanel = nullptr;
-    rmj_ui::VfxNiagaraPanel* m_vfxPanel = nullptr;
+    rmj_ui::CharacterRigPanel* m_metaHumanPanel = nullptr;
+    rmj_ui::ParticleFxPanel* m_vfxPanel = nullptr;
     rmj_ui::CodePanel* m_codePanel = nullptr;
     rmj_ui::SimulationPanel* m_simPanel = nullptr;
 

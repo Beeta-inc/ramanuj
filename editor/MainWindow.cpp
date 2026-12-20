@@ -5,12 +5,12 @@
 #include "ImportAssetDialog.hpp"
 #include "MaterialGraphPanel.hpp"
 #include "MeshMakerPanel.hpp"
-#include "MetaHumanPanel.hpp"
+#include "CharacterRigPanel.hpp"
 #include "SimulationPanel.hpp"
 #include "StudioIcons.hpp"
 #include "StudioWidgets.hpp"
 #include "TourOverlay.hpp"
-#include "VfxNiagaraPanel.hpp"
+#include "ParticleFxPanel.hpp"
 #include "ZeroProjectDialog.hpp"
 
 #include <QAction>
@@ -1859,10 +1859,10 @@ void MainWindow::setupBottomDrawerDock() {
      * Index 0 = Level Editor (already added)
      * Index 1 = Static Mesh (Modeling)
      * Index 2 = Material Graph
-     * Index 3 = MetaHuman Creator
-     * Index 4 = Niagara VFX
-     * Index 5 = Blueprint & Code IDE
-     * Index 6 = Chaos & AI Studio
+     * Index 3 = Character Rig Creator
+     * Index 4 = Particle FX
+     * Index 5 = Code & Shaders IDE
+     * Index 6 = Physics & AI Studio
      * ===================================================================== */
     m_meshMakerPanel = new rmj_ui::MeshMakerPanel(m_workspaceTabs);
     m_meshMakerPanel->setCompileCallback([this](const rmj_ui::ProceduralMeshRequest& req) {
@@ -1956,11 +1956,11 @@ void MainWindow::setupBottomDrawerDock() {
             logMessage(QString("Material Graph compiled '%1' (slot #%2) -> Scene.").arg(mat.name).arg(slotIdx));
         }
     });
-    m_workspaceTabs->addTab(m_materialGraphPanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(56, 189, 248)), "Material Graph");
+    m_workspaceTabs->addTab(m_materialGraphPanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(56, 189, 248)), "Material Editor");
 
     /* MAJOR TAB 3: Character Rig & Procedural Humanoid Studio */
-    m_metaHumanPanel = new rmj_ui::MetaHumanPanel(m_workspaceTabs);
-    m_metaHumanPanel->setSpawnCallback([this](const rmj_ui::MetaHumanSpawnRequest& req) {
+    m_metaHumanPanel = new rmj_ui::CharacterRigPanel(m_workspaceTabs);
+    m_metaHumanPanel->setSpawnCallback([this](const rmj_ui::CharacterRigSpawnRequest& req) {
         rmj_map* map = rmj_engine_get_map(m_engine);
         if (!map) return;
 
@@ -2028,7 +2028,7 @@ void MainWindow::setupBottomDrawerDock() {
 
     /* MAJOR TAB 4: CPU Particle FX Studio */
     if (!m_vfxManager) m_vfxManager = new rmj_ui::VfxSystemManager();
-    m_vfxPanel = new rmj_ui::VfxNiagaraPanel(m_vfxManager, m_workspaceTabs);
+    m_vfxPanel = new rmj_ui::ParticleFxPanel(m_vfxManager, m_workspaceTabs);
     m_vfxPanel->setCallbacks(
         [this](const QString& presetId) {
             rmj_vec3 cam{}; f32 yaw = 0.0f, pitch = 0.0f;

@@ -32,12 +32,12 @@
 namespace rmj_ui {
 
 /**
- * Real-time CPU-skinned 7-bone 3D MetaHuman preview canvas supporting
+ * Real-time CPU-skinned 7-bone 3D character rig preview canvas supporting
  * live animation playback (Bind / Walk / Run / Combat) and skeleton wireframe overlay.
  */
-class MetaHumanPreviewCanvas : public QWidget {
+class CharacterRigPreviewCanvas : public QWidget {
 public:
-    explicit MetaHumanPreviewCanvas(QWidget* parent = nullptr) : QWidget(parent) {
+    explicit CharacterRigPreviewCanvas(QWidget* parent = nullptr) : QWidget(parent) {
         setMinimumSize(250, 150);
         setMouseTracking(true);
         std::memset(&m_mesh, 0, sizeof(m_mesh));
@@ -57,11 +57,11 @@ public:
         m_animTimer.start(30);
     }
 
-    ~MetaHumanPreviewCanvas() override {
+    ~CharacterRigPreviewCanvas() override {
         rmj_mesh_asset_free(&m_mesh);
     }
 
-    void setMetaHumanMesh(const rmj_mesh_asset& src) {
+    void setCharacterRigMesh(const rmj_mesh_asset& src) {
         rmj_mesh_asset_free(&m_mesh);
         rmj_mesh_asset_clone(&m_mesh, &src);
         update();
@@ -250,7 +250,7 @@ private:
     QPoint m_lastPt{};
 };
 
-struct MetaHumanSpawnRequest {
+struct CharacterRigSpawnRequest {
     rmj_metahuman_dna dna{};
     rmj_mesh_asset compiledMesh{};
     bool spawnAsAiNpc = false;
@@ -258,14 +258,14 @@ struct MetaHumanSpawnRequest {
 };
 
 /**
- * Unreal MetaHuman-style Digital Human DNA & Skinned Rig Creator.
+ * Procedural 7-bone Humanoid Character Rig & Material Composer.
  * Generates real 7-bone GPU-skinned rmj_mesh_asset meshes and binds them to static Actors or live AI NPCs.
  */
-class MetaHumanPanel : public QWidget {
+class CharacterRigPanel : public QWidget {
 public:
-    using SpawnCallback = std::function<void(const MetaHumanSpawnRequest&)>;
+    using SpawnCallback = std::function<void(const CharacterRigSpawnRequest&)>;
 
-    explicit MetaHumanPanel(QWidget* parent = nullptr) : QWidget(parent) {
+    explicit CharacterRigPanel(QWidget* parent = nullptr) : QWidget(parent) {
         m_dna = rmj_metahuman_default_dna();
 
         auto* mainH = new QHBoxLayout(this);
@@ -303,7 +303,7 @@ public:
         bar->addWidget(skelBtn);
         lv->addLayout(bar);
 
-        m_canvas = new MetaHumanPreviewCanvas(leftCard);
+        m_canvas = new CharacterRigPreviewCanvas(leftCard);
         lv->addWidget(m_canvas, 1);
 
         m_statsLbl = new QLabel("-", leftCard);
@@ -324,7 +324,7 @@ public:
         rv->setSpacing(8);
 
         auto* rHdrRow = new QHBoxLayout();
-        auto* rHdr = new QLabel("MetaHuman DNA & Surface Composer", rightCard);
+        auto* rHdr = new QLabel("Character Rig & Surface Composer", rightCard);
         rHdr->setStyleSheet("color: #e2e8f0; font-weight: 800; font-size: 11px;");
         rHdrRow->addWidget(rHdr);
         rHdrRow->addStretch(1);
@@ -350,7 +350,7 @@ public:
             auto* s = new QSlider(Qt::Horizontal, rightCard);
             s->setRange(lo, hi);
             s->setValue(val);
-            connect(s, &QSlider::valueChanged, this, [this](int) { rebuildMetaHuman(); });
+            connect(s, &QSlider::valueChanged, this, [this](int) { rebuildCharacterRig(); });
             return s;
         };
 
@@ -376,7 +376,7 @@ public:
         m_groomCombo->addItem("Sculpted Crest", 2);
         m_groomCombo->addItem("Tactical Helmet + Visor", 3);
         m_groomCombo->setCurrentIndex(1);
-        connect(m_groomCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { rebuildMetaHuman(); });
+        connect(m_groomCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { rebuildCharacterRig(); });
         fl->addRow("Groom / Head:", m_groomCombo);
 
         auto* colRow = new QHBoxLayout();
@@ -388,7 +388,7 @@ public:
                 QColor c = QColorDialog::getColor(init, this, "Pick " + label + " Color");
                 if (c.isValid()) {
                     target = rmj_v4((f32)c.redF(), (f32)c.greenF(), (f32)c.blueF(), 1.0f);
-                    rebuildMetaHuman();
+                    rebuildCharacterRig();
                 }
             });
             return b;
@@ -415,7 +415,7 @@ public:
         spMeshBtn->setIcon(makeStudioIcon(StudioIcon::Mesh3D));
         connect(spMeshBtn, &QPushButton::clicked, this, [this]() { emitSpawn(false); });
 
-        auto* spNpcBtn = new QPushButton("Spawn AI MetaHuman", rightCard);
+        auto* spNpcBtn = new QPushButton("Spawn AI Character", rightCard);
         spNpcBtn->setObjectName("accentBtn");
         spNpcBtn->setIcon(makeStudioIcon(StudioIcon::NpcPawn, Qt::white));
         connect(spNpcBtn, &QPushButton::clicked, this, [this]() { emitSpawn(true); });
@@ -425,7 +425,7 @@ public:
         rightScroll->setWidget(rightCard);
         mainH->addWidget(rightScroll);
 
-        rebuildMetaHuman();
+        rebuildCharacterRig();
     }
 
     void setSpawnCallback(SpawnCallback cb) { m_onSpawn = std::move(cb); }
@@ -467,7 +467,7 @@ private:
             m_dna.hair_color    = rmj_v4(0.85f, 0.24f, 0.24f, 1.0f);
             m_dna.accent_color  = rmj_v4(0.20f, 0.90f, 0.62f, 1.0f);
         }
-        rebuildMetaHuman();
+        rebuildCharacterRig();
     }
 
     void syncDnaFromUi() {
@@ -481,11 +481,11 @@ private:
         std::snprintf(m_dna.name, sizeof(m_dna.name), "%s", nm.isEmpty() ? "CharacterRig" : nm.constData());
     }
 
-    void rebuildMetaHuman() {
+    void rebuildCharacterRig() {
         syncDnaFromUi();
         rmj_mesh_asset mesh{};
         if (rmj_mesh_build_metahuman(&m_dna, &mesh)) {
-            m_canvas->setMetaHumanMesh(mesh);
+            m_canvas->setCharacterRigMesh(mesh);
             rmj_vec3 ext = rmj_v3_sub(mesh.bounds.max, mesh.bounds.min);
             m_statsLbl->setText(
                 QString("%1  |  Verts: %2  |  Tris: %3  |  Bones: 7  |  Height: %4m")
@@ -499,7 +499,7 @@ private:
     void emitSpawn(bool asNpc) {
         if (!m_onSpawn) return;
         syncDnaFromUi();
-        MetaHumanSpawnRequest req{};
+        CharacterRigSpawnRequest req{};
         req.dna = m_dna;
         req.spawnAsAiNpc = asNpc;
         req.faction = (rmj_npc_faction)m_factionCombo->currentData().toInt();
@@ -510,7 +510,7 @@ private:
     }
 
     rmj_metahuman_dna m_dna{};
-    MetaHumanPreviewCanvas* m_canvas = nullptr;
+    CharacterRigPreviewCanvas* m_canvas = nullptr;
     QLabel* m_statsLbl = nullptr;
     QLineEdit* m_nameEdit = nullptr;
     QSlider* m_heightSl = nullptr;

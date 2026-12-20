@@ -1,6 +1,6 @@
 #include "ViewportWidget.hpp"
 #include "StudioIcons.hpp"
-#include "VfxNiagaraPanel.hpp"
+#include "ParticleFxPanel.hpp"
 
 #include <QDragEnterEvent>
 #include <QDropEvent>
