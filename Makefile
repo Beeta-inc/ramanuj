@@ -137,6 +137,7 @@ $(OBJ_DIR)/%.o: %.cpp
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 $(MOC_DIR)/moc_%.cpp: editor/%.hpp
+	@if [ -z "$(MOC)" ]; then echo "ERROR: Qt6 moc not found (install qt6-base-dev / qt6-base-dev-tools)"; exit 1; fi
 	@mkdir -p $(dir $@)
 	$(MOC) $< -o $@
 
@@ -155,8 +156,9 @@ release:
 	$(MAKE) BUILD_TYPE=release all
 
 asan:
-	$(MAKE) BUILD_TYPE=asan test-bin
+	$(MAKE) BUILD_TYPE=asan test-bin designer
 	LSAN_OPTIONS=suppressions=tools/lsan.supp ./build/asan/ramanuj_tests
+	LSAN_OPTIONS=suppressions=tools/lsan.supp QT_QPA_PLATFORM=offscreen ./build/asan/ramanuj_designer --smoke-test
 
 tsan:
 	$(MAKE) BUILD_TYPE=tsan test-bin

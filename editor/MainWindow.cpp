@@ -96,7 +96,7 @@ static const PlacePresetDef kPlacePresets[] = {
     {"light_cool",  "Lights",          "Point Light (Cool)",   "28lm cool rim/fill point light"},
     {"crate_dyn",   "Physics Props",   "Dynamic Crate",        "2.5kg falling physics rigid box"},
     {"chrome_dyn",  "Physics Props",   "Chrome Orb (Dyn)",     "8.0kg reflective rolling metallic sphere"},
-    {"car_sports",  "Vehicles & Stunts","Sports Car (Drivable)","Chaos 4-wheel suspension RWD/nitro car"},
+    {"car_sports",  "Vehicles & Stunts","Sports Car (Drivable)","4-wheel suspension RWD/nitro car"},
     {"car_truck",   "Vehicles & Stunts","Offroad 4x4 Truck",    "Lifted 4WD suspension offroad vehicle"},
     {"ramp",        "Vehicles & Stunts","Stunt Jump Ramp",      "Inclined jump launch ramp prefab"},
     {"bridge",      "Vehicles & Stunts","Truss Bridge Span",    "Arch truss roadway bridge deck"},
@@ -465,7 +465,7 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
         selectActor({EditorSelType::Entity, map->entities[0].id});
     }
 
-    logMessage("Ramanuj Studio ready — UE5 Major Document Tabs, Material Graph, Landscape Sculpt, MetaHuman, Niagara, Code & Chaos Sim active.");
+    logMessage("Ramanuj Studio ready — Material Editor, Landscape Sculpt, Character Rig, Particle FX, Code & Shaders, and Physics & AI active.");
     statusBar()->showMessage("Edit Mode · Q/W/E/R · End Floor · Ctrl+Space Drawer");
 }
 
@@ -495,8 +495,8 @@ void MainWindow::setupTourGuide() {
             nullptr
         },
         {
-            "2. Blender-Grade 3D Mesh Importer",
-            "Import .obj, .glb, or .gltf models with live interactive 3D turntable preview, Blender Z-Up -> Y-Up conversion, unit scaling, ground pivot alignment, FIFO cache optimization & 50% auto-LOD.",
+            "2. 3D Mesh Importer",
+            "Import .obj, .glb, or .gltf models with live interactive 3D turntable preview, Z-Up -> Y-Up conversion, unit scaling, ground pivot alignment, cache optimization & 50% auto-LOD.",
             "Shortcut: Ctrl+I  |  Toolbar: Import Mesh",
             [this]() -> QWidget* { return m_importBtn; },
             nullptr
@@ -530,7 +530,7 @@ void MainWindow::setupTourGuide() {
         },
         {
             "6. Component Tree, Details + World Settings",
-            "Scope properties via the Component Hierarchy, edit X/Y/Z transforms, Chaos restitution/friction, GGX PBR materials, CSM Split Lambda & PT GI Bounces.",
+            "Scope properties via the Component Hierarchy, edit X/Y/Z transforms, physics restitution/friction, GGX PBR materials, CSM Split Lambda & PT GI Bounces.",
             "Tab Switch: Details | World Settings",
             [this]() -> QWidget* { return m_detailsDock; },
             [this]() {
@@ -539,9 +539,9 @@ void MainWindow::setupTourGuide() {
             }
         },
         {
-            "7. Full-Height UE5 Asset Editors & Play-In-Editor",
-            "Switch Major Document Tabs at the top for Static Mesh Modeling, Node Material Graph, MetaHuman DNA, Niagara VFX, Blueprint & Code IDE, and Chaos & AI Simulation.",
-            "Top Document Tabs | Status Bar: Content Drawer & > Console Cmd",
+            "7. Ramanuj Studio Tool Tabs & Play-In-Editor",
+            "Switch top tabs for Mesh Modeling, Material Editor, Character Rig, Particle FX (CPU overlay), Code & Shaders IDE, and Physics & AI Simulation.",
+            "Top Tabs | Status Bar: Content Drawer & > Console Cmd",
             [this]() -> QWidget* { return m_pieBtn; },
             [this]() { if (m_bottomDock) m_bottomDock->show(); }
         }
@@ -586,7 +586,7 @@ void MainWindow::onOpenProjectHub() {
                     if (isPieActive()) togglePiePlay(false);
                     rmj_map* m = rmj_map_load(mp.toUtf8().constData());
                     if (m) {
-                        m_undoStack->clear();
+                        resetTransientWorldState();
                         rmj_engine_reload_world(m_engine, m);
                         rmj_map* cur = rmj_engine_get_map(m_engine);
                         selectActor(cur && cur->entity_count > 0 ? EditorSelection{EditorSelType::Entity, cur->entities[0].id} : EditorSelection{});
@@ -671,10 +671,10 @@ void MainWindow::setupMenusAndToolbar() {
     windowMenu->addAction("Level Editor Viewport", this, [this]() { if (m_workspaceTabs) m_workspaceTabs->setCurrentIndex(0); });
     windowMenu->addAction("Static Mesh Editor (Modeling)", this, [this]() { focusWorkspaceTab(1); });
     windowMenu->addAction("Material Graph Editor", this, [this]() { focusWorkspaceTab(2); });
-    windowMenu->addAction("MetaHuman DNA Creator", this, [this]() { focusWorkspaceTab(3); });
-    windowMenu->addAction("Niagara VFX Studio", this, [this]() { focusWorkspaceTab(4); });
-    windowMenu->addAction("Blueprint && Code IDE", this, [this]() { focusWorkspaceTab(5); });
-    windowMenu->addAction("Chaos Physics && AI Studio", this, [this]() { focusWorkspaceTab(6); });
+    windowMenu->addAction("Character Rig Creator", this, [this]() { focusWorkspaceTab(3); });
+    windowMenu->addAction("Particle FX Studio (CPU)", this, [this]() { focusWorkspaceTab(4); });
+    windowMenu->addAction("Code && Shaders IDE", this, [this]() { focusWorkspaceTab(5); });
+    windowMenu->addAction("Physics && AI Studio", this, [this]() { focusWorkspaceTab(6); });
     windowMenu->addSeparator();
     windowMenu->addAction("Reset Studio Dock Layout", this, &MainWindow::resetLayout);
 
@@ -748,13 +748,13 @@ void MainWindow::setupMenusAndToolbar() {
     tb->addWidget(m_levelBtn);
     tb->addSeparator();
 
-    /* UE5 Modes Switcher */
+    /* Editor Modes Switcher */
     m_editorModeCombo = new QComboBox(tb);
     m_editorModeCombo->addItem("Selection Mode");
     m_editorModeCombo->addItem("Landscape Sculpt");
     m_editorModeCombo->addItem("Modeling Mode");
-    m_editorModeCombo->addItem("Chaos & AI");
-    m_editorModeCombo->setToolTip("UE5 Editor Modes Toolbar (Selection, Landscape Sculpting, Static Mesh Modeling, Chaos & AI)");
+    m_editorModeCombo->addItem("Physics & AI");
+    m_editorModeCombo->setToolTip("Editor Modes Toolbar (Selection, Landscape Sculpting, Static Mesh Modeling, Physics & AI)");
     connect(m_editorModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int modeIdx) {
         if (modeIdx == 0) {
             if (m_workspaceTabs) m_workspaceTabs->setCurrentIndex(0);
@@ -796,7 +796,7 @@ void MainWindow::setupMenusAndToolbar() {
         "QPushButton { background-color: #1e3a5f; color: #e0f2fe; border: 1px solid #38bdf8; border-radius: 4px; padding: 3px 9px; font-weight: 600; }"
         "QPushButton:checked { background-color: #0284c7; color: #ffffff; border: 1px solid #7dd3fc; }"
     );
-    m_driveBtn->setToolTip("Possess selected or nearest Chaos 4-wheel Vehicle (WASD/Arrows Steer · Space Drift · Shift Nitro · Esc Exit)");
+    m_driveBtn->setToolTip("Possess selected or nearest 4-wheel Vehicle (WASD/Arrows Steer · Space Drift · Shift Nitro · Esc Exit)");
     connect(m_driveBtn, &QPushButton::toggled, this, &MainWindow::onToggleDriveMode);
     tb->addWidget(m_driveBtn);
 
@@ -1233,7 +1233,7 @@ void MainWindow::setupDetailsAndSystemsDock() {
     m_entMeshAssetCombo = new QComboBox(p1);
     m_entMeshAssetCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_entMeshAssetCombo->setMinimumWidth(60);
-    m_entMeshAssetCombo->setToolTip("Swap this Actor's StaticMesh / ProceduralMesh / MetaHuman Rig asset live");
+    m_entMeshAssetCombo->setToolTip("Swap this Actor's StaticMesh / ProceduralMesh / Character Rig asset live");
     connect(m_entMeshAssetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         if (m_uiUpdateDepth > 0) return;
         onApplyEntityInspector();
@@ -1958,7 +1958,7 @@ void MainWindow::setupBottomDrawerDock() {
     });
     m_workspaceTabs->addTab(m_materialGraphPanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(56, 189, 248)), "Material Graph");
 
-    /* MAJOR TAB 3: MetaHuman DNA Rig & Character Studio */
+    /* MAJOR TAB 3: Character Rig & Procedural Humanoid Studio */
     m_metaHumanPanel = new rmj_ui::MetaHumanPanel(m_workspaceTabs);
     m_metaHumanPanel->setSpawnCallback([this](const rmj_ui::MetaHumanSpawnRequest& req) {
         rmj_map* map = rmj_engine_get_map(m_engine);
@@ -1966,11 +1966,11 @@ void MainWindow::setupBottomDrawerDock() {
 
         u32 cmId = rmj_map_add_mesh(map, &req.compiledMesh);
         if (cmId == 0U) {
-            logMessage("MetaHuman compile failed: mesh asset bank full.");
+            logMessage("Character rig compile failed: mesh asset bank full.");
             return;
         }
         rmj_material mhMat{};
-        std::snprintf(mhMat.name, sizeof(mhMat.name), "M_%.22s", req.dna.name[0] ? req.dna.name : "MetaHuman");
+        std::snprintf(mhMat.name, sizeof(mhMat.name), "M_%.22s", req.dna.name[0] ? req.dna.name : "CharacterRig");
         mhMat.albedo = {req.dna.jacket_color.x, req.dna.jacket_color.y, req.dna.jacket_color.z};
         mhMat.roughness = 0.56f;
         mhMat.metallic = 0.08f;
@@ -1989,7 +1989,7 @@ void MainWindow::setupBottomDrawerDock() {
             rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
             if (!nw) return;
             rmj_map_npc_spawn sp{};
-            std::snprintf(sp.name, sizeof(sp.name), "%.22s_%u", req.dna.name[0] ? req.dna.name : "MetaHuman", rmj_npc_count(nw) + 1);
+            std::snprintf(sp.name, sizeof(sp.name), "%.22s_%u", req.dna.name[0] ? req.dna.name : "CharacterRig", rmj_npc_count(nw) + 1);
             sp.faction = req.faction;
             sp.pos = pos;
             sp.patrol_a = pos;
@@ -2000,11 +2000,11 @@ void MainWindow::setupBottomDrawerDock() {
             rmj_engine_mark_scene_dirty(m_engine);
             selectActor({EditorSelType::Npc, npcId});
             refreshNpcTable();
-            logMessage(QString("Compiled & Spawned Live AI MetaHuman '%1' (NPC #%2, Mesh #%3).")
+            logMessage(QString("Compiled & Spawned Live AI Character '%1' (NPC #%2, Mesh #%3).")
                            .arg(sp.name).arg(npcId).arg(cmId));
         } else {
             rmj_map_entity ent{};
-            std::snprintf(ent.name, sizeof(ent.name), "%.22s_%u", req.dna.name[0] ? req.dna.name : "MetaHuman", nextUniqueEntityId(map));
+            std::snprintf(ent.name, sizeof(ent.name), "%.22s_%u", req.dna.name[0] ? req.dna.name : "CharacterRig", nextUniqueEntityId(map));
             ent.mesh_kind = RMJ_MESH_BIPED_SKINNED;
             ent.custom_mesh_id = cmId;
             ent.material_id = matId;
@@ -2018,15 +2018,15 @@ void MainWindow::setupBottomDrawerDock() {
             ent.friction = 0.7f;
             m_undoStack->push(new CmdAddEntity(m_engine, ent, [this](EditorSelection sel) {
                 selectActor(sel);
-            }, QString("Spawn MetaHuman %1").arg(ent.name)));
-            logMessage(QString("Compiled & Spawned Rigged MetaHuman Actor '%1' (Mesh #%2, 7 bones).")
+            }, QString("Spawn Character %1").arg(ent.name)));
+            logMessage(QString("Compiled & Spawned Rigged Character Actor '%1' (Mesh #%2, 7 bones).")
                            .arg(ent.name).arg(cmId));
         }
         refreshContentBrowser();
     });
-    m_workspaceTabs->addTab(m_metaHumanPanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::NpcPawn, QColor(192, 132, 252)), "MetaHuman");
+    m_workspaceTabs->addTab(m_metaHumanPanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::NpcPawn, QColor(192, 132, 252)), "Character Rig");
 
-    /* MAJOR TAB 4: VFX Niagara Particle Studio */
+    /* MAJOR TAB 4: CPU Particle FX Studio */
     if (!m_vfxManager) m_vfxManager = new rmj_ui::VfxSystemManager();
     m_vfxPanel = new rmj_ui::VfxNiagaraPanel(m_vfxManager, m_workspaceTabs);
     m_vfxPanel->setCallbacks(
@@ -2042,7 +2042,7 @@ void MainWindow::setupBottomDrawerDock() {
                 m_viewport->requestRedraw(2);
                 m_viewport->update();
             }
-            logMessage(QString("Spawned Niagara VFX emitter '%1' at (%2, %3, %4).")
+            logMessage(QString("Spawned Particle FX emitter '%1' at (%2, %3, %4).")
                            .arg(presetId).arg(pos.x,0,'f',1).arg(pos.y,0,'f',1).arg(pos.z,0,'f',1));
         },
         [this]() {
@@ -2052,11 +2052,16 @@ void MainWindow::setupBottomDrawerDock() {
             }
         }
     );
-    m_workspaceTabs->addTab(m_vfxPanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(251, 146, 60)), "Niagara VFX");
+    m_workspaceTabs->addTab(m_vfxPanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(251, 146, 60)), "Particle FX");
 
-    /* MAJOR TAB 5: Blueprint Event Graph & Code IDE */
+    /* MAJOR TAB 5: Code & Shaders IDE */
     m_codePanel = new rmj_ui::CodePanel(m_workspaceTabs);
-    m_codePanel->setReloadShadersCallback([this]() { onReloadShaders(); });
+    m_codePanel->setReloadShadersCallback([this]() -> bool {
+        bool ok = rmj_engine_reload_shaders(m_engine);
+        logMessage(ok ? "Hot-reloaded GLSL shaders cleanly." : "Shader hot-reload failed.");
+        if (m_viewport) m_viewport->requestRedraw(2);
+        return ok;
+    });
     m_codePanel->setRestorePbrCallback([this]() {
         rmj_rhi* rhi = rmj_engine_get_rhi(m_engine);
         if (rhi) {
@@ -2066,9 +2071,9 @@ void MainWindow::setupBottomDrawerDock() {
             logMessage("Restored Full Clustered PBR + CSM/RayTraced Shadow pipeline.");
         }
     });
-    m_workspaceTabs->addTab(m_codePanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Command, QColor(74, 222, 128)), "Blueprint && Code");
+    m_workspaceTabs->addTab(m_codePanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Command, QColor(74, 222, 128)), "Code && Shaders");
 
-    /* MAJOR TAB 6: Chaos Physics, Constraints & AI Factions */
+    /* MAJOR TAB 6: Physics, Constraints & AI Factions */
     m_simPanel = new rmj_ui::SimulationPanel(m_engine, m_workspaceTabs);
     m_npcTable = m_simPanel->npcTable();
     m_physStatsLabel = m_simPanel->physStatsLabel();
@@ -2091,7 +2096,7 @@ void MainWindow::setupBottomDrawerDock() {
         [this]() { if (m_viewport) m_viewport->requestRedraw(2); },
         [this](const QString& msg) { logMessage(msg); }
     );
-    m_workspaceTabs->addTab(m_simPanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Play, QColor(56, 189, 248)), "Chaos && AI");
+    m_workspaceTabs->addTab(m_simPanel, rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Play, QColor(56, 189, 248)), "Physics && AI");
 }
 
 void MainWindow::focusWorkspaceTab(int tabIdx) {
@@ -3110,7 +3115,7 @@ void MainWindow::onPlacePresetActor(const QString& presetId) {
             rmj_engine_mark_scene_dirty(m_engine);
             selectActor({EditorSelType::Entity, chId});
             refreshAllPanels();
-            logMessage(QString("Spawned drivable %1 (#%2) with 4-wheel Chaos suspension.")
+            logMessage(QString("Spawned drivable %1 (#%2) with 4-wheel suspension.")
                            .arg(isTruck ? "Offroad 4x4 Truck" : "Sports Car").arg(chId));
         }
         return;
@@ -3290,6 +3295,13 @@ void MainWindow::onRebuildTerrain() {
     logMessage("Rebuilt 24x24 heightfield terrain.");
 }
 
+void MainWindow::resetTransientWorldState() {
+    if (m_viewport) m_viewport->clearActiveVehicle();
+    if (m_vfxManager) m_vfxManager->clear();
+    if (m_vfxPanel) m_vfxPanel->refreshList();
+    if (m_undoStack) m_undoStack->clear();
+}
+
 void MainWindow::onClearScene() {
     if (isPieActive()) togglePiePlay(false);
     rmj_map* map = rmj_engine_get_map(m_engine);
@@ -3303,12 +3315,12 @@ void MainWindow::onClearScene() {
     if (nw) rmj_npc_clear(nw, phys);
     rmj_map_clear_terrain(map);
 
-    m_undoStack->clear();
+    resetTransientWorldState();
     m_selection = {};
     m_viewport->setSelection(m_selection);
     rmj_engine_mark_scene_dirty(m_engine);
     refreshAllPanels();
-    logMessage("Cleared ALL entities, lights, NPCs, and terrain from scene.");
+    logMessage("Cleared ALL entities, lights, NPCs, VFX emitters, and terrain from scene.");
 }
 
 void MainWindow::onNewEmptyVoidMap() {
@@ -3319,7 +3331,7 @@ void MainWindow::onNewEmptyVoidMap() {
     rmj_pt_light key{{3.0f, 7.0f, 5.0f}, 0.8f, {1.0f, 0.96f, 0.90f}, 42.0f, false};
     rmj_map_add_light(fresh, &key);
 
-    m_undoStack->clear();
+    resetTransientWorldState();
     m_selection = {};
     m_viewport->setSelection(m_selection);
     rmj_engine_reload_world(m_engine, fresh);
@@ -3348,7 +3360,7 @@ void MainWindow::onNewStudioFloorMap() {
     rmj_pt_light key{{2.0f, 7.0f, 3.0f}, 0.8f, {1.0f, 0.95f, 0.90f}, 45.0f, false};
     rmj_map_add_light(fresh, &key);
 
-    m_undoStack->clear();
+    resetTransientWorldState();
     rmj_engine_reload_world(m_engine, fresh);
     rmj_map* cur = rmj_engine_get_map(m_engine);
     selectActor(cur && cur->entity_count > 0 ? EditorSelection{EditorSelType::Entity, cur->entities[0].id} : EditorSelection{});
@@ -3358,8 +3370,7 @@ void MainWindow::onNewStudioFloorMap() {
 
 void MainWindow::onResetDemo() {
     if (isPieActive()) togglePiePlay(false);
-    if (m_viewport && m_viewport->isDriveMode()) m_viewport->setDriveMode(false);
-    m_undoStack->clear();
+    resetTransientWorldState();
     rmj_engine_reload_world(m_engine, rmj_map_build_default_demo());
     rmj_map* cur = rmj_engine_get_map(m_engine);
     selectActor(cur && cur->entity_count > 1 ? EditorSelection{EditorSelType::Entity, cur->entities[1].id} : EditorSelection{});
@@ -3369,8 +3380,7 @@ void MainWindow::onResetDemo() {
 
 void MainWindow::onBuildOpenWorld(const QString& name, u32 gridSize, f32 cellSize, u32 biome) {
     if (isPieActive()) togglePiePlay(false);
-    if (m_viewport) m_viewport->clearActiveVehicle();
-    m_undoStack->clear();
+    resetTransientWorldState();
 
     rmj_map* worldMap = rmj_map_build_open_world(
         name.toUtf8().constData(),
@@ -3405,7 +3415,7 @@ void MainWindow::onBuildOpenWorld(const QString& name, u32 gridSize, f32 cellSiz
     }
     refreshAllPanels();
     f32 extentM = (f32)gridSize * cellSize;
-    logMessage(QString("Generated Vast Open World '%1' (%2x%2 grid · %3m · %4 actors) + Chaos 4-wheel vehicles. Click 'Drive Car' to drive!")
+    logMessage(QString("Generated Procedural Open World '%1' (%2x%2 grid · %3m · %4 actors) + 4-wheel vehicles. Click 'Drive Car' to drive!")
                    .arg(name).arg(gridSize).arg(extentM, 0, 'f', 0).arg(cur ? cur->entity_count : 0U));
 }
 
@@ -3470,7 +3480,7 @@ void MainWindow::onOpenMap() {
         QMessageBox::warning(this, "Open Failed", "Could not load .rmjmap file.");
         return;
     }
-    m_undoStack->clear();
+    resetTransientWorldState();
     rmj_engine_reload_world(m_engine, m);
     rmj_map* cur = rmj_engine_get_map(m_engine);
     selectActor(cur && cur->entity_count > 0 ? EditorSelection{EditorSelType::Entity, cur->entities[0].id} : EditorSelection{});
@@ -3479,11 +3489,15 @@ void MainWindow::onOpenMap() {
 }
 
 void MainWindow::onSaveMap() {
-    QString path = QFileDialog::getSaveFileName(this, "Save Ramanuj Map", "level.rmjmap", "Ramanuj Map (*.rmjmap)");
+    bool savingSnapshot = isPieActive();
+    if (savingSnapshot) {
+        logMessage("PIE is active — saving the pre-PIE editor snapshot (runtime simulation changes excluded).");
+    }
+    QString path = QFileDialog::getSaveFileName(this, savingSnapshot ? "Save Pre-PIE Snapshot (.rmjmap)" : "Save Ramanuj Map", "level.rmjmap", "Ramanuj Map (*.rmjmap)");
     if (path.isEmpty()) return;
-    rmj_map* m = isPieActive() ? m_pieSnapshot : rmj_engine_get_map(m_engine);
+    rmj_map* m = savingSnapshot ? m_pieSnapshot : rmj_engine_get_map(m_engine);
     if (rmj_map_save(m, path.toUtf8().constData())) {
-        logMessage(QString("Saved map to: %1").arg(path));
+        logMessage(QString("Saved %1 to: %2").arg(savingSnapshot ? "pre-PIE snapshot" : "map").arg(path));
         refreshContentBrowser();
     } else {
         QMessageBox::warning(this, "Save Failed", "Could not write .rmjmap file.");
@@ -3618,7 +3632,7 @@ void MainWindow::onViewportFileDropped(const QString& path) {
         if (isPieActive()) togglePiePlay(false);
         rmj_map* m = rmj_map_load(path.toUtf8().constData());
         if (m) {
-            m_undoStack->clear();
+            resetTransientWorldState();
             rmj_engine_reload_world(m_engine, m);
             rmj_map* cur = rmj_engine_get_map(m_engine);
             selectActor(cur && cur->entity_count > 0 ? EditorSelection{EditorSelType::Entity, cur->entities[0].id} : EditorSelection{});
@@ -3700,16 +3714,16 @@ void MainWindow::onOpenCommandPalette() {
     cmds.push_back({"Studio", "Open Material Graph Editor", "Node-based PBR Material Graph with live orb preview", "",
                     rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(56, 189, 248)),
                     [this]() { focusWorkspaceTab(2); }});
-    cmds.push_back({"Studio", "Open MetaHuman Creator", "Customize 7-bone anatomical DNA rigs & AI actors", "",
+    cmds.push_back({"Studio", "Open Character Rig Creator", "Customize 7-bone procedural humanoid rigs & AI actors", "",
                     rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::NpcPawn, QColor(192, 132, 252)),
                     [this]() { focusWorkspaceTab(3); }});
-    cmds.push_back({"Studio", "Open Niagara VFX Studio", "Node-based Emitter Stages & GPU particle simulation", "",
+    cmds.push_back({"Studio", "Open Particle FX Studio", "CPU additive particle emitter overlay (up to 4 shown in overview)", "",
                     rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(251, 146, 60)),
                     [this]() { focusWorkspaceTab(4); }});
-    cmds.push_back({"Studio", "Open Blueprint & Code IDE", "Visual Event Graph, GLSL / C++ & Live Coding make -j4", "",
+    cmds.push_back({"Studio", "Open Code & Shaders IDE", "GLSL / C++ editor, shader hot-reload & make -j4 build", "",
                     rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Command, QColor(74, 222, 128)),
                     [this]() { focusWorkspaceTab(5); }});
-    cmds.push_back({"Studio", "Open Chaos Physics & AI Simulation", "Constraints, Faction Matrix, gravity & blast waves", "",
+    cmds.push_back({"Studio", "Open Physics & AI Simulation", "Constraints, Faction Matrix, gravity & impulses", "",
                     rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Play, QColor(56, 189, 248)),
                     [this]() { focusWorkspaceTab(6); }});
     cmds.push_back({"Window", "Toggle Content Drawer", "Show / hide bottom asset shelf", "Ctrl+Space",
@@ -3837,9 +3851,11 @@ void MainWindow::togglePiePlay(bool play) {
         logMessage("Started Play-In-Editor (PIE) session (full world snapshot stored).");
     } else if (!play && m_pieSnapshot) {
         rmj_engine_set_paused(m_engine, true);
+        resetTransientWorldState();
         rmj_engine_reload_world(m_engine, m_pieSnapshot);
         m_pieSnapshot = nullptr;
         rmj_engine_set_camera(m_engine, m_pieSavedCamPos, m_pieSavedCamYaw, m_pieSavedCamPitch);
+        if (m_viewport) m_viewport->autoDetectActiveVehicle();
 
         {
             const QSignalBlocker bp(m_playPauseBtn);
@@ -3967,7 +3983,6 @@ void MainWindow::onTimeOfDayChanged(int value) {
     rmj_map* map = rmj_engine_get_map(m_engine);
     if (map) {
         map->time_of_day_hours = hour;
-        map->sun_intensity = -1.0f;
     }
 
     int hh = (int)hour;
@@ -3992,6 +4007,9 @@ void MainWindow::onTimeOfDayChanged(int value) {
         : rmj_v3(0.45f, 0.56f, 0.85f);
     f32 baseInt = m_sunIntSlider ? ((f32)m_sunIntSlider->value() / 10.0f) : 3.2f;
     f32 effInt = (elev > 0.0f) ? baseInt * (0.35f + 0.65f * elevAbs) : baseInt * 0.16f;
+    if (map) {
+        map->sun_intensity = effInt;
+    }
 
     f32 fog = m_fogSlider ? ((f32)m_fogSlider->value() * 0.0005f) : (map ? map->fog_density : 0.012f);
     f32 cloud = m_cloudSlider ? ((f32)m_cloudSlider->value() * 0.01f) : (map ? map->cloud_coverage : 0.45f);
@@ -4569,7 +4587,7 @@ void MainWindow::onContentItemActivated(QListWidgetItem* item) {
         if (isPieActive()) togglePiePlay(false);
         rmj_map* m = rmj_map_load(tag.mid(4).toUtf8().constData());
         if (m) {
-            m_undoStack->clear();
+            resetTransientWorldState();
             rmj_engine_reload_world(m_engine, m);
             selectActor({});
             refreshAllPanels();

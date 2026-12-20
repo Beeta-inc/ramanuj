@@ -92,36 +92,77 @@ char* rmj_shader_read_text_file(const char* path) {
  *      so shader hot-reload works instantaneously with zero external tools.
  * ============================================================================ */
 
-static bool try_external_glsl_compiler(const char* frag_path, u32** out_words, size_t* out_byte_size) {
-    const char* tmp_spv = "/tmp/rmj_hot_frag.spv";
-    char cmd[512];
-    int rc = -1;
+#include <fcntl.h>
 
-    if (system("command -v glslc >/dev/null 2>&1") == 0) {
-        snprintf(cmd, sizeof(cmd), "glslc -fshader-stage=fragment \"%s\" -o \"%s\" 2>/dev/null", frag_path, tmp_spv);
-        rc = system(cmd);
-    } else if (system("command -v glslangValidator >/dev/null 2>&1") == 0) {
-        snprintf(cmd, sizeof(cmd), "glslangValidator -V -S frag \"%s\" -o \"%s\" >/dev/null 2>&1", frag_path, tmp_spv);
-        rc = system(cmd);
+static bool run_compiler_exec(const char* prog, char* const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(prog, argv);
+        _exit(127);
     }
-    if (rc != 0) return false;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool try_external_glsl_compiler(const char* frag_path, u32** out_words, size_t* out_byte_size) {
+    if (!frag_path || !out_words || !out_byte_size) return false;
+    char tmp_spv[] = "/tmp/rmj_hot_frag_XXXXXX";
+    int fd = mkstemp(tmp_spv);
+    if (fd < 0) return false;
+    close(fd);
+
+    char* const glslc_argv[] = {
+        (char*)"glslc", (char*)"-fshader-stage=fragment", (char*)frag_path, (char*)"-o", tmp_spv, NULL
+    };
+    char* const val_argv[] = {
+        (char*)"glslangValidator", (char*)"-V", (char*)"-S", (char*)"frag", (char*)frag_path, (char*)"-o", tmp_spv, NULL
+    };
+
+    bool ok = run_compiler_exec("glslc", glslc_argv);
+    if (!ok) ok = run_compiler_exec("glslangValidator", val_argv);
+    if (!ok) {
+        unlink(tmp_spv);
+        return false;
+    }
 
     FILE* f = fopen(tmp_spv, "rb");
-    if (!f) return false;
+    if (!f) {
+        unlink(tmp_spv);
+        return false;
+    }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (sz <= 0 || (sz % 4) != 0) { fclose(f); return false; }
+    if (sz <= 0 || sz > 16 * 1024 * 1024 || (sz % 4) != 0) {
+        fclose(f);
+        unlink(tmp_spv);
+        return false;
+    }
 
     u32* words = (u32*)rmj_alloc(RMJ_MEM_RENDER, (size_t)sz);
-    if (!words) { fclose(f); return false; }
+    if (!words) {
+        fclose(f);
+        unlink(tmp_spv);
+        return false;
+    }
     if (fread(words, 1, (size_t)sz, f) != (size_t)sz) {
         rmj_free(RMJ_MEM_RENDER, words);
         fclose(f);
+        unlink(tmp_spv);
         return false;
     }
     fclose(f);
-    remove(tmp_spv);
+    unlink(tmp_spv);
     *out_words = words;
     *out_byte_size = (size_t)sz;
     return true;

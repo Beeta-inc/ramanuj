@@ -668,7 +668,7 @@ static bool build_vk_draw_item(rmj_rhi* rhi, const rmj_rhi_draw_cmd* cmd, rmj_vk
         eff_tint.x *= md->albedo.x;
         eff_tint.y *= md->albedo.y;
         eff_tint.z *= md->albedo.z;
-        roughness = md->roughness > 0.0f ? md->roughness : 0.5f;
+        roughness = RMJ_CLAMP(md->roughness, 0.0f, 1.0f);
         metallic = md->metallic;
         ao = md->ao > 0.0f ? md->ao : 1.0f;
         emission = md->emission;
@@ -1249,12 +1249,15 @@ static void composite_sky_over_rgba8(const rmj_rhi* rhi, u8* rgba, u32 w, u32 h)
 const u8* rmj_rhi_get_framebuffer_rgba8(const rmj_rhi* rhi, u32* out_w, u32* out_h) {
     if (!rhi) return NULL;
     if (rhi->mode == RMJ_RENDER_RASTER && rhi->pt.rgba8_out) {
+        bool ok = false;
         if (rhi->vk) {
-            rmj_vk_backend_readback_rgba8(rhi->vk, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
+            ok = rmj_vk_backend_readback_rgba8(rhi->vk, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
         } else if (rhi->gl) {
-            rmj_gl_backend_readback_rgba8(rhi->gl, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
+            ok = rmj_gl_backend_readback_rgba8(rhi->gl, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
         }
-        composite_sky_over_rgba8(rhi, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
+        if (ok) {
+            composite_sky_over_rgba8(rhi, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
+        }
     }
     if (out_w) *out_w = rhi->pt.width;
     if (out_h) *out_h = rhi->pt.height;

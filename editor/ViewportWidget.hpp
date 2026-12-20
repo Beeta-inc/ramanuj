@@ -206,6 +206,7 @@ private:
     int m_hoverAxis = -1;
     int m_hoverNavAxis = -1;
     int m_dragAxis = -1;
+    bool m_dragMoved = false;
     QPoint m_dragStartMouse{};
     float m_dragLastDeltaDeg = 0.0f;
     EntityTransformSnapshot m_dragEntitySnap{};

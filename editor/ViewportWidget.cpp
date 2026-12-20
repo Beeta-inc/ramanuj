@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 ViewportWidget::ViewportWidget(rmj_engine* engine, QWidget* parent)
     : QWidget(parent), m_engine(engine) {
@@ -590,15 +591,14 @@ void ViewportWidget::onTick() {
         }
     }
 
-    bool vfxActive = (m_vfxManager && m_vfxManager->hasActiveParticles());
-    if (vfxActive) {
-        m_vfxManager->step(isRtOrPt ? 0.028f : 0.024f);
-    }
-
     rmj_engine_stats stats = rmj_engine_get_stats(m_engine);
     bool simPlaying = !rmj_engine_is_paused(m_engine);
     bool ptAccumulating = (m_shadingMode == ShadingMode::PathTrace) && (stats.pt_samples < 64U);
     bool driving = (m_driveMode && m_hasVehicle);
+    bool vfxActive = (m_vfxManager && m_vfxManager->hasActiveParticles());
+    if (vfxActive && (simPlaying || driving)) {
+        m_vfxManager->step(isRtOrPt ? 0.028f : 0.024f);
+    }
     bool needRender = simPlaying || driving || interacting || (m_forceRenderFrames > 0) || ptAccumulating;
 
     if (needRender) {
@@ -1775,10 +1775,12 @@ rmj_key ViewportWidget::mapQtKey(int key) const {
 
 void ViewportWidget::focusOutEvent(QFocusEvent* event) {
     std::memset(&m_input, 0, sizeof(m_input));
+    std::memset(m_driveKeys, 0, sizeof(m_driveKeys));
     m_orbitDragging = false;
     m_panDragging = false;
     m_sculptDragging = false;
     m_dragAxis = -1;
+    m_dragMoved = false;
     unsetCursor();
     QWidget::focusOutEvent(event);
 }
@@ -1828,6 +1830,10 @@ bool ViewportWidget::applyLandscapeBrushAt(const QPoint& pt) {
     f32 oz = map->terrain.origin.z;
     f32 rad = RMJ_MAX(1.0f, m_brushRadius);
     f32 centerH = rmj_map_sample_terrain_height(map, hitPt.x, hitPt.z);
+    std::vector<f32> srcHeights;
+    if (m_brushOp == 2) {
+        srcHeights.assign(map->terrain.heights, map->terrain.heights + (size_t)gx * (size_t)gz);
+    }
 
     for (u32 z = 0; z < gz; ++z) {
         for (u32 x = 0; x < gx; ++x) {
@@ -1842,13 +1848,14 @@ bool ViewportWidget::applyLandscapeBrushAt(const QPoint& pt) {
             } else if (m_brushOp == 1) {
                 hRef -= m_brushStrength * falloff;
             } else if (m_brushOp == 2) {
-                /* Average neighbors for smooth */
-                f32 sum = hRef;
+                /* Average neighbors from pre-pass snapshot for symmetric smooth */
+                const f32* src = srcHeights.data();
+                f32 sum = src[z * gx + x];
                 int cnt = 1;
-                if (x > 0) { sum += map->terrain.heights[z * gx + (x - 1)]; ++cnt; }
-                if (x + 1 < gx) { sum += map->terrain.heights[z * gx + (x + 1)]; ++cnt; }
-                if (z > 0) { sum += map->terrain.heights[(z - 1) * gx + x]; ++cnt; }
-                if (z + 1 < gz) { sum += map->terrain.heights[(z + 1) * gx + x]; ++cnt; }
+                if (x > 0) { sum += src[z * gx + (x - 1)]; ++cnt; }
+                if (x + 1 < gx) { sum += src[z * gx + (x + 1)]; ++cnt; }
+                if (z > 0) { sum += src[(z - 1) * gx + x]; ++cnt; }
+                if (z + 1 < gz) { sum += src[(z + 1) * gx + x]; ++cnt; }
                 f32 avg = sum / (f32)cnt;
                 hRef += (avg - hRef) * RMJ_CLAMP(m_brushStrength * 1.5f * falloff, 0.0f, 0.9f);
             } else {
@@ -1989,6 +1996,7 @@ void ViewportWidget::mousePressEvent(QMouseEvent* event) {
         int axis = hitTestGizmoAxis(event->pos());
         if (axis >= 0 && m_selection.isValid()) {
             m_dragAxis = axis;
+            m_dragMoved = false;
             m_dragStartMouse = event->pos();
             m_dragLastDeltaDeg = 0.0f;
             rmj_map* map = rmj_engine_get_map(m_engine);
@@ -2032,23 +2040,26 @@ void ViewportWidget::mouseReleaseEvent(QMouseEvent* event) {
             unsetCursor();
         }
         if (m_dragAxis >= 0 && m_selection.isValid()) {
-            rmj_map* map = rmj_engine_get_map(m_engine);
-            if (m_selection.type == EditorSelType::Entity) {
-                int idx = findEntityIndexById(map, m_selection.id);
-                if (idx >= 0) {
-                    emit entityTransformCommitted(m_selection.id, m_dragEntitySnap, snapshotFromEntity(map->entities[idx]));
-                }
-            } else if (m_selection.type == EditorSelType::Light) {
-                if (map && m_selection.id < map->light_count) {
-                    emit lightMovedCommitted(m_selection.id, m_dragLightSnap, map->lights[m_selection.id]);
-                }
-            } else if (m_selection.type == EditorSelType::Npc) {
-                rmj_npc* npc = rmj_npc_get(rmj_engine_get_npcs(m_engine), m_selection.id);
-                if (npc) {
-                    emit npcMovedCommitted(m_selection.id, m_dragNpcStartPos, m_dragNpcStartYaw, npc->pos, npc->yaw_rad);
+            if (m_dragMoved) {
+                rmj_map* map = rmj_engine_get_map(m_engine);
+                if (m_selection.type == EditorSelType::Entity) {
+                    int idx = findEntityIndexById(map, m_selection.id);
+                    if (idx >= 0) {
+                        emit entityTransformCommitted(m_selection.id, m_dragEntitySnap, snapshotFromEntity(map->entities[idx]));
+                    }
+                } else if (m_selection.type == EditorSelType::Light) {
+                    if (map && m_selection.id < map->light_count) {
+                        emit lightMovedCommitted(m_selection.id, m_dragLightSnap, map->lights[m_selection.id]);
+                    }
+                } else if (m_selection.type == EditorSelType::Npc) {
+                    rmj_npc* npc = rmj_npc_get(rmj_engine_get_npcs(m_engine), m_selection.id);
+                    if (npc) {
+                        emit npcMovedCommitted(m_selection.id, m_dragNpcStartPos, m_dragNpcStartYaw, npc->pos, npc->yaw_rad);
+                    }
                 }
             }
             m_dragAxis = -1;
+            m_dragMoved = false;
             unsetCursor();
             update();
         }
@@ -2129,6 +2140,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                 map->entities[idx].rot = rmj_quat_norm(rmj_quat_mul(dq, m_dragEntitySnap.rot));
                 rmj_map_sync_entity_to_physics_ex(map, &map->entities[idx], phys);
                 rmj_engine_mark_scene_dirty(m_engine);
+                m_dragMoved = true;
                 emit actorDragging(m_selection);
                 requestRedraw(1);
             }
@@ -2141,6 +2153,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                 npc->yaw_rad = m_dragNpcStartYaw + deg * (RMJ_PI / 180.0f);
                 rmj_npc_sync_pose(npc, phys);
                 rmj_engine_mark_scene_dirty(m_engine);
+                m_dragMoved = true;
                 emit actorDragging(m_selection);
                 requestRedraw(1);
             }
@@ -2168,7 +2181,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                     QPointF va = sA - s0;
                     QPointF vb = sB - s0;
                     double det = va.x() * vb.y() - va.y() * vb.x();
-                    if (std::fabs(det) > 4.0) {
+                    if (std::fabs(det) > 16.0) {
                         QPointF md = QPointF(event->pos() - m_dragStartMouse);
                         float dA = (float)((md.x() * vb.y() - md.y() * vb.x()) / det);
                         float dB = (float)((va.x() * md.y() - va.y() * md.x()) / det);
@@ -2190,13 +2203,15 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                         } else if (m_selection.type == EditorSelType::Npc) {
                             rmj_npc* npc = rmj_npc_get(rmj_engine_get_npcs(m_engine), m_selection.id);
                             if (npc) {
+                                rmj_vec3 delta = rmj_v3_sub(newPos, npc->pos);
                                 npc->pos = newPos;
-                                npc->patrol_a = newPos;
-                                npc->patrol_b = rmj_v3_add(newPos, rmj_v3(4.0f, 0.0f, 0.0f));
+                                npc->patrol_a = rmj_v3_add(npc->patrol_a, delta);
+                                npc->patrol_b = rmj_v3_add(npc->patrol_b, delta);
                                 rmj_npc_sync_pose(npc, phys);
                             }
                         }
                         rmj_engine_mark_scene_dirty(m_engine);
+                        m_dragMoved = true;
                         emit actorDragging(m_selection);
                         requestRedraw(1);
                     }
@@ -2207,9 +2222,12 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                     projectWorldToScreen(rmj_v3_add(startPos, dirs[m_dragAxis]), vp, s1)) {
                     QPointF axis2D = s1 - s0;
                     float axisPx = std::sqrt((float)(axis2D.x() * axis2D.x() + axis2D.y() * axis2D.y()));
-                    if (axisPx > 2.0f) {
+                    float minPx = (m_gizmoMode == GizmoMode::Scale) ? 12.0f : 4.0f;
+                    if (axisPx > minPx) {
                         QPointF mouseDelta = QPointF(event->pos() - m_dragStartMouse);
                         float worldDelta = (float)((mouseDelta.x() * axis2D.x() + mouseDelta.y() * axis2D.y()) / (axisPx * axisPx));
+                        worldDelta = RMJ_CLAMP(worldDelta, m_gizmoMode == GizmoMode::Scale ? -25.0f : -250.0f,
+                                                            m_gizmoMode == GizmoMode::Scale ?  25.0f :  250.0f);
                         if (m_gridSnap) {
                             float step = (m_gizmoMode == GizmoMode::Scale) ? m_snapScaleStep : m_snapMoveStep;
                             worldDelta = std::round(worldDelta / step) * step;
@@ -2223,7 +2241,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                                 } else if (m_gizmoMode == GizmoMode::Scale) {
                                     rmj_vec3 sc = m_dragEntitySnap.scale;
                                     float* c = &sc.x;
-                                    c[m_dragAxis] = RMJ_MAX(0.1f, c[m_dragAxis] + worldDelta);
+                                    c[m_dragAxis] = RMJ_CLAMP(c[m_dragAxis] + worldDelta, 0.1f, 200.0f);
                                     ent.scale = sc;
                                 }
                                 rmj_map_sync_entity_to_physics_ex(map, &ent, phys);
@@ -2235,13 +2253,16 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
                         } else if (m_selection.type == EditorSelType::Npc && m_gizmoMode == GizmoMode::Move) {
                             rmj_npc* npc = rmj_npc_get(rmj_engine_get_npcs(m_engine), m_selection.id);
                             if (npc) {
-                                npc->pos = rmj_v3_add(startPos, rmj_v3_scale(dirs[m_dragAxis], worldDelta));
-                                npc->patrol_a = npc->pos;
-                                npc->patrol_b = rmj_v3_add(npc->pos, rmj_v3(4.0f, 0.0f, 0.0f));
+                                rmj_vec3 newPos = rmj_v3_add(startPos, rmj_v3_scale(dirs[m_dragAxis], worldDelta));
+                                rmj_vec3 delta = rmj_v3_sub(newPos, npc->pos);
+                                npc->pos = newPos;
+                                npc->patrol_a = rmj_v3_add(npc->patrol_a, delta);
+                                npc->patrol_b = rmj_v3_add(npc->patrol_b, delta);
                                 rmj_npc_sync_pose(npc, phys);
                             }
                         }
                         rmj_engine_mark_scene_dirty(m_engine);
+                        m_dragMoved = true;
                         emit actorDragging(m_selection);
                         requestRedraw(1);
                     }

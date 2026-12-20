@@ -26,78 +26,6 @@
 
 namespace rmj_ui {
 
-class BlueprintEventCanvas : public QWidget {
-public:
-    explicit BlueprintEventCanvas(QWidget* parent = nullptr) : QWidget(parent) {
-        setMinimumHeight(175);
-    }
-
-protected:
-    void paintEvent(QPaintEvent*) override {
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        p.fillRect(rect(), QColor(14, 17, 23));
-
-        p.setPen(QPen(QColor(23, 28, 38), 1.0));
-        for (int x = 0; x < width(); x += 24) p.drawLine(x, 0, x, height());
-        for (int y = 0; y < height(); y += 24) p.drawLine(0, y, width(), y);
-
-        QFont tf = font();
-        tf.setPointSize(8);
-        tf.setBold(true);
-        QFont sf = font();
-        sf.setPointSize(7);
-
-        auto drawBpNode = [&](QRectF r, QColor hdrCol, const QString& title, const QString& pinIn, const QString& pinOut) {
-            p.setPen(QPen(QColor(52, 60, 76), 1.2));
-            p.setBrush(QColor(22, 26, 35, 240));
-            p.drawRoundedRect(r, 6, 6);
-            p.fillRect(QRectF(r.left(), r.top(), r.width(), 22), hdrCol);
-            p.setFont(tf);
-            p.setPen(Qt::white);
-            p.drawText(QRectF(r.left() + 8, r.top(), r.width() - 12, 22), Qt::AlignVCenter, title);
-
-            p.setFont(sf);
-            p.setPen(QColor(226, 232, 240));
-            if (!pinIn.isEmpty()) {
-                QPolygonF tri;
-                tri << QPointF(r.left() + 8, r.top() + 33) << QPointF(r.left() + 16, r.top() + 38) << QPointF(r.left() + 8, r.top() + 43);
-                p.setBrush(Qt::white);
-                p.drawPolygon(tri);
-                p.drawText(QRectF(r.left() + 20, r.top() + 29, r.width() - 28, 18), Qt::AlignVCenter, pinIn);
-            }
-            if (!pinOut.isEmpty()) {
-                QPolygonF tri;
-                tri << QPointF(r.right() - 16, r.top() + 33) << QPointF(r.right() - 8, r.top() + 38) << QPointF(r.right() - 16, r.top() + 43);
-                p.setBrush(Qt::white);
-                p.drawPolygon(tri);
-                p.drawText(QRectF(r.left() + 8, r.top() + 29, r.width() - 28, 18), Qt::AlignVCenter | Qt::AlignRight, pinOut);
-            }
-        };
-
-        auto drawWire = [&](QPointF a, QPointF b, QColor col) {
-            QPainterPath wp;
-            wp.moveTo(a);
-            wp.cubicTo(a + QPointF(38, 0), b - QPointF(38, 0), b);
-            p.setPen(QPen(col, 2.0));
-            p.drawPath(wp);
-        };
-
-        QRectF evBegin(16, 16, 155, 62);
-        QRectF fnImp(210, 16, 180, 62);
-        QRectF evTick(16, 94, 155, 62);
-        QRectF fnRot(210, 94, 180, 62);
-
-        drawWire(QPointF(evBegin.right() - 8, evBegin.top() + 38), QPointF(fnImp.left() + 8, fnImp.top() + 38), Qt::white);
-        drawWire(QPointF(evTick.right() - 8, evTick.top() + 38), QPointF(fnRot.left() + 8, fnRot.top() + 38), Qt::white);
-
-        drawBpNode(evBegin, QColor(168, 36, 36), "Event BeginPlay", "", "Exec");
-        drawBpNode(fnImp, QColor(34, 98, 164), "Add Physics Impulse", "Exec", "Done");
-        drawBpNode(evTick, QColor(168, 36, 36), "Event Tick (dt)", "", "DeltaSec");
-        drawBpNode(fnRot, QColor(34, 128, 92), "Update Transform", "Exec", "Result");
-    }
-};
-
 class CodeSyntaxHighlighter : public QSyntaxHighlighter {
 public:
     explicit CodeSyntaxHighlighter(QTextDocument* doc) : QSyntaxHighlighter(doc) {
@@ -149,7 +77,7 @@ private:
 };
 
 /**
- * Unreal Engine Blueprint Event Graph + Live-Coding & Shader Code IDE Panel.
+ * Shader & C/C++ Live-Coding Panel for Ramanuj Engine.
  */
 class CodePanel : public QWidget {
 public:
@@ -178,9 +106,14 @@ public:
         auto* hotReloadBtn = new QPushButton("Save && Hot-Reload GLSL", this);
         hotReloadBtn->setIcon(makeStudioIcon(StudioIcon::Shaders, QColor(147, 197, 253)));
         connect(hotReloadBtn, &QPushButton::clicked, this, [this]() {
-            saveCurrentFile();
-            if (m_onReloadShaders) m_onReloadShaders();
-            appendBuildLog("[Hot-Reload] Compiled & loaded shaders/raster.frag override.");
+            if (!saveCurrentFile()) {
+                appendBuildLog("[Hot-Reload] Aborted: failed to save active file.");
+                return;
+            }
+            bool ok = m_onReloadShaders ? m_onReloadShaders() : false;
+            appendBuildLog(ok
+                ? "[Hot-Reload] Compiled & loaded shaders/raster.frag override."
+                : "[Hot-Reload] Shader compilation or reload failed — see engine log.");
         });
         topRow->addWidget(hotReloadBtn);
 
@@ -199,7 +132,7 @@ public:
         topRow->addWidget(m_compileBtn);
         rootV->addLayout(topRow);
 
-        /* Split Body: File Explorer | Source Editor | Blueprint Event Graph + Compiler Output */
+        /* Split Body: File Explorer | Source Editor | Compiler Output */
         auto* spl = new QSplitter(Qt::Horizontal, this);
 
         m_fileList = new QListWidget(spl);
@@ -221,26 +154,12 @@ public:
         new CodeSyntaxHighlighter(m_editor->document());
         codeSplit->addWidget(m_editor);
 
-        auto* rightSpl = new QSplitter(Qt::Vertical, codeSplit);
-        auto* bpCard = new QFrame(rightSpl);
-        bpCard->setObjectName("ueSection");
-        auto* bpV = new QVBoxLayout(bpCard);
-        bpV->setContentsMargins(6, 6, 6, 6);
-        bpV->setSpacing(4);
-        auto* bpHdr = new QLabel("BLUEPRINT EVENT GRAPH PREVIEW (C++ HEADER GEN)", bpCard);
-        bpHdr->setStyleSheet("color: #93c5fd; font-weight: 800; font-size: 10px;");
-        bpV->addWidget(bpHdr);
-        bpV->addWidget(new BlueprintEventCanvas(bpCard), 1);
-        rightSpl->addWidget(bpCard);
-
-        m_buildLog = new QPlainTextEdit(rightSpl);
+        m_buildLog = new QPlainTextEdit(codeSplit);
         m_buildLog->setReadOnly(true);
         m_buildLog->setFont(cf);
         m_buildLog->setPlainText("Compiler & Live Shader Console Ready.\nEdit shaders/raster.frag -> 'Save & Hot-Reload GLSL', or click 'Restore PBR Pipeline'.");
-        rightSpl->addWidget(m_buildLog);
-        rightSpl->setSizes({210, 230});
-        codeSplit->addWidget(rightSpl);
-        codeSplit->setSizes({640, 460});
+        codeSplit->addWidget(m_buildLog);
+        codeSplit->setSizes({720, 420});
 
         spl->addWidget(codeSplit);
         spl->setSizes({250, 1170});
@@ -262,7 +181,7 @@ public:
         refreshFileTree();
     }
 
-    void setReloadShadersCallback(std::function<void()> cb) { m_onReloadShaders = std::move(cb); }
+    void setReloadShadersCallback(std::function<bool()> cb) { m_onReloadShaders = std::move(cb); }
     void setRestorePbrCallback(std::function<void()> cb) { m_onRestorePbr = std::move(cb); }
 
     void refreshFileTree() {
@@ -325,20 +244,31 @@ private:
         QString cls = QInputDialog::getText(this, "New C++ Actor Class", "Actor Class Name:", QLineEdit::Normal, "MyCustomActor", &ok);
         cls = cls.trimmed();
         if (!ok || cls.isEmpty()) return;
+        static const QRegularExpression validId(QStringLiteral("^[A-Za-z_][A-Za-z0-9_]{0,63}$"));
+        if (!validId.match(cls).hasMatch()) {
+            appendBuildLog(QString("[Error] Invalid C++ identifier '%1' (use letters, digits, underscores only).").arg(cls));
+            return;
+        }
         QDir().mkpath("scripts");
         QString path = QString("scripts/%1.hpp").arg(cls);
-        QFile f(path);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            QTextStream out(&f);
-            out << "#pragma once\n#include \"ramanuj/engine.h\"\n\nclass " << cls << " {\npublic:\n"
-                << "    void onBeginPlay(rmj_engine* eng, u32 entityId) { (void)eng; (void)entityId; }\n"
-                << "    void onTick(rmj_engine* eng, u32 entityId, f32 dt) { (void)eng; (void)entityId; (void)dt; }\n"
-                << "};\n";
-            f.close();
-            refreshFileTree();
-            loadFile(path);
-            appendBuildLog(QString("[Created] %1").arg(path));
+        if (QFile::exists(path)) {
+            appendBuildLog(QString("[Error] Refusing to overwrite existing file: %1").arg(path));
+            return;
         }
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::NewOnly | QIODevice::Text)) {
+            appendBuildLog(QString("[Error] Failed to create %1").arg(path));
+            return;
+        }
+        QTextStream out(&f);
+        out << "#pragma once\n#include \"ramanuj/engine.h\"\n\nclass " << cls << " {\npublic:\n"
+            << "    void onBeginPlay(rmj_engine* eng, u32 entityId) { (void)eng; (void)entityId; }\n"
+            << "    void onTick(rmj_engine* eng, u32 entityId, f32 dt) { (void)eng; (void)entityId; (void)dt; }\n"
+            << "};\n";
+        f.close();
+        refreshFileTree();
+        loadFile(path);
+        appendBuildLog(QString("[Created] %1").arg(path));
     }
 
     void runLiveCompile() {
@@ -362,7 +292,7 @@ private:
     QPushButton* m_compileBtn = nullptr;
     QProcess* m_proc = nullptr;
     QString m_activePath;
-    std::function<void()> m_onReloadShaders;
+    std::function<bool()> m_onReloadShaders;
     std::function<void()> m_onRestorePbr;
 };
 

@@ -466,8 +466,8 @@ static const char* g_gl_pbr_fs =
     "    float sum = 0.0;\n"
     "    for (int dy = -1; dy <= 1; ++dy) {\n"
     "      for (int dx = -1; dx <= 1; ++dx) {\n"
-    "        float su = clamp(atlas_u + float(dx) * texel_step, qx, qx + 0.5);\n"
-    "        float sv = clamp(atlas_v + float(dy) * texel_step, qy, qy + 0.5);\n"
+    "        float su = clamp(atlas_u + float(dx) * texel_step, qx + 0.5 * texel_step, qx + 0.5 - 0.5 * texel_step);\n"
+    "        float sv = clamp(atlas_v + float(dy) * texel_step, qy + 0.5 * texel_step, qy + 0.5 - 0.5 * texel_step);\n"
     "        float map_d = textureLod(uShadowAtlas, vec2(su, sv), 0.0).r;\n"
     "        sum += ((lz - bias) <= map_d) ? (1.0 / 9.0) : 0.0;\n"
     "      }\n"
@@ -538,8 +538,8 @@ static const char* g_gl_pbr_fs =
     "            float psum = 0.0;\n"
     "            for (int dy = -1; dy <= 1; ++dy) {\n"
     "              for (int dx = -1; dx <= 1; ++dx) {\n"
-    "                float psu = clamp(pt_au + float(dx) * step_u, tx0, tx0 + tile_w);\n"
-    "                float psv = clamp(pt_av + float(dy) * step_v, ty0, ty0 + tile_h);\n"
+    "                float psu = clamp(pt_au + float(dx) * step_u, tx0 + 0.5 * step_u, tx0 + tile_w - 0.5 * step_u);\n"
+    "                float psv = clamp(pt_av + float(dy) * step_v, ty0 + 0.5 * step_v, ty0 + tile_h - 0.5 * step_v);\n"
     "                float pmap_d = textureLod(uPtShadowAtlas, vec2(psu, psv), 0.0).r;\n"
     "                psum += ((plz - pt_bias) <= pmap_d) ? (1.0 / 9.0) : 0.0;\n"
     "              }\n"
@@ -1181,7 +1181,25 @@ static void sw_raster_shadow_triangle(
     sw_raster_shadow_triangle_tile(depth_out, res, 0U, 0U, res, lmvp, v0, v1, v2);
 }
 
-static void sw_raster_pbr_triangle(
+static rmj_vertex lerp_vertex(const rmj_vertex* a, const rmj_vertex* b, f32 t) {
+    rmj_vertex out;
+    memset(&out, 0, sizeof(out));
+    out.pos = rmj_v3(a->pos.x + (b->pos.x - a->pos.x) * t,
+                     a->pos.y + (b->pos.y - a->pos.y) * t,
+                     a->pos.z + (b->pos.z - a->pos.z) * t);
+    out.normal = rmj_v3(a->normal.x + (b->normal.x - a->normal.x) * t,
+                        a->normal.y + (b->normal.y - a->normal.y) * t,
+                        a->normal.z + (b->normal.z - a->normal.z) * t);
+    out.uv = (rmj_vec2){a->uv.x + (b->uv.x - a->uv.x) * t,
+                        a->uv.y + (b->uv.y - a->uv.y) * t};
+    out.color = rmj_v4(a->color.x + (b->color.x - a->color.x) * t,
+                       a->color.y + (b->color.y - a->color.y) * t,
+                       a->color.z + (b->color.z - a->color.z) * t,
+                       a->color.w + (b->color.w - a->color.w) * t);
+    return out;
+}
+
+static void sw_raster_pbr_triangle_clipped(
     rmj_gl_backend* gl,
     const rmj_backend_frame_params* frame,
     const rmj_vk_draw_item* it,
@@ -1202,7 +1220,7 @@ static void sw_raster_pbr_triangle(
     rmj_vec4 c1 = rmj_mat4_mul_v4(frame->proj, vp1);
     rmj_vec4 c2 = rmj_mat4_mul_v4(frame->proj, vp2);
     (void)vp;
-    if (c0.w <= 0.05f || c1.w <= 0.05f || c2.w <= 0.05f) return;
+    if (c0.w <= 0.049f || c1.w <= 0.049f || c2.w <= 0.049f) return;
 
     f32 iw0 = 1.0f / c0.w, iw1 = 1.0f / c1.w, iw2 = 1.0f / c2.w;
     f32 x0 = (c0.x * iw0 * 0.5f + 0.5f) * (f32)gl->width;
@@ -1325,7 +1343,7 @@ static void sw_raster_pbr_triangle(
                 (w0 * v0->color.y + w1 * v1->color.y + w2 * v2->color.y) * it->eff_tint.y * tex_alb.y,
                 (w0 * v0->color.z + w1 * v1->color.z + w2 * v2->color.z) * it->eff_tint.z * tex_alb.z
             );
-            f32 base_rough = it->roughness > 0.0f ? it->roughness : 0.5f;
+            f32 base_rough = RMJ_CLAMP(it->roughness, 0.0f, 1.0f);
             surf.roughness = base_rough * tex_mr.y;
             surf.metallic = it->metallic * tex_mr.z;
             surf.ao = (it->ao > 0.0f ? it->ao : 1.0f) * tex_ao.x;
@@ -1348,6 +1366,50 @@ static void sw_raster_pbr_triangle(
             gl->hdr_rgb[idx * 3 + 1] = hdr.y;
             gl->hdr_rgb[idx * 3 + 2] = hdr.z;
         }
+    }
+}
+
+static void sw_raster_pbr_triangle(
+    rmj_gl_backend* gl,
+    const rmj_backend_frame_params* frame,
+    const rmj_vk_draw_item* it,
+    rmj_mat4 vp,
+    const rmj_vertex* v0,
+    const rmj_vertex* v1,
+    const rmj_vertex* v2
+) {
+    const f32 near_w = 0.05f;
+    rmj_vertex in_v[3] = {*v0, *v1, *v2};
+    f32 in_w[3];
+    int inside = 0;
+    for (int i = 0; i < 3; ++i) {
+        rmj_vec4 wp = rmj_mat4_mul_v4(it->model, rmj_v4(in_v[i].pos.x, in_v[i].pos.y, in_v[i].pos.z, 1.0f));
+        rmj_vec4 cp = rmj_mat4_mul_v4(vp, wp);
+        in_w[i] = cp.w;
+        if (cp.w >= near_w) inside++;
+    }
+    if (inside == 3) {
+        sw_raster_pbr_triangle_clipped(gl, frame, it, vp, v0, v1, v2);
+        return;
+    }
+    if (inside == 0) return;
+
+    rmj_vertex out_v[4];
+    int out_n = 0;
+    for (int i = 0; i < 3; ++i) {
+        int j = (i + 1) % 3;
+        bool a_in = in_w[i] >= near_w;
+        bool b_in = in_w[j] >= near_w;
+        if (a_in && out_n < 4) out_v[out_n++] = in_v[i];
+        if (a_in != b_in && out_n < 4) {
+            f32 denom = in_w[j] - in_w[i];
+            f32 t = (fabsf(denom) > 1e-6f) ? ((near_w - in_w[i]) / denom) : 0.0f;
+            t = RMJ_CLAMP(t, 0.0f, 1.0f);
+            out_v[out_n++] = lerp_vertex(&in_v[i], &in_v[j], t);
+        }
+    }
+    for (int i = 1; i + 1 < out_n; ++i) {
+        sw_raster_pbr_triangle_clipped(gl, frame, it, vp, &out_v[0], &out_v[i], &out_v[i + 1]);
     }
 }
 
@@ -1554,7 +1616,9 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
             gl->color_rgba8[i * 4 + 0] = (u8)RMJ_CLAMP((int)(ldr.x * 255.0f + 0.5f), 0, 255);
             gl->color_rgba8[i * 4 + 1] = (u8)RMJ_CLAMP((int)(ldr.y * 255.0f + 0.5f), 0, 255);
             gl->color_rgba8[i * 4 + 2] = (u8)RMJ_CLAMP((int)(ldr.z * 255.0f + 0.5f), 0, 255);
-            gl->color_rgba8[i * 4 + 3] = 255;
+            gl->color_rgba8[i * 4 + 3] = (gl->depth_buf[i] < 1.0f)
+                ? 255U
+                : (u8)RMJ_CLAMP((int)(frame->clear_color.w * 255.0f + 0.5f), 0, 255);
         }
         gl->last_hdr_stats.max_luminance = max_lum;
         gl->last_hdr_stats.avg_luminance = px > 0 ? (f32)(sum_lum / (f64)px) : 0.0f;
@@ -1891,7 +1955,7 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
 
                 glUniformMatrix4fv(loc_model, 1, GL_FALSE, it->model.m);
                 glUniform4f(loc_ar, it->eff_tint.x, it->eff_tint.y, it->eff_tint.z,
-                            it->roughness > 0.0f ? it->roughness : 0.5f);
+                            RMJ_CLAMP(it->roughness, 0.0f, 1.0f));
                 glUniform4f(loc_em, it->emission.x, it->emission.y, it->emission.z, it->metallic);
                 glUniform1f(loc_ao, it->ao > 0.0f ? it->ao : 1.0f);
                 glUniform1i(loc_nm, (it->tex_normal_id != 0) ? 1 : 0);

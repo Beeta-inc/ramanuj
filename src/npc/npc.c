@@ -97,15 +97,15 @@ static void update_procedural_skeleton(rmj_npc* npc, f32 dt) {
     f32 swing = sinf(npc->anim_phase) * 0.45f * npc->anim_blend;
     f32 bob = fabsf(cosf(npc->anim_phase)) * 0.04f * npc->anim_blend;
 
-    /* Base bone offsets in local NPC space */
+    /* Base bone offsets in local NPC space (aligned with k_bind_pos) */
     rmj_vec3 local_pos[RMJ_BONE_COUNT] = {
-        [RMJ_BONE_PELVIS] = { 0.0f,  0.00f + bob, 0.0f},
-        [RMJ_BONE_SPINE]  = { 0.0f,  0.42f + bob, 0.0f},
-        [RMJ_BONE_HEAD]   = { 0.0f,  0.82f + bob, 0.0f},
-        [RMJ_BONE_ARM_L]  = {-0.34f, 0.42f + bob, -swing * 0.35f},
-        [RMJ_BONE_ARM_R]  = { 0.34f, 0.42f + bob,  swing * 0.35f},
-        [RMJ_BONE_LEG_L]  = {-0.14f,-0.45f,        swing * 0.40f},
-        [RMJ_BONE_LEG_R]  = { 0.14f,-0.45f,       -swing * 0.40f}
+        [RMJ_BONE_PELVIS] = { 0.00f,  0.00f + bob, 0.0f},
+        [RMJ_BONE_SPINE]  = { 0.00f,  0.38f + bob, 0.0f},
+        [RMJ_BONE_HEAD]   = { 0.00f,  0.80f + bob, 0.0f},
+        [RMJ_BONE_ARM_L]  = {-0.36f,  0.35f + bob, -swing * 0.35f},
+        [RMJ_BONE_ARM_R]  = { 0.36f,  0.35f + bob,  swing * 0.35f},
+        [RMJ_BONE_LEG_L]  = {-0.16f, -0.45f,        swing * 0.40f},
+        [RMJ_BONE_LEG_R]  = { 0.16f, -0.45f,       -swing * 0.40f}
     };
 
     for (u32 b = 0; b < RMJ_BONE_COUNT; ++b) {
@@ -307,12 +307,12 @@ static void record_memory(rmj_npc* npc, u32 subject_id, rmj_npc_faction faction,
 }
 
 void rmj_npc_emit_sound_event(rmj_npc_world* nw, rmj_vec3 origin, f32 loudness_radius, u32 source_id, rmj_npc_faction source_faction) {
-    if (!nw) return;
+    if (!nw || loudness_radius <= 0.0f) return;
     for (u32 i = 0; i < nw->count; ++i) {
         rmj_npc* npc = &nw->npcs[i];
         if (!npc->alive || npc->id == source_id) continue;
         f32 dist = rmj_v3_len(rmj_v3_sub(origin, npc->pos));
-        if (dist <= RMJ_MAX(loudness_radius, npc->hearing_range)) {
+        if (dist <= loudness_radius) {
             f32 rel = rmj_npc_get_faction_relation(nw, npc->faction, source_faction);
             f32 threat = (rel < -0.2f) ? 0.75f : 0.35f;
             record_memory(npc, source_id, source_faction, origin, threat, 0.75f);
@@ -364,12 +364,16 @@ void rmj_npc_enable_ragdoll(rmj_npc_world* nw, u32 npc_id, rmj_physics_world* ph
     };
     for (u32 b = 1; b < RMJ_BONE_COUNT; ++b) {
         u32 p = parents[b];
+        if (!npc->bones[p].ragdoll_body_id || !npc->bones[b].ragdoll_body_id) continue;
+        rmj_vec3 mid_w = rmj_v3_lerp(npc->bones[p].world_pos, npc->bones[b].world_pos, 0.5f);
+        rmj_quat inv_a = {-npc->bones[p].world_rot.x, -npc->bones[p].world_rot.y, -npc->bones[p].world_rot.z, npc->bones[p].world_rot.w};
+        rmj_quat inv_b = {-npc->bones[b].world_rot.x, -npc->bones[b].world_rot.y, -npc->bones[b].world_rot.z, npc->bones[b].world_rot.w};
         rmj_joint j = {
             .type = (b >= RMJ_BONE_LEG_L) ? RMJ_JOINT_HINGE : RMJ_JOINT_BALL_SOCKET,
             .body_a = npc->bones[p].ragdoll_body_id,
             .body_b = npc->bones[b].ragdoll_body_id,
-            .local_anchor_a = rmj_v3_scale(rmj_v3_sub(npc->bones[b].world_pos, npc->bones[p].world_pos), 0.5f),
-            .local_anchor_b = rmj_v3_scale(rmj_v3_sub(npc->bones[p].world_pos, npc->bones[b].world_pos), 0.5f),
+            .local_anchor_a = rmj_quat_rotate(inv_a, rmj_v3_sub(mid_w, npc->bones[p].world_pos)),
+            .local_anchor_b = rmj_quat_rotate(inv_b, rmj_v3_sub(mid_w, npc->bones[b].world_pos)),
             .local_axis_a = {1.0f, 0.0f, 0.0f},
             .stiffness = 0.9f,
             .disable_self_collision = true
@@ -381,6 +385,7 @@ void rmj_npc_enable_ragdoll(rmj_npc_world* nw, u32 npc_id, rmj_physics_world* ph
 bool rmj_npc_apply_damage(rmj_npc_world* nw, u32 npc_id, rmj_npc_bone_id bone, f32 base_damage, rmj_vec3 impulse, rmj_physics_world* phys) {
     rmj_npc* npc = rmj_npc_get(nw, npc_id);
     if (!npc || !npc->alive || bone >= RMJ_BONE_COUNT) return false;
+    if (!(base_damage > 0.0f) || !isfinite(base_damage)) return false;
 
     f32 mult = npc->bones[bone].damage_mult;
     f32 armor_mit = 1.0f - (npc->equip.armor_rating * 0.65f);
@@ -483,9 +488,13 @@ static void update_cognition_layer(rmj_npc* npc, const rmj_map* map) {
     /* Check daily schedule if map provides time_of_day */
     rmj_npc_goal sched_goal = RMJ_GOAL_PATROL;
     if (map && npc->schedule_count > 0) {
-        f32 hr = map->time_of_day_hours;
+        f32 hr = fmodf(map->time_of_day_hours, 24.0f);
+        if (hr < 0.0f) hr += 24.0f;
         for (u32 s = 0; s < npc->schedule_count; ++s) {
-            if (hr >= npc->schedule[s].start_hour && hr < npc->schedule[s].end_hour) {
+            f32 st = npc->schedule[s].start_hour;
+            f32 en = npc->schedule[s].end_hour;
+            bool active = (st <= en) ? (hr >= st && hr < en) : (hr >= st || hr < en);
+            if (active) {
                 sched_goal = npc->schedule[s].preferred_goal;
                 if (sched_goal != RMJ_GOAL_PATROL) {
                     npc->nav_target = npc->schedule[s].target_pos;

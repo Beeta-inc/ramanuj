@@ -432,8 +432,15 @@ public:
 
 private:
     void applyDnaPreset(int p) {
+        const QSignalBlocker bName(m_nameEdit);
+        const QSignalBlocker bH(m_heightSl);
+        const QSignalBlocker bS(m_shoulderSl);
+        const QSignalBlocker bB(m_bulkSl);
+        const QSignalBlocker bL(m_limbSl);
+        const QSignalBlocker bHd(m_headSl);
+        const QSignalBlocker bG(m_groomCombo);
         if (p == 0) {
-            m_nameEdit->setText("MH_FieldAgent");
+            m_nameEdit->setText("Rig_FieldAgent");
             m_heightSl->setValue(100); m_shoulderSl->setValue(104); m_bulkSl->setValue(96); m_limbSl->setValue(98); m_headSl->setValue(100);
             m_groomCombo->setCurrentIndex(1);
             m_dna.skin_color    = rmj_v4(0.90f, 0.72f, 0.60f, 1.0f);
@@ -442,7 +449,7 @@ private:
             m_dna.hair_color    = rmj_v4(0.14f, 0.10f, 0.08f, 1.0f);
             m_dna.accent_color  = rmj_v4(0.25f, 0.72f, 0.96f, 1.0f);
         } else if (p == 1) {
-            m_nameEdit->setText("MH_Vanguard");
+            m_nameEdit->setText("Rig_Vanguard");
             m_heightSl->setValue(112); m_shoulderSl->setValue(128); m_bulkSl->setValue(126); m_limbSl->setValue(120); m_headSl->setValue(98);
             m_groomCombo->setCurrentIndex(3);
             m_dna.skin_color    = rmj_v4(0.84f, 0.66f, 0.54f, 1.0f);
@@ -451,7 +458,7 @@ private:
             m_dna.hair_color    = rmj_v4(0.18f, 0.20f, 0.24f, 1.0f);
             m_dna.accent_color  = rmj_v4(0.96f, 0.58f, 0.18f, 1.0f);
         } else {
-            m_nameEdit->setText("MH_SpecOps");
+            m_nameEdit->setText("Rig_SpecOps");
             m_heightSl->setValue(102); m_shoulderSl->setValue(108); m_bulkSl->setValue(98); m_limbSl->setValue(102); m_headSl->setValue(100);
             m_groomCombo->setCurrentIndex(2);
             m_dna.skin_color    = rmj_v4(0.76f, 0.58f, 0.48f, 1.0f);
@@ -471,7 +478,7 @@ private:
         m_dna.head_scale     = (f32)m_headSl->value() / 100.0f;
         m_dna.groom_style    = (u32)m_groomCombo->currentData().toUInt();
         QByteArray nm = m_nameEdit->text().trimmed().toUtf8();
-        std::snprintf(m_dna.name, sizeof(m_dna.name), "%s", nm.isEmpty() ? "MetaHuman" : nm.constData());
+        std::snprintf(m_dna.name, sizeof(m_dna.name), "%s", nm.isEmpty() ? "CharacterRig" : nm.constData());
     }
 
     void rebuildMetaHuman() {

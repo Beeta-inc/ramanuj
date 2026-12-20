@@ -633,7 +633,7 @@ static bool decode_bmp_mem(const u8* data, size_t len, u32* out_w, u32* out_h, u
     u32 comp = read_le32(data + 30);
     bool top_down = ih < 0;
     u32 w = (iw > 0) ? (u32)iw : 0;
-    u32 h = (ih != 0) ? (u32)(top_down ? -ih : ih) : 0;
+    u32 h = (ih != 0) ? (top_down ? (0U - (u32)ih) : (u32)ih) : 0;
     if (w == 0 || h == 0 || w > RMJ_TEX_MAX_DIM || h > RMJ_TEX_MAX_DIM) return false;
     if (comp != 0 || (bpp != 24 && bpp != 32)) return false;
 
@@ -673,7 +673,9 @@ static bool pnm_next_int(const u8* data, size_t len, size_t* io_pos, u32* out_va
     if (pos >= len || !isdigit(data[pos])) return false;
     u32 v = 0;
     while (pos < len && isdigit(data[pos])) {
-        v = v * 10U + (u32)(data[pos] - '0');
+        u32 d = (u32)(data[pos] - '0');
+        if (v > (0xFFFFFFFFU - d) / 10U) return false;
+        v = v * 10U + d;
         pos++;
     }
     *io_pos = pos;
@@ -706,15 +708,15 @@ static bool decode_pnm_mem(const u8* data, size_t len, u32* out_w, u32* out_h, u
     if (kind == '6') {
         if (pos + px_cnt * 3U > len) { rmj_free(RMJ_MEM_RENDER, rgba); return false; }
         for (size_t i = 0; i < px_cnt; ++i) {
-            rgba[i * 4 + 0] = (u8)((data[pos + i * 3 + 0] * 255U) / maxval);
-            rgba[i * 4 + 1] = (u8)((data[pos + i * 3 + 1] * 255U) / maxval);
-            rgba[i * 4 + 2] = (u8)((data[pos + i * 3 + 2] * 255U) / maxval);
+            rgba[i * 4 + 0] = (u8)RMJ_MIN(((u32)data[pos + i * 3 + 0] * 255U) / maxval, 255U);
+            rgba[i * 4 + 1] = (u8)RMJ_MIN(((u32)data[pos + i * 3 + 1] * 255U) / maxval, 255U);
+            rgba[i * 4 + 2] = (u8)RMJ_MIN(((u32)data[pos + i * 3 + 2] * 255U) / maxval, 255U);
             rgba[i * 4 + 3] = 255;
         }
     } else if (kind == '5') {
         if (pos + px_cnt > len) { rmj_free(RMJ_MEM_RENDER, rgba); return false; }
         for (size_t i = 0; i < px_cnt; ++i) {
-            u8 g = (u8)((data[pos + i] * 255U) / maxval);
+            u8 g = (u8)RMJ_MIN(((u32)data[pos + i] * 255U) / maxval, 255U);
             rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = g;
             rgba[i * 4 + 3] = 255;
         }

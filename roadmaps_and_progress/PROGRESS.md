@@ -5,18 +5,18 @@
 ## Live Codebase Telemetry
 
 - **Baseline (commit `442d502`)**: 8,750 LOC across 31 files
-- **Current Workspace**: 32,884 LOC across 71 C/C++ source & header files
+- **Current Workspace**: 35,317 LOC across 71 C/C++ source & header files
 - **Bare `malloc`/`calloc`/`realloc` calls outside `src/core/alloc.c`**: `0`
 
 ## Capability Scorecard (0–5 Rubric)
 
 | Strip | Current | Target | Notes |
 |---|---|---|---|
-| Renderer Fidelity | 4 / 5 | 5 / 5 | Vulkan/OpenGL RHI v2 parity (<=0.36/255), HDR RGBA16F+ACES, 4-cascade CSM, per-point-light 6x4 shadow atlas, cofactor normals, multi-tex PBR (albedo/normal/MR/AO/emissive), 7-bone GPU skinning, GGX NEE+refraction PT |
-| Editor Tooling | 4 / 5 | 5 / 5 | Qt6 UE5-Style Studio: true mesh wireframe, World/Local & XY/XZ/YZ gizmos, Alt+LMB orbit & MMB pan, Material/Texture/UV/Transmission/Shadow Inspector, .obj/.glb import + LOD, differential Outliner, asset Content Drawer, PIE rollback |
-| Asset Pipeline | 3 / 5 | 5 / 5 | .rmjmap v2 + MSH1 custom mesh chunk, PNG/TGA/BMP/PPM disk textures + procedural presets, native C11 .obj & .glb/.gltf importers + vertex-cache FIFO opt + spatial LOD + 7-bone biped; KTX2/Basis remaining |
+| Renderer Fidelity | 4 / 5 | 5 / 5 | Vulkan/OpenGL parity (RHI v2: 0.243/255, Y2-H1: 0.090/255, PtShadow+Cofactor: 3.201/255, Textured PBR: 0.996/255), HDR RGBA16F+ACES, 4-cascade CSM, per-point-light 6x4 shadow atlas, cofactor normals, multi-tex PBR (albedo/normal/MR/AO/emissive), 7-bone GPU skinning, GGX NEE+refraction PT |
+| Editor Tooling | 3 / 5 | 5 / 5 | Qt6 Ramanuj Studio: mesh wireframe, World/Local & XY/XZ/YZ gizmos, Alt+LMB orbit & MMB pan, Material/Texture/UV/Transmission/Shadow Inspector, .obj/.glb import + LOD, differential Outliner, Content Drawer, Character Rig, CPU Particle FX overlay, Code & Shaders IDE, Physics & AI, PIE rollback |
+| Asset Pipeline | 3 / 5 | 5 / 5 | .rmjmap v2 + MSH1/HER1 hierarchy chunks, PNG/TGA/BMP/PPM disk textures + procedural presets, native C11 .obj & .glb/.gltf importers + vertex-cache FIFO opt + spatial LOD + 7-bone biped; KTX2/Basis remaining |
 | Scripting Gameplay | 2 / 5 | 5 / 5 | C ABI + 4-layer NPC GOAP with 7-bone articulated skinning & ragdoll; needs ECS with reflection + hot-reload script VM |
-| Cross Cutting | 4 / 5 | 5 / 5 | CI, sanitizers (ASan/TSan), -Werror, tagged host allocator, hierarchical frame profiler & live shader hot-reload |
+| Cross Cutting | 3 / 5 | 5 / 5 | ASan/UBSan/TSan + offscreen Designer smoke-test, -Werror, tagged host allocator wrapper over libc (alloc.c), static-zone frame profiler (profiler.c) & live shader hot-reload |
 
 ## Automated Gate 0.1 Checks
 
@@ -52,12 +52,12 @@
 | `Y1-Q1-3` | Q1 | GitHub Actions CI (.github/workflows/ci.yml) under Xvfb | 40 h | ✅ DONE |
 | `Y1-Q1-4` | Q1 | README reality alignment & progress tracking infrastructure | 40 h | ✅ DONE |
 | `Y1-Q2-1` | Q2 | Split vulkan_backend.c into src/render/vulkan/ (device, swapchain, pipeline, descriptor, raytracing) | 140 h | ✅ DONE |
-| `Y1-Q2-2` | Q2 | Adopt GPU memory suballocator (VMA) replacing raw vkAllocateMemory | 60 h | ✅ DONE |
+| `Y1-Q2-2` | Q2 | Custom GPU memory slab suballocator (vk_alloc.c) replacing raw vkAllocateMemory | 60 h | ✅ DONE |
 | `Y1-Q3-1` | Q3 | RHI v2 handle-based resources (buffers, textures, pipelines, materials, command lists) | 130 h | ✅ DONE |
 | `Y1-Q3-2` | Q3 | Vulkan vs OpenGL conformance test suite | 50 h | ✅ DONE |
 | `Y1-Q4-1` | Q4 | Runtime GLSL shader compilation & live hot-reload watcher on shaders/ | 120 h | ✅ DONE |
-| `Y1-Q4-2` | Q4 | Frame profiler (Tracy / built-in zones) & frame-budget accounting | 70 h | ✅ DONE |
-| `Y1-Q4-3` | Q4 | Unified tagged host allocator (src/core/alloc.c / mimalloc) | 60 h | ✅ DONE |
+| `Y1-Q4-2` | Q4 | Built-in static-zone frame profiler (src/core/profiler.c) & frame-budget accounting | 70 h | ✅ DONE |
+| `Y1-Q4-3` | Q4 | Unified tagged host allocator wrapper over libc (src/core/alloc.c) | 60 h | ✅ DONE |
 | `Y1-BUF` | Buffer | Year 1 regression & profiling buffer | 250 h | ⬜ TODO |
 
 ### Y2 — `v0.3`: Render Targets, Lighting & External Content (920/1100 h)

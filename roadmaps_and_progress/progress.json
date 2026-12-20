@@ -5,11 +5,11 @@
   "target_version": "v1.0",
   "total_capacity_hours_planned": 5400,
   "scorecard": {
-    "renderer_fidelity": { "current": 4, "target": 5, "note": "Vulkan/OpenGL RHI v2 parity (<=0.36/255), HDR RGBA16F+ACES, 4-cascade CSM, per-point-light 6x4 shadow atlas, cofactor normals, multi-tex PBR (albedo/normal/MR/AO/emissive), 7-bone GPU skinning, GGX NEE+refraction PT" },
-    "editor_tooling": { "current": 4, "target": 5, "note": "Qt6 UE5-Style Studio: true mesh wireframe, World/Local & XY/XZ/YZ gizmos, Alt+LMB orbit & MMB pan, Material/Texture/UV/Transmission/Shadow Inspector, .obj/.glb import + LOD, differential Outliner, asset Content Drawer, PIE rollback" },
-    "asset_pipeline": { "current": 3, "target": 5, "note": ".rmjmap v2 + MSH1 custom mesh chunk, PNG/TGA/BMP/PPM disk textures + procedural presets, native C11 .obj & .glb/.gltf importers + vertex-cache FIFO opt + spatial LOD + 7-bone biped; KTX2/Basis remaining" },
+    "renderer_fidelity": { "current": 4, "target": 5, "note": "Vulkan/OpenGL parity (RHI v2: 0.243/255, Y2-H1: 0.090/255, PtShadow+Cofactor: 3.201/255, Textured PBR: 0.996/255), HDR RGBA16F+ACES, 4-cascade CSM, per-point-light 6x4 shadow atlas, cofactor normals, multi-tex PBR (albedo/normal/MR/AO/emissive), 7-bone GPU skinning, GGX NEE+refraction PT" },
+    "editor_tooling": { "current": 3, "target": 5, "note": "Qt6 Ramanuj Studio: mesh wireframe, World/Local & XY/XZ/YZ gizmos, Alt+LMB orbit & MMB pan, Material/Texture/UV/Transmission/Shadow Inspector, .obj/.glb import + LOD, differential Outliner, Content Drawer, Character Rig, CPU Particle FX overlay, Code & Shaders IDE, Physics & AI, PIE rollback" },
+    "asset_pipeline": { "current": 3, "target": 5, "note": ".rmjmap v2 + MSH1/HER1 hierarchy chunks, PNG/TGA/BMP/PPM disk textures + procedural presets, native C11 .obj & .glb/.gltf importers + vertex-cache FIFO opt + spatial LOD + 7-bone biped; KTX2/Basis remaining" },
     "scripting_gameplay": { "current": 2, "target": 5, "note": "C ABI + 4-layer NPC GOAP with 7-bone articulated skinning & ragdoll; needs ECS with reflection + hot-reload script VM" },
-    "cross_cutting": { "current": 4, "target": 5, "note": "CI, sanitizers (ASan/TSan), -Werror, tagged host allocator, hierarchical frame profiler & live shader hot-reload" }
+    "cross_cutting": { "current": 3, "target": 5, "note": "ASan/UBSan/TSan + offscreen Designer smoke-test, -Werror, tagged host allocator wrapper over libc (alloc.c), static-zone frame profiler (profiler.c) & live shader hot-reload" }
   },
   "milestones": [
     {
@@ -23,12 +23,12 @@
         { "id": "Y1-Q1-3", "quarter": "Q1", "title": "GitHub Actions CI (.github/workflows/ci.yml) under Xvfb", "hours": 40, "status": "DONE" },
         { "id": "Y1-Q1-4", "quarter": "Q1", "title": "README reality alignment & progress tracking infrastructure", "hours": 40, "status": "DONE" },
         { "id": "Y1-Q2-1", "quarter": "Q2", "title": "Split vulkan_backend.c into src/render/vulkan/ (device, swapchain, pipeline, descriptor, raytracing)", "hours": 140, "status": "DONE" },
-        { "id": "Y1-Q2-2", "quarter": "Q2", "title": "Adopt GPU memory suballocator (VMA) replacing raw vkAllocateMemory", "hours": 60, "status": "DONE" },
+        { "id": "Y1-Q2-2", "quarter": "Q2", "title": "Custom GPU memory slab suballocator (vk_alloc.c) replacing raw vkAllocateMemory", "hours": 60, "status": "DONE" },
         { "id": "Y1-Q3-1", "quarter": "Q3", "title": "RHI v2 handle-based resources (buffers, textures, pipelines, materials, command lists)", "hours": 130, "status": "DONE" },
         { "id": "Y1-Q3-2", "quarter": "Q3", "title": "Vulkan vs OpenGL conformance test suite", "hours": 50, "status": "DONE" },
         { "id": "Y1-Q4-1", "quarter": "Q4", "title": "Runtime GLSL shader compilation & live hot-reload watcher on shaders/", "hours": 120, "status": "DONE" },
-        { "id": "Y1-Q4-2", "quarter": "Q4", "title": "Frame profiler (Tracy / built-in zones) & frame-budget accounting", "hours": 70, "status": "DONE" },
-        { "id": "Y1-Q4-3", "quarter": "Q4", "title": "Unified tagged host allocator (src/core/alloc.c / mimalloc)", "hours": 60, "status": "DONE" },
+        { "id": "Y1-Q4-2", "quarter": "Q4", "title": "Built-in static-zone frame profiler (src/core/profiler.c) & frame-budget accounting", "hours": 70, "status": "DONE" },
+        { "id": "Y1-Q4-3", "quarter": "Q4", "title": "Unified tagged host allocator wrapper over libc (src/core/alloc.c)", "hours": 60, "status": "DONE" },
         { "id": "Y1-BUF",  "quarter": "Buffer", "title": "Year 1 regression & profiling buffer", "hours": 250, "status": "TODO" }
       ]
     },

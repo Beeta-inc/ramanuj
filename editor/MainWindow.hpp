@@ -168,6 +168,7 @@ private:
     void refreshContentBrowser();
     void updateMaterialSwatchStyle(rmj_vec3 albedo);
     void updateLightSwatchStyle(rmj_vec3 color);
+    void resetTransientWorldState();
     void resetLayout();
 
     rmj_engine* m_engine;

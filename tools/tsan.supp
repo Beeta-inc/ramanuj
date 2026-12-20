@@ -7,4 +7,4 @@ called_from_lib:libgallium
 called_from_lib:libLLVM
 deadlock:libLLVM
 deadlock:libgallium
-deadlock:libvulkan
+deadlock:libvulkan_lvp.so

@@ -96,7 +96,7 @@ public:
     int id() const override { return 1001; }
     bool mergeWith(const QUndoCommand* other) override {
         const auto* o = dynamic_cast<const CmdTransformEntity*>(other);
-        if (!o || o->m_entityId != m_entityId) return false;
+        if (!o || o->m_entityId != m_entityId || o->text() != text()) return false;
         m_after = o->m_after;
         return true;
     }
@@ -151,13 +151,7 @@ public:
     void undo() override { apply(m_before); }
     void redo() override { apply(m_after); }
 
-    int id() const override { return 1002; }
-    bool mergeWith(const QUndoCommand* other) override {
-        const auto* o = dynamic_cast<const CmdEditMaterial*>(other);
-        if (!o || o->m_matIdx != m_matIdx) return false;
-        m_after = o->m_after;
-        return true;
-    }
+    int id() const override { return -1; }
 
 private:
     void apply(const rmj_material& m) {
@@ -199,7 +193,9 @@ public:
         rmj_physics_world* phys = rmj_engine_get_physics(m_engine);
         if (!map || !phys) return;
         u32 savedId = m_desc.id;
+        u32 beforeCnt = map->entity_count;
         rmj_map_add_entity(map, &m_desc);
+        if (map->entity_count <= beforeCnt) return;
         u32 idx = map->entity_count - 1;
         map->entities[idx].id = savedId;
         rmj_map_sync_entity_to_physics_ex(map, &map->entities[idx], phys);
@@ -269,7 +265,9 @@ public:
         if (!map || m_saved.id == 0) return;
         rmj_map_entity copy = m_saved;
         copy.physics_body_id = 0;
+        u32 beforeCnt = map->entity_count;
         rmj_map_add_entity(map, &copy);
+        if (map->entity_count <= beforeCnt) return;
         u32 last = map->entity_count - 1;
         map->entities[last].id = m_saved.id;
         u32 insertAt = RMJ_MIN(m_savedIndex, last);
@@ -308,7 +306,9 @@ public:
     void redo() override {
         rmj_map* map = rmj_engine_get_map(m_engine);
         if (!map) return;
+        u32 beforeCnt = map->light_count;
         m_index = rmj_map_add_light(map, &m_desc);
+        if (map->light_count <= beforeCnt) return;
         rmj_engine_mark_scene_dirty(m_engine);
         if (m_onSync) m_onSync({EditorSelType::Light, m_index});
     }
@@ -359,7 +359,9 @@ public:
     void undo() override {
         rmj_map* map = rmj_engine_get_map(m_engine);
         if (!map) return;
+        u32 beforeCnt = map->light_count;
         rmj_map_add_light(map, &m_saved);
+        if (map->light_count <= beforeCnt) return;
         u32 last = map->light_count - 1;
         u32 ins = RMJ_MIN(m_idx, last);
         if (ins < last) {
@@ -396,13 +398,7 @@ public:
 
     void undo() override { apply(m_before); }
     void redo() override { apply(m_after); }
-    int id() const override { return 1003; }
-    bool mergeWith(const QUndoCommand* other) override {
-        const auto* o = dynamic_cast<const CmdEditLight*>(other);
-        if (!o || o->m_idx != m_idx) return false;
-        m_after = o->m_after;
-        return true;
-    }
+    int id() const override { return -1; }
 
 private:
     void apply(const rmj_pt_light& l) {
@@ -442,14 +438,7 @@ public:
 
     void undo() override { apply(m_beforePos, m_beforeYaw); }
     void redo() override { apply(m_afterPos, m_afterYaw); }
-    int id() const override { return 1004; }
-    bool mergeWith(const QUndoCommand* other) override {
-        const auto* o = dynamic_cast<const CmdMoveNpc*>(other);
-        if (!o || o->m_npcId != m_npcId) return false;
-        m_afterPos = o->m_afterPos;
-        m_afterYaw = o->m_afterYaw;
-        return true;
-    }
+    int id() const override { return -1; }
 
 private:
     void apply(rmj_vec3 p, f32 yaw) {
@@ -458,10 +447,11 @@ private:
         rmj_map* map = rmj_engine_get_map(m_engine);
         rmj_npc* npc = rmj_npc_get(nw, m_npcId);
         if (!npc) return;
+        rmj_vec3 delta = rmj_v3_sub(p, npc->pos);
         npc->pos = p;
         npc->yaw_rad = yaw;
-        npc->patrol_a = p;
-        npc->patrol_b = rmj_v3_add(p, rmj_v3(4.0f, 0.0f, 0.0f));
+        npc->patrol_a = rmj_v3_add(npc->patrol_a, delta);
+        npc->patrol_b = rmj_v3_add(npc->patrol_b, delta);
         rmj_npc_sync_pose(npc, phys);
         if (map) {
             for (u32 i = 0; i < map->npc_spawn_count; ++i) {

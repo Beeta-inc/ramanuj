@@ -257,9 +257,9 @@ public:
 
         auto* owTextCol = new QVBoxLayout();
         owTextCol->setSpacing(1);
-        auto* owTitle = new QLabel("Vast Open World + Chaos Vehicle Generator", owBox);
+        auto* owTitle = new QLabel("Procedural Open World + Vehicle Generator", owBox);
         owTitle->setStyleSheet("color: #f4f4f5; font-size: 12px; font-weight: 700;");
-        auto* owSub = new QLabel("Multi-kilometer procedural terrain, physical sun/sky/clouds, forest, ramps, bridges & drivable 4-wheel car", owBox);
+        auto* owSub = new QLabel("Procedural heightfield terrain (115m – 512m), sky/clouds, props, ramps, bridges & drivable 4-wheel car", owBox);
         owSub->setStyleSheet("color: #94a3b8; font-size: 10px;");
         owTextCol->addWidget(owTitle);
         owTextCol->addWidget(owSub);

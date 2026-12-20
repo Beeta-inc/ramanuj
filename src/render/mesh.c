@@ -188,8 +188,11 @@ bool rmj_mesh_load_obj(const char* filepath, rmj_mesh_asset* out_mesh) {
             rmj_vec3 p = {0};
             if (sscanf(line + 2, "%f %f %f", &p.x, &p.y, &p.z) == 3 && pos_cnt < RMJ_MAX_MESH_VERTS) {
                 if (pos_cnt >= pos_cap) {
-                    pos_cap *= 2U;
-                    pos_arr = (rmj_vec3*)rmj_realloc(RMJ_MEM_RENDER, pos_arr, sizeof(rmj_vec3) * pos_cap);
+                    u32 nc = pos_cap * 2U;
+                    rmj_vec3* np = (rmj_vec3*)rmj_realloc(RMJ_MEM_RENDER, pos_arr, sizeof(rmj_vec3) * nc);
+                    if (!np) continue;
+                    pos_arr = np;
+                    pos_cap = nc;
                 }
                 pos_arr[pos_cnt++] = p;
             }
@@ -197,8 +200,11 @@ bool rmj_mesh_load_obj(const char* filepath, rmj_mesh_asset* out_mesh) {
             rmj_vec2 uv = {0};
             if (sscanf(line + 3, "%f %f", &uv.x, &uv.y) == 2 && uv_cnt < RMJ_MAX_MESH_VERTS) {
                 if (uv_cnt >= uv_cap) {
-                    uv_cap *= 2U;
-                    uv_arr = (rmj_vec2*)rmj_realloc(RMJ_MEM_RENDER, uv_arr, sizeof(rmj_vec2) * uv_cap);
+                    u32 nc = uv_cap * 2U;
+                    rmj_vec2* nu = (rmj_vec2*)rmj_realloc(RMJ_MEM_RENDER, uv_arr, sizeof(rmj_vec2) * nc);
+                    if (!nu) continue;
+                    uv_arr = nu;
+                    uv_cap = nc;
                 }
                 uv_arr[uv_cnt++] = uv;
             }
@@ -206,8 +212,11 @@ bool rmj_mesh_load_obj(const char* filepath, rmj_mesh_asset* out_mesh) {
             rmj_vec3 n = {0};
             if (sscanf(line + 3, "%f %f %f", &n.x, &n.y, &n.z) == 3 && nrm_cnt < RMJ_MAX_MESH_VERTS) {
                 if (nrm_cnt >= nrm_cap) {
-                    nrm_cap *= 2U;
-                    nrm_arr = (rmj_vec3*)rmj_realloc(RMJ_MEM_RENDER, nrm_arr, sizeof(rmj_vec3) * nrm_cap);
+                    u32 nc = nrm_cap * 2U;
+                    rmj_vec3* nn = (rmj_vec3*)rmj_realloc(RMJ_MEM_RENDER, nrm_arr, sizeof(rmj_vec3) * nc);
+                    if (!nn) continue;
+                    nrm_arr = nn;
+                    nrm_cap = nc;
                 }
                 nrm_arr[nrm_cnt++] = rmj_v3_norm(n);
                 had_normals = true;
@@ -246,9 +255,14 @@ bool rmj_mesh_load_obj(const char* filepath, rmj_mesh_asset* out_mesh) {
                 if (found == UINT32_MAX) {
                     if (v_cnt >= RMJ_MAX_MESH_VERTS) break;
                     if (v_cnt >= v_cap) {
-                        v_cap *= 2U;
-                        verts = (rmj_vertex*)rmj_realloc(RMJ_MEM_RENDER, verts, sizeof(rmj_vertex) * v_cap);
-                        entries = (obj_key*)rmj_realloc(RMJ_MEM_RENDER, entries, sizeof(obj_key) * v_cap);
+                        u32 nc = v_cap * 2U;
+                        rmj_vertex* nv = (rmj_vertex*)rmj_realloc(RMJ_MEM_RENDER, verts, sizeof(rmj_vertex) * nc);
+                        if (!nv) break;
+                        verts = nv;
+                        obj_key* ne = (obj_key*)rmj_realloc(RMJ_MEM_RENDER, entries, sizeof(obj_key) * nc);
+                        if (!ne) break;
+                        entries = ne;
+                        v_cap = nc;
                     }
                     rmj_vertex vtx;
                     memset(&vtx, 0, sizeof(vtx));
@@ -292,8 +306,11 @@ bool rmj_mesh_load_obj(const char* filepath, rmj_mesh_asset* out_mesh) {
             for (u32 k = 1; k + 1 < fv_cnt; ++k) {
                 if (i_cnt + 3U > RMJ_MAX_MESH_INDICES) break;
                 if (i_cnt + 3U > i_cap) {
-                    i_cap *= 2U;
-                    idxs = (u32*)rmj_realloc(RMJ_MEM_RENDER, idxs, sizeof(u32) * i_cap);
+                    u32 nc = i_cap * 2U;
+                    u32* ni_buf = (u32*)rmj_realloc(RMJ_MEM_RENDER, idxs, sizeof(u32) * nc);
+                    if (!ni_buf) break;
+                    idxs = ni_buf;
+                    i_cap = nc;
                 }
                 idxs[i_cnt++] = face_verts[0];
                 idxs[i_cnt++] = face_verts[k];
@@ -317,8 +334,10 @@ bool rmj_mesh_load_obj(const char* filepath, rmj_mesh_asset* out_mesh) {
 
     if (!had_normals) recompute_missing_normals(verts, v_cnt, idxs, i_cnt);
 
-    out_mesh->vertices = (rmj_vertex*)rmj_realloc(RMJ_MEM_RENDER, verts, sizeof(rmj_vertex) * v_cnt);
-    out_mesh->indices = (u32*)rmj_realloc(RMJ_MEM_RENDER, idxs, sizeof(u32) * i_cnt);
+    rmj_vertex* shrunk_v = (rmj_vertex*)rmj_realloc(RMJ_MEM_RENDER, verts, sizeof(rmj_vertex) * v_cnt);
+    u32* shrunk_i = (u32*)rmj_realloc(RMJ_MEM_RENDER, idxs, sizeof(u32) * i_cnt);
+    out_mesh->vertices = shrunk_v ? shrunk_v : verts;
+    out_mesh->indices = shrunk_i ? shrunk_i : idxs;
     out_mesh->vertex_count = v_cnt;
     out_mesh->index_count = i_cnt;
     extract_basename(filepath, out_mesh->name, sizeof(out_mesh->name));
@@ -516,9 +535,12 @@ static const u8* gltf_elem_ptr(
 ) {
     u32 csz = gltf_comp_size(acc->component_type);
     u32 elem_bytes = csz * acc->num_comps;
+    if (csz == 0 || elem_bytes == 0) return NULL;
     u32 stride = (bv->byte_stride >= elem_bytes) ? bv->byte_stride : elem_bytes;
-    u64 off = (u64)bv->byte_offset + (u64)acc->byte_offset + (u64)idx * (u64)stride;
-    if (csz == 0 || off + elem_bytes > (u64)bin_len) return NULL;
+    u64 rel_off = (u64)acc->byte_offset + (u64)idx * (u64)stride;
+    if (bv->byte_length > 0 && rel_off + elem_bytes > (u64)bv->byte_length) return NULL;
+    u64 off = (u64)bv->byte_offset + rel_off;
+    if (off + elem_bytes > (u64)bin_len) return NULL;
     if (out_stride) *out_stride = stride;
     return bin + off;
 }
@@ -572,26 +594,40 @@ bool rmj_mesh_load_gltf(const char* filepath, rmj_mesh_asset* out_mesh) {
     } else {
         json_str_ptr = (const char*)file_buf;
         json_len = file_len;
-        /* Load buffer[0].uri relative to .gltf directory */
+        /* Load buffer[0].uri relative to .gltf directory (strictly rejecting absolute / traversal paths) */
         const char* bs, *be, *b0, *b0e, *us, *ue;
         if (json_find_key(json_str_ptr, json_str_ptr + json_len, "buffers", &bs, &be) &&
             json_array_elem(bs, be, 0, &b0, &b0e) &&
             json_find_key(b0, b0e, "uri", &us, &ue)) {
             char uri[RMJ_MESH_PATH_LEN] = {0};
             if (json_str(us, ue, uri, sizeof(uri)) && strncmp(uri, "data:", 5) != 0) {
-                char full[RMJ_MESH_PATH_LEN * 2] = {0};
-                const char* slash = strrchr(filepath, '/');
-                if (slash) {
-                    size_t dir_len = (size_t)(slash - filepath + 1);
-                    if (dir_len < RMJ_MESH_PATH_LEN) {
-                        memcpy(full, filepath, dir_len);
-                        snprintf(full + dir_len, sizeof(full) - dir_len, "%s", uri);
+                bool unsafe_uri = (uri[0] == '/' || uri[0] == '\\' || strchr(uri, '\\') != NULL);
+                if (!unsafe_uri) {
+                    const char* p = uri;
+                    while (*p) {
+                        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0') &&
+                            (p == uri || p[-1] == '/')) {
+                            unsafe_uri = true;
+                            break;
+                        }
+                        p++;
                     }
-                } else {
-                    snprintf(full, sizeof(full), "%s", uri);
                 }
-                if (read_file_bytes(full, &ext_bin, &bin_len)) {
-                    bin_ptr = ext_bin;
+                if (!unsafe_uri) {
+                    char full[RMJ_MESH_PATH_LEN * 2] = {0};
+                    const char* slash = strrchr(filepath, '/');
+                    if (slash) {
+                        size_t dir_len = (size_t)(slash - filepath + 1);
+                        if (dir_len < RMJ_MESH_PATH_LEN) {
+                            memcpy(full, filepath, dir_len);
+                            snprintf(full + dir_len, sizeof(full) - dir_len, "%s", uri);
+                        }
+                    } else {
+                        snprintf(full, sizeof(full), "%s", uri);
+                    }
+                    if (full[0] && read_file_bytes(full, &ext_bin, &bin_len)) {
+                        bin_ptr = ext_bin;
+                    }
                 }
             }
         }
@@ -636,13 +672,13 @@ bool rmj_mesh_load_gltf(const char* filepath, rmj_mesh_asset* out_mesh) {
 
     bool has_nrm = parse_accessor_info(json_str_ptr, jend, acc_nrm, &an) &&
                    parse_bv_info(json_str_ptr, jend, (u32)an.buf_view, &bn) &&
-                   an.component_type == 5126 && an.count == ap.count;
+                   an.component_type == 5126 && an.num_comps == 3 && an.count == ap.count;
     bool has_uv  = parse_accessor_info(json_str_ptr, jend, acc_uv, &au) &&
                    parse_bv_info(json_str_ptr, jend, (u32)au.buf_view, &bu) &&
-                   au.component_type == 5126 && au.count == ap.count;
+                   au.component_type == 5126 && au.num_comps == 2 && au.count == ap.count;
     bool has_col = parse_accessor_info(json_str_ptr, jend, acc_col, &ac) &&
                    parse_bv_info(json_str_ptr, jend, (u32)ac.buf_view, &bc) &&
-                   ac.count == ap.count;
+                   ac.num_comps >= 3 && ac.count == ap.count;
     bool has_jnt = parse_accessor_info(json_str_ptr, jend, acc_jnt, &aj) &&
                    parse_bv_info(json_str_ptr, jend, (u32)aj.buf_view, &bj) &&
                    aj.count == ap.count && aj.num_comps == 4;
@@ -948,9 +984,11 @@ bool rmj_mesh_generate_lod(const rmj_mesh_asset* src, f32 target_ratio, rmj_mesh
         return rmj_mesh_asset_clone(out_lod, src);
     }
 
-    out_lod->vertices = (rmj_vertex*)rmj_realloc(RMJ_MEM_RENDER, lod_v, sizeof(rmj_vertex) * out_vcnt);
+    rmj_vertex* sv = (rmj_vertex*)rmj_realloc(RMJ_MEM_RENDER, lod_v, sizeof(rmj_vertex) * out_vcnt);
+    u32* si = (u32*)rmj_realloc(RMJ_MEM_RENDER, lod_i, sizeof(u32) * out_icnt);
+    out_lod->vertices = sv ? sv : lod_v;
     out_lod->vertex_count = out_vcnt;
-    out_lod->indices = (u32*)rmj_realloc(RMJ_MEM_RENDER, lod_i, sizeof(u32) * out_icnt);
+    out_lod->indices = si ? si : lod_i;
     out_lod->index_count = out_icnt;
     snprintf(out_lod->name, sizeof(out_lod->name), "%.59s_LOD", src->name);
     rmj_mesh_recompute_bounds(out_lod);
@@ -1454,9 +1492,11 @@ static void append_colored_box(
 }
 
 static void finalize_custom_mesh(rmj_mesh_asset* out_mesh, const char* name, rmj_vertex* verts, u32 vc, u32* idxs, u32 ic) {
-    out_mesh->vertices = (rmj_vertex*)rmj_realloc(RMJ_MEM_RENDER, verts, sizeof(rmj_vertex) * vc);
+    rmj_vertex* sv = (rmj_vertex*)rmj_realloc(RMJ_MEM_RENDER, verts, sizeof(rmj_vertex) * vc);
+    u32* si = (u32*)rmj_realloc(RMJ_MEM_RENDER, idxs, sizeof(u32) * ic);
+    out_mesh->vertices = sv ? sv : verts;
     out_mesh->vertex_count = vc;
-    out_mesh->indices = (u32*)rmj_realloc(RMJ_MEM_RENDER, idxs, sizeof(u32) * ic);
+    out_mesh->indices = si ? si : idxs;
     out_mesh->index_count = ic;
     snprintf(out_mesh->name, sizeof(out_mesh->name), "%s", name);
     rmj_mesh_recompute_bounds(out_mesh);

@@ -67,7 +67,7 @@ public:
                 update();
             }
         });
-        m_spinTimer.start(30);
+        m_spinTimer.setInterval(30);
     }
 
     void setPreviewMesh(const rmj_mesh_asset* mesh) {
@@ -104,6 +104,16 @@ public:
     }
 
 protected:
+    void showEvent(QShowEvent* e) override {
+        QWidget::showEvent(e);
+        if (!m_spinTimer.isActive()) m_spinTimer.start();
+    }
+
+    void hideEvent(QHideEvent* e) override {
+        m_spinTimer.stop();
+        QWidget::hideEvent(e);
+    }
+
     void mousePressEvent(QMouseEvent* e) override {
         if (e->button() == Qt::LeftButton || e->button() == Qt::RightButton) {
             m_dragging = true;

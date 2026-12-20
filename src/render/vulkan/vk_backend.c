@@ -149,8 +149,6 @@ bool rmj_vk_backend_render(
     if (vk->rt_enabled && mode != RMJ_RENDER_RASTER && (!vk->as_built || scene->scene_dirty)) {
         rmj_vk_rt_build_scene_as(vk, scene);
     }
-    vkResetFences(vk->device, 1, &vk->fence_frame);
-
     uint32_t img_idx = 0;
     if (!vk->headless) {
         VkResult ar = vkAcquireNextImageKHR(vk->device, vk->swapchain, UINT64_MAX, vk->sem_avail, VK_NULL_HANDLE, &img_idx);
@@ -159,6 +157,7 @@ bool rmj_vk_backend_render(
             return true;
         }
     }
+    vkResetFences(vk->device, 1, &vk->fence_frame);
 
     vkResetCommandBuffer(vk->cmd_buf, 0);
     VkCommandBufferBeginInfo cbbi = {
@@ -338,12 +337,10 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
 
     bool present_pt = (frame->mode != RMJ_RENDER_RASTER) && (frame->pt_rgba8_if_fallback != NULL);
 
+    vkWaitForFences(vk->device, 1, &vk->fence_frame, VK_TRUE, UINT64_MAX);
     if (!present_pt && frame->textures && frame->texture_count > 0) {
         rmj_vk_sync_frame_textures(vk, frame->textures, frame->texture_count);
     }
-
-    vkWaitForFences(vk->device, 1, &vk->fence_frame, VK_TRUE, UINT64_MAX);
-    vkResetFences(vk->device, 1, &vk->fence_frame);
 
     uint32_t img_idx = 0;
     if (!vk->headless) {
@@ -353,6 +350,7 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
             return true;
         }
     }
+    vkResetFences(vk->device, 1, &vk->fence_frame);
 
     VkExtent2D ext = vk->headless ? (VkExtent2D){vk->width, vk->height} : vk->swap_extent;
     VkFramebuffer fb = vk->headless ? vk->offscreen_fb : vk->framebuffers[img_idx];
@@ -448,7 +446,7 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
                 memcpy(vk->cluster_ssbo.alloc.mapped, frame->clusters, sizeof(*frame->clusters));
             } else {
                 rmj_cluster_ssbo_data empty_cl;
-                memset(&empty_cl, 0, 16);
+                memset(&empty_cl, 0, sizeof(empty_cl));
                 empty_cl.cluster_x = RMJ_CLUSTER_X;
                 empty_cl.cluster_y = RMJ_CLUSTER_Y;
                 empty_cl.cluster_z = RMJ_CLUSTER_Z;
@@ -470,10 +468,15 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
                     }
                 }
                 if (!found) {
-                    u32 slot = (set_cache_count < RMJ_VK_PBR_SETS_CAP) ? set_cache_count++ : (RMJ_VK_PBR_SETS_CAP - 1U);
-                    found = rmj_vk_bind_pbr_material_set(vk, slot, k[0], k[1], k[2], k[3], k[4]);
-                    memcpy(set_cache[slot].ids, k, sizeof(k));
-                    set_cache[slot].set = found;
+                    if (set_cache_count < RMJ_VK_PBR_SETS_CAP) {
+                        u32 slot = set_cache_count++;
+                        found = rmj_vk_bind_pbr_material_set(vk, slot, k[0], k[1], k[2], k[3], k[4]);
+                        memcpy(set_cache[slot].ids, k, sizeof(k));
+                        set_cache[slot].set = found;
+                    } else {
+                        /* Fallback to default white/normal set 0 instead of mutating an in-use slot mid-frame */
+                        found = set_cache[0].set;
+                    }
                 }
                 draw_sets[i] = found;
             }
@@ -681,7 +684,7 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
                     pc.model = it->model;
                     pc.albedo_rough = rmj_v4(
                         it->eff_tint.x, it->eff_tint.y, it->eff_tint.z,
-                        it->roughness > 0.0f ? it->roughness : 0.5f
+                        RMJ_CLAMP(it->roughness, 0.0f, 1.0f)
                     );
                     pc.emit_metal = rmj_v4(it->emission.x, it->emission.y, it->emission.z, it->metallic);
                     pc.ao = it->ao > 0.0f ? it->ao : 1.0f;

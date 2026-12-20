@@ -109,9 +109,9 @@ static f32 find_best_split(const rmj_bvh* bvh, const rmj_bvh_node* node, int* ou
     return best_cost;
 }
 
-static void subdivide_bvh(rmj_bvh* bvh, u32 node_idx) {
+static void subdivide_bvh(rmj_bvh* bvh, u32 node_idx, u32 depth) {
     rmj_bvh_node* node = &bvh->nodes[node_idx];
-    if (node->tri_count <= 2) return;
+    if (node->tri_count <= 2 || depth >= 60U) return;
 
     int axis = 0;
     f32 split_pos = 0.0f;
@@ -154,8 +154,8 @@ static void subdivide_bvh(rmj_bvh* bvh, u32 node_idx) {
     update_node_bounds(bvh, left_idx);
     update_node_bounds(bvh, right_idx);
 
-    subdivide_bvh(bvh, left_idx);
-    subdivide_bvh(bvh, right_idx);
+    subdivide_bvh(bvh, left_idx, depth + 1U);
+    subdivide_bvh(bvh, right_idx, depth + 1U);
 }
 
 bool rmj_bvh_build(rmj_bvh* bvh, const rmj_rt_triangle* tris, u32 tri_count) {
@@ -180,7 +180,7 @@ bool rmj_bvh_build(rmj_bvh* bvh, const rmj_rt_triangle* tris, u32 tri_count) {
     bvh->nodes[0].left_first = 0;
     bvh->nodes[0].tri_count = tri_count;
     update_node_bounds(bvh, 0);
-    subdivide_bvh(bvh, 0);
+    subdivide_bvh(bvh, 0, 0U);
 
     return true;
 }
@@ -249,9 +249,9 @@ rmj_ray_hit rmj_bvh_intersect(const rmj_bvh* bvh, rmj_ray ray) {
     if (!bvh || bvh->node_count == 0) return hit;
 
     rmj_vec3 inv_dir = {
-        fabsf(ray.dir.x) > 1e-8f ? 1.0f / ray.dir.x : 1e8f,
-        fabsf(ray.dir.y) > 1e-8f ? 1.0f / ray.dir.y : 1e8f,
-        fabsf(ray.dir.z) > 1e-8f ? 1.0f / ray.dir.z : 1e8f
+        fabsf(ray.dir.x) > 1e-8f ? 1.0f / ray.dir.x : copysignf(1e8f, ray.dir.x),
+        fabsf(ray.dir.y) > 1e-8f ? 1.0f / ray.dir.y : copysignf(1e8f, ray.dir.y),
+        fabsf(ray.dir.z) > 1e-8f ? 1.0f / ray.dir.z : copysignf(1e8f, ray.dir.z)
     };
 
     u32 stack[64];
@@ -352,9 +352,9 @@ rmj_ray_hit rmj_bvh_intersect(const rmj_bvh* bvh, rmj_ray ray) {
 bool rmj_bvh_occluded(const rmj_bvh* bvh, rmj_ray ray) {
     if (!bvh || bvh->node_count == 0) return false;
     rmj_vec3 inv_dir = {
-        fabsf(ray.dir.x) > 1e-8f ? 1.0f / ray.dir.x : 1e8f,
-        fabsf(ray.dir.y) > 1e-8f ? 1.0f / ray.dir.y : 1e8f,
-        fabsf(ray.dir.z) > 1e-8f ? 1.0f / ray.dir.z : 1e8f
+        fabsf(ray.dir.x) > 1e-8f ? 1.0f / ray.dir.x : copysignf(1e8f, ray.dir.x),
+        fabsf(ray.dir.y) > 1e-8f ? 1.0f / ray.dir.y : copysignf(1e8f, ray.dir.y),
+        fabsf(ray.dir.z) > 1e-8f ? 1.0f / ray.dir.z : copysignf(1e8f, ray.dir.z)
     };
 
     u32 stack[64];
@@ -704,7 +704,7 @@ static rmj_vec3 trace_path(
         rmj_vec4 tex_em  = pt_sample_tex(pt, mat.emissive_tex_id, su, sv, rmj_v4(1, 1, 1, 1));
 
         rmj_vec3 albedo = rmj_v3(mat.albedo.x * tex_alb.x, mat.albedo.y * tex_alb.y, mat.albedo.z * tex_alb.z);
-        f32 rough = RMJ_CLAMP((mat.roughness > 0.0f ? mat.roughness : 0.5f) * tex_mr.y, 0.045f, 1.0f);
+        f32 rough = RMJ_CLAMP(RMJ_CLAMP(mat.roughness, 0.0f, 1.0f) * tex_mr.y, 0.045f, 1.0f);
         f32 metal = RMJ_CLAMP(mat.metallic * tex_mr.z, 0.0f, 1.0f);
         f32 ao = RMJ_CLAMP(tex_ao.x, 0.05f, 1.0f);
         f32 ior = mat.ior > 1.01f ? mat.ior : 1.5f;

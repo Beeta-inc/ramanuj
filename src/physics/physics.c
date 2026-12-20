@@ -705,7 +705,7 @@ static void step_substep(rmj_physics_world* w, f32 sub_dt) {
             rmj_rigid_body* a = &w->bodies[i];
             rmj_rigid_body* b = &w->bodies[j];
             if (a->inv_mass == 0.0f && b->inv_mass == 0.0f) continue;
-            if ((a->layer_mask & b->collide_mask) == 0 && (b->layer_mask & a->collide_mask) == 0) continue;
+            if ((a->layer_mask & b->collide_mask) == 0 || (b->layer_mask & a->collide_mask) == 0) continue;
             if (!aabb_overlap(a->world_aabb, b->world_aabb)) continue;
             if (bodies_share_disabled_joint(w, a->id, b->id)) continue;
 
@@ -895,11 +895,12 @@ static bool ray_obb(rmj_ray ray, const rmj_rigid_body* box, f32 pad_radius, f32*
     return true;
 }
 
-rmj_physics_hit rmj_physics_sphere_sweep(
+static rmj_physics_hit sphere_sweep_range(
     const rmj_physics_world* world,
     rmj_vec3 start,
     rmj_vec3 dir,
     f32 radius,
+    f32 t_min,
     f32 max_dist,
     u32 layer_mask,
     u32 ignore_body_id
@@ -909,7 +910,7 @@ rmj_physics_hit rmj_physics_sphere_sweep(
     best.distance = max_dist;
     if (!world) return best;
 
-    rmj_ray ray = {start, rmj_v3_norm(dir), 0.0f, max_dist};
+    rmj_ray ray = {start, rmj_v3_norm(dir), t_min, max_dist};
     for (u32 i = 0; i < world->body_count; ++i) {
         const rmj_rigid_body* b = &world->bodies[i];
         if (b->id == ignore_body_id) continue;
@@ -960,8 +961,20 @@ rmj_physics_hit rmj_physics_sphere_sweep(
     return best;
 }
 
+rmj_physics_hit rmj_physics_sphere_sweep(
+    const rmj_physics_world* world,
+    rmj_vec3 start,
+    rmj_vec3 dir,
+    f32 radius,
+    f32 max_dist,
+    u32 layer_mask,
+    u32 ignore_body_id
+) {
+    return sphere_sweep_range(world, start, dir, radius, 0.0f, max_dist, layer_mask, ignore_body_id);
+}
+
 rmj_physics_hit rmj_physics_raycast(const rmj_physics_world* world, rmj_ray ray, u32 layer_mask, u32 ignore_body_id) {
-    return rmj_physics_sphere_sweep(world, ray.origin, ray.dir, 0.0f, ray.t_max, layer_mask, ignore_body_id);
+    return sphere_sweep_range(world, ray.origin, ray.dir, 0.0f, ray.t_min, ray.t_max, layer_mask, ignore_body_id);
 }
 
 rmj_physics_stats rmj_physics_get_stats(const rmj_physics_world* world) {

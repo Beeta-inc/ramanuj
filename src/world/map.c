@@ -472,8 +472,11 @@ const rmj_render_mesh* rmj_map_get_render_meshes(const rmj_map* map, u32* out_co
 u32 rmj_map_add_material(rmj_map* map, const rmj_material* mat) {
     if (!map || !mat) return 0;
     if (map->material_count >= map->material_capacity) {
-        map->material_capacity *= 2;
-        map->materials = (rmj_material*)rmj_realloc(RMJ_MEM_WORLD, map->materials, sizeof(rmj_material) * map->material_capacity);
+        u32 new_cap = map->material_capacity ? map->material_capacity * 2U : 16U;
+        rmj_material* grown = (rmj_material*)rmj_realloc(RMJ_MEM_WORLD, map->materials, sizeof(rmj_material) * new_cap);
+        if (!grown) return 0;
+        map->materials = grown;
+        map->material_capacity = new_cap;
     }
     u32 id = map->material_count++;
     map->materials[id] = *mat;
@@ -483,8 +486,11 @@ u32 rmj_map_add_material(rmj_map* map, const rmj_material* mat) {
 u32 rmj_map_add_entity(rmj_map* map, const rmj_map_entity* ent) {
     if (!map || !ent) return 0;
     if (map->entity_count >= map->entity_capacity) {
-        map->entity_capacity *= 2;
-        map->entities = (rmj_map_entity*)rmj_realloc(RMJ_MEM_WORLD, map->entities, sizeof(rmj_map_entity) * map->entity_capacity);
+        u32 new_cap = map->entity_capacity ? map->entity_capacity * 2U : 64U;
+        rmj_map_entity* grown = (rmj_map_entity*)rmj_realloc(RMJ_MEM_WORLD, map->entities, sizeof(rmj_map_entity) * new_cap);
+        if (!grown) return 0;
+        map->entities = grown;
+        map->entity_capacity = new_cap;
     }
     u32 idx = map->entity_count++;
     map->entities[idx] = *ent;
@@ -508,8 +514,11 @@ u32 rmj_map_add_entity(rmj_map* map, const rmj_map_entity* ent) {
 u32 rmj_map_add_light(rmj_map* map, const rmj_pt_light* light) {
     if (!map || !light) return 0;
     if (map->light_count >= map->light_capacity) {
-        map->light_capacity *= 2;
-        map->lights = (rmj_pt_light*)rmj_realloc(RMJ_MEM_WORLD, map->lights, sizeof(rmj_pt_light) * map->light_capacity);
+        u32 new_cap = map->light_capacity ? map->light_capacity * 2U : 16U;
+        rmj_pt_light* grown = (rmj_pt_light*)rmj_realloc(RMJ_MEM_WORLD, map->lights, sizeof(rmj_pt_light) * new_cap);
+        if (!grown) return 0;
+        map->lights = grown;
+        map->light_capacity = new_cap;
     }
     u32 idx = map->light_count++;
     map->lights[idx] = *light;
@@ -519,8 +528,11 @@ u32 rmj_map_add_light(rmj_map* map, const rmj_pt_light* light) {
 u32 rmj_map_add_npc_spawn(rmj_map* map, const rmj_map_npc_spawn* spawn) {
     if (!map || !spawn) return 0;
     if (map->npc_spawn_count >= map->npc_spawn_capacity) {
-        map->npc_spawn_capacity *= 2;
-        map->npc_spawns = (rmj_map_npc_spawn*)rmj_realloc(RMJ_MEM_WORLD, map->npc_spawns, sizeof(rmj_map_npc_spawn) * map->npc_spawn_capacity);
+        u32 new_cap = map->npc_spawn_capacity ? map->npc_spawn_capacity * 2U : 16U;
+        rmj_map_npc_spawn* grown = (rmj_map_npc_spawn*)rmj_realloc(RMJ_MEM_WORLD, map->npc_spawns, sizeof(rmj_map_npc_spawn) * new_cap);
+        if (!grown) return 0;
+        map->npc_spawns = grown;
+        map->npc_spawn_capacity = new_cap;
     }
     u32 idx = map->npc_spawn_count++;
     map->npc_spawns[idx] = *spawn;
@@ -899,6 +911,16 @@ bool rmj_map_save(const rmj_map* map, const char* filepath) {
         ok = ok && map_write_u8(f, map->auto_day_cycle ? 1u : 0u);
     }
 
+    /* Optional trailing HER1 hierarchy & editor visibility chunk (backward-compatible) */
+    if (ok && map->entity_count > 0u) {
+        ok = ok && map_write_u32(f, 0x31524548u);
+        ok = ok && map_write_u32(f, map->entity_count);
+        for (u32 i = 0; i < map->entity_count && ok; ++i) {
+            ok = ok && map_write_u32(f, map->entities[i].parent_id);
+            ok = ok && map_write_u8(f, map->entities[i].editor_hidden ? 1u : 0u);
+        }
+    }
+
     fclose(f);
     return ok;
 }
@@ -949,7 +971,8 @@ rmj_map* rmj_map_load(const char* filepath) {
         if (!map_read_u32(f, &nw) || !map_read_u32(f, &nh) ||
             !map_read_f32(f, &ncs) || !map_read_all(f, &norg, sizeof(rmj_vec3)) ||
             nw > RMJ_MAP_MAX_GRID || nh > RMJ_MAP_MAX_GRID ||
-            (u64)nw * (u64)nh > (u64)RMJ_MAP_MAX_GRID * RMJ_MAP_MAX_GRID) {
+            (u64)nw * (u64)nh > (u64)RMJ_MAP_MAX_GRID * RMJ_MAP_MAX_GRID ||
+            (nw > 0 && nh > 0 && (!isfinite(ncs) || ncs <= 0.0f))) {
             rmj_map_destroy(map); fclose(f); return NULL;
         }
         if (nw > 0 && nh > 0) {
@@ -987,7 +1010,17 @@ rmj_map* rmj_map_load(const char* filepath) {
             ta.channel = (ch <= (u32)RMJ_TEX_CHAN_EMISSIVE) ? (rmj_tex_channel_kind)ch : RMJ_TEX_CHAN_ALBEDO;
             ta.preset = (pr < (u32)RMJ_TEX_PRESET_COUNT) ? (rmj_tex_preset)pr : RMJ_TEX_PRESET_NONE;
             if (has_px && ta.width > 0 && ta.height > 0) {
+                static const size_t MAX_TOTAL_TEX_BYTES = 512ULL * 1024ULL * 1024ULL;
+                size_t total_so_far = 0;
+                for (u32 ti = 0; ti < map->texture_count; ++ti) {
+                    if (map->textures[ti].rgba8) {
+                        total_so_far += (size_t)map->textures[ti].width * (size_t)map->textures[ti].height * 4u;
+                    }
+                }
                 size_t bytes = (size_t)ta.width * (size_t)ta.height * 4u;
+                if (bytes > MAX_TOTAL_TEX_BYTES || total_so_far > MAX_TOTAL_TEX_BYTES - bytes) {
+                    rmj_map_destroy(map); fclose(f); return NULL;
+                }
                 ta.rgba8 = (u8*)rmj_alloc(RMJ_MEM_RENDER, bytes);
                 if (!ta.rgba8 || !map_read_all(f, ta.rgba8, bytes)) {
                     rmj_tex_asset_free(&ta);
@@ -1152,14 +1185,27 @@ rmj_map* rmj_map_load(const char* filepath) {
                     }
                 }
                 if (cm.index_count > 0u) {
+                    if ((cm.index_count % 3u) != 0u || cm.vertex_count == 0u) {
+                        rmj_mesh_asset_free(&cm);
+                        rmj_map_destroy(map); fclose(f); return NULL;
+                    }
                     cm.indices = (u32*)rmj_alloc(RMJ_MEM_RENDER, (size_t)cm.index_count * sizeof(u32));
                     if (!cm.indices || !map_read_all(f, cm.indices, (size_t)cm.index_count * sizeof(u32))) {
                         rmj_mesh_asset_free(&cm);
                         rmj_map_destroy(map); fclose(f); return NULL;
                     }
+                    for (u32 ki = 0; ki < cm.index_count; ++ki) {
+                        if (cm.indices[ki] >= cm.vertex_count) {
+                            rmj_mesh_asset_free(&cm);
+                            rmj_map_destroy(map); fclose(f); return NULL;
+                        }
+                    }
                 }
-                rmj_map_add_mesh(map, &cm);
+                u32 added_mid = rmj_map_add_mesh(map, &cm);
                 rmj_mesh_asset_free(&cm);
+                if (added_mid == 0u) {
+                    rmj_map_destroy(map); fclose(f); return NULL;
+                }
             }
             u32 ecnt = 0u;
             if (map_read_u32(f, &ecnt) && ecnt <= map->entity_count) {
@@ -1182,6 +1228,20 @@ rmj_map* rmj_map_load(const char* filepath) {
                 rmj_map_destroy(map); fclose(f); return NULL;
             }
             map->auto_day_cycle = (acyc != 0u);
+        } else if (chunk_magic == 0x31524548u) {
+            u32 ecnt = 0u;
+            if (!map_read_u32(f, &ecnt) || ecnt != map->entity_count) {
+                rmj_map_destroy(map); fclose(f); return NULL;
+            }
+            for (u32 i = 0; i < ecnt; ++i) {
+                u32 pid = 0u;
+                u8 hid = 0u;
+                if (!map_read_u32(f, &pid) || !map_read_u8(f, &hid)) {
+                    rmj_map_destroy(map); fclose(f); return NULL;
+                }
+                map->entities[i].parent_id = pid;
+                map->entities[i].editor_hidden = (hid != 0u);
+            }
         } else {
             break;
         }
@@ -1314,7 +1374,11 @@ rmj_map* rmj_map_clone(const rmj_map* src) {
     for (u32 i = 0; i < src->texture_count; ++i) rmj_map_add_texture(dst, &src->textures[i]);
     for (u32 i = 0; i < src->custom_mesh_count; ++i) rmj_map_add_mesh(dst, &src->custom_meshes[i]);
     for (u32 i = 0; i < src->material_count; ++i) rmj_map_add_material(dst, &src->materials[i]);
-    for (u32 i = 0; i < src->entity_count; ++i) rmj_map_add_entity(dst, &src->entities[i]);
+    for (u32 i = 0; i < src->entity_count; ++i) {
+        rmj_map_entity copy = src->entities[i];
+        copy.physics_body_id = 0;
+        rmj_map_add_entity(dst, &copy);
+    }
     for (u32 i = 0; i < src->light_count; ++i) rmj_map_add_light(dst, &src->lights[i]);
     for (u32 i = 0; i < src->npc_spawn_count; ++i) rmj_map_add_npc_spawn(dst, &src->npc_spawns[i]);
     return dst;

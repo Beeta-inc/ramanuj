@@ -299,19 +299,19 @@ protected:
         p.fillRect(QRectF(sysBox.left(), sysBox.top(), sysBox.width(), 22), QColor(24, 96, 152));
         p.setFont(tf);
         p.setPen(Qt::white);
-        p.drawText(sysBox.adjusted(8, 2, -6, -64), Qt::AlignVCenter, "NS_LevelVFXSystem");
+        p.drawText(sysBox.adjusted(8, 2, -6, -64), Qt::AlignVCenter, "Ramanuj Particle FX");
         p.setFont(sf);
         p.setPen(QColor(185, 205, 228));
         p.drawText(sysBox.adjusted(8, 28, -8, -8), Qt::TextWordWrap,
-                   QString("Sim Target: CPU Additive\nEmitters: %1\nLive Particles: %2")
+                   QString("Sim Target: CPU Overlay\nEmitters: %1\nLive Particles: %2")
                        .arg(m_mgr ? m_mgr->emitters().size() : 0)
                        .arg(m_mgr ? m_mgr->totalParticles() : 0));
 
         if (!m_mgr || m_mgr->emitters().empty()) {
             p.setPen(QColor(148, 163, 184));
             p.drawText(rect().adjusted(210, 0, -20, 0), Qt::AlignCenter,
-                       "Click '+ Spawn VFX' on the left to add a Niagara Emitter Stack.\n"
-                       "Active emitters render live in the 3D Level Viewport.");
+                       "Click '+ Spawn VFX' on the left to add a CPU Particle Emitter.\n"
+                       "Active emitters render as an additive overlay in the Viewport.");
             return;
         }
 
