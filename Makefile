@@ -73,7 +73,8 @@ PHYSICS_SRCS := \
 	src/physics/physics.c
 
 WORLD_SRCS := \
-	src/world/map.c
+	src/world/map.c \
+	src/world/terrain.c
 
 NPC_SRCS := \
 	src/npc/npc.c

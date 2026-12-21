@@ -74,6 +74,7 @@ typedef struct rmj_backend_frame_params {
     f32 fog_density;
     f32 cloud_coverage;
     f32 sky_time_sec;
+    rmj_geo_debug_mode geo_debug_mode;
 } rmj_backend_frame_params;
 
 static inline void rmj_pack_tonemap_sky_params(const rmj_backend_frame_params* frame, rmj_vec4 out_p[6]) {
@@ -190,6 +191,22 @@ bool rmj_vk_pathtrace_dispatch(
     rmj_vk_backend* vk,
     const rmj_gpu_pt_dispatch_desc* desc,
     u8* out_rgba8
+);
+
+static inline void rmj_pack_terrain_erode_pc(const rmj_gpu_terrain_erode_desc* d, rmj_vec4 out_ep[2]) {
+    out_ep[0] = rmj_v4(
+        rmj_u32_bits_to_f32(d->grid_x),
+        rmj_u32_bits_to_f32(d->grid_z),
+        d->cell_size > 0.01f ? d->cell_size : 1.0f,
+        (f32)d->mode
+    );
+    out_ep[1] = rmj_v4(d->rain_strength, d->talus_tan, d->rate, d->sediment_cap);
+}
+
+bool rmj_vk_terrain_erode_dispatch(
+    rmj_vk_backend* vk,
+    f32* io_heights,
+    const rmj_gpu_terrain_erode_desc* desc
 );
 
 bool rmj_vk_backend_reload_frag_spv(rmj_vk_backend* vk, const u32* frag_words, size_t frag_bytes);

@@ -12,6 +12,7 @@
 #include "TourOverlay.hpp"
 #include "ParticleFxPanel.hpp"
 #include "ZeroProjectDialog.hpp"
+#include "ramanuj/world/terrain.h"
 
 #include <QAction>
 #include <QApplication>
@@ -19,6 +20,7 @@
 #include <QDir>
 #include <QDockWidget>
 #include <QDialog>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -368,6 +370,10 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
         const QSignalBlocker b(m_modeCombo);
         if (sm == ViewportWidget::ShadingMode::Raytrace) m_modeCombo->setCurrentIndex(1);
         else if (sm == ViewportWidget::ShadingMode::PathTrace) m_modeCombo->setCurrentIndex(2);
+        else if (sm == ViewportWidget::ShadingMode::Clay) m_modeCombo->setCurrentIndex(3);
+        else if (sm == ViewportWidget::ShadingMode::Normals) m_modeCombo->setCurrentIndex(4);
+        else if (sm == ViewportWidget::ShadingMode::Slope) m_modeCombo->setCurrentIndex(5);
+        else if (sm == ViewportWidget::ShadingMode::Curvature) m_modeCombo->setCurrentIndex(6);
         else m_modeCombo->setCurrentIndex(0);
     });
 
@@ -823,7 +829,11 @@ void MainWindow::setupMenusAndToolbar() {
     m_modeCombo->addItem("Lit PBR");
     m_modeCombo->addItem("Raytrace BVH");
     m_modeCombo->addItem("Path Trace GI");
-    m_modeCombo->setToolTip("Active Renderer Pipeline");
+    m_modeCombo->addItem("Geo: Clay");
+    m_modeCombo->addItem("Geo: Normals");
+    m_modeCombo->addItem("Geo: Slope");
+    m_modeCombo->addItem("Geo: Curvature");
+    m_modeCombo->setToolTip("Active Renderer Pipeline & Geometry Buffer View");
     connect(m_modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onRenderModeChanged);
     tb->addWidget(m_modeCombo);
 
@@ -964,6 +974,8 @@ void MainWindow::setupPlaceActorsDock() {
     m_landscapeOpCombo->addItem("Sculpt Lower (-Y)", 1);
     m_landscapeOpCombo->addItem("Smooth Brush", 2);
     m_landscapeOpCombo->addItem("Flatten Brush", 3);
+    m_landscapeOpCombo->addItem("Terrace Brush", 4);
+    m_landscapeOpCombo->addItem("Local Erode Brush", 5);
     lf->addRow("Brush:", m_landscapeOpCombo);
 
     m_brushRadSlider = new QSlider(Qt::Horizontal, landPage);
@@ -1002,6 +1014,78 @@ void MainWindow::setupPlaceActorsDock() {
     mkTerrBtn->setObjectName("accentBtn");
     connect(mkTerrBtn, &QPushButton::clicked, this, &MainWindow::onRebuildTerrain);
     lv->addWidget(mkTerrBtn);
+
+    auto* hydroBtn = new QPushButton("Hydraulic Erode (GPU Compute)", landPage);
+    hydroBtn->setToolTip("Dispatch ping-pong hydraulic rain/gully erosion compute passes across the heightfield");
+    connect(hydroBtn, &QPushButton::clicked, this, [this]() {
+        rmj_map* map = rmj_engine_get_map(m_engine);
+        rmj_terrain_erode_params ep = {RMJ_TERRAIN_ERODE_HYDRAULIC, 32U, 0.35f, 0.65f, 0.45f, 0.85f, false};
+        if (rmj_terrain_erode(map, rmj_engine_get_rhi(m_engine), &ep)) {
+            rmj_engine_mark_scene_dirty(m_engine);
+            if (m_viewport) m_viewport->requestRedraw(2);
+            refreshAllPanels();
+            logMessage("Ran 32-step GPU Compute Hydraulic Erosion pass.");
+        }
+    });
+    lv->addWidget(hydroBtn);
+
+    auto* thermBtn = new QPushButton("Thermal Talus Erode (GPU)", landPage);
+    thermBtn->setToolTip("Relax steep cliffs above angle of repose with mass-conserving GPU talus compute");
+    connect(thermBtn, &QPushButton::clicked, this, [this]() {
+        rmj_map* map = rmj_engine_get_map(m_engine);
+        rmj_terrain_erode_params ep = {RMJ_TERRAIN_ERODE_THERMAL, 24U, 0.30f, 0.55f, 0.45f, 0.80f, false};
+        if (rmj_terrain_erode(map, rmj_engine_get_rhi(m_engine), &ep)) {
+            rmj_engine_mark_scene_dirty(m_engine);
+            if (m_viewport) m_viewport->requestRedraw(2);
+            refreshAllPanels();
+            logMessage("Ran 24-step GPU Compute Thermal Talus Erosion pass.");
+        }
+    });
+    lv->addWidget(thermBtn);
+
+    auto* splineBtn = new QPushButton("Carve Road Spline (Catmull-Rom)", landPage);
+    splineBtn->setToolTip("Grade a smooth winding mountain highway across the terrain using Catmull-Rom splines");
+    connect(splineBtn, &QPushButton::clicked, this, [this]() {
+        rmj_map* map = rmj_engine_get_map(m_engine);
+        if (!map || !map->terrain.heights) return;
+        f32 span = (f32)(map->terrain.grid_x - 1U) * map->terrain.cell_size * 0.42f;
+        rmj_vec3 pts[4] = {
+            rmj_v3(-span, map->terrain.origin.y + 1.5f, -span * 0.5f),
+            rmj_v3(-span * 0.3f, map->terrain.origin.y + 2.2f, span * 0.35f),
+            rmj_v3(span * 0.35f, map->terrain.origin.y + 1.8f, -span * 0.35f),
+            rmj_v3(span, map->terrain.origin.y + 1.2f, span * 0.45f)
+        };
+        if (rmj_terrain_carve_spline(map, pts, 4U, 6.0f, 8.0f, 0.0f)) {
+            rmj_engine_mark_scene_dirty(m_engine);
+            if (m_viewport) m_viewport->requestRedraw(2);
+            refreshAllPanels();
+            logMessage("Carved Catmull-Rom spline road across terrain.");
+        }
+    });
+    lv->addWidget(splineBtn);
+
+    auto* dslTerrBtn = new QPushButton("Eval scripts/world_terrain.rmjlang", landPage);
+    dslTerrBtn->setToolTip("Compile RamanujDSL kernel and synthesize procedural terrain heights via autodiff VM");
+    connect(dslTerrBtn, &QPushButton::clicked, this, [this]() {
+        rmj_map* map = rmj_engine_get_map(m_engine);
+        if (!map || !map->terrain.heights) return;
+        QFile f("scripts/world_terrain.rmjlang");
+        if (!f.open(QIODevice::ReadOnly)) return;
+        QByteArray src = f.readAll();
+        rmj_lang_diag diags[8];
+        u32 dcnt = 0;
+        rmj_lang_program* prog = rmj_lang_compile(src.constData(), "world_terrain.rmjlang", diags, 8, &dcnt);
+        if (prog) {
+            if (rmj_terrain_eval_lang(map, prog, "terrain_height", nullptr)) {
+                rmj_engine_mark_scene_dirty(m_engine);
+                if (m_viewport) m_viewport->requestRedraw(2);
+                refreshAllPanels();
+                logMessage("Evaluated RamanujDSL kernel 'terrain_height' onto terrain.");
+            }
+            rmj_lang_program_destroy(prog);
+        }
+    });
+    lv->addWidget(dslTerrBtn);
 
     auto* exitSculptBtn = new QPushButton("Exit to Selection Mode", landPage);
     connect(exitSculptBtn, &QPushButton::clicked, this, [this]() {
@@ -3691,6 +3775,18 @@ void MainWindow::onOpenCommandPalette() {
     cmds.push_back({"Viewport", "Shading: Path Trace GI", "Monte Carlo progressive Global Illumination", "",
                     rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Shaders, QColor(192, 132, 252)),
                     [this]() { m_viewport->setShadingMode(ViewportWidget::ShadingMode::PathTrace); }});
+    cmds.push_back({"Viewport", "Shading: Geo Clay", "Sculptural clay shading inspection buffer", "4",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D),
+                    [this]() { m_viewport->setShadingMode(ViewportWidget::ShadingMode::Clay); }});
+    cmds.push_back({"Viewport", "Shading: Geo Normals", "World-space surface normal visualization", "5",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D),
+                    [this]() { m_viewport->setShadingMode(ViewportWidget::ShadingMode::Normals); }});
+    cmds.push_back({"Viewport", "Shading: Geo Slope", "Cliff steepness & angle-of-repose heatmap", "6",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D),
+                    [this]() { m_viewport->setShadingMode(ViewportWidget::ShadingMode::Slope); }});
+    cmds.push_back({"Viewport", "Shading: Geo Curvature", "Mean ridge/valley screen-space curvature", "7",
+                    rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Mesh3D),
+                    [this]() { m_viewport->setShadingMode(ViewportWidget::ShadingMode::Curvature); }});
     cmds.push_back({"Viewport", "Focus Selected Actor", "Frame camera around current selection", "F",
                     rmj_ui::makeStudioIcon(rmj_ui::StudioIcon::Bounds),
                     [this]() { onFocusSelected(); }});
@@ -3810,6 +3906,10 @@ void MainWindow::onRenderModeChanged(int idx) {
     ViewportWidget::ShadingMode sm = ViewportWidget::ShadingMode::Lit;
     if (idx == 1) sm = ViewportWidget::ShadingMode::Raytrace;
     else if (idx == 2) sm = ViewportWidget::ShadingMode::PathTrace;
+    else if (idx == 3) sm = ViewportWidget::ShadingMode::Clay;
+    else if (idx == 4) sm = ViewportWidget::ShadingMode::Normals;
+    else if (idx == 5) sm = ViewportWidget::ShadingMode::Slope;
+    else if (idx == 6) sm = ViewportWidget::ShadingMode::Curvature;
     m_viewport->setShadingMode(sm);
     logMessage(QString("Switched renderer to %1").arg(m_modeCombo->currentText()));
 }
@@ -4608,10 +4708,16 @@ void MainWindow::onFrameStepped() {
         map->time_of_day_hours = nextHr;
         onTimeOfDayChanged((int)std::round(nextHr * 10.0f));
     }
-    rmj_render_mode mode = rmj_rhi_get_mode(rmj_engine_get_rhi(m_engine));
-    if (m_modeCombo && m_modeCombo->currentIndex() != (int)mode) {
+    rmj_rhi* rhi = rmj_engine_get_rhi(m_engine);
+    rmj_render_mode mode = rmj_rhi_get_mode(rhi);
+    rmj_geo_debug_mode gmode = rmj_rhi_get_geo_debug_mode(rhi);
+    int comboIdx = (int)mode;
+    if (mode == RMJ_RENDER_RASTER && gmode != RMJ_GEO_VIEW_LIT) {
+        comboIdx = 2 + (int)gmode;
+    }
+    if (m_modeCombo && m_modeCombo->currentIndex() != comboIdx) {
         const QSignalBlocker bm(m_modeCombo);
-        m_modeCombo->setCurrentIndex((int)mode);
+        m_modeCombo->setCurrentIndex(comboIdx);
     }
     if (m_sbBackendLbl) {
         rmj_engine_stats st = rmj_engine_get_stats(m_engine);

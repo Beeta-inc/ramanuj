@@ -111,6 +111,9 @@ void rmj_vk_backend_destroy(rmj_vk_backend* vk) {
     for (u32 i = 0; i < 6U; ++i) {
         rmj_vk_buffer_destroy(vk, &vk->pt_ssbos[i]);
     }
+    for (u32 i = 0; i < 2U; ++i) {
+        rmj_vk_buffer_destroy(vk, &vk->erode_ssbos[i]);
+    }
     rmj_vk_buffer_destroy(vk, &vk->particle_ssbo);
     rmj_vk_buffer_destroy(vk, &vk->vbo);
     rmj_vk_buffer_destroy(vk, &vk->ibo);
@@ -700,6 +703,7 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
                     pc.uv_scale_y = it->uv_scale.y > 0.0f ? it->uv_scale.y : 1.0f;
                     pc.skin_offset = it->skin_offset;
                     pc.skin_count = it->skin_count;
+                    pc.geo_debug_mode = (u32)frame->geo_debug_mode;
                     vkCmdPushConstants(vk->cmd_buf, vk->pbr_layout,
                                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                        0, sizeof(pc), &pc);
@@ -1018,5 +1022,108 @@ bool rmj_vk_pathtrace_dispatch(
 
     if (!vk->pt_ssbos[5].alloc.mapped) return false;
     memcpy(out_rgba8, vk->pt_ssbos[5].alloc.mapped, (size_t)b_out);
+    return true;
+}
+
+static bool ensure_vk_erode_ssbos(rmj_vk_backend* vk, VkDeviceSize req_bytes) {
+    VkDeviceSize need = req_bytes > 64 ? req_bytes : 64;
+    if (need <= vk->erode_ssbo_caps[0] && vk->erode_ssbos[0].handle &&
+        need <= vk->erode_ssbo_caps[1] && vk->erode_ssbos[1].handle) {
+        return true;
+    }
+    VkDeviceSize alloc_bytes = need < 4096 ? 4096 : need;
+    const VkMemoryPropertyFlags host_vis =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (u32 i = 0; i < 2U; ++i) {
+        rmj_vk_buffer_destroy(vk, &vk->erode_ssbos[i]);
+        if (!rmj_vk_buffer_create(vk, alloc_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                  host_vis, false, &vk->erode_ssbos[i])) {
+            vk->erode_ssbo_caps[i] = 0;
+            return false;
+        }
+        vk->erode_ssbo_caps[i] = alloc_bytes;
+    }
+    /* Set 0: binding0=buf0(src), binding1=buf1(dst)
+     * Set 1: binding0=buf1(src), binding1=buf0(dst) */
+    VkDescriptorBufferInfo dbi[4] = {
+        {.buffer = vk->erode_ssbos[0].handle, .offset = 0, .range = alloc_bytes},
+        {.buffer = vk->erode_ssbos[1].handle, .offset = 0, .range = alloc_bytes},
+        {.buffer = vk->erode_ssbos[1].handle, .offset = 0, .range = alloc_bytes},
+        {.buffer = vk->erode_ssbos[0].handle, .offset = 0, .range = alloc_bytes}
+    };
+    VkWriteDescriptorSet wds[4] = {
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vk->erode_desc_sets[0], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi[0]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vk->erode_desc_sets[0], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi[1]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vk->erode_desc_sets[1], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi[2]},
+        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = vk->erode_desc_sets[1], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi[3]}
+    };
+    vkUpdateDescriptorSets(vk->device, 4, wds, 0, NULL);
+    return true;
+}
+
+bool rmj_vk_terrain_erode_dispatch(
+    rmj_vk_backend* vk,
+    f32* io_heights,
+    const rmj_gpu_terrain_erode_desc* desc
+) {
+    if (!vk || !io_heights || !desc || !vk->caps.supports_compute ||
+        !vk->erode_pipeline || !vk->erode_desc_sets[0] || !vk->erode_desc_sets[1] ||
+        desc->grid_x == 0U || desc->grid_z == 0U) {
+        return false;
+    }
+    const u32 iters = desc->iterations ? desc->iterations : 1U;
+    const size_t count = (size_t)desc->grid_x * (size_t)desc->grid_z;
+    const VkDeviceSize bytes = (VkDeviceSize)(count * sizeof(f32));
+
+    vkWaitForFences(vk->device, 1, &vk->fence_frame, VK_TRUE, UINT64_MAX);
+    if (!ensure_vk_erode_ssbos(vk, bytes)) return false;
+    if (!vk->erode_ssbos[0].alloc.mapped || !vk->erode_ssbos[1].alloc.mapped) return false;
+
+    memcpy(vk->erode_ssbos[0].alloc.mapped, io_heights, (size_t)bytes);
+
+    rmj_vec4 ep[2];
+    rmj_pack_terrain_erode_pc(desc, ep);
+
+    vkResetCommandBuffer(vk->cmd_buf, 0);
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    vkBeginCommandBuffer(vk->cmd_buf, &cbbi);
+    vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, vk->erode_pipeline);
+    vkCmdPushConstants(vk->cmd_buf, vk->erode_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ep), ep);
+
+    const u32 wg_x = (desc->grid_x + 15U) / 16U;
+    const u32 wg_z = (desc->grid_z + 15U) / 16U;
+    for (u32 it = 0; it < iters; ++it) {
+        const u32 set_idx = it & 1U;
+        vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, vk->erode_layout,
+                                0, 1, &vk->erode_desc_sets[set_idx], 0, NULL);
+        vkCmdDispatch(vk->cmd_buf, wg_x, wg_z, 1U);
+
+        VkMemoryBarrier mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = (it + 1U < iters) ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_HOST_READ_BIT
+        };
+        vkCmdPipelineBarrier(
+            vk->cmd_buf,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            (it + 1U < iters) ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_HOST_BIT,
+            0, 1, &mb, 0, NULL, 0, NULL
+        );
+    }
+    vkEndCommandBuffer(vk->cmd_buf);
+
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &vk->cmd_buf
+    };
+    if (vkQueueSubmit(vk->graphics_queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+    vkQueueWaitIdle(vk->graphics_queue);
+
+    const u32 final_buf = iters & 1U;
+    memcpy(io_heights, vk->erode_ssbos[final_buf].alloc.mapped, (size_t)bytes);
     return true;
 }

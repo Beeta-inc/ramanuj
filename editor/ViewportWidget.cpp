@@ -78,7 +78,11 @@ void ViewportWidget::setupOverlayToolbar() {
     m_vpShadingCombo->addItem("Wireframe",     (int)ShadingMode::Wireframe);
     m_vpShadingCombo->addItem("Raytrace BVH",  (int)ShadingMode::Raytrace);
     m_vpShadingCombo->addItem("Path Trace GI", (int)ShadingMode::PathTrace);
-    m_vpShadingCombo->setToolTip("Viewport Shading Mode");
+    m_vpShadingCombo->addItem("Geo: Clay",     (int)ShadingMode::Clay);
+    m_vpShadingCombo->addItem("Geo: Normals",  (int)ShadingMode::Normals);
+    m_vpShadingCombo->addItem("Geo: Slope",    (int)ShadingMode::Slope);
+    m_vpShadingCombo->addItem("Geo: Curvature",(int)ShadingMode::Curvature);
+    m_vpShadingCombo->setToolTip("Viewport Shading & Geometry Inspection Mode");
     connect(m_vpShadingCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int i) {
         ShadingMode sm = (ShadingMode)m_vpShadingCombo->itemData(i).toInt();
         setShadingMode(sm);
@@ -361,9 +365,22 @@ void ViewportWidget::setShadingMode(ShadingMode mode) {
     m_rtFastPreviewActive = false;
     m_rtSettleCountdown = 0;
     if (m_engine) {
-        if (mode == ShadingMode::Raytrace) rmj_engine_set_render_mode(m_engine, RMJ_RENDER_RAYTRACE);
-        else if (mode == ShadingMode::PathTrace) rmj_engine_set_render_mode(m_engine, RMJ_RENDER_PATHTRACE);
-        else rmj_engine_set_render_mode(m_engine, RMJ_RENDER_RASTER);
+        rmj_rhi* rhi = rmj_engine_get_rhi(m_engine);
+        if (mode == ShadingMode::Raytrace) {
+            rmj_rhi_set_geo_debug_mode(rhi, RMJ_GEO_VIEW_LIT);
+            rmj_engine_set_render_mode(m_engine, RMJ_RENDER_RAYTRACE);
+        } else if (mode == ShadingMode::PathTrace) {
+            rmj_rhi_set_geo_debug_mode(rhi, RMJ_GEO_VIEW_LIT);
+            rmj_engine_set_render_mode(m_engine, RMJ_RENDER_PATHTRACE);
+        } else {
+            rmj_geo_debug_mode gm = RMJ_GEO_VIEW_LIT;
+            if (mode == ShadingMode::Clay) gm = RMJ_GEO_VIEW_CLAY;
+            else if (mode == ShadingMode::Normals) gm = RMJ_GEO_VIEW_NORMALS;
+            else if (mode == ShadingMode::Slope) gm = RMJ_GEO_VIEW_SLOPE;
+            else if (mode == ShadingMode::Curvature) gm = RMJ_GEO_VIEW_CURVATURE;
+            rmj_rhi_set_geo_debug_mode(rhi, gm);
+            rmj_engine_set_render_mode(m_engine, RMJ_RENDER_RASTER);
+        }
     }
     syncEngineSize();
     syncOverlayToolbarUi();
@@ -1521,6 +1538,10 @@ void ViewportWidget::drawHudOverlay(QPainter& p) {
     if (m_showHud) {
         const char* modeStr = "Lit PBR";
         if (m_shadingMode == ShadingMode::Wireframe) modeStr = "Wireframe";
+        else if (m_shadingMode == ShadingMode::Clay) modeStr = "Geo: Clay";
+        else if (m_shadingMode == ShadingMode::Normals) modeStr = "Geo: Normals";
+        else if (m_shadingMode == ShadingMode::Slope) modeStr = "Geo: Slope";
+        else if (m_shadingMode == ShadingMode::Curvature) modeStr = "Geo: Curvature";
         else if (st.active_mode == RMJ_RENDER_RAYTRACE) modeStr = "Raytrace BVH";
         else if (st.active_mode == RMJ_RENDER_PATHTRACE) modeStr = "Path Trace GI";
         const char* backStr = (st.active_backend == RMJ_BACKEND_VULKAN) ? "Vulkan" : "OpenGL";
@@ -1831,7 +1852,7 @@ bool ViewportWidget::applyLandscapeBrushAt(const QPoint& pt) {
     f32 rad = RMJ_MAX(1.0f, m_brushRadius);
     f32 centerH = rmj_map_sample_terrain_height(map, hitPt.x, hitPt.z);
     std::vector<f32> srcHeights;
-    if (m_brushOp == 2) {
+    if (m_brushOp == 2 || m_brushOp == 5) {
         srcHeights.assign(map->terrain.heights, map->terrain.heights + (size_t)gx * (size_t)gz);
     }
 
@@ -1858,8 +1879,26 @@ bool ViewportWidget::applyLandscapeBrushAt(const QPoint& pt) {
                 if (z + 1 < gz) { sum += src[(z + 1) * gx + x]; ++cnt; }
                 f32 avg = sum / (f32)cnt;
                 hRef += (avg - hRef) * RMJ_CLAMP(m_brushStrength * 1.5f * falloff, 0.0f, 0.9f);
-            } else {
+            } else if (m_brushOp == 3) {
                 hRef += (centerH - hRef) * RMJ_CLAMP(m_brushStrength * 1.5f * falloff, 0.0f, 0.9f);
+            } else if (m_brushOp == 4) {
+                const f32 stepH = 1.5f;
+                f32 terraced = std::round(hRef / stepH) * stepH;
+                hRef += (terraced - hRef) * RMJ_CLAMP(m_brushStrength * 1.25f * falloff, 0.0f, 0.85f);
+            } else if (m_brushOp == 5) {
+                const f32* src = srcHeights.data();
+                f32 hl = src[z * gx + (x > 0 ? x - 1 : x)];
+                f32 hr = src[z * gx + (x + 1 < gx ? x + 1 : x)];
+                f32 hu = src[(z > 0 ? z - 1 : z) * gx + x];
+                f32 hd = src[(z + 1 < gz ? z + 1 : z) * gx + x];
+                f32 min_nb = std::min(std::min(hl, hr), std::min(hu, hd));
+                f32 avg = (hl + hr + hu + hd) * 0.25f;
+                f32 gx_s = (hr - hl) / (2.0f * cs);
+                f32 gz_s = (hd - hu) / (2.0f * cs);
+                f32 slope = std::hypot(gx_s, gz_s);
+                f32 erode = m_brushStrength * RMJ_CLAMP(slope, 0.0f, 2.0f) * falloff * 0.25f;
+                f32 dep = RMJ_MAX(0.0f, avg - hRef) * m_brushStrength * falloff * 0.35f;
+                if (hRef > min_nb) hRef = hRef - erode + dep;
             }
         }
     }
@@ -1920,6 +1959,10 @@ void ViewportWidget::keyPressEvent(QKeyEvent* event) {
         if (event->key() == Qt::Key_1) { setShadingMode(ShadingMode::Lit);       emit shadingModeRequested(ShadingMode::Lit); return; }
         if (event->key() == Qt::Key_2) { setShadingMode(ShadingMode::Raytrace);  emit shadingModeRequested(ShadingMode::Raytrace); return; }
         if (event->key() == Qt::Key_3) { setShadingMode(ShadingMode::PathTrace); emit shadingModeRequested(ShadingMode::PathTrace); return; }
+        if (event->key() == Qt::Key_4) { setShadingMode(ShadingMode::Clay);      emit shadingModeRequested(ShadingMode::Clay); return; }
+        if (event->key() == Qt::Key_5) { setShadingMode(ShadingMode::Normals);   emit shadingModeRequested(ShadingMode::Normals); return; }
+        if (event->key() == Qt::Key_6) { setShadingMode(ShadingMode::Slope);     emit shadingModeRequested(ShadingMode::Slope); return; }
+        if (event->key() == Qt::Key_7) { setShadingMode(ShadingMode::Curvature); emit shadingModeRequested(ShadingMode::Curvature); return; }
     }
 
     rmj_key k = mapQtKey(event->key());

@@ -267,10 +267,40 @@ typedef struct rmj_gpu_pt_dispatch_desc {
     bool bvh_dirty;
 } rmj_gpu_pt_dispatch_desc;
 
+typedef enum rmj_geo_debug_mode {
+    RMJ_GEO_VIEW_LIT = 0,
+    RMJ_GEO_VIEW_CLAY = 1,
+    RMJ_GEO_VIEW_NORMALS = 2,
+    RMJ_GEO_VIEW_SLOPE = 3,
+    RMJ_GEO_VIEW_CURVATURE = 4
+} rmj_geo_debug_mode;
+
+void rmj_rhi_set_geo_debug_mode(rmj_rhi* rhi, rmj_geo_debug_mode mode);
+rmj_geo_debug_mode rmj_rhi_get_geo_debug_mode(const rmj_rhi* rhi);
+
 bool rmj_rhi_dispatch_pathtrace(
     rmj_rhi* rhi,
     const rmj_gpu_pt_dispatch_desc* desc,
     u8* out_rgba8
+);
+
+/* Backend-agnostic GPU Compute Terrain Erosion (Hydraulic & Thermal Ping-Pong) */
+typedef struct rmj_gpu_terrain_erode_desc {
+    u32 grid_x;
+    u32 grid_z;
+    f32 cell_size;
+    u32 mode; /* 0 = hydraulic, 1 = thermal */
+    u32 iterations;
+    f32 rain_strength;
+    f32 talus_tan;
+    f32 rate;
+    f32 sediment_cap;
+} rmj_gpu_terrain_erode_desc;
+
+bool rmj_rhi_dispatch_terrain_erode(
+    rmj_rhi* rhi,
+    f32* io_heights,
+    const rmj_gpu_terrain_erode_desc* desc
 );
 
 #ifdef __cplusplus

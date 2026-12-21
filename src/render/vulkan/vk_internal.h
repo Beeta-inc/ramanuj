@@ -91,7 +91,7 @@ typedef struct rmj_vk_pbr_pc {
     f32 uv_scale_y;
     u32 skin_offset;
     u32 skin_count;
-    u32 _pad0;
+    u32 geo_debug_mode;
     u32 _pad1;
 } rmj_vk_pbr_pc;
 
@@ -214,6 +214,15 @@ struct rmj_vk_backend {
     VkPipeline pt_comp_pipeline;
     rmj_vk_buffer pt_ssbos[6];
     VkDeviceSize pt_ssbo_caps[6];
+
+    /* GPU Compute Terrain Erosion Ping-Pong Pipeline & SSBOs */
+    VkDescriptorSetLayout erode_desc_layout;
+    VkDescriptorPool erode_desc_pool;
+    VkDescriptorSet erode_desc_sets[2];
+    VkPipelineLayout erode_layout;
+    VkPipeline erode_pipeline;
+    rmj_vk_buffer erode_ssbos[2];
+    VkDeviceSize erode_ssbo_caps[2];
 
     /* Dynamic geometry buffers */
     rmj_vk_buffer vbo;

@@ -53,6 +53,12 @@ bool rmj_gl_pathtrace_dispatch(
     u8* out_rgba8
 );
 
+bool rmj_gl_terrain_erode_dispatch(
+    rmj_gl_backend* gl,
+    f32* io_heights,
+    const rmj_gpu_terrain_erode_desc* desc
+);
+
 #ifdef __cplusplus
 }
 #endif

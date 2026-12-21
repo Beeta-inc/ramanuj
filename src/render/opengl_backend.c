@@ -94,6 +94,9 @@ struct rmj_gl_backend {
     GLuint prog_pathtrace_cs;
     GLuint pt_ssbos[6];
     size_t pt_ssbo_caps[6];
+    GLuint prog_erode_cs;
+    GLuint erode_ssbos[2];
+    size_t erode_ssbo_caps[2];
     rmj_vec4* pt_ml_scratch;
     size_t pt_ml_scratch_cap;
     PFNGLDISPATCHCOMPUTEPROC pfn_dispatch_compute;
@@ -566,6 +569,7 @@ static const char* g_gl_pbr_fs =
     "uniform vec4 uEmitMetal;\n"
     "uniform float uAo;\n"
     "uniform int uHasNormalMap;\n"
+    "uniform int uGeoView;\n"
     "uniform ivec4 uClusterMeta;\n"
     "uniform vec2 uClusterNearFar;\n"
     "uniform samplerBuffer uClusterLights;\n"
@@ -608,6 +612,8 @@ static const char* g_gl_pbr_fs =
     "  vec3 wn_raw = normalize(vWorldNormal);\n"
     "  vec3 dp1 = dFdx(vWorldPos);\n"
     "  vec3 dp2 = dFdy(vWorldPos);\n"
+    "  vec3 dnx = dFdx(wn_raw);\n"
+    "  vec3 dny = dFdy(wn_raw);\n"
     "  vec2 duv1 = dFdx(vUv);\n"
     "  vec2 duv2 = dFdy(vUv);\n"
     "  vec4 t_alb = texture(uTexAlbedo, vUv);\n"
@@ -752,7 +758,29 @@ static const char* g_gl_pbr_fs =
     "  float hemi = n.y * 0.5 + 0.5;\n"
     "  vec3 sky = mix(vec3(0.05, 0.05, 0.06), vec3(0.14, 0.18, 0.25), hemi);\n"
     "  vec3 amb = sky * albedo * ((1.0 - metal * 0.65) * ao);\n"
-    "  FragColor = vec4(amb + lo + emission, 1.0);\n"
+    "  vec3 hdr_total = amb + lo + emission;\n"
+    "  vec3 final_hdr = hdr_total;\n"
+    "  if (uGeoView == 1) {\n"
+    "    vec3 clay_k = vec3(0.453459, 0.786000, 0.423228);\n"
+    "    float clay_d = clamp(dot(n, clay_k), 0.0, 1.0);\n"
+    "    float clay_l = 0.22 + clay_d * 0.65 + (n.y * 0.5 + 0.5) * 0.20;\n"
+    "    final_hdr = vec3(0.46, 0.45, 0.44) * clay_l;\n"
+    "  } else if (uGeoView == 2) {\n"
+    "    final_hdr = clamp(n * 0.5 + vec3(0.5), 0.0, 1.0);\n"
+    "  } else if (uGeoView == 3) {\n"
+    "    float slope_v = 1.0 - clamp(n.y, 0.0, 1.0);\n"
+    "    float st1 = clamp(slope_v * 2.0, 0.0, 1.0);\n"
+    "    float st2 = clamp((slope_v - 0.5) * 2.0, 0.0, 1.0);\n"
+    "    vec3 slope_low = mix(vec3(0.10, 0.68, 0.30), vec3(0.92, 0.72, 0.15), st1);\n"
+    "    final_hdr = mix(slope_low, vec3(0.90, 0.15, 0.12), st2);\n"
+    "  } else if (uGeoView == 4) {\n"
+    "    float curv_num = dot(dnx, dp1) + dot(dny, dp2);\n"
+    "    float curv_den = max(sqrt(dot(dp1, dp1) + dot(dp2, dp2)), 1e-4);\n"
+    "    float curv_k = clamp((curv_num / curv_den) * 2.0, -1.0, 1.0);\n"
+    "    vec3 curv_raw = vec3(0.35, 0.35, 0.38) + vec3(0.60, 0.10, -0.26) * max(curv_k, 0.0) + vec3(-0.25, 0.15, 0.57) * max(-curv_k, 0.0);\n"
+    "    final_hdr = clamp(curv_raw, 0.0, 1.0);\n"
+    "  }\n"
+    "  FragColor = vec4(final_hdr, 1.0);\n"
     "}\n";
 
 static void alloc_offscreen_cpu_buffers(rmj_gl_backend* gl) {
@@ -939,6 +967,11 @@ static bool init_gl_objects(rmj_gl_backend* gl) {
             glGenBuffers(6, gl->pt_ssbos);
             RMJ_LOGI("opengl", "Created GL %d.%d GPU compute SAH-BVH path tracer pipeline", maj, min);
         }
+        gl->prog_erode_cs = link_compute_program(rmj_spv_get_terrain_erode_glsl430());
+        if (gl->prog_erode_cs != 0) {
+            glGenBuffers(2, gl->erode_ssbos);
+            RMJ_LOGI("opengl", "Created GL %d.%d GPU compute terrain erosion pipeline", maj, min);
+        }
     }
 
     return gl->prog_mesh != 0 && gl->prog_fs != 0 && gl->prog_shadow != 0 &&
@@ -1088,10 +1121,14 @@ void rmj_gl_backend_destroy(rmj_gl_backend* gl) {
         for (u32 i = 0; i < 6U; ++i) {
             if (gl->pt_ssbos[i]) glDeleteBuffers(1, &gl->pt_ssbos[i]);
         }
+        for (u32 i = 0; i < 2U; ++i) {
+            if (gl->erode_ssbos[i]) glDeleteBuffers(1, &gl->erode_ssbos[i]);
+        }
         if (gl->ssbo_particles) glDeleteBuffers(1, &gl->ssbo_particles);
         if (gl->ibo) glDeleteBuffers(1, &gl->ibo);
         if (gl->vbo) glDeleteBuffers(1, &gl->vbo);
         if (gl->vao) glDeleteVertexArrays(1, &gl->vao);
+        if (gl->prog_erode_cs) glDeleteProgram(gl->prog_erode_cs);
         if (gl->prog_pathtrace_cs) glDeleteProgram(gl->prog_pathtrace_cs);
         if (gl->prog_particle_cs) glDeleteProgram(gl->prog_particle_cs);
         if (gl->prog_tonemap) glDeleteProgram(gl->prog_tonemap);
@@ -2186,9 +2223,11 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
             GLint loc_em    = glGetUniformLocation(gl->prog_pbr, "uEmitMetal");
             GLint loc_ao    = glGetUniformLocation(gl->prog_pbr, "uAo");
             GLint loc_nm    = glGetUniformLocation(gl->prog_pbr, "uHasNormalMap");
+            GLint loc_gv    = glGetUniformLocation(gl->prog_pbr, "uGeoView");
             GLint loc_uvs   = glGetUniformLocation(gl->prog_pbr, "uUvScale");
             GLint loc_soff  = glGetUniformLocation(gl->prog_pbr, "uSkinOffset");
             GLint loc_scnt  = glGetUniformLocation(gl->prog_pbr, "uSkinCount");
+            glUniform1i(loc_gv, (GLint)frame->geo_debug_mode);
 
             for (u32 i = 0; i < frame->visible_count; ++i) {
                 const rmj_vk_draw_item* it = &frame->visible_items[i];
@@ -2598,6 +2637,71 @@ bool rmj_gl_pathtrace_dispatch(
     for (u32 i = 0; i < 6U; ++i) {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
     }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glUseProgram(0);
+    return true;
+}
+
+static bool ensure_gl_erode_ssbos(rmj_gl_backend* gl, size_t req_bytes, const f32* init_data) {
+    size_t alloc_bytes = req_bytes > 64U ? req_bytes : 64U;
+    for (u32 i = 0; i < 2U; ++i) {
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, gl->erode_ssbos[i]);
+        if (alloc_bytes > gl->erode_ssbo_caps[i]) {
+            glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)alloc_bytes,
+                         (i == 0U && init_data) ? init_data : NULL, GL_DYNAMIC_COPY);
+            gl->erode_ssbo_caps[i] = alloc_bytes;
+        } else if (i == 0U && init_data && req_bytes > 0U) {
+            glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)req_bytes, init_data);
+        }
+    }
+    return true;
+}
+
+bool rmj_gl_terrain_erode_dispatch(
+    rmj_gl_backend* gl,
+    f32* io_heights,
+    const rmj_gpu_terrain_erode_desc* desc
+) {
+    if (!gl || !io_heights || !desc || !gl->caps.supports_compute ||
+        gl->use_sw_raster || !gl->dpy || !gl->ctx ||
+        !gl->prog_erode_cs || !gl->erode_ssbos[0] || !gl->erode_ssbos[1] ||
+        !gl->pfn_dispatch_compute || !gl->pfn_memory_barrier ||
+        desc->grid_x == 0U || desc->grid_z == 0U) {
+        return false;
+    }
+
+    GLXDrawable draw = gl->headless ? (GLXDrawable)gl->pbuf : (GLXDrawable)gl->xwin;
+    glXMakeCurrent(gl->dpy, draw, gl->ctx);
+
+    const u32 iters = desc->iterations ? desc->iterations : 1U;
+    const size_t count = (size_t)desc->grid_x * (size_t)desc->grid_z;
+    const size_t bytes = count * sizeof(f32);
+
+    ensure_gl_erode_ssbos(gl, bytes, io_heights);
+
+    rmj_vec4 ep[2];
+    rmj_pack_terrain_erode_pc(desc, ep);
+
+    glUseProgram(gl->prog_erode_cs);
+    glUniform4fv(glGetUniformLocation(gl->prog_erode_cs, "uEp"), 2, &ep[0].x);
+
+    const GLuint wg_x = (desc->grid_x + 15U) / 16U;
+    const GLuint wg_z = (desc->grid_z + 15U) / 16U;
+    for (u32 it = 0; it < iters; ++it) {
+        const u32 src_i = it & 1U;
+        const u32 dst_i = src_i ^ 1U;
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, gl->erode_ssbos[src_i]);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, gl->erode_ssbos[dst_i]);
+        gl->pfn_dispatch_compute(wg_x, wg_z, 1U);
+        gl->pfn_memory_barrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+    }
+
+    const u32 final_i = iters & 1U;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, gl->erode_ssbos[final_i]);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)bytes, io_heights);
+
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     glUseProgram(0);
     return true;

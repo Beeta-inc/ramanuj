@@ -44,7 +44,11 @@ public:
         Lit = 0,
         Wireframe = 1,
         Raytrace = 2,
-        PathTrace = 3
+        PathTrace = 3,
+        Clay = 4,
+        Normals = 5,
+        Slope = 6,
+        Curvature = 7
     };
 
     enum class EditorMode {

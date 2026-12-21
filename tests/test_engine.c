@@ -9,6 +9,7 @@
 #include "ramanuj/render/shader_watch.h"
 #include "ramanuj/core/math_ext.h"
 #include "ramanuj/lang/rlang.h"
+#include "ramanuj/world/terrain.h"
 
 #include <assert.h>
 #include <math.h>
@@ -1669,6 +1670,237 @@ static int test_phase1_math_and_rlang(void) {
     return 0;
 }
 
+static int test_phase2_terrain_erosion_sdf_clipmap(void) {
+    /* 1. .rmjlang heightfield synthesis */
+    const char* terr_src =
+        "@param(min=4.0, max=40.0) let amp: f32 = 14.0;\n"
+        "kernel terr(p: vec2) -> dual3 {\n"
+        "    let x: dual3 = dual_x(p.x) * 0.08;\n"
+        "    let y: dual3 = dual_y(p.y) * 0.08;\n"
+        "    let r: dual3 = ridge_fbm2_d(x, y, 4);\n"
+        "    return r * amp;\n"
+        "}\n";
+    rmj_lang_diag diags[8];
+    u32 dcnt = 0U;
+    rmj_lang_program* tprog = rmj_lang_compile(terr_src, "terr.rmjlang", diags, 8U, &dcnt);
+    TEST_ASSERT(tprog != NULL && dcnt == 0U);
+
+    rmj_map* map_vk = rmj_map_create("Phase2Terr");
+    TEST_ASSERT(map_vk != NULL);
+    TEST_ASSERT(rmj_map_init_terrain(map_vk, 48U, 48U, 1.0f, rmj_v3(-24.0f, 0.0f, -24.0f)));
+    TEST_ASSERT(rmj_terrain_eval_lang(map_vk, tprog, "terr", NULL));
+    TEST_ASSERT(map_vk->terrain_vert_count == 48U * 48U);
+    TEST_ASSERT(map_vk->terrain_index_count == 47U * 47U * 6U);
+
+    f32 min_h = 1e9f, max_h = -1e9f;
+    for (u32 i = 0; i < 48U * 48U; ++i) {
+        f32 h = map_vk->terrain.heights[i];
+        TEST_ASSERT(isfinite(h));
+        if (h < min_h) min_h = h;
+        if (h > max_h) max_h = h;
+    }
+    TEST_ASSERT(max_h - min_h > 2.0f);
+
+    rmj_map* map_gl  = rmj_map_clone(map_vk);
+    rmj_map* map_cpu = rmj_map_clone(map_vk);
+    rmj_map* map_th_vk  = rmj_map_clone(map_vk);
+    rmj_map* map_th_gl  = rmj_map_clone(map_vk);
+    TEST_ASSERT(map_gl && map_cpu && map_th_vk && map_th_gl);
+
+    /* 2. Hydraulic & Thermal GPU Compute Erosion Parity (Vulkan vs OpenGL vs CPU) */
+    rmj_rhi_desc rdesc = {
+        .backend = RMJ_BACKEND_VULKAN,
+        .mode = RMJ_RENDER_RASTER,
+        .width = 64U,
+        .height = 64U,
+        .enable_validation = true,
+        .tonemap = RMJ_TONEMAP_ACES_FILMIC,
+        .exposure = 1.0f
+    };
+    rmj_rhi* rhi_vk = rmj_rhi_create(&rdesc);
+    rdesc.backend = RMJ_BACKEND_OPENGL;
+    rmj_rhi* rhi_gl = rmj_rhi_create(&rdesc);
+    TEST_ASSERT(rhi_vk != NULL && rhi_gl != NULL);
+
+    rmj_terrain_erode_params hydro = {
+        .mode = RMJ_TERRAIN_ERODE_HYDRAULIC,
+        .iterations = 16U,
+        .rain_strength = 0.40f,
+        .talus_tan = 0.65f,
+        .rate = 0.45f,
+        .sediment_cap = 0.85f,
+        .force_cpu = false
+    };
+    TEST_ASSERT(rmj_terrain_erode(map_vk, rhi_vk, &hydro));
+    TEST_ASSERT(rmj_terrain_erode(map_gl, rhi_gl, &hydro));
+    hydro.force_cpu = true;
+    TEST_ASSERT(rmj_terrain_erode(map_cpu, NULL, &hydro));
+
+    f32 max_hy_vk_gl = 0.0f, max_hy_gpu_cpu = 0.0f;
+    for (u32 i = 0; i < 48U * 48U; ++i) {
+        f32 d1 = fabsf(map_vk->terrain.heights[i] - map_gl->terrain.heights[i]);
+        f32 d2 = fabsf(map_vk->terrain.heights[i] - map_cpu->terrain.heights[i]);
+        if (d1 > max_hy_vk_gl) max_hy_vk_gl = d1;
+        if (d2 > max_hy_gpu_cpu) max_hy_gpu_cpu = d2;
+    }
+    TEST_ASSERT(max_hy_vk_gl < 1e-4f);
+    TEST_ASSERT(max_hy_gpu_cpu < 1e-4f);
+
+    /* Thermal talus mass conservation + VK/GL parity */
+    double mass_before = 0.0, mass_after = 0.0;
+    for (u32 i = 0; i < 48U * 48U; ++i) mass_before += map_th_vk->terrain.heights[i];
+    rmj_terrain_erode_params therm = {
+        .mode = RMJ_TERRAIN_ERODE_THERMAL,
+        .iterations = 16U,
+        .rain_strength = 0.30f,
+        .talus_tan = 0.35f,
+        .rate = 0.45f,
+        .sediment_cap = 0.80f,
+        .force_cpu = false
+    };
+    TEST_ASSERT(rmj_terrain_erode(map_th_vk, rhi_vk, &therm));
+    TEST_ASSERT(rmj_terrain_erode(map_th_gl, rhi_gl, &therm));
+    f32 max_th_diff = 0.0f;
+    for (u32 i = 0; i < 48U * 48U; ++i) {
+        f32 d = fabsf(map_th_vk->terrain.heights[i] - map_th_gl->terrain.heights[i]);
+        if (d > max_th_diff) max_th_diff = d;
+        mass_after += map_th_vk->terrain.heights[i];
+    }
+    TEST_ASSERT(max_th_diff < 1e-4f);
+    TEST_ASSERT(fabs(mass_after - mass_before) < 0.25);
+
+    /* 3. Catmull-Rom Spline Road Carving */
+    rmj_vec3 road[4] = {
+        rmj_v3(-18.0f, 3.25f, -10.0f),
+        rmj_v3(-6.0f,  3.25f,  4.0f),
+        rmj_v3( 6.0f,  3.25f, -4.0f),
+        rmj_v3( 18.0f, 3.25f,  10.0f)
+    };
+    TEST_ASSERT(rmj_terrain_carve_spline(map_vk, road, 4U, 4.0f, 6.0f, 0.0f));
+    rmj_vec3 mid_road = rmj_catmull_rom_eval(road[0], road[1], road[2], road[3], 0.5f);
+    f32 road_h = rmj_map_sample_terrain_height(map_vk, mid_road.x, mid_road.z);
+    TEST_ASSERT(fabsf(road_h - 3.25f) < 0.15f);
+
+    /* 4. 3D SDF Cave/Overhang Surface Nets Mesher */
+    const char* sdf_src =
+        "kernel arch_sdf(x: f32, y: f32, z: f32) -> dual3 {\n"
+        "    let dx: dual3 = dual_x(x);\n"
+        "    let dy: dual3 = dual_y(y);\n"
+        "    let dz: dual3 = dual_z(z);\n"
+        "    let outer: dual3 = sdf_sphere_d(dx, dy, dz, vec3(0.0, 0.0, 0.0), 3.2);\n"
+        "    let boss: dual3  = sdf_sphere_d(dx, dy, dz, vec3(2.2, 1.0, 0.0), 1.8);\n"
+        "    return sdf_smooth_union_d(outer, boss, 0.65);\n"
+        "}\n";
+    dcnt = 0U;
+    rmj_lang_program* sprog = rmj_lang_compile(sdf_src, "sdf.rmjlang", diags, 8U, &dcnt);
+    TEST_ASSERT(sprog != NULL && dcnt == 0U);
+    rmj_mesh_asset sdf_mesh = {0};
+    rmj_aabb sbox = { rmj_v3(-5.0f, -5.0f, -5.0f), rmj_v3(5.0f, 5.0f, 5.0f) };
+    TEST_ASSERT(rmj_terrain_build_sdf_mesh(sprog, "arch_sdf", NULL, sbox, 20U, 20U, 20U, &sdf_mesh));
+    TEST_ASSERT(sdf_mesh.vertex_count > 100U && sdf_mesh.index_count > 300U);
+    /* Verify outward triangle winding aligns with analytical vertex normals */
+    u32 aligned = 0U;
+    u32 tri_cnt = sdf_mesh.index_count / 3U;
+    for (u32 t = 0; t < tri_cnt; ++t) {
+        u32 i0 = sdf_mesh.indices[t * 3U + 0U];
+        u32 i1 = sdf_mesh.indices[t * 3U + 1U];
+        u32 i2 = sdf_mesh.indices[t * 3U + 2U];
+        rmj_vec3 e1 = rmj_v3_sub(sdf_mesh.vertices[i1].pos, sdf_mesh.vertices[i0].pos);
+        rmj_vec3 e2 = rmj_v3_sub(sdf_mesh.vertices[i2].pos, sdf_mesh.vertices[i0].pos);
+        rmj_vec3 fn = rmj_v3_cross(e1, e2);
+        if (rmj_v3_dot(fn, sdf_mesh.vertices[i0].normal) > 0.0f) aligned++;
+    }
+    TEST_ASSERT(aligned * 100U >= tri_cnt * 95U);
+
+    /* 5. CDLOD Clipmap Multi-Ring Mesh */
+    rmj_mesh_asset clip_mesh = {0};
+    TEST_ASSERT(rmj_terrain_build_clipmap_mesh(&map_vk->terrain, rmj_v3(2.5f, 0.0f, -1.5f),
+                                               16U, 4U, 1.0f, &clip_mesh));
+    TEST_ASSERT(clip_mesh.vertex_count == 4U * 17U * 17U);
+    TEST_ASSERT(clip_mesh.index_count > 0U);
+    TEST_ASSERT(clip_mesh.bounds.max.x - clip_mesh.bounds.min.x >= 60.0f);
+
+    /* 6. Geometry Inspection Debug Modes (Clay/Normals/Slope/Curvature) VK vs GL parity */
+    rmj_material terr_mat = {
+        .albedo = {0.45f, 0.55f, 0.40f},
+        .roughness = 0.75f,
+        .metallic = 0.0f,
+        .uv_scale = {1.0f, 1.0f}
+    };
+    rmj_render_mesh rmesh = {
+        .vertices = map_vk->terrain_verts,
+        .vertex_count = map_vk->terrain_vert_count,
+        .indices = map_vk->terrain_indices,
+        .index_count = map_vk->terrain_index_count
+    };
+    rmj_render_instance inst = {
+        .mesh_id = 0U,
+        .material_id = 0U,
+        .transform = rmj_mat4_identity(),
+        .tint = rmj_v4(1, 1, 1, 1)
+    };
+    rmj_vec3 cam_p = rmj_v3(0.0f, 22.0f, 24.0f);
+    rmj_vec3 cam_t = rmj_v3(0.0f, 2.0f, 0.0f);
+    rmj_render_scene sc = {
+        .view = rmj_mat4_look_at(cam_p, cam_t, rmj_v3(0, 1, 0)),
+        .proj = rmj_mat4_perspective(1.0471975f, 1.0f, 0.2f, 200.0f),
+        .meshes = &rmesh,
+        .mesh_count = 1U,
+        .instances = &inst,
+        .instance_count = 1U,
+        .materials = &terr_mat,
+        .material_count = 1U,
+        .scene_dirty = true
+    };
+    sc.camera.pos = cam_p;
+    sc.camera.forward = rmj_v3_norm(rmj_v3_sub(cam_t, cam_p));
+    sc.camera.right = rmj_v3(1, 0, 0);
+    sc.camera.up = rmj_v3(0, 1, 0);
+    sc.camera.fov_y_rad = 1.0471975f;
+    sc.camera.aspect = 1.0f;
+
+    const rmj_geo_debug_mode gmodes[4] = {
+        RMJ_GEO_VIEW_CLAY, RMJ_GEO_VIEW_NORMALS, RMJ_GEO_VIEW_SLOPE, RMJ_GEO_VIEW_CURVATURE
+    };
+    f32 max_gmode_diff = 0.0f;
+    for (u32 m = 0; m < 4U; ++m) {
+        rmj_rhi_set_geo_debug_mode(rhi_vk, gmodes[m]);
+        rmj_rhi_set_geo_debug_mode(rhi_gl, gmodes[m]);
+        TEST_ASSERT(rmj_rhi_render_frame(rhi_vk, &sc));
+        TEST_ASSERT(rmj_rhi_render_frame(rhi_gl, &sc));
+        u32 vw = 0, vh = 0, gw = 0, gh = 0;
+        const u8* vp = rmj_rhi_get_framebuffer_rgba8(rhi_vk, &vw, &vh);
+        const u8* gp = rmj_rhi_get_framebuffer_rgba8(rhi_gl, &gw, &gh);
+        TEST_ASSERT(vp && gp && vw == 64U && gw == 64U);
+        f64 sum_diff = 0.0;
+        for (u32 i = 0; i < 64U * 64U; ++i) {
+            sum_diff += fabs((f64)vp[i * 4U + 0U] - (f64)gp[i * 4U + 0U]);
+            sum_diff += fabs((f64)vp[i * 4U + 1U] - (f64)gp[i * 4U + 1U]);
+            sum_diff += fabs((f64)vp[i * 4U + 2U] - (f64)gp[i * 4U + 2U]);
+        }
+        f32 mean_diff = (f32)(sum_diff / (64.0 * 64.0 * 3.0));
+        if (mean_diff > max_gmode_diff) max_gmode_diff = mean_diff;
+        TEST_ASSERT(mean_diff < 1.5f);
+    }
+
+    printf("  [INFO] Phase2 Erode VKvsGL=%g GPUvsCPU=%g | SDF=%uv/%ut | Clipmap=%uv | GeoView max_mean_diff=%.3f/255\n",
+           max_hy_vk_gl, max_hy_gpu_cpu, sdf_mesh.vertex_count, tri_cnt,
+           clip_mesh.vertex_count, max_gmode_diff);
+
+    rmj_mesh_asset_free(&clip_mesh);
+    rmj_mesh_asset_free(&sdf_mesh);
+    rmj_rhi_destroy(rhi_vk);
+    rmj_rhi_destroy(rhi_gl);
+    rmj_map_destroy(map_th_gl);
+    rmj_map_destroy(map_th_vk);
+    rmj_map_destroy(map_cpu);
+    rmj_map_destroy(map_gl);
+    rmj_map_destroy(map_vk);
+    rmj_lang_program_destroy(sprog);
+    rmj_lang_program_destroy(tprog);
+    return 0;
+}
+
 int main(void) {
     rmj_log_set_level(RMJ_LOG_INFO);
     printf("=== Ramanuj Engine C11 Test Suite ===\n");
@@ -1714,6 +1946,9 @@ int main(void) {
 
     TEST_ASSERT(test_phase1_math_and_rlang() == 0);
     printf("[PASS] Phase 1: Math Kernel (Dual3/DQS/QEM) & RamanujDSL Compiler/VM/GLSL\n");
+
+    TEST_ASSERT(test_phase2_terrain_erosion_sdf_clipmap() == 0);
+    printf("[PASS] Phase 2: GPU Erosion, Catmull-Rom Carve, 3D SDF SurfaceNets, Clipmap & GeoView\n");
 
     printf("All tests passed!\n");
     return 0;

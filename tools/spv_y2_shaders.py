@@ -713,6 +713,8 @@ def make_hdr_pbr_frag(builder_cls):
 
     dp1 = h.op(OpDPdx, h.t_v3, wp)
     dp2 = h.fneg(h.t_v3, h.op(OpDPdy, h.t_v3, wp))
+    dnx = h.op(OpDPdx, h.t_v3, wn_raw)
+    dny = h.op(OpDPdy, h.t_v3, wn_raw)
     duv1 = h.op(OpDPdx, h.t_v2, uv)
     duv2 = h.fneg(h.t_v2, h.op(OpDPdy, h.t_v2, uv))
 
@@ -1084,7 +1086,43 @@ def make_hdr_pbr_frag(builder_cls):
     sky = h.fmix(h.t_v3, h.cv3(0.05, 0.05, 0.06), h.cv3(0.14, 0.18, 0.25), h.splat3(hemi))
     amb = h.vscale(h.t_v3, h.mul(h.t_v3, sky, albedo), h.mul(h.t_f32, h.sub(h.t_f32, h.cf(1.0), h.mul(h.t_f32, metal, h.cf(0.65))), ao))
     hdr_total = h.add(h.t_v3, h.add(h.t_v3, amb, h.load(h.t_v3, var_lo)), emission)
-    out4 = h.v4(h.ext(h.t_f32, hdr_total, 0), h.ext(h.t_f32, hdr_total, 1), h.ext(h.t_f32, hdr_total, 2), h.cf(1.0))
+    geo_mode = h.load(h.t_u32, h.chain(h.t_u32, SCPushConstant, v_pc, h.ci(9)))
+
+    def sel3(cond_b, a3, b3):
+        c3 = h.op(OpCompositeConstruct, t_bv3, cond_b, cond_b, cond_b)
+        return h.op(OpSelect, h.t_v3, c3, a3, b3)
+
+    clay_k = h.cv3(0.453459, 0.786000, 0.423228)
+    clay_d = h.fclamp(h.t_f32, h.fdot(n, clay_k), h.cf(0.0), h.cf(1.0))
+    clay_h = h.add(h.t_f32, h.mul(h.t_f32, h.ext(h.t_f32, n, 1), h.cf(0.5)), h.cf(0.5))
+    clay_l = h.add(h.t_f32, h.cf(0.22), h.add(h.t_f32, h.mul(h.t_f32, clay_d, h.cf(0.65)), h.mul(h.t_f32, clay_h, h.cf(0.20))))
+    clay_rgb = h.vscale(h.t_v3, h.cv3(0.46, 0.45, 0.44), clay_l)
+
+    norm_rgb = h.fclamp(h.t_v3, h.add(h.t_v3, h.vscale(h.t_v3, n, h.cf(0.5)), h.cv3(0.5, 0.5, 0.5)), h.cv3(0.0, 0.0, 0.0), h.cv3(1.0, 1.0, 1.0))
+
+    slope_v = h.sub(h.t_f32, h.cf(1.0), h.fclamp(h.t_f32, h.ext(h.t_f32, n, 1), h.cf(0.0), h.cf(1.0)))
+    st1 = h.fclamp(h.t_f32, h.mul(h.t_f32, slope_v, h.cf(2.0)), h.cf(0.0), h.cf(1.0))
+    st2 = h.fclamp(h.t_f32, h.mul(h.t_f32, h.sub(h.t_f32, slope_v, h.cf(0.5)), h.cf(2.0)), h.cf(0.0), h.cf(1.0))
+    slope_low = h.fmix(h.t_v3, h.cv3(0.10, 0.68, 0.30), h.cv3(0.92, 0.72, 0.15), h.splat3(st1))
+    slope_rgb = h.fmix(h.t_v3, slope_low, h.cv3(0.90, 0.15, 0.12), h.splat3(st2))
+
+    curv_num = h.sub(h.t_f32, h.fdot(dnx, dp1), h.fdot(dny, dp2))
+    curv_den = h.fmax(h.t_f32, h.fsqrt(h.t_f32, h.add(h.t_f32, h.fdot(dp1, dp1), h.fdot(dp2, dp2))), h.cf(1e-4))
+    curv_k = h.fclamp(h.t_f32, h.mul(h.t_f32, h.div(h.t_f32, curv_num, curv_den), h.cf(2.0)), h.cf(-1.0), h.cf(1.0))
+    curv_pos = h.fmax(h.t_f32, curv_k, h.cf(0.0))
+    curv_neg = h.fmax(h.t_f32, h.fneg(h.t_f32, curv_k), h.cf(0.0))
+    curv_raw = h.add(h.t_v3,
+                     h.add(h.t_v3, h.cv3(0.35, 0.35, 0.38), h.vscale(h.t_v3, h.cv3(0.60, 0.10, -0.26), curv_pos)),
+                     h.vscale(h.t_v3, h.cv3(-0.25, 0.15, 0.57), curv_neg))
+    curv_rgb = h.fclamp(h.t_v3, curv_raw, h.cv3(0.0, 0.0, 0.0), h.cv3(1.0, 1.0, 1.0))
+
+    final_hdr = hdr_total
+    final_hdr = sel3(h.op(OpIEqual, h.t_bool, geo_mode, h.cu(1)), clay_rgb, final_hdr)
+    final_hdr = sel3(h.op(OpIEqual, h.t_bool, geo_mode, h.cu(2)), norm_rgb, final_hdr)
+    final_hdr = sel3(h.op(OpIEqual, h.t_bool, geo_mode, h.cu(3)), slope_rgb, final_hdr)
+    final_hdr = sel3(h.op(OpIEqual, h.t_bool, geo_mode, h.cu(4)), curv_rgb, final_hdr)
+
+    out4 = h.v4(h.ext(h.t_f32, final_hdr, 0), h.ext(h.t_f32, final_hdr, 1), h.ext(h.t_f32, final_hdr, 2), h.cf(1.0))
     h.store(v_out, out4)
     b.inst(b.funcs, OpReturn)
     b.inst(b.funcs, OpFunctionEnd)

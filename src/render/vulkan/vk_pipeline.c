@@ -587,6 +587,78 @@ bool rmj_vk_pipelines_create(rmj_vk_backend* vk) {
                 }
             }
         }
+
+        /* GPU Compute Terrain Erosion Ping-Pong Pipeline (2 SSBOs, 2 sets, 32B PC) */
+        VkDescriptorSetLayoutBinding erode_bindings[2];
+        for (u32 b = 0; b < 2U; ++b) {
+            erode_bindings[b] = (VkDescriptorSetLayoutBinding){
+                .binding = b,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
+            };
+        }
+        VkDescriptorSetLayoutCreateInfo edlci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 2,
+            .pBindings = erode_bindings
+        };
+        if (vkCreateDescriptorSetLayout(vk->device, &edlci, NULL, &vk->erode_desc_layout) == VK_SUCCESS) {
+            VkDescriptorPoolSize eps = {
+                .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorCount = 4
+            };
+            VkDescriptorPoolCreateInfo epci = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                .maxSets = 2,
+                .poolSizeCount = 1,
+                .pPoolSizes = &eps
+            };
+            vkCreateDescriptorPool(vk->device, &epci, NULL, &vk->erode_desc_pool);
+            if (vk->erode_desc_pool) {
+                VkDescriptorSetLayout set_layouts[2] = {vk->erode_desc_layout, vk->erode_desc_layout};
+                VkDescriptorSetAllocateInfo edsai = {
+                    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                    .descriptorPool = vk->erode_desc_pool,
+                    .descriptorSetCount = 2,
+                    .pSetLayouts = set_layouts
+                };
+                vkAllocateDescriptorSets(vk->device, &edsai, vk->erode_desc_sets);
+            }
+            VkPushConstantRange epc = {
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                .offset = 0,
+                .size = sizeof(rmj_vec4) * 2U
+            };
+            VkPipelineLayoutCreateInfo eplci = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                .setLayoutCount = 1,
+                .pSetLayouts = &vk->erode_desc_layout,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &epc
+            };
+            if (vkCreatePipelineLayout(vk->device, &eplci, NULL, &vk->erode_layout) == VK_SUCCESS) {
+                VkShaderModule emod = create_shader_mod(vk->device, rmj_spv_get_terrain_erode_comp());
+                if (emod) {
+                    VkComputePipelineCreateInfo ecpci = {
+                        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                        .stage = {
+                            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                            .module = emod,
+                            .pName = "main"
+                        },
+                        .layout = vk->erode_layout
+                    };
+                    if (vkCreateComputePipelines(vk->device, VK_NULL_HANDLE, 1, &ecpci, NULL, &vk->erode_pipeline) == VK_SUCCESS) {
+                        RMJ_LOGI("vulkan", "Created GPU compute terrain erosion pipeline");
+                    } else {
+                        RMJ_LOGW("vulkan", "Failed to create GPU compute terrain erosion pipeline");
+                    }
+                    vkDestroyShaderModule(vk->device, emod, NULL);
+                }
+            }
+        }
     }
     return true;
 }
@@ -624,6 +696,10 @@ bool rmj_vk_backend_reload_frag_spv(rmj_vk_backend* vk, const u32* frag_words, s
 }
 
 void rmj_vk_pipelines_destroy(rmj_vk_backend* vk) {
+    if (vk->erode_pipeline) vkDestroyPipeline(vk->device, vk->erode_pipeline, NULL);
+    if (vk->erode_layout) vkDestroyPipelineLayout(vk->device, vk->erode_layout, NULL);
+    if (vk->erode_desc_pool) vkDestroyDescriptorPool(vk->device, vk->erode_desc_pool, NULL);
+    if (vk->erode_desc_layout) vkDestroyDescriptorSetLayout(vk->device, vk->erode_desc_layout, NULL);
     if (vk->pt_comp_pipeline) vkDestroyPipeline(vk->device, vk->pt_comp_pipeline, NULL);
     if (vk->pt_comp_layout) vkDestroyPipelineLayout(vk->device, vk->pt_comp_layout, NULL);
     if (vk->pt_comp_desc_pool) vkDestroyDescriptorPool(vk->device, vk->pt_comp_desc_pool, NULL);

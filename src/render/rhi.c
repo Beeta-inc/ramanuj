@@ -112,6 +112,7 @@ struct rmj_rhi {
     f32 csm_lambda;
     f32 csm_bias;
     bool use_legacy_raster_override;
+    rmj_geo_debug_mode geo_debug_mode;
 
     rmj_hiz_buffer hiz;
     rmj_cull_stats cull_stats;
@@ -804,6 +805,7 @@ bool rmj_rhi_end_frame(rmj_rhi* rhi) {
     fp.fog_density = rhi->fog_density;
     fp.cloud_coverage = rhi->cloud_coverage;
     fp.sky_time_sec = rhi->sky_time_sec;
+    fp.geo_debug_mode = rhi->geo_debug_mode;
 
     if (rhi->vk) return rmj_vk_backend_execute_frame(rhi->vk, &fp);
     if (rhi->gl) return rmj_gl_backend_execute_frame(rhi->gl, &fp);
@@ -1343,6 +1345,33 @@ bool rmj_rhi_dispatch_pathtrace(
     }
     if (rhi->gl) {
         return rmj_gl_pathtrace_dispatch(rhi->gl, desc, out_rgba8);
+    }
+    return false;
+}
+
+void rmj_rhi_set_geo_debug_mode(rmj_rhi* rhi, rmj_geo_debug_mode mode) {
+    if (!rhi) return;
+    rhi->geo_debug_mode = mode;
+}
+
+rmj_geo_debug_mode rmj_rhi_get_geo_debug_mode(const rmj_rhi* rhi) {
+    return rhi ? rhi->geo_debug_mode : RMJ_GEO_VIEW_LIT;
+}
+
+bool rmj_rhi_dispatch_terrain_erode(
+    rmj_rhi* rhi,
+    f32* io_heights,
+    const rmj_gpu_terrain_erode_desc* desc
+) {
+    if (!rhi || !io_heights || !desc || !rhi->caps.supports_compute ||
+        desc->grid_x == 0U || desc->grid_z == 0U) {
+        return false;
+    }
+    if (rhi->vk) {
+        return rmj_vk_terrain_erode_dispatch(rhi->vk, io_heights, desc);
+    }
+    if (rhi->gl) {
+        return rmj_gl_terrain_erode_dispatch(rhi->gl, io_heights, desc);
     }
     return false;
 }

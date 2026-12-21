@@ -472,6 +472,7 @@ def main():
     tm_f = compile_glsl_spv("tools/shaders/tonemap_sky.frag")
     ps_c = make_particle_sim_comp(SpvBuilder)
     pt_c = compile_glsl_spv("tools/shaders/bvh_pathtrace.comp")
+    te_c = compile_glsl_spv("tools/shaders/terrain_erode.comp")
 
     with open("tools/shaders/bvh_pathtrace.comp", "r") as f:
         pt_src = f.read()
@@ -479,6 +480,13 @@ def main():
         pt_gl_src = "#version 430 core\n#define RMJ_OPENGL 1" + pt_src[len("#version 450"):]
     else:
         pt_gl_src = pt_src
+
+    with open("tools/shaders/terrain_erode.comp", "r") as f:
+        te_src = f.read()
+    if te_src.startswith("#version 450"):
+        te_gl_src = "#version 430 core\n#define RMJ_OPENGL 1" + te_src[len("#version 450"):]
+    else:
+        te_gl_src = te_src
 
     def fmt_c_str(name, text):
         escaped_lines = []
@@ -517,6 +525,10 @@ def main():
 {fmt_arr("g_spv_pathtrace_comp", pt_c)}
 
 {fmt_c_str("g_glsl430_pathtrace_comp", pt_gl_src)}
+
+{fmt_arr("g_spv_terrain_erode_comp", te_c)}
+
+{fmt_c_str("g_glsl430_terrain_erode_comp", te_gl_src)}
 
 rmj_spv_blob rmj_spv_get_fullscreen_vert(void) {{
     return (rmj_spv_blob){{g_spv_fullscreen_vert, RMJ_ARRAY_COUNT(g_spv_fullscreen_vert), sizeof(g_spv_fullscreen_vert)}};
@@ -568,6 +580,14 @@ rmj_spv_blob rmj_spv_get_pathtrace_comp(void) {{
 
 const char* rmj_spv_get_pathtrace_glsl430(void) {{
     return g_glsl430_pathtrace_comp;
+}}
+
+rmj_spv_blob rmj_spv_get_terrain_erode_comp(void) {{
+    return (rmj_spv_blob){{g_spv_terrain_erode_comp, RMJ_ARRAY_COUNT(g_spv_terrain_erode_comp), sizeof(g_spv_terrain_erode_comp)}};
+}}
+
+const char* rmj_spv_get_terrain_erode_glsl430(void) {{
+    return g_glsl430_terrain_erode_comp;
 }}
 
 bool rmj_spv_load_file(const char* path, u32** out_words, size_t* out_byte_size) {{
