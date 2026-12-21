@@ -72,8 +72,7 @@ def make_particle_sim_comp(builder_cls):
     b.inst(b.annotations, OpDecorate, v_gid, DecBuiltIn, BuiltInGlobalInvocationId)
 
     # Function main
-    t_fn = b.id()
-    b.inst(b.types_consts, OpTypeFunction, t_fn, h.t_void)
+    t_fn = h.t_fn
     fn = b.id()
     b.inst(b.entry_points, OpEntryPoint, ExecGLCompute, fn, *encode_str("main"), v_gid)
     b.inst(b.exec_modes, OpExecutionMode, fn, ModeLocalSize, 64, 1, 1)
@@ -141,11 +140,20 @@ def make_particle_sim_comp(builder_cls):
     new_age = h.add(h.t_f32, age, dt)
     dead = h.op(OpFOrdGreaterThanEqual, h.t_bool, new_age, max_age)
 
+    lbl_dead = b.id()
     lbl_respawn = b.id()
+    lbl_stay_dead = b.id()
+    lbl_dead_done = b.id()
     lbl_step = b.id()
     lbl_done = b.id()
     b.inst(b.funcs, OpSelectionMerge, lbl_done, 0)
-    b.inst(b.funcs, OpBranchConditional, dead, lbl_respawn, lbl_step)
+    b.inst(b.funcs, OpBranchConditional, dead, lbl_dead, lbl_step)
+
+    # --- Dead branch: respawn only when emitter active (base_life > 0) ---
+    b.inst(b.funcs, OpLabel, lbl_dead)
+    can_respawn = h.op(OpFOrdGreaterThan, h.t_bool, base_life, h.cf(0.0))
+    b.inst(b.funcs, OpSelectionMerge, lbl_dead_done, 0)
+    b.inst(b.funcs, OpBranchConditional, can_respawn, lbl_respawn, lbl_stay_dead)
 
     # --- Respawn branch (deterministic GPU trig hash) ---
     def gpu_fract(x):
@@ -174,6 +182,14 @@ def make_particle_sim_comp(builder_cls):
     h.store(ptr_p, h.v4(npx, npy, npz, h.cf(0.0)))
     h.store(ptr_v, h.v4(nvx, nvy, nvz, nlife))
     h.store(ptr_c, h.v4(cr, cg, cb, base_size))
+    b.inst(b.funcs, OpBranch, lbl_dead_done)
+
+    # --- Stay dead when paused (base_life <= 0.0) ---
+    b.inst(b.funcs, OpLabel, lbl_stay_dead)
+    h.store(ptr_p, h.v4(px, py, pz, max_age))
+    b.inst(b.funcs, OpBranch, lbl_dead_done)
+
+    b.inst(b.funcs, OpLabel, lbl_dead_done)
     b.inst(b.funcs, OpBranch, lbl_done)
 
     # --- Integrate branch ---

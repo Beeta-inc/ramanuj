@@ -245,6 +245,9 @@ rmj_hdr_stats rmj_vk_backend_get_hdr_stats(const rmj_vk_backend* c_vk) {
     rmj_hdr_stats st = vk->last_hdr_stats;
     if (!vk->headless || !vk->hdr_color.handle || !vk->hdr_readback.handle) return st;
 
+    VkImageLayout cur_hdr = vk->hdr_color.layout;
+    if (cur_hdr == VK_IMAGE_LAYOUT_UNDEFINED) return st;
+
     vkWaitForFences(vk->device, 1, &vk->fence_frame, VK_TRUE, UINT64_MAX);
     vkResetCommandBuffer(vk->cmd_buf, 0);
 
@@ -253,9 +256,6 @@ rmj_hdr_stats rmj_vk_backend_get_hdr_stats(const rmj_vk_backend* c_vk) {
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
     };
     vkBeginCommandBuffer(vk->cmd_buf, &cbbi);
-
-    VkImageLayout cur_hdr = vk->hdr_color.layout;
-    if (cur_hdr == VK_IMAGE_LAYOUT_UNDEFINED) return st;
 
     VkImageMemoryBarrier to_src = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,

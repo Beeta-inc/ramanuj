@@ -516,6 +516,77 @@ bool rmj_vk_pipelines_create(rmj_vk_backend* vk) {
                 }
             }
         }
+
+        /* 6. GPU Compute SAH-BVH Raytracer / Progressive Path Tracer Pipeline */
+        VkDescriptorSetLayoutBinding ptbinds[6];
+        for (u32 i = 0; i < 6U; ++i) {
+            ptbinds[i] = (VkDescriptorSetLayoutBinding){
+                .binding = i,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorCount = 1,
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT
+            };
+        }
+        VkDescriptorSetLayoutCreateInfo ptdlci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 6,
+            .pBindings = ptbinds
+        };
+        if (vkCreateDescriptorSetLayout(vk->device, &ptdlci, NULL, &vk->pt_comp_desc_layout) == VK_SUCCESS) {
+            VkDescriptorPoolSize ptpps = {
+                .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorCount = 6
+            };
+            VkDescriptorPoolCreateInfo ptppci = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                .maxSets = 1,
+                .poolSizeCount = 1,
+                .pPoolSizes = &ptpps
+            };
+            vkCreateDescriptorPool(vk->device, &ptppci, NULL, &vk->pt_comp_desc_pool);
+            VkDescriptorSetAllocateInfo ptdsai = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = vk->pt_comp_desc_pool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &vk->pt_comp_desc_layout
+            };
+            if (vk->pt_comp_desc_pool) {
+                vkAllocateDescriptorSets(vk->device, &ptdsai, &vk->pt_comp_desc_set);
+            }
+            VkPushConstantRange ptpc = {
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                .offset = 0,
+                .size = sizeof(rmj_vec4) * 8U
+            };
+            VkPipelineLayoutCreateInfo ptplci = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                .setLayoutCount = 1,
+                .pSetLayouts = &vk->pt_comp_desc_layout,
+                .pushConstantRangeCount = 1,
+                .pPushConstantRanges = &ptpc
+            };
+            if (vkCreatePipelineLayout(vk->device, &ptplci, NULL, &vk->pt_comp_layout) == VK_SUCCESS) {
+                VkShaderModule ptmod = create_shader_mod(vk->device, rmj_spv_get_pathtrace_comp());
+                if (ptmod) {
+                    VkComputePipelineCreateInfo ptcpci = {
+                        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                        .stage = {
+                            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                            .module = ptmod,
+                            .pName = "main"
+                        },
+                        .layout = vk->pt_comp_layout
+                    };
+                    if (vkCreateComputePipelines(vk->device, VK_NULL_HANDLE, 1, &ptcpci, NULL, &vk->pt_comp_pipeline) == VK_SUCCESS) {
+                        RMJ_LOGI("vulkan", "Created GPU compute SAH-BVH path tracer pipeline");
+                    } else {
+                        RMJ_LOGW("vulkan", "Failed to create GPU compute path tracer pipeline");
+                    }
+                    vkDestroyShaderModule(vk->device, ptmod, NULL);
+                }
+            }
+        }
     }
     return true;
 }
@@ -553,6 +624,10 @@ bool rmj_vk_backend_reload_frag_spv(rmj_vk_backend* vk, const u32* frag_words, s
 }
 
 void rmj_vk_pipelines_destroy(rmj_vk_backend* vk) {
+    if (vk->pt_comp_pipeline) vkDestroyPipeline(vk->device, vk->pt_comp_pipeline, NULL);
+    if (vk->pt_comp_layout) vkDestroyPipelineLayout(vk->device, vk->pt_comp_layout, NULL);
+    if (vk->pt_comp_desc_pool) vkDestroyDescriptorPool(vk->device, vk->pt_comp_desc_pool, NULL);
+    if (vk->pt_comp_desc_layout) vkDestroyDescriptorSetLayout(vk->device, vk->pt_comp_desc_layout, NULL);
     if (vk->particle_pipeline) vkDestroyPipeline(vk->device, vk->particle_pipeline, NULL);
     if (vk->particle_layout) vkDestroyPipelineLayout(vk->device, vk->particle_layout, NULL);
     if (vk->particle_desc_pool) vkDestroyDescriptorPool(vk->device, vk->particle_desc_pool, NULL);

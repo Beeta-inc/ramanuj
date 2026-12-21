@@ -112,8 +112,7 @@ typedef struct rmj_vk_frame_ubo {
 } rmj_vk_frame_ubo;
 
 typedef struct rmj_vk_tonemap_pc {
-    f32 exposure;
-    i32 op;
+    rmj_vec4 p[6];
 } rmj_vk_tonemap_pc;
 
 struct rmj_vk_backend {
@@ -206,6 +205,15 @@ struct rmj_vk_backend {
     VkPipeline particle_pipeline;
     rmj_vk_buffer particle_ssbo;
     u32 particle_capacity;
+
+    /* GPU Compute SAH-BVH Raytrace / PathTrace Pipeline & SSBOs */
+    VkDescriptorSetLayout pt_comp_desc_layout;
+    VkDescriptorPool pt_comp_desc_pool;
+    VkDescriptorSet pt_comp_desc_set;
+    VkPipelineLayout pt_comp_layout;
+    VkPipeline pt_comp_pipeline;
+    rmj_vk_buffer pt_ssbos[6];
+    VkDeviceSize pt_ssbo_caps[6];
 
     /* Dynamic geometry buffers */
     rmj_vk_buffer vbo;

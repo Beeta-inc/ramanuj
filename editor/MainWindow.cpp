@@ -401,6 +401,7 @@ MainWindow::MainWindow(rmj_engine* engine, QWidget* parent)
     connect(cmdPShortcut, &QShortcut::activated, this, &MainWindow::onOpenCommandPalette);
 
     m_vfxManager = new rmj_ui::VfxSystemManager();
+    m_vfxManager->setRhi(rmj_engine_get_rhi(m_engine));
     m_viewport->setVfxManager(m_vfxManager);
 
     setupMenusAndToolbar();

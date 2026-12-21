@@ -216,6 +216,63 @@ rmj_vec3 rmj_rhi_eval_atmosphere(
     f32 time_sec
 );
 
+/* Backend-agnostic GPU Compute Particle Simulation */
+typedef struct rmj_gpu_particle {
+    f32 px, py, pz, age;
+    f32 vx, vy, vz, max_age;
+    f32 r, g, b, size;
+} rmj_gpu_particle;
+
+typedef struct rmj_gpu_particle_params {
+    f32 dt;
+    f32 sim_time;
+    f32 gravity;
+    f32 drag;
+    f32 vortex;
+    f32 bounce;
+    f32 count_f;
+    f32 floor_y;
+    f32 emitter_x, emitter_y, emitter_z, speed;
+    f32 spread, base_life, base_size, turbulence;
+} rmj_gpu_particle_params;
+
+bool rmj_rhi_supports_gpu_compute(const rmj_rhi* rhi);
+bool rmj_rhi_dispatch_particles(
+    rmj_rhi* rhi,
+    rmj_gpu_particle* io_particles,
+    u32 count,
+    const rmj_gpu_particle_params* params
+);
+
+/* Backend-agnostic GPU Compute SAH-BVH Raytracer / Progressive Path Tracer */
+typedef struct rmj_gpu_pt_dispatch_desc {
+    const rmj_bvh* bvh;
+    const rmj_material* materials;
+    u32 material_count;
+    const rmj_pt_light* lights;
+    u32 light_count;
+    rmj_pt_camera camera;
+    rmj_vec3 sun_dir;
+    rmj_vec3 sun_color;
+    f32 sun_intensity;
+    rmj_vec3 sky_sun_dir;
+    f32 fog_density;
+    f32 cloud_coverage;
+    f32 time_sec;
+    u32 width;
+    u32 height;
+    u32 sample_count; /* 1 = reset accumulation, >1 = progressive blend */
+    u32 max_bounces;
+    bool rt_direct_only;
+    bool bvh_dirty;
+} rmj_gpu_pt_dispatch_desc;
+
+bool rmj_rhi_dispatch_pathtrace(
+    rmj_rhi* rhi,
+    const rmj_gpu_pt_dispatch_desc* desc,
+    u8* out_rgba8
+);
+
 #ifdef __cplusplus
 }
 #endif

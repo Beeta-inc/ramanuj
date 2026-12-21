@@ -108,6 +108,9 @@ void rmj_vk_backend_destroy(rmj_vk_backend* vk) {
     if (vk->device) vkDeviceWaitIdle(vk->device);
 
     rmj_vk_rt_destroy_as(vk);
+    for (u32 i = 0; i < 6U; ++i) {
+        rmj_vk_buffer_destroy(vk, &vk->pt_ssbos[i]);
+    }
     rmj_vk_buffer_destroy(vk, &vk->particle_ssbo);
     rmj_vk_buffer_destroy(vk, &vk->vbo);
     rmj_vk_buffer_destroy(vk, &vk->ibo);
@@ -727,10 +730,8 @@ bool rmj_vk_backend_execute_frame(rmj_vk_backend* vk, const rmj_backend_frame_pa
         vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->tonemap_pipeline);
         vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->tonemap_layout,
                                 0, 1, &vk->tonemap_desc_set, 0, NULL);
-        rmj_vk_tonemap_pc tpc = {
-            .exposure = frame->exposure > 0.0f ? frame->exposure : 1.0f,
-            .op = (i32)frame->tonemap_op
-        };
+        rmj_vk_tonemap_pc tpc;
+        rmj_pack_tonemap_sky_params(frame, tpc.p);
         vkCmdPushConstants(vk->cmd_buf, vk->tonemap_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(tpc), &tpc);
         vkCmdDraw(vk->cmd_buf, 3, 1, 0, 0);
         vkCmdEndRenderPass(vk->cmd_buf);
@@ -884,4 +885,138 @@ bool rmj_vk_particles_dispatch(
 
 void rmj_vk_backend_invalidate_as(rmj_vk_backend* vk) {
     if (vk) vk->as_built = false;
+}
+
+_Static_assert(sizeof(rmj_bvh_node) == 32, "rmj_bvh_node must be 32 bytes for GPU std430");
+_Static_assert(sizeof(rmj_rt_triangle) == 100, "rmj_rt_triangle must be 100 bytes for GPU std430");
+
+static bool ensure_vk_pt_ssbo(
+    rmj_vk_backend* vk,
+    u32 binding,
+    VkDeviceSize req_bytes,
+    VkMemoryPropertyFlags mem_props,
+    bool* out_grown
+) {
+    VkDeviceSize need = req_bytes > 64 ? req_bytes : 64;
+    if (need <= vk->pt_ssbo_caps[binding] && vk->pt_ssbos[binding].handle) {
+        return true;
+    }
+    rmj_vk_buffer_destroy(vk, &vk->pt_ssbos[binding]);
+    VkDeviceSize alloc_bytes = need;
+    if (alloc_bytes < 4096) alloc_bytes = 4096;
+    if (!rmj_vk_buffer_create(vk, alloc_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                              mem_props, false, &vk->pt_ssbos[binding])) {
+        vk->pt_ssbo_caps[binding] = 0;
+        return false;
+    }
+    vk->pt_ssbo_caps[binding] = alloc_bytes;
+    VkDescriptorBufferInfo dbi = {
+        .buffer = vk->pt_ssbos[binding].handle,
+        .offset = 0,
+        .range = alloc_bytes
+    };
+    VkWriteDescriptorSet wds = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = vk->pt_comp_desc_set,
+        .dstBinding = binding,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &dbi
+    };
+    vkUpdateDescriptorSets(vk->device, 1, &wds, 0, NULL);
+    if (out_grown) *out_grown = true;
+    return true;
+}
+
+bool rmj_vk_pathtrace_dispatch(
+    rmj_vk_backend* vk,
+    const rmj_gpu_pt_dispatch_desc* desc,
+    u8* out_rgba8
+) {
+    if (!vk || !desc || !out_rgba8 || !vk->caps.supports_compute ||
+        !vk->pt_comp_pipeline || !vk->pt_comp_desc_set ||
+        desc->width == 0U || desc->height == 0U) {
+        return false;
+    }
+
+    vkWaitForFences(vk->device, 1, &vk->fence_frame, VK_TRUE, UINT64_MAX);
+
+    const VkMemoryPropertyFlags host_vis =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const rmj_bvh* bvh = desc->bvh;
+    const u32 node_cnt = bvh ? bvh->node_count : 0U;
+    const u32 tri_cnt = bvh ? bvh->tri_count : 0U;
+
+    const VkDeviceSize b_nodes = (VkDeviceSize)node_cnt * sizeof(rmj_bvh_node);
+    const VkDeviceSize b_idx   = (VkDeviceSize)tri_cnt * sizeof(u32);
+    const VkDeviceSize b_tris  = (VkDeviceSize)tri_cnt * sizeof(rmj_rt_triangle);
+    const VkDeviceSize b_ml    = (VkDeviceSize)(desc->material_count * 3U + desc->light_count * 2U) * sizeof(rmj_vec4);
+    const size_t px_cnt        = (size_t)desc->width * (size_t)desc->height;
+    const VkDeviceSize b_acc   = (VkDeviceSize)(px_cnt * sizeof(rmj_vec4));
+    const VkDeviceSize b_out   = (VkDeviceSize)(px_cnt * 4U);
+
+    bool bvh_grown = false;
+    if (!ensure_vk_pt_ssbo(vk, 0U, b_nodes, host_vis, &bvh_grown)) return false;
+    if (!ensure_vk_pt_ssbo(vk, 1U, b_idx, host_vis, &bvh_grown)) return false;
+    if (!ensure_vk_pt_ssbo(vk, 2U, b_tris, host_vis, &bvh_grown)) return false;
+    if (!ensure_vk_pt_ssbo(vk, 3U, b_ml, host_vis, NULL)) return false;
+    if (!ensure_vk_pt_ssbo(vk, 4U, b_acc, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL)) return false;
+    if (!ensure_vk_pt_ssbo(vk, 5U, b_out, host_vis, NULL)) return false;
+
+    if (desc->bvh_dirty || bvh_grown) {
+        if (bvh && node_cnt > 0U && bvh->nodes && vk->pt_ssbos[0].alloc.mapped) {
+            memcpy(vk->pt_ssbos[0].alloc.mapped, bvh->nodes, (size_t)b_nodes);
+        }
+        if (bvh && tri_cnt > 0U && bvh->tri_indices && vk->pt_ssbos[1].alloc.mapped) {
+            memcpy(vk->pt_ssbos[1].alloc.mapped, bvh->tri_indices, (size_t)b_idx);
+        }
+        if (bvh && tri_cnt > 0U && bvh->tris && vk->pt_ssbos[2].alloc.mapped) {
+            memcpy(vk->pt_ssbos[2].alloc.mapped, bvh->tris, (size_t)b_tris);
+        }
+    }
+    if (b_ml > 0U && vk->pt_ssbos[3].alloc.mapped) {
+        rmj_pack_pt_ml_data(desc, (rmj_vec4*)vk->pt_ssbos[3].alloc.mapped);
+    }
+
+    rmj_vec4 pc[8];
+    rmj_pack_pt_push_constants(desc, pc);
+
+    vkResetCommandBuffer(vk->cmd_buf, 0);
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    vkBeginCommandBuffer(vk->cmd_buf, &cbbi);
+
+    vkCmdBindPipeline(vk->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pt_comp_pipeline);
+    vkCmdBindDescriptorSets(vk->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pt_comp_layout,
+                            0, 1, &vk->pt_comp_desc_set, 0, NULL);
+    vkCmdPushConstants(vk->cmd_buf, vk->pt_comp_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdDispatch(vk->cmd_buf, (desc->width + 7U) / 8U, (desc->height + 7U) / 8U, 1U);
+
+    VkBufferMemoryBarrier bar = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = vk->pt_ssbos[5].handle,
+        .offset = 0,
+        .size = b_out
+    };
+    vkCmdPipelineBarrier(vk->cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &bar, 0, NULL);
+    vkEndCommandBuffer(vk->cmd_buf);
+
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &vk->cmd_buf
+    };
+    if (vkQueueSubmit(vk->graphics_queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+    vkQueueWaitIdle(vk->graphics_queue);
+
+    if (!vk->pt_ssbos[5].alloc.mapped) return false;
+    memcpy(out_rgba8, vk->pt_ssbos[5].alloc.mapped, (size_t)b_out);
+    return true;
 }

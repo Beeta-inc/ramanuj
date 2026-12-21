@@ -40,6 +40,19 @@ bool rmj_gl_backend_readback_rgba8(rmj_gl_backend* gl, u8* out_rgba8, u32 width,
 rmj_hdr_stats rmj_gl_backend_get_hdr_stats(const rmj_gl_backend* gl);
 bool rmj_gl_backend_reload_frag_glsl(rmj_gl_backend* gl, const char* frag_glsl_src);
 
+bool rmj_gl_particles_dispatch(
+    rmj_gl_backend* gl,
+    rmj_gpu_particle* io_particles,
+    u32 count,
+    const rmj_gpu_particle_params* params
+);
+
+bool rmj_gl_pathtrace_dispatch(
+    rmj_gl_backend* gl,
+    const rmj_gpu_pt_dispatch_desc* desc,
+    u8* out_rgba8
+);
+
 #ifdef __cplusplus
 }
 #endif

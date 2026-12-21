@@ -58,6 +58,7 @@ struct rmj_rhi {
 
     rmj_bvh bvh;
     bool bvh_ready;
+    bool gpu_bvh_dirty;
     rmj_pathtracer pt;
     rmj_pt_camera last_cam;
 
@@ -215,6 +216,7 @@ static void skin_vertex_for_bvh(
 static void rebuild_scene_bvh(rmj_rhi* rhi, const rmj_render_scene* scene, bool reset_pt) {
     rmj_bvh_destroy(&rhi->bvh);
     rhi->bvh_ready = false;
+    rhi->gpu_bvh_dirty = true;
     if (!scene || scene->mesh_count == 0 || scene->instance_count == 0) return;
 
     u32 total_tris = 0;
@@ -790,6 +792,18 @@ bool rmj_rhi_end_frame(rmj_rhi* rhi) {
     fp.mode = rhi->mode;
     fp.pt_rgba8_if_fallback = pt_buf;
     fp.use_legacy_raster_override = rhi->use_legacy_raster_override;
+    fp.sky_enabled = rhi->sky_composite_ready && (rhi->mode == RMJ_RENDER_RASTER);
+    fp.sky_cam_fwd = rhi->sky_cam_fwd;
+    fp.sky_cam_right = rhi->sky_cam_right;
+    fp.sky_cam_up = rhi->sky_cam_up;
+    fp.sky_tan_half_fov = rhi->sky_tan_half_fov;
+    fp.sky_aspect = rhi->sky_aspect;
+    fp.sky_sun_dir = rmj_v3_len_sq(rhi->sky_sun_dir) > 1e-6f ? rhi->sky_sun_dir : rhi->sun_dir;
+    fp.sky_sun_color = rhi->sun_color;
+    fp.sky_sun_intensity = rhi->sun_intensity;
+    fp.fog_density = rhi->fog_density;
+    fp.cloud_coverage = rhi->cloud_coverage;
+    fp.sky_time_sec = rhi->sky_time_sec;
 
     if (rhi->vk) return rmj_vk_backend_execute_frame(rhi->vk, &fp);
     if (rhi->gl) return rmj_gl_backend_execute_frame(rhi->gl, &fp);
@@ -930,13 +944,44 @@ bool rmj_rhi_render_frame(rmj_rhi* rhi, const rmj_render_scene* scene) {
             rhi->last_cam = scene->camera;
         }
         bool rt_only = (rhi->mode == RMJ_RENDER_RAYTRACE);
-        rmj_pathtracer_set_textures(&rhi->pt, scene->textures, scene->texture_count);
-        rmj_pathtracer_render_sample(
-            &rhi->pt, &rhi->bvh,
-            scene->materials, scene->material_count,
-            scene->lights, scene->light_count,
-            &scene->camera, rt_only
-        );
+        bool dispatched_gpu = false;
+        if (rmj_rhi_supports_gpu_compute(rhi) && rhi->pt.rgba8_out) {
+            rmj_gpu_pt_dispatch_desc ptd = {
+                .bvh = &rhi->bvh,
+                .materials = scene->materials,
+                .material_count = scene->material_count,
+                .lights = scene->lights,
+                .light_count = scene->light_count,
+                .camera = scene->camera,
+                .sun_dir = rhi->sun_dir,
+                .sun_color = rhi->sun_color,
+                .sun_intensity = rhi->sun_intensity,
+                .sky_sun_dir = rhi->sky_sun_dir,
+                .fog_density = rhi->fog_density,
+                .cloud_coverage = rhi->cloud_coverage,
+                .time_sec = rhi->sky_time_sec,
+                .width = rhi->pt.width,
+                .height = rhi->pt.height,
+                .sample_count = rhi->pt.sample_count + 1U,
+                .max_bounces = rhi->pt.max_bounces,
+                .rt_direct_only = rt_only,
+                .bvh_dirty = rhi->gpu_bvh_dirty
+            };
+            if (rmj_rhi_dispatch_pathtrace(rhi, &ptd, rhi->pt.rgba8_out)) {
+                rhi->pt.sample_count++;
+                rhi->gpu_bvh_dirty = false;
+                dispatched_gpu = true;
+            }
+        }
+        if (!dispatched_gpu) {
+            rmj_pathtracer_set_textures(&rhi->pt, scene->textures, scene->texture_count);
+            rmj_pathtracer_render_sample(
+                &rhi->pt, &rhi->bvh,
+                scene->materials, scene->material_count,
+                scene->lights, scene->light_count,
+                &scene->camera, rt_only
+            );
+        }
         rhi->pending_pt_buf = rhi->pt.rgba8_out;
         if (rhi->vk) {
             /* Keep hardware BLAS/TLAS synchronized in Vulkan when RT/PT is active */
@@ -1191,72 +1236,13 @@ rmj_vec3 rmj_rhi_eval_atmosphere(
     return col;
 }
 
-static void composite_sky_over_rgba8(const rmj_rhi* rhi, u8* rgba, u32 w, u32 h) {
-    if (!rhi || !rgba || !rhi->sky_composite_ready || w == 0 || h == 0) return;
-    f32 exp_v = rhi->exposure > 0.0f ? rhi->exposure : 1.0f;
-    f32 tan_hf = rhi->sky_tan_half_fov;
-    f32 aspect = rhi->sky_aspect;
-    rmj_vec3 fwd = rhi->sky_cam_fwd;
-    rmj_vec3 right = rhi->sky_cam_right;
-    rmj_vec3 up = rhi->sky_cam_up;
-    rmj_vec3 sdir = rmj_v3_len_sq(rhi->sky_sun_dir) > 1e-6f ? rhi->sky_sun_dir : rhi->sun_dir;
-
-    for (u32 y = 0; y < h; ++y) {
-        f32 ndc_y = 1.0f - 2.0f * (((f32)y + 0.5f) / (f32)h);
-        rmj_vec3 up_term = rmj_v3_scale(up, ndc_y * tan_hf);
-        u8* row = rgba + ((size_t)y * (size_t)w * 4U);
-        for (u32 x = 0; x < w; ++x) {
-            u8* px = row + (size_t)x * 4U;
-            if (px[3] >= 128U) continue;
-            f32 ndc_x = 2.0f * (((f32)x + 0.5f) / (f32)w) - 1.0f;
-            rmj_vec3 r_term = rmj_v3_scale(right, ndc_x * tan_hf * aspect);
-            rmj_vec3 rdir = rmj_v3_norm(rmj_v3_add(fwd, rmj_v3_add(r_term, up_term)));
-            rmj_vec3 hdr = rmj_rhi_eval_atmosphere(
-                rdir, sdir, rhi->sun_color, rhi->sun_intensity,
-                rhi->fog_density, rhi->cloud_coverage, rhi->sky_time_sec
-            );
-            rmj_vec3 out_rgb;
-            if (rhi->tonemap_op == RMJ_TONEMAP_NONE) {
-                out_rgb = rmj_v3(RMJ_CLAMP(hdr.x, 0.0f, 1.0f), RMJ_CLAMP(hdr.y, 0.0f, 1.0f), RMJ_CLAMP(hdr.z, 0.0f, 1.0f));
-            } else {
-                rmj_vec3 hv = rmj_v3_scale(rmj_v3(RMJ_MAX(hdr.x, 0.0f), RMJ_MAX(hdr.y, 0.0f), RMJ_MAX(hdr.z, 0.0f)), exp_v);
-                rmj_vec3 tm;
-                if (rhi->tonemap_op == RMJ_TONEMAP_REINHARD) {
-                    tm = rmj_v3(hv.x / (1.0f + hv.x), hv.y / (1.0f + hv.y), hv.z / (1.0f + hv.z));
-                } else {
-                    const f32 a = 2.51f, b = 0.03f, c = 2.43f, d_ = 0.59f, e = 0.14f;
-                    tm = rmj_v3(
-                        RMJ_CLAMP((hv.x * (a * hv.x + b)) / (hv.x * (c * hv.x + d_) + e), 0.0f, 1.0f),
-                        RMJ_CLAMP((hv.y * (a * hv.y + b)) / (hv.y * (c * hv.y + d_) + e), 0.0f, 1.0f),
-                        RMJ_CLAMP((hv.z * (a * hv.z + b)) / (hv.z * (c * hv.z + d_) + e), 0.0f, 1.0f)
-                    );
-                }
-                const f32 inv_g = 1.0f / 2.2f;
-                out_rgb = rmj_v3(
-                    powf(RMJ_MAX(tm.x, 1e-6f), inv_g),
-                    powf(RMJ_MAX(tm.y, 1e-6f), inv_g),
-                    powf(RMJ_MAX(tm.z, 1e-6f), inv_g)
-                );
-            }
-            px[0] = (u8)RMJ_CLAMP((int)(out_rgb.x * 255.0f + 0.5f), 0, 255);
-            px[1] = (u8)RMJ_CLAMP((int)(out_rgb.y * 255.0f + 0.5f), 0, 255);
-            px[2] = (u8)RMJ_CLAMP((int)(out_rgb.z * 255.0f + 0.5f), 0, 255);
-            px[3] = 255U;
-        }
-    }
-}
-
 const u8* rmj_rhi_get_framebuffer_rgba8(const rmj_rhi* rhi, u32* out_w, u32* out_h) {
     if (!rhi) return NULL;
     if (rhi->mode == RMJ_RENDER_RASTER && rhi->pt.rgba8_out) {
-        bool ok = false;
         if (rhi->vk) {
-            ok = rmj_vk_backend_readback_rgba8(rhi->vk, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
+            rmj_vk_backend_readback_rgba8(rhi->vk, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
         } else if (rhi->gl) {
-            ok = rmj_gl_backend_readback_rgba8(rhi->gl, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
-        }
-        if (ok) {
-            composite_sky_over_rgba8(rhi, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
+            rmj_gl_backend_readback_rgba8(rhi->gl, rhi->pt.rgba8_out, rhi->pt.width, rhi->pt.height);
         }
     }
     if (out_w) *out_w = rhi->pt.width;
@@ -1320,4 +1306,43 @@ void rmj_rhi_set_sky_params(rmj_rhi* rhi, rmj_vec3 visual_sun_dir, f32 fog_densi
     rhi->cloud_coverage = RMJ_CLAMP(cloud_coverage, 0.0f, 1.0f);
     rhi->sky_time_sec = time_sec;
     rmj_pathtracer_set_sky(&rhi->pt, rhi->sky_sun_dir, rhi->fog_density, rhi->cloud_coverage, rhi->sky_time_sec);
+}
+
+bool rmj_rhi_supports_gpu_compute(const rmj_rhi* rhi) {
+    return rhi ? rhi->caps.supports_compute : false;
+}
+
+bool rmj_rhi_dispatch_particles(
+    rmj_rhi* rhi,
+    rmj_gpu_particle* io_particles,
+    u32 count,
+    const rmj_gpu_particle_params* params
+) {
+    if (!rhi || !io_particles || !params || count == 0U || !rhi->caps.supports_compute) {
+        return false;
+    }
+    if (rhi->vk) {
+        return rmj_vk_particles_dispatch(rhi->vk, io_particles, count, params);
+    }
+    if (rhi->gl) {
+        return rmj_gl_particles_dispatch(rhi->gl, io_particles, count, params);
+    }
+    return false;
+}
+
+bool rmj_rhi_dispatch_pathtrace(
+    rmj_rhi* rhi,
+    const rmj_gpu_pt_dispatch_desc* desc,
+    u8* out_rgba8
+) {
+    if (!rhi || !desc || !out_rgba8 || !rhi->caps.supports_compute) {
+        return false;
+    }
+    if (rhi->vk) {
+        return rmj_vk_pathtrace_dispatch(rhi->vk, desc, out_rgba8);
+    }
+    if (rhi->gl) {
+        return rmj_gl_pathtrace_dispatch(rhi->gl, desc, out_rgba8);
+    }
+    return false;
 }

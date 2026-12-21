@@ -23,6 +23,7 @@
 #include "StudioIcons.hpp"
 #include "StudioWidgets.hpp"
 #include "ramanuj/core/types.h"
+#include "ramanuj/render/rhi.h"
 
 namespace rmj_ui {
 
@@ -70,6 +71,10 @@ struct VfxEmitter {
  */
 class VfxSystemManager {
 public:
+    void setRhi(rmj_rhi* rhi) { m_rhi = rhi; }
+    rmj_rhi* rhi() const { return m_rhi; }
+    bool usingGpuCompute() const { return rmj_rhi_supports_gpu_compute(m_rhi); }
+
     int addPresetEmitter(const QString& presetId, rmj_vec3 pos) {
         VfxEmitter em;
         em.pos = pos;
@@ -170,8 +175,69 @@ public:
     void step(float dt) {
         dt = RMJ_CLAMP(dt, 0.001f, 0.05f);
         m_simTime += dt;
+        const bool useGpu = rmj_rhi_supports_gpu_compute(m_rhi);
         for (int i = 0; i < (int)m_emitters.size(); ++i) {
             VfxEmitter& em = m_emitters[i];
+            if (useGpu && !em.particles.empty()) {
+                size_t count = em.particles.size();
+                m_gpuScratch.resize(count);
+                const float r0 = (float)em.startColor.redF();
+                const float g0 = (float)em.startColor.greenF();
+                const float b0 = (float)em.startColor.blueF();
+                for (size_t k = 0; k < count; ++k) {
+                    const VfxParticle& pt = em.particles[k];
+                    m_gpuScratch[k] = rmj_gpu_particle{
+                        pt.pos.x, pt.pos.y, pt.pos.z, pt.age,
+                        pt.vel.x, pt.vel.y, pt.vel.z, pt.maxAge,
+                        r0, g0, b0, pt.size
+                    };
+                }
+                rmj_gpu_particle_params gp{};
+                gp.dt = dt;
+                gp.sim_time = m_simTime;
+                gp.gravity = em.gravity;
+                gp.drag = em.drag;
+                gp.vortex = em.vortexStrength;
+                gp.bounce = em.groundBounce;
+                gp.count_f = (float)count;
+                gp.floor_y = 0.05f;
+                gp.emitter_x = em.pos.x;
+                gp.emitter_y = em.pos.y;
+                gp.emitter_z = em.pos.z;
+                gp.speed = em.speed;
+                gp.spread = em.spread;
+                gp.base_life = em.active ? em.lifetime : 0.0f;
+                gp.base_size = em.baseSize;
+                gp.turbulence = em.turbulence;
+                if (rmj_rhi_dispatch_particles(m_rhi, m_gpuScratch.data(), (u32)count, &gp)) {
+                    for (size_t k = 0; k < count;) {
+                        const rmj_gpu_particle& out = m_gpuScratch[k];
+                        if (out.age >= out.max_age) {
+                            em.particles[k] = em.particles.back();
+                            em.particles.pop_back();
+                            m_gpuScratch[k] = m_gpuScratch[count - 1];
+                            --count;
+                            continue;
+                        }
+                        VfxParticle& dst = em.particles[k];
+                        dst.pos = rmj_v3(out.px, out.py, out.pz);
+                        dst.age = out.age;
+                        dst.vel = rmj_v3(out.vx, out.vy, out.vz);
+                        dst.maxAge = out.max_age;
+                        dst.size = out.size;
+                        ++k;
+                    }
+                    if (em.active && em.spawnRate > 0.1f && em.particles.size() < 480) {
+                        em.spawnAccum += em.spawnRate * dt;
+                        int n = (int)em.spawnAccum;
+                        if (n > 0) {
+                            em.spawnAccum -= (float)n;
+                            burstEmitter(i, std::min(n, 12));
+                        }
+                    }
+                    continue;
+                }
+            }
             for (size_t k = 0; k < em.particles.size();) {
                 VfxParticle& pt = em.particles[k];
                 pt.age += dt;
@@ -254,6 +320,8 @@ private:
     }
 
     std::vector<VfxEmitter> m_emitters;
+    std::vector<rmj_gpu_particle> m_gpuScratch;
+    rmj_rhi* m_rhi = nullptr;
     u32 m_nextId = 1;
     u32 m_rng = 0x9E3779B9U;
     float m_simTime = 0.0f;
@@ -302,16 +370,18 @@ protected:
         p.drawText(sysBox.adjusted(8, 2, -6, -64), Qt::AlignVCenter, "Ramanuj Particle FX");
         p.setFont(sf);
         p.setPen(QColor(185, 205, 228));
+        const bool gpuCompute = (m_mgr && m_mgr->usingGpuCompute());
         p.drawText(sysBox.adjusted(8, 28, -8, -8), Qt::TextWordWrap,
-                   QString("Sim Target: CPU Overlay\nEmitters: %1\nLive Particles: %2")
+                   QString("Sim Target: %1\nEmitters: %2\nLive Particles: %3")
+                       .arg(gpuCompute ? "GPU Compute" : "CPU Fallback")
                        .arg(m_mgr ? m_mgr->emitters().size() : 0)
                        .arg(m_mgr ? m_mgr->totalParticles() : 0));
 
         if (!m_mgr || m_mgr->emitters().empty()) {
             p.setPen(QColor(148, 163, 184));
             p.drawText(rect().adjusted(210, 0, -20, 0), Qt::AlignCenter,
-                       "Click '+ Spawn VFX' on the left to add a CPU Particle Emitter.\n"
-                       "Active emitters render as an additive overlay in the Viewport.");
+                       "Click '+ Spawn VFX' on the left to add a Particle Emitter.\n"
+                       "Active emitters simulate on GPU Compute and render in the Viewport.");
             return;
         }
 

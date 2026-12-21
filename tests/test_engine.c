@@ -1351,6 +1351,190 @@ static int test_y2_h2_mesh_import_and_skinning(void) {
     return 0;
 }
 
+static int test_gpu_compute_acceleration(void) {
+    rmj_rhi_desc vk_d = {
+        .backend = RMJ_BACKEND_VULKAN,
+        .width = 64,
+        .height = 64,
+        .tonemap = RMJ_TONEMAP_ACES_FILMIC,
+        .exposure = 1.0f,
+        .pt_max_bounces = 4
+    };
+    rmj_rhi_desc gl_d = vk_d;
+    gl_d.backend = RMJ_BACKEND_OPENGL;
+
+    rmj_rhi* vk_rhi = rmj_rhi_create(&vk_d);
+    rmj_rhi* gl_rhi = rmj_rhi_create(&gl_d);
+    TEST_ASSERT(vk_rhi != NULL && gl_rhi != NULL);
+    TEST_ASSERT(rmj_rhi_supports_gpu_compute(vk_rhi));
+    TEST_ASSERT(rmj_rhi_supports_gpu_compute(gl_rhi));
+
+    /* 1. GPU Compute Particles: integrate + bounce + respawn + paused-no-respawn + VK/GL parity */
+    rmj_gpu_particle vk_pts[16];
+    rmj_gpu_particle gl_pts[16];
+    for (u32 i = 0; i < 16U; ++i) {
+        vk_pts[i] = (rmj_gpu_particle){
+            .px = (f32)i * 0.1f, .py = (i == 1U) ? 0.06f : 1.2f, .pz = 0.25f,
+            .age = (i == 2U || i == 3U) ? 0.99f : 0.20f,
+            .vx = 0.5f, .vy = (i == 1U) ? -2.0f : 0.1f, .vz = -0.3f,
+            .max_age = 1.0f,
+            .r = 1.0f, .g = 0.6f, .b = 0.2f, .size = 0.2f
+        };
+    }
+    memcpy(gl_pts, vk_pts, sizeof(vk_pts));
+
+    rmj_gpu_particle_params pp = {
+        .dt = 0.02f, .sim_time = 2.5f, .gravity = -9.8f, .drag = 0.15f,
+        .vortex = 1.8f, .bounce = 0.6f, .count_f = 16.0f, .floor_y = 0.05f,
+        .emitter_x = 0.0f, .emitter_y = 1.5f, .emitter_z = 0.0f, .speed = 2.5f,
+        .spread = 0.8f, .base_life = 1.5f, .base_size = 0.25f, .turbulence = 0.5f
+    };
+    TEST_ASSERT(rmj_rhi_dispatch_particles(vk_rhi, vk_pts, 16U, &pp));
+    TEST_ASSERT(rmj_rhi_dispatch_particles(gl_rhi, gl_pts, 16U, &pp));
+
+    /* Alive particle advanced, bounce clamped to floor_y with positive vy, expired particle respawned */
+    TEST_ASSERT(fabsf(vk_pts[0].age - 0.22f) < 1e-4f);
+    TEST_ASSERT(fabsf(vk_pts[1].py - 0.05f) < 1e-4f && vk_pts[1].vy > 0.5f);
+    TEST_ASSERT(vk_pts[2].age == 0.0f && vk_pts[2].max_age >= 0.15f);
+
+    f32 max_p_diff = 0.0f;
+    for (u32 i = 0; i < 16U; ++i) {
+        max_p_diff = RMJ_MAX(max_p_diff, fabsf(vk_pts[i].px - gl_pts[i].px));
+        max_p_diff = RMJ_MAX(max_p_diff, fabsf(vk_pts[i].py - gl_pts[i].py));
+        max_p_diff = RMJ_MAX(max_p_diff, fabsf(vk_pts[i].pz - gl_pts[i].pz));
+        max_p_diff = RMJ_MAX(max_p_diff, fabsf(vk_pts[i].age - gl_pts[i].age));
+    }
+    TEST_ASSERT(max_p_diff < 1e-3f);
+
+    /* Paused emitter (base_life <= 0) must clamp expired particle age to max_age without respawning */
+    vk_pts[3].age = 0.99f;
+    vk_pts[3].max_age = 1.0f;
+    vk_pts[3].px = 7.75f;
+    gl_pts[3] = vk_pts[3];
+    pp.base_life = 0.0f;
+    TEST_ASSERT(rmj_rhi_dispatch_particles(vk_rhi, vk_pts, 16U, &pp));
+    TEST_ASSERT(rmj_rhi_dispatch_particles(gl_rhi, gl_pts, 16U, &pp));
+    TEST_ASSERT(fabsf(vk_pts[3].age - vk_pts[3].max_age) < 1e-5f);
+    TEST_ASSERT(fabsf(vk_pts[3].px - 7.75f) < 1e-5f);
+    TEST_ASSERT(fabsf(gl_pts[3].age - gl_pts[3].max_age) < 1e-5f);
+
+    /* 2. GPU Atmospheric Sky Composite Parity + GPU Compute SAH-BVH PathTracer Parity */
+    rmj_vertex cube_v[8] = {
+        { .pos = {-0.5f, -0.5f,  0.5f}, .normal = {-0.577f, -0.577f,  0.577f}, .uv = {0, 0}, .color = {1, 1, 1, 1} },
+        { .pos = { 0.5f, -0.5f,  0.5f}, .normal = { 0.577f, -0.577f,  0.577f}, .uv = {1, 0}, .color = {1, 1, 1, 1} },
+        { .pos = { 0.5f,  0.5f,  0.5f}, .normal = { 0.577f,  0.577f,  0.577f}, .uv = {1, 1}, .color = {1, 1, 1, 1} },
+        { .pos = {-0.5f,  0.5f,  0.5f}, .normal = {-0.577f,  0.577f,  0.577f}, .uv = {0, 1}, .color = {1, 1, 1, 1} },
+        { .pos = {-0.5f, -0.5f, -0.5f}, .normal = {-0.577f, -0.577f, -0.577f}, .uv = {0, 0}, .color = {1, 1, 1, 1} },
+        { .pos = { 0.5f, -0.5f, -0.5f}, .normal = { 0.577f, -0.577f, -0.577f}, .uv = {1, 0}, .color = {1, 1, 1, 1} },
+        { .pos = { 0.5f,  0.5f, -0.5f}, .normal = { 0.577f,  0.577f, -0.577f}, .uv = {1, 1}, .color = {1, 1, 1, 1} },
+        { .pos = {-0.5f,  0.5f, -0.5f}, .normal = {-0.577f,  0.577f, -0.577f}, .uv = {0, 1}, .color = {1, 1, 1, 1} }
+    };
+    u32 cube_i[36] = {
+        0, 1, 2,  0, 2, 3, /* +Z */
+        5, 4, 7,  5, 7, 6, /* -Z */
+        4, 0, 3,  4, 3, 7, /* -X */
+        1, 5, 6,  1, 6, 2, /* +X */
+        3, 2, 6,  3, 6, 7, /* +Y */
+        4, 5, 1,  4, 1, 0  /* -Y */
+    };
+    rmj_vertex floor_v[4] = {
+        { .pos = {-6.0f, 0.0f, -6.0f}, .normal = {0, 1, 0}, .uv = {0, 0}, .color = {1, 1, 1, 1} },
+        { .pos = { 6.0f, 0.0f, -6.0f}, .normal = {0, 1, 0}, .uv = {1, 0}, .color = {1, 1, 1, 1} },
+        { .pos = { 6.0f, 0.0f,  6.0f}, .normal = {0, 1, 0}, .uv = {1, 1}, .color = {1, 1, 1, 1} },
+        { .pos = {-6.0f, 0.0f,  6.0f}, .normal = {0, 1, 0}, .uv = {0, 1}, .color = {1, 1, 1, 1} }
+    };
+    u32 floor_i[6] = { 0, 2, 1, 0, 3, 2 };
+    rmj_render_mesh meshes[2] = {
+        { .vertices = cube_v,  .vertex_count = 8U, .indices = cube_i,  .index_count = 36U },
+        { .vertices = floor_v, .vertex_count = 4U, .indices = floor_i, .index_count = 6U  }
+    };
+    rmj_material mats[3];
+    memset(mats, 0, sizeof(mats));
+    mats[0].albedo = rmj_v3(0.55f, 0.58f, 0.62f); mats[0].roughness = 0.85f; mats[0].ior = 1.5f;
+    mats[1].albedo = rmj_v3(0.92f, 0.96f, 1.0f);  mats[1].roughness = 0.08f; mats[1].ior = 1.52f; mats[1].transmission = 0.85f;
+    mats[2].albedo = rmj_v3(0.95f, 0.72f, 0.28f); mats[2].roughness = 0.25f; mats[2].metallic = 0.9f; mats[2].emission = rmj_v3(0.6f, 0.35f, 0.1f); mats[2].ior = 1.5f;
+
+    rmj_render_instance insts[3] = {
+        { .mesh_id = 1, .material_id = 0, .transform = rmj_mat4_identity(), .tint = rmj_v4(1, 1, 1, 1) },
+        { .mesh_id = 0, .material_id = 1, .transform = rmj_mat4_translate(rmj_v3(-0.9f, 0.55f, 0.0f)), .tint = rmj_v4(1, 1, 1, 1) },
+        { .mesh_id = 0, .material_id = 2, .transform = rmj_mat4_translate(rmj_v3( 0.9f, 0.55f, 0.0f)), .tint = rmj_v4(1, 1, 1, 1) }
+    };
+    rmj_pt_light lgt = { .pos = rmj_v3(0.0f, 3.0f, 1.5f), .radius = 0.25f, .color = rmj_v3(1.0f, 0.95f, 0.85f), .intensity = 4.0f };
+    rmj_vec3 eye = rmj_v3(0.0f, 1.7f, 4.2f);
+    rmj_vec3 tgt = rmj_v3(0.0f, 0.5f, 0.0f);
+    rmj_vec3 up  = rmj_v3(0.0f, 1.0f, 0.0f);
+    rmj_vec3 fwd = rmj_v3_norm(rmj_v3_sub(tgt, eye));
+    rmj_vec3 rgt = rmj_v3_norm(rmj_v3_cross(fwd, up));
+    rmj_vec3 cup = rmj_v3_cross(rgt, fwd);
+    rmj_render_scene sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.camera = (rmj_pt_camera){ eye, fwd, rgt, cup, 55.0f * (RMJ_PI / 180.0f), 1.0f };
+    sc.view = rmj_mat4_look_at(eye, tgt, up);
+    sc.proj = rmj_mat4_perspective(sc.camera.fov_y_rad, 1.0f, 0.1f, 200.0f);
+    sc.meshes = meshes; sc.mesh_count = 2;
+    sc.instances = insts; sc.instance_count = 3;
+    sc.materials = mats; sc.material_count = 3;
+    sc.lights = &lgt; sc.light_count = 1;
+    sc.scene_dirty = true;
+
+    rmj_rhi_set_sky_params(vk_rhi, rmj_v3_norm(rmj_v3(0.35f, 0.55f, -0.75f)), 0.25f, 0.45f, 4.0f);
+    rmj_rhi_set_sky_params(gl_rhi, rmj_v3_norm(rmj_v3(0.35f, 0.55f, -0.75f)), 0.25f, 0.45f, 4.0f);
+    rmj_rhi_set_sun(vk_rhi, rmj_v3_norm(rmj_v3(0.35f, 0.55f, -0.75f)), rmj_v3(1.0f, 0.95f, 0.88f), 2.8f);
+    rmj_rhi_set_sun(gl_rhi, rmj_v3_norm(rmj_v3(0.35f, 0.55f, -0.75f)), rmj_v3(1.0f, 0.95f, 0.88f), 2.8f);
+
+    /* GPU Sky Raster parity */
+    rmj_rhi_set_mode(vk_rhi, RMJ_RENDER_RASTER);
+    rmj_rhi_set_mode(gl_rhi, RMJ_RENDER_RASTER);
+    TEST_ASSERT(rmj_rhi_render_frame(vk_rhi, &sc));
+    TEST_ASSERT(rmj_rhi_render_frame(gl_rhi, &sc));
+    u8 vk_sky[64 * 64 * 4], gl_sky[64 * 64 * 4];
+    const u8* vk_fb = rmj_rhi_get_framebuffer_rgba8(vk_rhi, NULL, NULL);
+    const u8* gl_fb = rmj_rhi_get_framebuffer_rgba8(gl_rhi, NULL, NULL);
+    TEST_ASSERT(vk_fb != NULL && gl_fb != NULL);
+    memcpy(vk_sky, vk_fb, sizeof(vk_sky));
+    memcpy(gl_sky, gl_fb, sizeof(gl_sky));
+    double sky_diff = 0.0;
+    u32 sky_nonflat = 0;
+    for (u32 p = 0; p < 64U * 64U; ++p) {
+        sky_diff += (abs((int)vk_sky[p * 4 + 0] - (int)gl_sky[p * 4 + 0]) +
+                     abs((int)vk_sky[p * 4 + 1] - (int)gl_sky[p * 4 + 1]) +
+                     abs((int)vk_sky[p * 4 + 2] - (int)gl_sky[p * 4 + 2])) / 3.0;
+        if (vk_sky[p * 4 + 2] > vk_sky[p * 4 + 0] + 15) sky_nonflat++;
+    }
+    sky_diff /= (64.0 * 64.0);
+    printf("  [INFO] GPU Sky+Tonemap Vulkan vs OpenGL mean diff: %.3f / 255 (sky_px=%u)\n", sky_diff, sky_nonflat);
+    TEST_ASSERT(sky_nonflat > 300U);
+    TEST_ASSERT(sky_diff < 1.0);
+
+    /* GPU Compute Path Tracer progressive samples + VK vs GL parity */
+    rmj_rhi_set_mode(vk_rhi, RMJ_RENDER_PATHTRACE);
+    rmj_rhi_set_mode(gl_rhi, RMJ_RENDER_PATHTRACE);
+    for (u32 s = 0; s < 4U; ++s) {
+        sc.scene_dirty = (s == 0U);
+        TEST_ASSERT(rmj_rhi_render_frame(vk_rhi, &sc));
+        TEST_ASSERT(rmj_rhi_render_frame(gl_rhi, &sc));
+    }
+    TEST_ASSERT(rmj_rhi_get_pt_samples(vk_rhi) == 4U);
+    TEST_ASSERT(rmj_rhi_get_pt_samples(gl_rhi) == 4U);
+    u8 vk_pt[64 * 64 * 4], gl_pt[64 * 64 * 4];
+    memcpy(vk_pt, rmj_rhi_get_framebuffer_rgba8(vk_rhi, NULL, NULL), sizeof(vk_pt));
+    memcpy(gl_pt, rmj_rhi_get_framebuffer_rgba8(gl_rhi, NULL, NULL), sizeof(gl_pt));
+    double pt_diff = 0.0;
+    for (u32 p = 0; p < 64U * 64U; ++p) {
+        pt_diff += (abs((int)vk_pt[p * 4 + 0] - (int)gl_pt[p * 4 + 0]) +
+                    abs((int)vk_pt[p * 4 + 1] - (int)gl_pt[p * 4 + 1]) +
+                    abs((int)vk_pt[p * 4 + 2] - (int)gl_pt[p * 4 + 2])) / 3.0;
+    }
+    pt_diff /= (64.0 * 64.0);
+    printf("  [INFO] GPU Compute Particles max_diff=%.6f | PathTracer VK vs GL mean diff: %.3f / 255\n",
+           max_p_diff, pt_diff);
+    TEST_ASSERT(pt_diff < 1.0);
+
+    rmj_rhi_destroy(vk_rhi);
+    rmj_rhi_destroy(gl_rhi);
+    return 0;
+}
+
 int main(void) {
     rmj_log_set_level(RMJ_LOG_INFO);
     printf("=== Ramanuj Engine C11 Test Suite ===\n");
@@ -1390,6 +1574,9 @@ int main(void) {
 
     TEST_ASSERT(test_y2_h2_mesh_import_and_skinning() == 0);
     printf("[PASS] Year 2 H2: OBJ/GLB import, LOD decimation, MSH1 & 7-bone GPU/RT skinning\n");
+
+    TEST_ASSERT(test_gpu_compute_acceleration() == 0);
+    printf("[PASS] GPU Compute Particles, GPU Sky/Tonemap & GPU Compute SAH-BVH PathTracer\n");
 
     printf("All tests passed!\n");
     return 0;

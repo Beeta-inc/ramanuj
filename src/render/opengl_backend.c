@@ -1,4 +1,5 @@
 #include "ramanuj/render/opengl_backend.h"
+#include "ramanuj/render/spirv_embed.h"
 #include "ramanuj/core/alloc.h"
 #include "ramanuj/core/log.h"
 
@@ -87,6 +88,16 @@ struct rmj_gl_backend {
     GLuint prog_shadow;
     GLuint prog_pbr;
     GLuint prog_tonemap;
+    GLuint prog_particle_cs;
+    GLuint ssbo_particles;
+    size_t ssbo_particles_cap;
+    GLuint prog_pathtrace_cs;
+    GLuint pt_ssbos[6];
+    size_t pt_ssbo_caps[6];
+    rmj_vec4* pt_ml_scratch;
+    size_t pt_ml_scratch_cap;
+    PFNGLDISPATCHCOMPUTEPROC pfn_dispatch_compute;
+    PFNGLMEMORYBARRIERPROC pfn_memory_barrier;
     GLuint vao;
     GLuint vbo;
     GLuint ibo;
@@ -145,6 +156,25 @@ static GLuint link_program(const char* vs_src, const char* fs_src) {
         char log[512];
         glGetProgramInfoLog(p, sizeof(log), NULL, log);
         RMJ_LOGE("opengl", "Program link error: %s", log);
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+static GLuint link_compute_program(const char* cs_src) {
+    GLuint cs = compile_shader(GL_COMPUTE_SHADER, cs_src);
+    if (!cs) return 0;
+    GLuint p = glCreateProgram();
+    glAttachShader(p, cs);
+    glLinkProgram(p);
+    glDeleteShader(cs);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        glGetProgramInfoLog(p, sizeof(log), NULL, log);
+        RMJ_LOGE("opengl", "Compute program link error: %s", log);
         glDeleteProgram(p);
         return 0;
     }
@@ -253,25 +283,192 @@ static const char* g_gl_tonemap_fs =
     "#version 330 core\n"
     "in vec2 vUv;\n"
     "uniform sampler2D uHdrTex;\n"
-    "uniform float uExposure;\n"
-    "uniform int uOp;\n"
+    "uniform vec4 uP0;\n"
+    "uniform vec4 uP1;\n"
+    "uniform vec4 uP2;\n"
+    "uniform vec4 uP3;\n"
+    "uniform vec4 uP4;\n"
+    "uniform vec4 uP5;\n"
     "out vec4 FragColor;\n"
+    "float sky_hash21(float x, float z) {\n"
+    "  float h = sin(x * 127.1 + z * 311.7) * 43758.5453;\n"
+    "  return h - floor(h);\n"
+    "}\n"
+    "float sky_vnoise(float x, float z) {\n"
+    "  float ix = floor(x), iz = floor(z);\n"
+    "  float fx = x - ix, fz = z - iz;\n"
+    "  float ux = fx * fx * (3.0 - 2.0 * fx);\n"
+    "  float uz = fz * fz * (3.0 - 2.0 * fz);\n"
+    "  float a = sky_hash21(ix, iz);\n"
+    "  float b = sky_hash21(ix + 1.0, iz);\n"
+    "  float c = sky_hash21(ix, iz + 1.0);\n"
+    "  float d = sky_hash21(ix + 1.0, iz + 1.0);\n"
+    "  return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;\n"
+    "}\n"
+    "float sky_fbm(float x, float z) {\n"
+    "  float v = 0.0; float amp = 0.5;\n"
+    "  for (int i = 0; i < 3; ++i) {\n"
+    "    v += amp * sky_vnoise(x, z);\n"
+    "    x = x * 2.03 + 13.1; z = z * 2.07 - 7.7; amp *= 0.5;\n"
+    "  }\n"
+    "  return v;\n"
+    "}\n"
+    "vec3 eval_atmosphere(vec3 ray_dir, vec3 sun_dir, vec3 sun_color, float sun_intensity, float fog_density, float cloud_coverage, float time_sec) {\n"
+    "  vec3 d = dot(ray_dir, ray_dir) > 1e-6 ? normalize(ray_dir) : vec3(0.0, 1.0, 0.0);\n"
+    "  vec3 sd = dot(sun_dir, sun_dir) > 1e-6 ? normalize(sun_dir) : vec3(0.45, 0.72, 0.52);\n"
+    "  float sun_y = sd.y;\n"
+    "  float day = clamp((sun_y + 0.08) / 0.42, 0.0, 1.0);\n"
+    "  float sunset = clamp(1.0 - abs(sun_y - 0.06) * 3.8, 0.0, 1.0) * clamp((sun_y + 0.18) * 5.0, 0.0, 1.0);\n"
+    "  vec3 zenith = mix(vec3(0.008, 0.015, 0.045), vec3(0.11, 0.30, 0.72), day);\n"
+    "  zenith = mix(zenith, vec3(0.06, 0.09, 0.24), sunset * 0.65);\n"
+    "  vec3 horizon = mix(vec3(0.025, 0.038, 0.085), vec3(0.56, 0.75, 0.94), day);\n"
+    "  horizon = mix(horizon, vec3(0.96, 0.46, 0.18), sunset * 0.85);\n"
+    "  vec3 col = mix(horizon, zenith, pow(max(clamp(d.y, 0.0, 1.0), 1e-6), 0.52));\n"
+    "  if (d.y < 0.0) col = mix(horizon, horizon * 0.62, clamp(-d.y * 3.5, 0.0, 1.0));\n"
+    "  float haze = clamp(fog_density, 0.0, 1.0);\n"
+    "  if (haze > 0.005) {\n"
+    "    float mist = exp(-max(d.y, 0.0) * (6.0 - haze * 3.5));\n"
+    "    col = mix(col, mix(horizon, sun_color, 0.18 * day), clamp(mist * haze * 0.9, 0.0, 0.92));\n"
+    "  }\n"
+    "  float sun_cos = max(0.0, dot(d, sd));\n"
+    "  float vis_sun = clamp((sun_y + 0.06) * 10.0, 0.0, 1.0);\n"
+    "  if (vis_sun > 0.001 && sun_intensity > 0.01) {\n"
+    "    float sc_safe = max(sun_cos, 1e-6);\n"
+    "    float mie = pow(sc_safe, 10.0) * (0.28 + 0.55 * sunset) + pow(sc_safe, 96.0) * 1.15;\n"
+    "    col += mix(sun_color, vec3(1.0, 0.52, 0.20), sunset * 0.7) * (mie * vis_sun * clamp(sun_intensity * 0.45, 0.2, 2.0));\n"
+    "    if (sun_cos > 0.9982) {\n"
+    "      float disc_t = clamp((sun_cos - 0.9982) / (0.9994 - 0.9982), 0.0, 1.0);\n"
+    "      disc_t = disc_t * disc_t * (3.0 - 2.0 * disc_t);\n"
+    "      col += sun_color * ((4.5 + sun_intensity * 3.5) * disc_t * vis_sun);\n"
+    "    }\n"
+    "  }\n"
+    "  float ccov = clamp(cloud_coverage, 0.0, 1.0);\n"
+    "  if (ccov > 0.02 && d.y > 0.03) {\n"
+    "    float pd = d.y + 0.16;\n"
+    "    float n = sky_fbm((d.x / pd) * 1.65 + time_sec * 0.035, (d.z / pd) * 1.65 + time_sec * 0.018);\n"
+    "    float ca = clamp((n - (0.68 - ccov * 0.36)) * 4.0, 0.0, 0.88) * clamp((d.y - 0.03) * 8.0, 0.0, 1.0);\n"
+    "    if (ca > 0.01) {\n"
+    "      vec3 cb = mix(vec3(0.06, 0.08, 0.13), vec3(0.92, 0.95, 1.0), day);\n"
+    "      cb = mix(cb, vec3(1.0, 0.62, 0.34), sunset * 0.78) + sun_color * (pow(max(sun_cos, 1e-6), 14.0) * 0.9 * vis_sun);\n"
+    "      col = mix(col, cb, ca);\n"
+    "    }\n"
+    "  }\n"
+    "  float night_vis = clamp(1.0 - day * 1.6, 0.0, 1.0);\n"
+    "  if (night_vis > 0.02 && d.y > 0.02) {\n"
+    "    float sx = floor(d.x * 260.0), sy = floor(d.y * 260.0), sz = floor(d.z * 260.0);\n"
+    "    float st = sky_hash21(sx * 1.37 + sy * 2.13, sz * 1.91 - sy * 0.73);\n"
+    "    if (st > 0.9965) {\n"
+    "      float br = ((st - 0.9965) / 0.0035) * 1.8 * night_vis;\n"
+    "      col += vec3(br * 0.90, br * 0.94, br);\n"
+    "    }\n"
+    "    vec3 md = -sd;\n"
+    "    float mc = max(0.0, dot(d, md));\n"
+    "    if (mc > 0.9985 && md.y > 0.02) {\n"
+    "      float mt = clamp((mc - 0.9985) / 0.0012, 0.0, 1.0);\n"
+    "      col += vec3(1.1 * mt * night_vis, 1.18 * mt * night_vis, 1.35 * mt * night_vis);\n"
+    "    }\n"
+    "  }\n"
+    "  return col;\n"
+    "}\n"
     "void main() {\n"
     "  vec4 raw4 = texture(uHdrTex, vUv);\n"
     "  vec3 hdr = raw4.rgb;\n"
-    "  if (uOp == 2) {\n"
-    "    FragColor = vec4(clamp(hdr, 0.0, 1.0), raw4.a);\n"
+    "  float out_a = raw4.a;\n"
+    "  if (uP0.z > 0.5 && raw4.a < 0.5) {\n"
+    "    float ndc_x = 2.0 * vUv.x - 1.0;\n"
+    "    float ndc_y = 2.0 * vUv.y - 1.0;\n"
+    "    vec3 ray_dir = normalize(uP1.xyz + uP2.xyz * (ndc_x * uP0.w * uP1.w) + uP3.xyz * (ndc_y * uP0.w));\n"
+    "    hdr = eval_atmosphere(ray_dir, uP4.xyz, uP5.xyz, uP5.w, uP2.w, uP3.w, uP4.w);\n"
+    "    out_a = 1.0;\n"
+    "  }\n"
+    "  int op = int(uP0.y + 0.5);\n"
+    "  if (op == 2) {\n"
+    "    FragColor = vec4(clamp(hdr, 0.0, 1.0), out_a);\n"
     "    return;\n"
     "  }\n"
-    "  vec3 x = max(hdr, vec3(0.0)) * uExposure;\n"
+    "  vec3 x = max(hdr, vec3(0.0)) * uP0.x;\n"
     "  vec3 tm;\n"
-    "  if (uOp == 1) {\n"
+    "  if (op == 1) {\n"
     "    tm = x / (vec3(1.0) + x);\n"
     "  } else {\n"
     "    tm = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);\n"
     "  }\n"
     "  vec3 srgb = pow(clamp(tm, vec3(1e-6), vec3(1.0)), vec3(1.0 / 2.2));\n"
-    "  FragColor = vec4(srgb, raw4.a);\n"
+    "  FragColor = vec4(srgb, out_a);\n"
+    "}\n";
+
+static const char* g_gl_particle_sim_cs =
+    "#version 430 core\n"
+    "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n"
+    "layout(std430, binding = 0) buffer Particles { vec4 data[]; };\n"
+    "uniform vec4 uP0;\n"
+    "uniform vec4 uP1;\n"
+    "uniform vec4 uP2;\n"
+    "uniform vec4 uP3;\n"
+    "void main() {\n"
+    "  uint idx = gl_GlobalInvocationID.x;\n"
+    "  float idx_f = float(idx);\n"
+    "  if (idx_f >= uP1.z) return;\n"
+    "  uint base = idx * 3u;\n"
+    "  vec4 pv = data[base + 0u];\n"
+    "  vec4 vv = data[base + 1u];\n"
+    "  vec4 cv = data[base + 2u];\n"
+    "  float dt = uP0.x;\n"
+    "  float sim_time = uP0.y;\n"
+    "  float new_age = pv.w + dt;\n"
+    "  if (new_age >= vv.w) {\n"
+    "    if (uP3.y > 0.0) {\n"
+    "      float s1 = idx_f + sim_time * 13.7;\n"
+    "      float s2 = idx_f + sim_time * 7.3 + 1.9;\n"
+    "      float s3 = idx_f + sim_time * 19.1 + 4.3;\n"
+    "      float r1_01 = fract(sin(s1 * 12.9898) * 4375.5453);\n"
+    "      float r2_01 = fract(sin(s2 * 78.2330) * 1234.6789);\n"
+    "      float r3_01 = fract(sin(s3 * 39.4250) * 2987.5432);\n"
+    "      float r1 = r1_01 * 2.0 - 1.0;\n"
+    "      float r3 = r3_01 * 2.0 - 1.0;\n"
+    "      vec3 np = vec3(uP2.x + r1 * 0.25, uP2.y + r2_01 * 0.18, uP2.z + r3 * 0.25);\n"
+    "      float lat_s = uP3.x * uP2.w * 0.45;\n"
+    "      vec3 nv = vec3(r1 * lat_s, (0.55 + r2_01 * 0.65) * uP2.w, r3 * lat_s);\n"
+    "      float nlife = max(0.15, uP3.y * (0.7 + r2_01 * 0.6));\n"
+    "      data[base + 0u] = vec4(np, 0.0);\n"
+    "      data[base + 1u] = vec4(nv, nlife);\n"
+    "      data[base + 2u] = vec4(cv.rgb, uP3.z);\n"
+    "    } else {\n"
+    "      data[base + 0u] = vec4(pv.xyz, vv.w);\n"
+    "    }\n"
+    "    return;\n"
+    "  }\n"
+    "  float gravity = uP0.z;\n"
+    "  float drag = uP0.w;\n"
+    "  float vortex = uP1.x;\n"
+    "  float bounce = uP1.y;\n"
+    "  float floor_y = uP1.w;\n"
+    "  float turb = uP3.w;\n"
+    "  vec3 vel = vv.xyz;\n"
+    "  vel.y += gravity * dt;\n"
+    "  float tx = sin(pv.y * 2.3 + sim_time * 3.7 + pv.z);\n"
+    "  float ty = cos(pv.x * 2.1 - sim_time * 2.9 + pv.z * 1.4);\n"
+    "  float tz = cos(pv.y * 2.5 + sim_time * 3.3 - pv.x);\n"
+    "  float t_scale = turb * dt;\n"
+    "  vel += vec3(tx * 2.4, ty * 1.4, tz * 2.4) * t_scale;\n"
+    "  float dx = pv.x - uP2.x;\n"
+    "  float dz = pv.z - uP2.z;\n"
+    "  float dist_xz = max(0.45, sqrt(dx * dx + dz * dz));\n"
+    "  float inv_r = 1.0 / dist_xz;\n"
+    "  float v_sc = vortex * dt * 1.8;\n"
+    "  vel.x += (-dz * inv_r) * v_sc;\n"
+    "  vel.z += (dx * inv_r) * v_sc;\n"
+    "  float damp = max(0.0, 1.0 - drag * dt);\n"
+    "  vel *= damp;\n"
+    "  vec3 pos = pv.xyz + vel * dt;\n"
+    "  if (bounce > 0.01 && pos.y < floor_y && vel.y < 0.0) {\n"
+    "    pos.y = floor_y;\n"
+    "    vel.y = -vel.y * bounce;\n"
+    "    vel.x *= 0.85;\n"
+    "    vel.z *= 0.85;\n"
+    "  }\n"
+    "  data[base + 0u] = vec4(pos, new_age);\n"
+    "  data[base + 1u] = vec4(vel, vv.w);\n"
     "}\n";
 
 static const char* g_gl_pbr_vs =
@@ -716,6 +913,34 @@ static bool init_gl_objects(rmj_gl_backend* gl) {
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gl->fbo_depth);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
+
+    GLint maj = 0, min = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &maj);
+    glGetIntegerv(GL_MINOR_VERSION, &min);
+    if (glGetError() != GL_NO_ERROR || maj <= 0) {
+        maj = 3;
+        min = 3;
+    }
+    gl->caps.api_version_major = (u32)maj;
+    gl->caps.api_version_minor = (u32)min;
+    gl->pfn_dispatch_compute = (PFNGLDISPATCHCOMPUTEPROC)glXGetProcAddressARB((const GLubyte*)"glDispatchCompute");
+    gl->pfn_memory_barrier = (PFNGLMEMORYBARRIERPROC)glXGetProcAddressARB((const GLubyte*)"glMemoryBarrier");
+    if ((maj > 4 || (maj == 4 && min >= 3)) && gl->pfn_dispatch_compute && gl->pfn_memory_barrier) {
+        gl->prog_particle_cs = link_compute_program(g_gl_particle_sim_cs);
+        if (gl->prog_particle_cs != 0) {
+            glGenBuffers(1, &gl->ssbo_particles);
+            gl->caps.supports_compute = (gl->ssbo_particles != 0);
+            if (gl->caps.supports_compute) {
+                RMJ_LOGI("opengl", "Created GL %d.%d GPU compute particle pipeline", maj, min);
+            }
+        }
+        gl->prog_pathtrace_cs = link_compute_program(rmj_spv_get_pathtrace_glsl430());
+        if (gl->prog_pathtrace_cs != 0) {
+            glGenBuffers(6, gl->pt_ssbos);
+            RMJ_LOGI("opengl", "Created GL %d.%d GPU compute SAH-BVH path tracer pipeline", maj, min);
+        }
+    }
+
     return gl->prog_mesh != 0 && gl->prog_fs != 0 && gl->prog_shadow != 0 &&
            gl->prog_pbr != 0 && gl->prog_tonemap != 0;
 }
@@ -769,10 +994,9 @@ rmj_gl_backend* rmj_gl_backend_create(const rmj_rhi_desc* desc, rmj_gpu_caps* ou
                     const char* renderer = (const char*)glGetString(GL_RENDERER);
                     snprintf(gl->caps.device_name, sizeof(gl->caps.device_name),
                              "OpenGL GLX Offscreen: %s", renderer ? renderer : "Unknown");
-                    gl->caps.api_version_major = 3;
-                    gl->caps.api_version_minor = 3;
                     if (out_caps) *out_caps = gl->caps;
-                    RMJ_LOGI("opengl", "Initialized %s (%ux%u)", gl->caps.device_name, gl->width, gl->height);
+                    RMJ_LOGI("opengl", "Initialized %s (%ux%u, compute=%s)", gl->caps.device_name, gl->width, gl->height,
+                             gl->caps.supports_compute ? "yes" : "no");
                     return gl;
                 }
             } else if (cfgs) {
@@ -823,12 +1047,11 @@ rmj_gl_backend* rmj_gl_backend_create(const rmj_rhi_desc* desc, rmj_gpu_caps* ou
 
     const char* renderer = (const char*)glGetString(GL_RENDERER);
     snprintf(gl->caps.device_name, sizeof(gl->caps.device_name), "OpenGL: %s", renderer ? renderer : "Unknown");
-    gl->caps.api_version_major = 3;
-    gl->caps.api_version_minor = 3;
     init_gl_objects(gl);
 
     if (out_caps) *out_caps = gl->caps;
-    RMJ_LOGI("opengl", "Initialized %s", gl->caps.device_name);
+    RMJ_LOGI("opengl", "Initialized %s (compute=%s)", gl->caps.device_name,
+             gl->caps.supports_compute ? "yes" : "no");
     return gl;
 }
 
@@ -862,9 +1085,15 @@ void rmj_gl_backend_destroy(rmj_gl_backend* gl) {
         if (gl->fbo_color) glDeleteTextures(1, &gl->fbo_color);
         if (gl->fbo) glDeleteFramebuffers(1, &gl->fbo);
         if (gl->pt_tex) glDeleteTextures(1, &gl->pt_tex);
+        for (u32 i = 0; i < 6U; ++i) {
+            if (gl->pt_ssbos[i]) glDeleteBuffers(1, &gl->pt_ssbos[i]);
+        }
+        if (gl->ssbo_particles) glDeleteBuffers(1, &gl->ssbo_particles);
         if (gl->ibo) glDeleteBuffers(1, &gl->ibo);
         if (gl->vbo) glDeleteBuffers(1, &gl->vbo);
         if (gl->vao) glDeleteVertexArrays(1, &gl->vao);
+        if (gl->prog_pathtrace_cs) glDeleteProgram(gl->prog_pathtrace_cs);
+        if (gl->prog_particle_cs) glDeleteProgram(gl->prog_particle_cs);
         if (gl->prog_tonemap) glDeleteProgram(gl->prog_tonemap);
         if (gl->prog_pbr) glDeleteProgram(gl->prog_pbr);
         if (gl->prog_shadow) glDeleteProgram(gl->prog_shadow);
@@ -875,6 +1104,7 @@ void rmj_gl_backend_destroy(rmj_gl_backend* gl) {
         if (gl->pbuf) glXDestroyPbuffer(gl->dpy, gl->pbuf);
         if (gl->owns_dpy) XCloseDisplay(gl->dpy);
     }
+    rmj_free(RMJ_MEM_OPENGL, gl->pt_ml_scratch);
     rmj_free(RMJ_MEM_OPENGL, gl->color_rgba8);
     rmj_free(RMJ_MEM_OPENGL, gl->hdr_rgb);
     rmj_free(RMJ_MEM_OPENGL, gl->hdr_rgba_readback);
@@ -2006,12 +2236,18 @@ bool rmj_gl_backend_execute_frame(rmj_gl_backend* gl, const rmj_backend_frame_pa
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     if (gl->prog_tonemap) {
+        rmj_vec4 tp[6];
+        rmj_pack_tonemap_sky_params(frame, tp);
         glUseProgram(gl->prog_tonemap);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, gl->hdr_tex);
         glUniform1i(glGetUniformLocation(gl->prog_tonemap, "uHdrTex"), 0);
-        glUniform1f(glGetUniformLocation(gl->prog_tonemap, "uExposure"), exposure);
-        glUniform1i(glGetUniformLocation(gl->prog_tonemap, "uOp"), (GLint)frame->tonemap_op);
+        glUniform4fv(glGetUniformLocation(gl->prog_tonemap, "uP0"), 1, &tp[0].x);
+        glUniform4fv(glGetUniformLocation(gl->prog_tonemap, "uP1"), 1, &tp[1].x);
+        glUniform4fv(glGetUniformLocation(gl->prog_tonemap, "uP2"), 1, &tp[2].x);
+        glUniform4fv(glGetUniformLocation(gl->prog_tonemap, "uP3"), 1, &tp[3].x);
+        glUniform4fv(glGetUniformLocation(gl->prog_tonemap, "uP4"), 1, &tp[4].x);
+        glUniform4fv(glGetUniformLocation(gl->prog_tonemap, "uP5"), 1, &tp[5].x);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
 
@@ -2226,5 +2462,143 @@ bool rmj_gl_backend_reload_frag_glsl(rmj_gl_backend* gl, const char* frag_glsl_s
 
     RMJ_LOGI("opengl", "Hot-reloaded OpenGL raster fragment shader (tint=%.2f,%.2f,%.2f amb=%.2f)",
              tr, tg, tb, amb);
+    return true;
+}
+
+bool rmj_gl_particles_dispatch(
+    rmj_gl_backend* gl,
+    rmj_gpu_particle* io_particles,
+    u32 count,
+    const rmj_gpu_particle_params* params
+) {
+    if (!gl || !io_particles || !params || count == 0U ||
+        !gl->caps.supports_compute || gl->use_sw_raster || !gl->dpy || !gl->ctx ||
+        !gl->prog_particle_cs || !gl->ssbo_particles ||
+        !gl->pfn_dispatch_compute || !gl->pfn_memory_barrier) {
+        return false;
+    }
+
+    GLXDrawable draw = gl->headless ? (GLXDrawable)gl->pbuf : (GLXDrawable)gl->xwin;
+    glXMakeCurrent(gl->dpy, draw, gl->ctx);
+
+    size_t bytes = (size_t)count * sizeof(rmj_gpu_particle);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, gl->ssbo_particles);
+    if (bytes > gl->ssbo_particles_cap) {
+        glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)bytes, io_particles, GL_DYNAMIC_COPY);
+        gl->ssbo_particles_cap = bytes;
+    } else {
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)bytes, io_particles);
+    }
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, gl->ssbo_particles);
+
+    glUseProgram(gl->prog_particle_cs);
+    glUniform4f(glGetUniformLocation(gl->prog_particle_cs, "uP0"),
+                params->dt, params->sim_time, params->gravity, params->drag);
+    glUniform4f(glGetUniformLocation(gl->prog_particle_cs, "uP1"),
+                params->vortex, params->bounce, (f32)count, params->floor_y);
+    glUniform4f(glGetUniformLocation(gl->prog_particle_cs, "uP2"),
+                params->emitter_x, params->emitter_y, params->emitter_z, params->speed);
+    glUniform4f(glGetUniformLocation(gl->prog_particle_cs, "uP3"),
+                params->spread, params->base_life, params->base_size, params->turbulence);
+
+    u32 groups = (count + 63U) / 64U;
+    gl->pfn_dispatch_compute(groups, 1U, 1U);
+    gl->pfn_memory_barrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, gl->ssbo_particles);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)bytes, io_particles);
+
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glUseProgram(0);
+    return true;
+}
+
+static bool ensure_gl_pt_ssbo(
+    rmj_gl_backend* gl,
+    u32 binding,
+    size_t req_bytes,
+    const void* upload_data,
+    bool do_upload
+) {
+    size_t need = req_bytes > 64U ? req_bytes : 64U;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, gl->pt_ssbos[binding]);
+    if (need > gl->pt_ssbo_caps[binding]) {
+        size_t alloc_bytes = need < 4096U ? 4096U : need;
+        glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)alloc_bytes, NULL, GL_DYNAMIC_COPY);
+        gl->pt_ssbo_caps[binding] = alloc_bytes;
+        do_upload = true;
+    }
+    if (do_upload && upload_data && req_bytes > 0U) {
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)req_bytes, upload_data);
+    }
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, gl->pt_ssbos[binding]);
+    return true;
+}
+
+bool rmj_gl_pathtrace_dispatch(
+    rmj_gl_backend* gl,
+    const rmj_gpu_pt_dispatch_desc* desc,
+    u8* out_rgba8
+) {
+    if (!gl || !desc || !out_rgba8 || !gl->caps.supports_compute ||
+        gl->use_sw_raster || !gl->dpy || !gl->ctx ||
+        !gl->prog_pathtrace_cs || !gl->pt_ssbos[0] ||
+        !gl->pfn_dispatch_compute || !gl->pfn_memory_barrier ||
+        desc->width == 0U || desc->height == 0U) {
+        return false;
+    }
+
+    GLXDrawable draw = gl->headless ? (GLXDrawable)gl->pbuf : (GLXDrawable)gl->xwin;
+    glXMakeCurrent(gl->dpy, draw, gl->ctx);
+
+    const rmj_bvh* bvh = desc->bvh;
+    const u32 node_cnt = bvh ? bvh->node_count : 0U;
+    const u32 tri_cnt = bvh ? bvh->tri_count : 0U;
+
+    const size_t b_nodes = (size_t)node_cnt * sizeof(rmj_bvh_node);
+    const size_t b_idx   = (size_t)tri_cnt * sizeof(u32);
+    const size_t b_tris  = (size_t)tri_cnt * sizeof(rmj_rt_triangle);
+    const size_t ml_vecs = (size_t)desc->material_count * 3U + (size_t)desc->light_count * 2U;
+    const size_t b_ml    = ml_vecs * sizeof(rmj_vec4);
+    const size_t px_cnt  = (size_t)desc->width * (size_t)desc->height;
+    const size_t b_acc   = px_cnt * sizeof(rmj_vec4);
+    const size_t b_out   = px_cnt * 4U;
+
+    if (ml_vecs > gl->pt_ml_scratch_cap) {
+        rmj_vec4* grown = (rmj_vec4*)rmj_realloc(
+            RMJ_MEM_OPENGL, gl->pt_ml_scratch, ml_vecs * sizeof(rmj_vec4)
+        );
+        if (!grown) return false;
+        gl->pt_ml_scratch = grown;
+        gl->pt_ml_scratch_cap = ml_vecs;
+    }
+    if (ml_vecs > 0U) {
+        rmj_pack_pt_ml_data(desc, gl->pt_ml_scratch);
+    }
+
+    ensure_gl_pt_ssbo(gl, 0U, b_nodes, bvh ? bvh->nodes : NULL, desc->bvh_dirty);
+    ensure_gl_pt_ssbo(gl, 1U, b_idx,   bvh ? bvh->tri_indices : NULL, desc->bvh_dirty);
+    ensure_gl_pt_ssbo(gl, 2U, b_tris,  bvh ? bvh->tris : NULL, desc->bvh_dirty);
+    ensure_gl_pt_ssbo(gl, 3U, b_ml,    gl->pt_ml_scratch, true);
+    ensure_gl_pt_ssbo(gl, 4U, b_acc,   NULL, false);
+    ensure_gl_pt_ssbo(gl, 5U, b_out,   NULL, false);
+
+    rmj_vec4 pc[8];
+    rmj_pack_pt_push_constants(desc, pc);
+
+    glUseProgram(gl->prog_pathtrace_cs);
+    glUniform4fv(glGetUniformLocation(gl->prog_pathtrace_cs, "uPt"), 8, &pc[0].x);
+    gl->pfn_dispatch_compute((desc->width + 7U) / 8U, (desc->height + 7U) / 8U, 1U);
+    gl->pfn_memory_barrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, gl->pt_ssbos[5]);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)b_out, out_rgba8);
+
+    for (u32 i = 0; i < 6U; ++i) {
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glUseProgram(0);
     return true;
 }
