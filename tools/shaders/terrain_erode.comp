@@ -28,10 +28,6 @@ void main() {
 
     uint idx = z * gx + x;
     float h = src_h[idx];
-    if (x == 0u || z == 0u || x + 1u >= gx || z + 1u >= gz) {
-        dst_h[idx] = h;
-        return;
-    }
 
     float cs = max(EP(0).z, 0.01);
     float mode = EP(0).w;
@@ -40,15 +36,20 @@ void main() {
     float rate = EP(1).z;
     float sed_cap = EP(1).w;
 
-    float hl = src_h[z * gx + (x - 1u)];
-    float hr = src_h[z * gx + (x + 1u)];
-    float hu = src_h[(z - 1u) * gx + x];
-    float hd = src_h[(z + 1u) * gx + x];
+    uint xm = (x > 0u) ? (x - 1u) : x;
+    uint xp = (x + 1u < gx) ? (x + 1u) : x;
+    uint zm = (z > 0u) ? (z - 1u) : z;
+    uint zp = (z + 1u < gz) ? (z + 1u) : z;
 
-    float hull = src_h[(z - 1u) * gx + (x - 1u)];
-    float hurr = src_h[(z - 1u) * gx + (x + 1u)];
-    float hdll = src_h[(z + 1u) * gx + (x - 1u)];
-    float hdrr = src_h[(z + 1u) * gx + (x + 1u)];
+    float hl = src_h[z * gx + xm];
+    float hr = src_h[z * gx + xp];
+    float hu = src_h[zm * gx + x];
+    float hd = src_h[zp * gx + x];
+
+    float hull = src_h[zm * gx + xm];
+    float hurr = src_h[zm * gx + xp];
+    float hdll = src_h[zp * gx + xm];
+    float hdrr = src_h[zp * gx + xp];
 
     if (mode > 0.5) {
         /* Symmetric mass-conserving thermal talus relaxation */

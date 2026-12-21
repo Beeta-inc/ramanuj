@@ -128,23 +128,23 @@ static void terrain_erode_step_cpu(
     const f32 sed_cap = p->sediment_cap;
 
     for (u32 z = 0; z < gz; ++z) {
+        const u32 zm = (z > 0U) ? (z - 1U) : z;
+        const u32 zp = (z + 1U < gz) ? (z + 1U) : z;
         for (u32 x = 0; x < gx; ++x) {
             const u32 idx = z * gx + x;
             const f32 h = src_h[idx];
-            if (x == 0U || z == 0U || x + 1U >= gx || z + 1U >= gz) {
-                dst_h[idx] = h;
-                continue;
-            }
+            const u32 xm = (x > 0U) ? (x - 1U) : x;
+            const u32 xp = (x + 1U < gx) ? (x + 1U) : x;
 
-            const f32 hl = src_h[z * gx + (x - 1U)];
-            const f32 hr = src_h[z * gx + (x + 1U)];
-            const f32 hu = src_h[(z - 1U) * gx + x];
-            const f32 hd = src_h[(z + 1U) * gx + x];
+            const f32 hl = src_h[z * gx + xm];
+            const f32 hr = src_h[z * gx + xp];
+            const f32 hu = src_h[zm * gx + x];
+            const f32 hd = src_h[zp * gx + x];
 
-            const f32 hull = src_h[(z - 1U) * gx + (x - 1U)];
-            const f32 hurr = src_h[(z - 1U) * gx + (x + 1U)];
-            const f32 hdll = src_h[(z + 1U) * gx + (x - 1U)];
-            const f32 hdrr = src_h[(z + 1U) * gx + (x + 1U)];
+            const f32 hull = src_h[zm * gx + xm];
+            const f32 hurr = src_h[zm * gx + xp];
+            const f32 hdll = src_h[zp * gx + xm];
+            const f32 hdrr = src_h[zp * gx + xp];
 
             if (p->mode == RMJ_TERRAIN_ERODE_THERMAL) {
                 const f32 thresh_c = cs * talus_tan;
