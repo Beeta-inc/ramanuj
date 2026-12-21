@@ -1783,12 +1783,9 @@ static int test_phase2_terrain_erosion_sdf_clipmap(void) {
 
     /* 4. 3D SDF Cave/Overhang Surface Nets Mesher */
     const char* sdf_src =
-        "kernel arch_sdf(x: f32, y: f32, z: f32) -> dual3 {\n"
-        "    let dx: dual3 = dual_x(x);\n"
-        "    let dy: dual3 = dual_y(y);\n"
-        "    let dz: dual3 = dual_z(z);\n"
-        "    let outer: dual3 = sdf_sphere_d(dx, dy, dz, vec3(0.0, 0.0, 0.0), 3.2);\n"
-        "    let boss: dual3  = sdf_sphere_d(dx, dy, dz, vec3(2.2, 1.0, 0.0), 1.8);\n"
+        "kernel arch_sdf(p: vec3) -> dual3 {\n"
+        "    let outer: dual3 = sdf_sphere_d(p, vec3(0.0, 0.0, 0.0), 3.2);\n"
+        "    let boss: dual3  = sdf_sphere_d(p, vec3(2.2, 1.0, 0.0), 1.8);\n"
         "    return sdf_smooth_union_d(outer, boss, 0.65);\n"
         "}\n";
     dcnt = 0U;
