@@ -7,6 +7,8 @@
 #include "ramanuj/render/texture.h"
 #include "ramanuj/render/spirv_embed.h"
 #include "ramanuj/render/shader_watch.h"
+#include "ramanuj/core/math_ext.h"
+#include "ramanuj/lang/rlang.h"
 
 #include <assert.h>
 #include <math.h>
@@ -1535,6 +1537,138 @@ static int test_gpu_compute_acceleration(void) {
     return 0;
 }
 
+static int test_phase1_math_and_rlang(void) {
+    /* 1. Dual3 Exact Autodiff Gradients vs Central Finite Differences */
+    const f32 px = 1.73f, py = -0.84f, pz = 0.52f;
+    rmj_dual3 dx = rmj_d3_var_x(px);
+    rmj_dual3 dy = rmj_d3_var_y(py);
+    rmj_dual3 dz = rmj_d3_var_z(pz);
+    rmj_dual3 sph = rmj_sdf_sphere_d(dx, dy, dz, rmj_v3(0.2f, -0.1f, 0.3f), 0.75f);
+    rmj_dual3 bx  = rmj_sdf_box_d(dx, dy, dz, rmj_v3(1.1f, 0.9f, 0.6f));
+    rmj_dual3 su  = rmj_sdf_smooth_union_d(sph, bx, 0.25f);
+    rmj_vec3  grd = rmj_d3_grad(su);
+    TEST_ASSERT(rmj_v3_len(grd) > 0.5f && rmj_v3_len(grd) < 1.5f);
+
+    rmj_dual3 fn_d = rmj_d3_mul(rmj_noise_ridge2_d(dx, dy, 4U), rmj_d3_smoothstep(0.1f, 0.9f, rmj_noise_fbm2_d(dx, dy, 3U)));
+    const f32 eps = 1e-3f;
+    f32 f_xp = rmj_noise_ridge2(px + eps, py, 4U) * rmj_d3_smoothstep(0.1f, 0.9f, rmj_d3_const(rmj_noise_fbm2(px + eps, py, 3U))).val;
+    f32 f_xm = rmj_noise_ridge2(px - eps, py, 4U) * rmj_d3_smoothstep(0.1f, 0.9f, rmj_d3_const(rmj_noise_fbm2(px - eps, py, 3U))).val;
+    f32 fd_x = (f_xp - f_xm) / (2.0f * eps);
+    TEST_ASSERT(fabsf(fn_d.dx - fd_x) < 1e-2f);
+
+    /* 2. Dual Quaternion Volume-Preserving Skinning + Antipodal Shortest Path */
+    rmj_quat q0 = rmj_quat_from_axis_angle(rmj_v3(0.0f, 1.0f, 0.0f), 0.5f);
+    rmj_quat q1 = rmj_quat_from_axis_angle(rmj_v3(0.0f, 1.0f, 0.0f), 1.0f);
+    q1 = (rmj_quat){ -q1.x, -q1.y, -q1.z, -q1.w }; /* flip hemisphere cleanly */
+    rmj_dquat dqs[4] = {
+        rmj_dquat_from_rt(q0, rmj_v3(1.0f, 2.0f, 0.0f)),
+        rmj_dquat_from_rt(q1, rmj_v3(1.0f, 2.0f, 0.0f)),
+        rmj_dquat_identity(), rmj_dquat_identity()
+    };
+    f32 w[4] = { 0.5f, 0.5f, 0.0f, 0.0f };
+    rmj_dquat blended = rmj_dquat_blend4(dqs, w);
+    rmj_vec3 p_dq = rmj_dquat_transform_point(blended, rmj_v3(1.0f, 0.0f, 0.0f));
+    rmj_vec3 p_rot = rmj_v3_sub(p_dq, rmj_v3(1.0f, 2.0f, 0.0f));
+    TEST_ASSERT(fabsf(rmj_v3_len(p_rot) - 1.0f) < 1e-5f); /* zero volume collapse */
+
+    /* 3. Catmull-Rom Spline + Garland-Heckbert QEM Optimal Vertex Solver */
+    rmj_vec3 sp = rmj_catmull_rom_eval(rmj_v3(-1, 0, 0), rmj_v3(0, 0, 0), rmj_v3(2, 1, 0), rmj_v3(3, 1, 0), 0.0f);
+    TEST_ASSERT(rmj_v3_len(rmj_v3_sub(sp, rmj_v3(0, 0, 0))) < 1e-5f);
+
+    rmj_qem_sym4 q = rmj_qem_from_plane(1.0, 0.0, 0.0, -2.0);
+    q = rmj_qem_add(q, rmj_qem_from_plane(0.0, 1.0, 0.0, -3.0));
+    q = rmj_qem_add(q, rmj_qem_from_plane(0.0, 0.0, 1.0, -4.0));
+    rmj_vec3 qopt = rmj_qem_solve_optimal(q, rmj_v3(0, 0, 0), rmj_v3(4, 5, 6));
+    TEST_ASSERT(rmj_qem_eval(q, qopt) < 1e-8);
+    TEST_ASSERT(rmj_v3_len(rmj_v3_sub(qopt, rmj_v3(2.0f, 3.0f, 4.0f))) < 1e-4f);
+
+    /* 4. RamanujDSL Compiler + @param Reflection + Register VM vs C Parity + Loops + GLSL 430 */
+    const char* src =
+        "@param(min=10.0, max=250.0, group=\"Mountain\") let peak_height: f32 = 92.0;\n"
+        "@param(min=0.001, max=0.025, group=\"Mountain\") let freq: f32 = 0.0055;\n"
+        "@param(min=1, max=8, group=\"Detail\") let octaves: i32 = 5;\n"
+        "@param(min=0.0, max=40.0, group=\"Basin\") let sea_floor: f32 = 8.0;\n"
+        "fn terrace_shape(h: dual3, step_h: f32) -> dual3 {\n"
+        "    let k: dual3 = smoothstep_d(0.25, 0.85, h);\n"
+        "    return h * 0.72 + k * (step_h * 0.28);\n"
+        "}\n"
+        "kernel terrain_height(p: vec2) -> dual3 {\n"
+        "    let x: dual3 = dual_x(p.x) * freq;\n"
+        "    let y: dual3 = dual_y(p.y) * freq;\n"
+        "    let ridge: dual3 = ridge_fbm2_d(x, y, octaves);\n"
+        "    let mask: dual3 = smoothstep_d(0.18, 0.82, fbm2_d(x * 0.45, y * 0.45, 3));\n"
+        "    let combined: dual3 = terrace_shape(ridge * mask, 1.0);\n"
+        "    return combined * peak_height - sea_floor;\n"
+        "}\n"
+        "kernel sum_loop(n: i32) -> i32 {\n"
+        "    let acc: i32 = 0;\n"
+        "    for (let i: i32 = 1; i <= n; i += 1) {\n"
+        "        if (i == 6) { break; }\n"
+        "        acc += i;\n"
+        "    }\n"
+        "    return acc;\n"
+        "}\n";
+
+    rmj_lang_diag diags[8];
+    u32 dcnt = 0U;
+    rmj_lang_program* prog = rmj_lang_compile(src, "test_terrain.rmjlang", diags, 8U, &dcnt);
+    TEST_ASSERT(prog != NULL && dcnt == 0U);
+    TEST_ASSERT(rmj_lang_program_param_count(prog) == 4U);
+    TEST_ASSERT(strcmp(rmj_lang_program_get_param(prog, 0U)->name, "peak_height") == 0);
+    TEST_ASSERT(strcmp(rmj_lang_program_get_param(prog, 2U)->group, "Detail") == 0);
+    TEST_ASSERT(rmj_lang_program_get_param(prog, 2U)->default_i32 == 5);
+
+    /* VM execution parity vs C math_ext on sample (42.5, 18.0) */
+    rmj_lang_val args[1] = { rmj_lang_vec2(42.5f, 18.0f) };
+    rmj_lang_val ret;
+    TEST_ASSERT(rmj_lang_vm_eval_kernel(prog, "terrain_height", args, 1U, NULL, &ret));
+    TEST_ASSERT(ret.type == RMJ_LANG_DUAL3);
+
+    rmj_dual3 cx = rmj_d3_mul(rmj_d3_var_x(42.5f), rmj_d3_const(0.0055f));
+    rmj_dual3 cy = rmj_d3_mul(rmj_d3_var_y(18.0f), rmj_d3_const(0.0055f));
+    rmj_dual3 cridge = rmj_noise_ridge2_d(cx, cy, 5U);
+    rmj_dual3 cmask  = rmj_d3_smoothstep(0.18f, 0.82f, rmj_noise_fbm2_d(rmj_d3_mul(cx, rmj_d3_const(0.45f)), rmj_d3_mul(cy, rmj_d3_const(0.45f)), 3U));
+    rmj_dual3 ch     = rmj_d3_mul(cridge, cmask);
+    rmj_dual3 ck     = rmj_d3_smoothstep(0.25f, 0.85f, ch);
+    rmj_dual3 ccomb  = rmj_d3_add(rmj_d3_mul(ch, rmj_d3_const(0.72f)), rmj_d3_mul(ck, rmj_d3_const(0.28f)));
+    rmj_dual3 cref   = rmj_d3_sub(rmj_d3_mul(ccomb, rmj_d3_const(92.0f)), rmj_d3_const(8.0f));
+    TEST_ASSERT(fabsf(ret.f[0] - cref.val) < 1e-5f);
+    TEST_ASSERT(fabsf(ret.f[1] - cref.dx)  < 1e-5f);
+    TEST_ASSERT(fabsf(ret.f[2] - cref.dy)  < 1e-5f);
+
+    /* Loop + if + break control flow verification */
+    rmj_lang_val larg[1] = { rmj_lang_i32(10) };
+    rmj_lang_val lret;
+    TEST_ASSERT(rmj_lang_vm_eval_kernel(prog, "sum_loop", larg, 1U, NULL, &lret));
+    TEST_ASSERT(lret.i[0] == 15); /* 1+2+3+4+5 = 15 */
+
+    /* Disasm & GLSL 430 Compute emission verification */
+    char disasm_buf[8192];
+    char glsl_buf[16384];
+    TEST_ASSERT(rmj_lang_program_disasm(prog, disasm_buf, sizeof(disasm_buf)));
+    TEST_ASSERT(strstr(disasm_buf, "kernel terrain_height") != NULL);
+    TEST_ASSERT(rmj_lang_emit_glsl430(prog, "terrain_height", glsl_buf, sizeof(glsl_buf)));
+    TEST_ASSERT(strstr(glsl_buf, "#version 430 core") != NULL);
+    TEST_ASSERT(strstr(glsl_buf, "uniform float u_peak_height;") != NULL);
+    TEST_ASSERT(strstr(glsl_buf, "vec4 fn_terrain_height(vec2 l_p)") != NULL);
+
+    rmj_lang_program_destroy(prog);
+
+    /* Malformed script recovery & zero-leak verification */
+    const char* bad_src =
+        "kernel broken(p: vec2) -> f32 {\n"
+        "    let x: i32 = 1.5;\n"
+        "    return unknown_sym;\n"
+        "}\n";
+    dcnt = 0U;
+    rmj_lang_program* bad_prog = rmj_lang_compile(bad_src, "bad.rmjlang", diags, 8U, &dcnt);
+    TEST_ASSERT(bad_prog == NULL && dcnt >= 2U);
+    TEST_ASSERT(diags[0].is_error && diags[0].line == 2U);
+    rmj_alloc_stats ast = rmj_alloc_get_stats();
+    TEST_ASSERT(ast.by_tag[RMJ_MEM_SCRIPT].live_bytes == 0U);
+    return 0;
+}
+
 int main(void) {
     rmj_log_set_level(RMJ_LOG_INFO);
     printf("=== Ramanuj Engine C11 Test Suite ===\n");
@@ -1577,6 +1711,9 @@ int main(void) {
 
     TEST_ASSERT(test_gpu_compute_acceleration() == 0);
     printf("[PASS] GPU Compute Particles, GPU Sky/Tonemap & GPU Compute SAH-BVH PathTracer\n");
+
+    TEST_ASSERT(test_phase1_math_and_rlang() == 0);
+    printf("[PASS] Phase 1: Math Kernel (Dual3/DQS/QEM) & RamanujDSL Compiler/VM/GLSL\n");
 
     printf("All tests passed!\n");
     return 0;

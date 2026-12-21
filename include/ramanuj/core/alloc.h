@@ -18,6 +18,7 @@ typedef enum rmj_mem_tag {
     RMJ_MEM_WORLD,
     RMJ_MEM_NPC,
     RMJ_MEM_ENGINE,
+    RMJ_MEM_SCRIPT,
     RMJ_MEM_TAG_COUNT
 } rmj_mem_tag;
 

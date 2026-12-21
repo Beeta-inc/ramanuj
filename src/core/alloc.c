@@ -102,7 +102,7 @@ rmj_alloc_stats rmj_alloc_get_stats(void) {
 const char* rmj_mem_tag_name(rmj_mem_tag tag) {
     static const char* names[RMJ_MEM_TAG_COUNT] = {
         "Core", "Arena", "Render", "Vulkan", "OpenGL",
-        "BVH", "Physics", "World", "NPC", "Engine"
+        "BVH", "Physics", "World", "NPC", "Engine", "Script"
     };
     return (tag < RMJ_MEM_TAG_COUNT) ? names[tag] : "Unknown";
 }

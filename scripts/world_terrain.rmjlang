@@ -1,0 +1,19 @@
+// RamanujDSL World Terrain & Autodiff Elevation Kernel
+@param(min=10.0, max=250.0, group="Mountain") let peak_height: f32 = 92.0;
+@param(min=0.001, max=0.025, group="Mountain") let freq: f32 = 0.0055;
+@param(min=1, max=8, group="Detail") let octaves: i32 = 5;
+@param(min=0.0, max=40.0, group="Basin") let sea_floor: f32 = 8.0;
+
+fn terrace_shape(h: dual3, step_h: f32) -> dual3 {
+    let k: dual3 = smoothstep_d(0.25, 0.85, h);
+    return h * 0.72 + k * (step_h * 0.28);
+}
+
+kernel terrain_height(p: vec2) -> dual3 {
+    let x: dual3 = dual_x(p.x) * freq;
+    let y: dual3 = dual_y(p.y) * freq;
+    let ridge: dual3 = ridge_fbm2_d(x, y, octaves);
+    let mask: dual3 = smoothstep_d(0.18, 0.82, fbm2_d(x * 0.45, y * 0.45, 3));
+    let combined: dual3 = terrace_shape(ridge * mask, 1.0);
+    return combined * peak_height - sea_floor;
+}

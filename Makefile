@@ -39,9 +39,16 @@ CORE_SRCS := \
 	src/core/alloc.c \
 	src/core/profiler.c \
 	src/core/math.c \
+	src/core/math_ext.c \
 	src/core/arena.c \
 	src/core/log.c \
 	src/core/platform_linux.c
+
+LANG_SRCS := \
+	src/lang/lang_lex.c \
+	src/lang/lang_parse_sema.c \
+	src/lang/lang_vm.c \
+	src/lang/lang_glsl.c
 
 RENDER_SRCS := \
 	src/render/shader_watch.c \
@@ -73,6 +80,7 @@ NPC_SRCS := \
 
 ENGINE_SRCS := \
 	$(CORE_SRCS) \
+	$(LANG_SRCS) \
 	$(RENDER_SRCS) \
 	$(PHYSICS_SRCS) \
 	$(WORLD_SRCS) \
