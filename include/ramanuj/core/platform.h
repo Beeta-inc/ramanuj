@@ -24,8 +24,9 @@ typedef struct rmj_cond {
     alignas(16) rmj_u8 storage[64];
 } rmj_cond;
 
+/* Non-copyable / non-movable while thread is running; caller owns until joined. */
 typedef struct rmj_thread {
-    alignas(8) rmj_u8 storage[16];
+    alignas(8) rmj_u8 storage[48];
 } rmj_thread;
 
 typedef void (*rmj_thread_fn)(void* user_data);

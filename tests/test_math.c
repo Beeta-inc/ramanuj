@@ -117,7 +117,16 @@ static int test_bounds_rays_and_frustum(void) {
     rmj_frustum f_rev = rmj_frustum_from_vp_vk(rmj_mat4_mul(proj_rev, view), true);
     ASSERT_TRUE(rmj_frustum_test_aabb(&f_rev, box));
     ASSERT_TRUE(rmj_frustum_test_sphere(&f_rev, (rmj_sphere){ rmj_v3(0.0f, 0.0f, -500.0f), 2.0f }));
+    /* Regression (C1): infinite reverse-Z must NOT cull objects strictly below y = 0 */
+    ASSERT_TRUE(rmj_frustum_test_sphere(&f_rev, (rmj_sphere){ rmj_v3(0.0f, -5.0f, -20.0f), 1.0f }));
     ASSERT_TRUE(!rmj_frustum_test_sphere(&f_rev, (rmj_sphere){ rmj_v3(0.0f, 0.0f, 5.0f), 1.0f }));
+    /* Regression (C6): transform_inverse rejects non-uniform scale with rotation */
+    rmj_transform nu = { rmj_v3(1.0f, 2.0f, 3.0f), rmj_quat_from_axis_angle(rmj_v3(0.0f, 1.0f, 0.0f), 0.5f), rmj_v3(1.0f, 2.0f, 3.0f) };
+    rmj_transform nu_inv;
+    ASSERT_TRUE(!rmj_transform_inverse(nu, &nu_inv));
+    /* Regression (H9): ray_intersect_sphere rejects negative max_t and NaN radius */
+    ASSERT_TRUE(!rmj_ray_intersect_sphere((rmj_ray){ rmj_v3(0.0f, 0.0f, 0.0f), rmj_v3(0.0f, 0.0f, -1.0f) },
+                                          (rmj_sphere){ rmj_v3(0.0f, 0.0f, -5.0f), 1.0f }, -1.0f, NULL));
     return 0;
 }
 

@@ -294,10 +294,12 @@ bool rmj_mat4_inverse(rmj_mat4 src, rmj_mat4* out_inv) {
 
     rmj_f64 det = (rmj_f64)m[0] * inv[0] + (rmj_f64)m[1] * inv[4] +
                   (rmj_f64)m[2] * inv[8] + (rmj_f64)m[3] * inv[12];
-    if (fabs(det) < 1e-12) return false;
+    if (!isfinite(det) || fabs(det) < 1e-18) return false;
     rmj_f64 inv_det = 1.0 / det;
     for (int i = 0; i < 16; ++i) {
-        out_inv->m[i] = (rmj_f32)(inv[i] * inv_det);
+        rmj_f64 v = inv[i] * inv_det;
+        if (!isfinite(v)) return false;
+        out_inv->m[i] = (rmj_f32)v;
     }
     return true;
 }
@@ -365,19 +367,23 @@ rmj_mat4 rmj_mat4_look_at_rh(rmj_vec3 eye, rmj_vec3 target, rmj_vec3 up) {
 }
 
 rmj_mat4 rmj_mat4_perspective_vk(rmj_f32 fov_y_rad, rmj_f32 aspect, rmj_f32 near_z, rmj_f32 far_z) {
-    rmj_f32 f = 1.0f / tanf(fov_y_rad * 0.5f);
+    rmj_f32 clamped_fov = RMJ_CLAMP(fov_y_rad, 1e-4f, RMJ_PI - 1e-4f);
+    rmj_f32 f = 1.0f / tanf(clamped_fov * 0.5f);
+    rmj_f32 nf = near_z - far_z;
+    if (fabsf(nf) < RMJ_EPS) nf = -1.0f;
     rmj_mat4 r;
     memset(&r, 0, sizeof(r));
     r.m[0]  = f / RMJ_MAX(aspect, RMJ_EPS);
     r.m[5]  = f;
-    r.m[10] = far_z / (near_z - far_z);
+    r.m[10] = far_z / nf;
     r.m[11] = -1.0f;
-    r.m[14] = (far_z * near_z) / (near_z - far_z);
+    r.m[14] = (far_z * near_z) / nf;
     return r;
 }
 
 rmj_mat4 rmj_mat4_perspective_vk_reverse_z_inf(rmj_f32 fov_y_rad, rmj_f32 aspect, rmj_f32 near_z) {
-    rmj_f32 f = 1.0f / tanf(fov_y_rad * 0.5f);
+    rmj_f32 clamped_fov = RMJ_CLAMP(fov_y_rad, 1e-4f, RMJ_PI - 1e-4f);
+    rmj_f32 f = 1.0f / tanf(clamped_fov * 0.5f);
     rmj_mat4 r;
     memset(&r, 0, sizeof(r));
     r.m[0]  = f / RMJ_MAX(aspect, RMJ_EPS);
@@ -396,6 +402,7 @@ rmj_mat4 rmj_mat4_ortho_vk(
     rmj_f32 rl = right - left;
     rmj_f32 tb = top - bottom;
     rmj_f32 fn = far_z - near_z;
+    if (fabsf(rl) < RMJ_EPS || fabsf(tb) < RMJ_EPS || fabsf(fn) < RMJ_EPS) return r;
     r.m[0]  = 2.0f / rl;
     r.m[5]  = 2.0f / tb;
     r.m[10] = -1.0f / fn;
@@ -441,11 +448,20 @@ rmj_mat4 rmj_transform_to_mat4(rmj_transform tr) {
 
 bool rmj_transform_inverse(rmj_transform tr, rmj_transform* out_inv) {
     if (!out_inv) return false;
-    if (fabsf(tr.scale.x) < RMJ_EPS || fabsf(tr.scale.y) < RMJ_EPS || fabsf(tr.scale.z) < RMJ_EPS) {
+    if (!isfinite(tr.scale.x) || !isfinite(tr.scale.y) || !isfinite(tr.scale.z) ||
+        fabsf(tr.scale.x) < RMJ_EPS || fabsf(tr.scale.y) < RMJ_EPS || fabsf(tr.scale.z) < RMJ_EPS) {
+        return false;
+    }
+    rmj_quat nr = rmj_quat_norm(tr.rot);
+    /* Non-uniform scale with non-identity rotation produces shear, which TRS cannot represent */
+    bool uniform = rmj_approx_eqf(tr.scale.x, tr.scale.y, 1e-4f) &&
+                   rmj_approx_eqf(tr.scale.y, tr.scale.z, 1e-4f);
+    bool is_id_rot = (fabsf(nr.x) < 1e-5f && fabsf(nr.y) < 1e-5f && fabsf(nr.z) < 1e-5f);
+    if (!uniform && !is_id_rot) {
         return false;
     }
     rmj_vec3 inv_s = rmj_v3(1.0f / tr.scale.x, 1.0f / tr.scale.y, 1.0f / tr.scale.z);
-    rmj_quat inv_r = rmj_quat_conj(rmj_quat_norm(tr.rot));
+    rmj_quat inv_r = rmj_quat_conj(nr);
     rmj_vec3 inv_p = rmj_v3_mul(inv_s, rmj_quat_rotate_v3(inv_r, rmj_v3_neg(tr.pos)));
     out_inv->pos = inv_p;
     out_inv->rot = inv_r;
@@ -520,6 +536,7 @@ rmj_vec3 rmj_ray_at(rmj_ray r, rmj_f32 t) {
 }
 
 bool rmj_ray_intersect_aabb(rmj_ray r, rmj_aabb box, rmj_f32 max_t, rmj_f32* out_t) {
+    if (!isfinite(max_t) || max_t < 0.0f) return false;
     rmj_f32 tmin = 0.0f;
     rmj_f32 tmax = max_t;
     const rmj_f32 o[3] = { r.origin.x, r.origin.y, r.origin.z };
@@ -528,6 +545,9 @@ bool rmj_ray_intersect_aabb(rmj_ray r, rmj_aabb box, rmj_f32 max_t, rmj_f32* out
     const rmj_f32 bmax[3] = { box.max.x, box.max.y, box.max.z };
 
     for (int i = 0; i < 3; ++i) {
+        if (!isfinite(o[i]) || !isfinite(d[i]) || !isfinite(bmin[i]) || !isfinite(bmax[i])) {
+            return false;
+        }
         if (fabsf(d[i]) < 1e-8f) {
             if (o[i] < bmin[i] || o[i] > bmax[i]) return false;
         } else {
@@ -540,30 +560,33 @@ bool rmj_ray_intersect_aabb(rmj_ray r, rmj_aabb box, rmj_f32 max_t, rmj_f32* out
             if (tmin > tmax) return false;
         }
     }
+    if (!isfinite(tmin) || tmin > max_t) return false;
     if (out_t) *out_t = tmin;
     return true;
 }
 
 bool rmj_ray_intersect_sphere(rmj_ray r, rmj_sphere s, rmj_f32 max_t, rmj_f32* out_t) {
+    if (!isfinite(max_t) || max_t < 0.0f || !isfinite(s.radius) || s.radius < 0.0f) return false;
     rmj_vec3 oc = rmj_v3_sub(r.origin, s.center);
     rmj_f32 a = rmj_v3_dot(r.dir, r.dir);
     rmj_f32 b = rmj_v3_dot(oc, r.dir);
     rmj_f32 c = rmj_v3_dot(oc, oc) - s.radius * s.radius;
     rmj_f32 disc = b * b - a * c;
-    if (disc < 0.0f || a < 1e-12f) return false;
+    if (!isfinite(disc) || disc < 0.0f || !isfinite(a) || a < 1e-12f) return false;
     rmj_f32 sq = sqrtf(disc);
     rmj_f32 t = (-b - sq) / a;
     if (t < 0.0f) t = (-b + sq) / a;
-    if (t < 0.0f || t > max_t) return false;
+    if (!isfinite(t) || t < 0.0f || t > max_t) return false;
     if (out_t) *out_t = t;
     return true;
 }
 
 bool rmj_ray_intersect_plane(rmj_ray r, rmj_plane pl, rmj_f32 max_t, rmj_f32* out_t) {
+    if (!isfinite(max_t) || max_t < 0.0f) return false;
     rmj_f32 denom = rmj_v3_dot(pl.normal, r.dir);
-    if (fabsf(denom) < 1e-7f) return false;
+    if (!isfinite(denom) || fabsf(denom) < 1e-7f) return false;
     rmj_f32 t = -(rmj_v3_dot(pl.normal, r.origin) + pl.d) / denom;
-    if (t < 0.0f || t > max_t) return false;
+    if (!isfinite(t) || t < 0.0f || t > max_t) return false;
     if (out_t) *out_t = t;
     return true;
 }
@@ -572,23 +595,24 @@ bool rmj_ray_intersect_triangle(
     rmj_ray r, rmj_vec3 v0, rmj_vec3 v1, rmj_vec3 v2,
     rmj_f32 max_t, rmj_f32* out_t, rmj_f32* out_u, rmj_f32* out_v
 ) {
+    if (!isfinite(max_t) || max_t < 0.0f) return false;
     rmj_vec3 e1 = rmj_v3_sub(v1, v0);
     rmj_vec3 e2 = rmj_v3_sub(v2, v0);
     rmj_vec3 pvec = rmj_v3_cross(r.dir, e2);
     rmj_f32 det = rmj_v3_dot(e1, pvec);
-    if (fabsf(det) < 1e-8f) return false;
+    if (!isfinite(det) || fabsf(det) < 1e-8f) return false;
     rmj_f32 inv_det = 1.0f / det;
 
     rmj_vec3 tvec = rmj_v3_sub(r.origin, v0);
     rmj_f32 u = rmj_v3_dot(tvec, pvec) * inv_det;
-    if (u < 0.0f || u > 1.0f) return false;
+    if (!isfinite(u) || u < 0.0f || u > 1.0f) return false;
 
     rmj_vec3 qvec = rmj_v3_cross(tvec, e1);
     rmj_f32 v = rmj_v3_dot(r.dir, qvec) * inv_det;
-    if (v < 0.0f || u + v > 1.0f) return false;
+    if (!isfinite(v) || v < 0.0f || u + v > 1.0f) return false;
 
     rmj_f32 t = rmj_v3_dot(e2, qvec) * inv_det;
-    if (t < 0.0f || t > max_t) return false;
+    if (!isfinite(t) || t < 0.0f || t > max_t) return false;
 
     if (out_t) *out_t = t;
     if (out_u) *out_u = u;
@@ -598,9 +622,12 @@ bool rmj_ray_intersect_triangle(
 
 /* ---- Frustum (Vulkan [0, 1] NDC) ---- */
 static rmj_plane norm_plane(rmj_f32 nx, rmj_f32 ny, rmj_f32 nz, rmj_f32 d) {
-    rmj_f32 len = sqrtf(nx * nx + ny * ny + nz * nz);
-    if (len <= 1e-8f) return (rmj_plane){ rmj_v3(0.0f, 1.0f, 0.0f), 0.0f };
-    rmj_f32 inv = 1.0f / len;
+    rmj_f32 len_sq = nx * nx + ny * ny + nz * nz;
+    if (!isfinite(len_sq) || len_sq <= 1e-16f) {
+        /* Degenerate/infinite plane: mark disabled (zero normal, positive d = always inside). */
+        return (rmj_plane){ rmj_v3(0.0f, 0.0f, 0.0f), 1.0f };
+    }
+    rmj_f32 inv = 1.0f / sqrtf(len_sq);
     return (rmj_plane){ rmj_v3(nx * inv, ny * inv, nz * inv), d * inv };
 }
 
@@ -619,7 +646,7 @@ rmj_frustum rmj_frustum_from_vp_vk(rmj_mat4 vp, bool reverse_z) {
     f.planes[3] = norm_plane(r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w); /* Top */
     if (reverse_z) {
         f.planes[4] = norm_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w); /* Near (z <= w) */
-        f.planes[5] = norm_plane(r2x, r2y, r2z, r2w);                         /* Far (z >= 0) */
+        f.planes[5] = norm_plane(r2x, r2y, r2z, r2w);                         /* Far (z >= 0; disabled for inf) */
     } else {
         f.planes[4] = norm_plane(r2x, r2y, r2z, r2w);                         /* Near (z >= 0) */
         f.planes[5] = norm_plane(r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w); /* Far (z <= w) */
@@ -628,9 +655,11 @@ rmj_frustum rmj_frustum_from_vp_vk(rmj_mat4 vp, bool reverse_z) {
 }
 
 bool rmj_frustum_test_sphere(const rmj_frustum* f, rmj_sphere s) {
-    if (!f) return false;
+    if (!f || !isfinite(s.radius) || s.radius < 0.0f) return false;
     for (int i = 0; i < 6; ++i) {
-        if (rmj_plane_distance(f->planes[i], s.center) < -s.radius) return false;
+        const rmj_plane* p = &f->planes[i];
+        if (rmj_v3_len_sq(p->normal) == 0.0f) continue; /* Disabled infinite far plane */
+        if (rmj_plane_distance(*p, s.center) < -s.radius) return false;
     }
     return true;
 }
@@ -639,6 +668,7 @@ bool rmj_frustum_test_aabb(const rmj_frustum* f, rmj_aabb box) {
     if (!f) return false;
     for (int i = 0; i < 6; ++i) {
         const rmj_plane* p = &f->planes[i];
+        if (rmj_v3_len_sq(p->normal) == 0.0f) continue; /* Disabled infinite far plane */
         rmj_vec3 pv = rmj_v3(
             p->normal.x >= 0.0f ? box.max.x : box.min.x,
             p->normal.y >= 0.0f ? box.max.y : box.min.y,
@@ -670,7 +700,7 @@ rmj_dquat rmj_dquat_mul(rmj_dquat a, rmj_dquat b) {
 
 rmj_dquat rmj_dquat_norm(rmj_dquat dq) {
     rmj_f32 lsq = rmj_quat_dot(dq.real, dq.real);
-    if (lsq <= 1e-12f) return rmj_dquat_id();
+    if (!isfinite(lsq) || lsq <= 1e-12f) return rmj_dquat_id();
     rmj_f32 inv = 1.0f / sqrtf(lsq);
     rmj_quat r = { dq.real.x * inv, dq.real.y * inv, dq.real.z * inv, dq.real.w * inv };
     rmj_quat d = { dq.dual.x * inv, dq.dual.y * inv, dq.dual.z * inv, dq.dual.w * inv };
@@ -684,12 +714,13 @@ rmj_dquat rmj_dquat_norm(rmj_dquat dq) {
 }
 
 rmj_dquat rmj_dquat_blend4(const rmj_dquat dqs[4], const rmj_f32 weights[4]) {
+    if (!dqs || !weights) return rmj_dquat_id();
     rmj_dquat out = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
     rmj_quat ref = rmj_quat_id();
     bool has_ref = false;
     for (int i = 0; i < 4; ++i) {
         rmj_f32 w = weights[i];
-        if (w <= 0.0f) continue;
+        if (!isfinite(w) || w <= 0.0f) continue;
         if (!has_ref) {
             ref = dqs[i].real;
             has_ref = true;

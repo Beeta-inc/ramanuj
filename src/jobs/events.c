@@ -1,4 +1,5 @@
 #include "ramanuj/jobs/events.h"
+#include "ramanuj/core/log.h"
 #include "ramanuj/core/platform.h"
 
 #include <string.h>
@@ -7,7 +8,7 @@ typedef struct rmj_event_record {
     rmj_u32 event_type;
     rmj_u32 phase;
     rmj_usize size;
-    rmj_u8 payload[RMJ_EVENT_MAX_PAYLOAD];
+    alignas(16) rmj_u8 payload[RMJ_EVENT_MAX_PAYLOAD];
 } rmj_event_record;
 
 typedef struct rmj_listener_slot {
@@ -21,6 +22,8 @@ typedef struct rmj_listener_slot {
 struct rmj_event_bus {
     const rmj_allocator* alloc;
     rmj_mutex lock;
+    rmj_cond dispatch_idle;
+    rmj_u32 active_dispatches;
 
     rmj_handle_pool sub_handles;
     rmj_listener_slot* listeners;
@@ -30,6 +33,8 @@ struct rmj_event_bus {
     rmj_u32 max_events;
     rmj_u32 queue_count;
 };
+
+static _Thread_local rmj_event_bus* t_dispatch_bus = NULL;
 
 rmj_result rmj_event_bus_create(const rmj_event_bus_desc* desc, rmj_event_bus** out_bus) {
     if (!desc || !out_bus || desc->struct_size < sizeof(rmj_event_bus_desc)) {
@@ -46,8 +51,18 @@ rmj_result rmj_event_bus_create(const rmj_event_bus_desc* desc, rmj_event_bus** 
     bus->alloc = alloc;
     bus->max_events = desc->max_events ? desc->max_events : 2048U;
     bus->max_listeners = desc->max_listeners ? desc->max_listeners : 256U;
+    if (!rmj_mul_size_checked((rmj_usize)bus->max_listeners, sizeof(rmj_listener_slot), NULL) ||
+        !rmj_mul_size_checked((rmj_usize)bus->max_events, sizeof(rmj_event_record), NULL)) {
+        rmj_free_aligned(alloc, bus, sizeof(*bus), RMJ_ALLOC_PERSISTENT, RMJ_MEM_EVENTS);
+        return RMJ_ERR_CAPACITY;
+    }
 
     if (!rmj_result_is_ok(rmj_mutex_init(&bus->lock))) {
+        rmj_free_aligned(alloc, bus, sizeof(*bus), RMJ_ALLOC_PERSISTENT, RMJ_MEM_EVENTS);
+        return RMJ_ERR_INTERNAL;
+    }
+    if (!rmj_result_is_ok(rmj_cond_init(&bus->dispatch_idle))) {
+        rmj_mutex_destroy(&bus->lock);
         rmj_free_aligned(alloc, bus, sizeof(*bus), RMJ_ALLOC_PERSISTENT, RMJ_MEM_EVENTS);
         return RMJ_ERR_INTERNAL;
     }
@@ -91,6 +106,7 @@ void rmj_event_bus_destroy(rmj_event_bus* bus) {
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_EVENTS);
     }
     rmj_handle_pool_destroy(&bus->sub_handles);
+    rmj_cond_destroy(&bus->dispatch_idle);
     rmj_mutex_destroy(&bus->lock);
     rmj_free_aligned(alloc, bus, sizeof(*bus), RMJ_ALLOC_PERSISTENT, RMJ_MEM_EVENTS);
 }
@@ -138,6 +154,12 @@ rmj_result rmj_event_unsubscribe(rmj_event_bus* bus, rmj_event_sub_h sub) {
     bus->listeners[sub.handle.index].active = false;
     bus->listeners[sub.handle.index].handler = NULL;
     rmj_result r = rmj_handle_pool_free(&bus->sub_handles, sub.handle);
+    /* Wait for in-flight cross-thread dispatches to finish so caller can safely free user_data */
+    if (t_dispatch_bus != bus) {
+        while (bus->active_dispatches > 0U) {
+            rmj_cond_wait(&bus->dispatch_idle, &bus->lock);
+        }
+    }
     rmj_mutex_unlock(&bus->lock);
     return r;
 }
@@ -193,6 +215,7 @@ rmj_u32 rmj_event_dispatch_phase(rmj_event_bus* bus, rmj_u32 phase) {
         );
         if (!heap_evs) {
             rmj_mutex_unlock(&bus->lock);
+            RMJ_LOGE("events", "OOM allocating dispatch buffer for %u events", match_count);
             return 0U;
         }
         evs = heap_evs;
@@ -210,7 +233,6 @@ rmj_u32 rmj_event_dispatch_phase(rmj_event_bus* bus, rmj_u32 phase) {
         }
     }
     bus->queue_count = keep_count;
-    rmj_mutex_unlock(&bus->lock);
 
     typedef struct listener_call {
         rmj_event_handler_fn handler;
@@ -223,7 +245,6 @@ rmj_u32 rmj_event_dispatch_phase(rmj_event_bus* bus, rmj_u32 phase) {
     bool ls_heap = false;
     rmj_u32 lcount = 0U;
 
-    rmj_mutex_lock(&bus->lock);
     rmj_u32 active_count = 0U;
     for (rmj_u32 li = 0U; li < bus->max_listeners; ++li) {
         if (bus->listeners[li].active && bus->listeners[li].phase == phase) {
@@ -239,6 +260,7 @@ rmj_u32 rmj_event_dispatch_phase(rmj_event_bus* bus, rmj_u32 phase) {
             lcalls = heap_ls;
             ls_heap = true;
         } else {
+            RMJ_LOGE("events", "OOM allocating listener snapshot (%u > 32); capping dispatch", active_count);
             active_count = (rmj_u32)RMJ_ARRAY_COUNT(stack_ls);
         }
     }
@@ -251,8 +273,11 @@ rmj_u32 rmj_event_dispatch_phase(rmj_event_bus* bus, rmj_u32 phase) {
             };
         }
     }
+    bus->active_dispatches++;
     rmj_mutex_unlock(&bus->lock);
 
+    rmj_event_bus* prev_tls = t_dispatch_bus;
+    t_dispatch_bus = bus;
     for (rmj_u32 i = 0U; i < disp_count; ++i) {
         const rmj_event_record* rec = &evs[i];
         for (rmj_u32 li = 0U; li < lcount; ++li) {
@@ -261,6 +286,12 @@ rmj_u32 rmj_event_dispatch_phase(rmj_event_bus* bus, rmj_u32 phase) {
             }
         }
     }
+    t_dispatch_bus = prev_tls;
+
+    rmj_mutex_lock(&bus->lock);
+    if (bus->active_dispatches > 0U) bus->active_dispatches--;
+    if (bus->active_dispatches == 0U) rmj_cond_broadcast(&bus->dispatch_idle);
+    rmj_mutex_unlock(&bus->lock);
 
     if (ls_heap) {
         rmj_free_aligned(bus->alloc, lcalls, sizeof(listener_call) * (rmj_usize)active_count,

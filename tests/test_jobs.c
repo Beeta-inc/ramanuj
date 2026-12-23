@@ -189,6 +189,11 @@ static int test_waiting_job_cancel_and_reentrant_events(void) {
 
     ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jp)));
     ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jc)));
+    /* Regression (H12): self-dependency must be rejected */
+    rmj_job_desc jself = RMJ_DESC_INIT(rmj_job_desc);
+    jself.fn = cancelled_child_fn; jself.user_data = &child_ran;
+    jself.wait_for = fp; jself.signal_fence = fp;
+    ASSERT_TRUE(rmj_job_submit(js, &jself) == RMJ_ERR_INVALID_ARG);
     ASSERT_TRUE(rmj_result_is_ok(rmj_job_cancel(js, fc)));
     ASSERT_TRUE(rmj_job_fence_is_done(js, fc)); /* unblocked immediately without waiting on fp */
     ASSERT_TRUE(rmj_result_is_ok(rmj_job_wait(js, fp)));

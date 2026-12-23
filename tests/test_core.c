@@ -124,6 +124,12 @@ static int test_arena_and_pool(void) {
     rmj_arena_reset(&arena);
     ASSERT_TRUE(arena.offset == 0U);
     ASSERT_TRUE(arena.peak >= 128U);
+    /* Regression (H6): actual returned pointer is 256-byte aligned even > 64B base */
+    void* p256 = rmj_arena_alloc(&arena, 32U, 256U);
+    ASSERT_TRUE(p256 != NULL && (((uintptr_t)p256) % 256U) == 0U);
+    /* Regression (H16): RMJ_ALIGN_UP preserves upper 32 bits on u64 operands */
+    rmj_u64 big_x = 0x1234567800000003ULL;
+    ASSERT_TRUE(RMJ_ALIGN_UP(big_x, 16U) == 0x1234567800000010ULL);
     rmj_arena_destroy(&arena);
 
     /* Pool O(1) alloc/free/validation */

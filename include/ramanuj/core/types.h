@@ -37,7 +37,13 @@ typedef ptrdiff_t rmj_isize;
 #define RMJ_MAX(a, b)      ((a) > (b) ? (a) : (b))
 #define RMJ_CLAMP(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
 #define RMJ_IS_POW2(x)     (((x) != 0U) && (((x) & ((x) - 1U)) == 0U))
-#define RMJ_ALIGN_UP(x, a) (((x) + ((a) - 1U)) & ~((a) - 1U))
+#define RMJ_ALIGN_UP(x, a) (((rmj_u64)(x) + ((rmj_u64)(a) - 1ULL)) & ~((rmj_u64)(a) - 1ULL))
+
+static inline bool rmj_mul_size_checked(rmj_usize count, rmj_usize elem_size, rmj_usize* out_bytes) {
+    if (elem_size != 0U && count > SIZE_MAX / elem_size) return false;
+    if (out_bytes) *out_bytes = count * elem_size;
+    return true;
+}
 
 /* Initialize an extensible public descriptor struct with struct_size = sizeof(T) */
 #define RMJ_DESC_INIT(Type) { .struct_size = (rmj_u32)sizeof(Type) }

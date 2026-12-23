@@ -4,11 +4,15 @@
 
 static rmj_result rmj_handle_pool_grow(rmj_handle_pool* pool, rmj_u32 new_cap) {
     if (new_cap <= pool->capacity) return RMJ_OK;
+    rmj_usize new_u32_bytes = 0U;
+    rmj_usize new_u8_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_u32), &new_u32_bytes) ||
+        !rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_u8), &new_u8_bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
     const rmj_usize old_cap = (rmj_usize)pool->capacity;
     const rmj_usize old_u32_bytes = sizeof(rmj_u32) * old_cap;
-    const rmj_usize new_u32_bytes = sizeof(rmj_u32) * (rmj_usize)new_cap;
     const rmj_usize old_u8_bytes  = sizeof(rmj_u8) * old_cap;
-    const rmj_usize new_u8_bytes  = sizeof(rmj_u8) * (rmj_usize)new_cap;
 
     rmj_u32* gens = (rmj_u32*)rmj_alloc_aligned(
         pool->alloc, new_u32_bytes, _Alignof(rmj_u32), RMJ_ALLOC_PERSISTENT, pool->tag
@@ -29,7 +33,9 @@ static rmj_result rmj_handle_pool_grow(rmj_handle_pool* pool, rmj_u32 new_cap) {
     if (old_cap > 0U) {
         memcpy(gens, pool->generations, old_u32_bytes);
         memcpy(alive, pool->alive, old_u8_bytes);
-        memcpy(flist, pool->free_list, old_u32_bytes);
+        if (pool->free_count > 0U) {
+            memcpy(flist, pool->free_list, sizeof(rmj_u32) * (rmj_usize)pool->free_count);
+        }
         rmj_free_aligned(pool->alloc, pool->generations, old_u32_bytes, RMJ_ALLOC_PERSISTENT, pool->tag);
         rmj_free_aligned(pool->alloc, pool->alive, old_u8_bytes, RMJ_ALLOC_PERSISTENT, pool->tag);
         rmj_free_aligned(pool->alloc, pool->free_list, old_u32_bytes, RMJ_ALLOC_PERSISTENT, pool->tag);
@@ -48,7 +54,7 @@ static rmj_result rmj_handle_pool_grow(rmj_handle_pool* pool, rmj_u32 new_cap) {
 
 rmj_result rmj_handle_pool_init(rmj_handle_pool* pool, const rmj_handle_pool_desc* desc) {
     if (!pool || !desc || desc->struct_size < sizeof(rmj_handle_pool_desc) ||
-        desc->initial_capacity == 0U) {
+        desc->initial_capacity == 0U || (rmj_u32)desc->tag >= (rmj_u32)RMJ_MEM_TAG_COUNT) {
         return RMJ_ERR_INVALID_ARG;
     }
     memset(pool, 0, sizeof(*pool));
@@ -83,8 +89,8 @@ rmj_result rmj_handle_pool_alloc(rmj_handle_pool* pool, rmj_handle* out_handle) 
         idx = pool->free_list[--pool->free_count];
     } else {
         if (pool->high_water >= pool->capacity) {
-            if (pool->capacity > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
-            rmj_u32 next_cap = pool->capacity * 2U;
+            if (pool->capacity == UINT32_MAX) return RMJ_ERR_CAPACITY;
+            rmj_u32 next_cap = (pool->capacity > UINT32_MAX / 2U) ? UINT32_MAX : (pool->capacity * 2U);
             rmj_result gr = rmj_handle_pool_grow(pool, next_cap);
             if (!rmj_result_is_ok(gr)) return gr;
         }
@@ -110,6 +116,7 @@ rmj_result rmj_handle_pool_validate(const rmj_handle_pool* pool, rmj_handle hand
 }
 
 rmj_result rmj_handle_pool_free(rmj_handle_pool* pool, rmj_handle handle) {
+    if (!pool) return RMJ_ERR_INVALID_ARG;
     rmj_result vr = rmj_handle_pool_validate(pool, handle);
     if (!rmj_result_is_ok(vr)) return vr;
 

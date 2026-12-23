@@ -193,10 +193,13 @@ static bool run_one_job_locked(rmj_job_system* js, rmj_u32 worker_index) {
     return true;
 }
 
+static _Thread_local rmj_u32 t_worker_index = 0U;
+
 static void worker_thread_main(void* user_data) {
     rmj_worker_arg* arg = (rmj_worker_arg*)user_data;
     rmj_job_system* js = arg->js;
     rmj_u32 widx = arg->worker_index;
+    t_worker_index = widx;
     rmj_free_aligned(js->alloc, arg, sizeof(rmj_worker_arg), RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS);
 
     rmj_mutex_lock(&js->lock);
@@ -251,6 +254,12 @@ rmj_result rmj_job_system_create(const rmj_job_system_desc* desc, rmj_job_system
     if (wcnt == 0U) {
         rmj_u32 cpus = rmj_platform_cpu_count();
         wcnt = (cpus > 1U) ? (cpus - 1U) : 1U;
+    }
+    if (!rmj_mul_size_checked((rmj_usize)js->max_fences, sizeof(rmj_fence_slot), NULL) ||
+        !rmj_mul_size_checked((rmj_usize)js->max_jobs, sizeof(rmj_job_slot), NULL) ||
+        !rmj_mul_size_checked((rmj_usize)wcnt, sizeof(rmj_thread), NULL)) {
+        rmj_job_system_destroy(js);
+        return RMJ_ERR_CAPACITY;
     }
 
     rmj_handle_pool_desc hpd = RMJ_DESC_INIT(rmj_handle_pool_desc);
@@ -321,13 +330,13 @@ void rmj_job_system_destroy(rmj_job_system* js) {
 
     rmj_mutex_lock(&js->lock);
     js->shutting_down = true;
-    /* Cancel cancellable queued runnable jobs; non-cancellable ones drain before exit */
-    rmj_u32 cur = js->run_head;
-    while (cur != RMJ_JOB_NONE) {
-        if (js->jobs[cur].cancellable) {
-            js->jobs[cur].cancelled = true;
+    /* Cancel ALL cancellable jobs (both runnable AND parked on waiters_head). */
+    if (js->jobs) {
+        for (rmj_u32 i = 0U; i < js->max_jobs; ++i) {
+            if (js->jobs[i].in_use && js->jobs[i].cancellable) {
+                js->jobs[i].cancelled = true;
+            }
         }
-        cur = js->jobs[cur].next;
     }
     rmj_cond_broadcast(&js->cv_work);
     rmj_cond_broadcast(&js->cv_done);
@@ -427,9 +436,14 @@ static rmj_result submit_internal_locked(
     bool cancellable
 ) {
     if (js->shutting_down) return RMJ_ERR_INVALID_STATE;
+    if (rmj_handle_is_valid(signal_fence.handle) && rmj_handle_is_valid(wait_for.handle) &&
+        rmj_handle_eq(signal_fence.handle, wait_for.handle)) {
+        return RMJ_ERR_INVALID_ARG; /* Self-dependency deadlock rejected */
+    }
     if (rmj_handle_is_valid(signal_fence.handle)) {
         rmj_result sr = rmj_handle_pool_validate(&js->fence_handles, signal_fence.handle);
         if (!rmj_result_is_ok(sr)) return sr;
+        if (js->fences[signal_fence.handle.index].remaining == UINT32_MAX) return RMJ_ERR_CAPACITY;
     }
     bool has_wait = false;
     if (rmj_handle_is_valid(wait_for.handle)) {
@@ -462,7 +476,6 @@ static rmj_result submit_internal_locked(
         js->fences[widx].waiters_head = slot;
     } else {
         push_runnable_locked(js, slot);
-        rmj_cond_signal(&js->cv_work);
     }
     return RMJ_OK;
 }
@@ -472,11 +485,14 @@ rmj_result rmj_job_submit(rmj_job_system* js, const rmj_job_desc* desc) {
         return RMJ_ERR_INVALID_ARG;
     }
     rmj_mutex_lock(&js->lock);
+    rmj_u32 before_q = js->queue_depth;
     rmj_result r = submit_internal_locked(
         js, desc->fn, desc->user_data, NULL,
         desc->wait_for, desc->signal_fence, desc->cancellable
     );
+    bool wake = rmj_result_is_ok(r) && (js->queue_depth > before_q);
     rmj_mutex_unlock(&js->lock);
+    if (wake) rmj_cond_signal(&js->cv_work);
     return r;
 }
 
@@ -493,33 +509,86 @@ rmj_result rmj_job_dispatch_range(
     if (!js || !fn) return RMJ_ERR_INVALID_ARG;
     if (count == 0U) return RMJ_OK;
     rmj_u32 bs = batch_size ? batch_size : 1U;
+    rmj_u32 batch_count = (count / bs) + ((count % bs) != 0U ? 1U : 0U);
 
-    rmj_mutex_lock(&js->lock);
-    rmj_result res = RMJ_OK;
-    for (rmj_u32 start = 0U; start < count; start += bs) {
-        rmj_u32 end = RMJ_MIN(start + bs, count);
+    if (rmj_handle_is_valid(signal_fence.handle) && rmj_handle_is_valid(wait_for.handle) &&
+        rmj_handle_eq(signal_fence.handle, wait_for.handle)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+
+    /* Pre-allocate all range payloads outside lock for atomic all-or-nothing submission */
+    rmj_range_payload** rps = (rmj_range_payload**)rmj_alloc_aligned(
+        js->alloc, sizeof(rmj_range_payload*) * (rmj_usize)batch_count,
+        _Alignof(rmj_range_payload*), RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS
+    );
+    if (!rps) return RMJ_ERR_OUT_OF_MEMORY;
+    memset(rps, 0, sizeof(rmj_range_payload*) * (rmj_usize)batch_count);
+
+    rmj_u32 start = 0U;
+    for (rmj_u32 bi = 0U; bi < batch_count; ++bi) {
+        rmj_u32 chunk = RMJ_MIN(bs, count - start);
         rmj_range_payload* rp = (rmj_range_payload*)rmj_alloc_aligned(
             js->alloc, sizeof(rmj_range_payload), _Alignof(rmj_range_payload),
             RMJ_ALLOC_POOL, RMJ_MEM_JOBS
         );
         if (!rp) {
-            res = RMJ_ERR_OUT_OF_MEMORY;
-            break;
+            for (rmj_u32 k = 0U; k < bi; ++k) {
+                rmj_free_aligned(js->alloc, rps[k], sizeof(rmj_range_payload), RMJ_ALLOC_POOL, RMJ_MEM_JOBS);
+            }
+            rmj_free_aligned(js->alloc, rps, sizeof(rmj_range_payload*) * (rmj_usize)batch_count,
+                             RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+            return RMJ_ERR_OUT_OF_MEMORY;
         }
-        rp->fn = fn;
-        rp->user_data = user_data;
-        rp->start = start;
-        rp->end = end;
-        res = submit_internal_locked(
-            js, range_job_trampoline, rp, rp, wait_for, signal_fence, cancellable
-        );
-        if (!rmj_result_is_ok(res)) {
-            rmj_free_aligned(js->alloc, rp, sizeof(rmj_range_payload), RMJ_ALLOC_POOL, RMJ_MEM_JOBS);
-            break;
+        rp->fn = fn; rp->user_data = user_data; rp->start = start; rp->end = start + chunk;
+        rps[bi] = rp;
+        start += chunk;
+    }
+
+    rmj_mutex_lock(&js->lock);
+    /* Verify capacity & state upfront so we never partially enqueue */
+    rmj_result check = RMJ_OK;
+    if (js->shutting_down) {
+        check = RMJ_ERR_INVALID_STATE;
+    } else {
+        if (rmj_handle_is_valid(signal_fence.handle)) {
+            check = rmj_handle_pool_validate(&js->fence_handles, signal_fence.handle);
+            if (rmj_result_is_ok(check) &&
+                js->fences[signal_fence.handle.index].remaining > UINT32_MAX - batch_count) {
+                check = RMJ_ERR_CAPACITY;
+            }
+        }
+        if (rmj_result_is_ok(check) && rmj_handle_is_valid(wait_for.handle)) {
+            check = rmj_handle_pool_validate(&js->fence_handles, wait_for.handle);
+        }
+        if (rmj_result_is_ok(check)) {
+            rmj_u32 avail = 0U;
+            rmj_u32 cur = js->free_job_head;
+            while (cur != RMJ_JOB_NONE && avail < batch_count) { avail++; cur = js->jobs[cur].next; }
+            if (avail < batch_count) check = RMJ_ERR_CAPACITY;
         }
     }
+
+    if (!rmj_result_is_ok(check)) {
+        rmj_mutex_unlock(&js->lock);
+        for (rmj_u32 k = 0U; k < batch_count; ++k) {
+            rmj_free_aligned(js->alloc, rps[k], sizeof(rmj_range_payload), RMJ_ALLOC_POOL, RMJ_MEM_JOBS);
+        }
+        rmj_free_aligned(js->alloc, rps, sizeof(rmj_range_payload*) * (rmj_usize)batch_count,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+        return check;
+    }
+
+    rmj_u32 before_q = js->queue_depth;
+    for (rmj_u32 bi = 0U; bi < batch_count; ++bi) {
+        (void)submit_internal_locked(js, range_job_trampoline, rps[bi], rps[bi],
+                                     wait_for, signal_fence, cancellable);
+    }
+    bool wake = (js->queue_depth > before_q);
     rmj_mutex_unlock(&js->lock);
-    return res;
+    rmj_free_aligned(js->alloc, rps, sizeof(rmj_range_payload*) * (rmj_usize)batch_count,
+                     RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+    if (wake) rmj_cond_broadcast(&js->cv_work);
+    return RMJ_OK;
 }
 
 rmj_result rmj_job_wait(rmj_job_system* js, rmj_job_fence fence) {
@@ -533,13 +602,12 @@ rmj_result rmj_job_wait(rmj_job_system* js, rmj_job_fence fence) {
         return vr;
     }
 
-    while (js->fences[fence.handle.index].remaining > 0U) {
-        /* Pump runnable jobs on caller thread to prevent idle stalls & nested deadlocks */
-        if (run_one_job_locked(js, 0U)) {
+    /* Re-validate handle liveness each iteration to prevent ABA slot reuse races.
+     * Never exit early during shutdown while remaining > 0 (in-flight job still uses caller data). */
+    while (rmj_handle_pool_is_alive(&js->fence_handles, fence.handle) &&
+           js->fences[fence.handle.index].remaining > 0U) {
+        if (run_one_job_locked(js, t_worker_index)) {
             continue;
-        }
-        if (js->shutting_down && js->queue_depth == 0U) {
-            break;
         }
         rmj_cond_wait(&js->cv_done, &js->lock);
     }
@@ -599,7 +667,7 @@ rmj_result rmj_job_cancel(rmj_job_system* js, rmj_job_fence fence) {
 bool rmj_job_pump_one(rmj_job_system* js) {
     if (!js) return false;
     rmj_mutex_lock(&js->lock);
-    bool ran = run_one_job_locked(js, 0U);
+    bool ran = run_one_job_locked(js, t_worker_index);
     rmj_mutex_unlock(&js->lock);
     return ran;
 }

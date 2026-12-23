@@ -2,11 +2,12 @@
 #include "ramanuj/core/log.h"
 #include "ramanuj/core/platform.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 typedef struct rmj_mem_state {
     rmj_mutex lock;
-    bool initialized;
+    _Atomic bool initialized;
     rmj_mem_stats stats;
 } rmj_mem_state;
 
@@ -59,28 +60,51 @@ static bool rmj_valid_class_tag(rmj_alloc_class cls, rmj_mem_tag tag) {
            ((rmj_u32)tag < (rmj_u32)RMJ_MEM_TAG_COUNT);
 }
 
-static void* rmj_default_alloc_cb(
-    void* user_data,
+static bool mem_is_init(void) {
+    return atomic_load_explicit(&g_mem.initialized, memory_order_acquire);
+}
+
+static void* rmj_default_alloc_with_delta(
     rmj_usize size,
+    rmj_usize budget_check_bytes,
     rmj_usize alignment,
     rmj_alloc_class cls,
     rmj_mem_tag tag
 ) {
-    (void)user_data;
     if (size == 0U || !RMJ_IS_POW2(alignment) || !rmj_valid_class_tag(cls, tag)) {
         return NULL;
     }
 
-    if (g_mem.initialized) {
+    bool init = mem_is_init();
+    if (init && budget_check_bytes > 0U) {
         rmj_mutex_lock(&g_mem.lock);
         rmj_mem_bucket_stats* tb = &g_mem.stats.by_tag[tag];
         if (tb->budget_bytes > 0U &&
-            ((rmj_u64)size > tb->budget_bytes || tb->live_bytes > tb->budget_bytes - (rmj_u64)size)) {
+            ((rmj_u64)budget_check_bytes > tb->budget_bytes ||
+             tb->live_bytes > tb->budget_bytes - (rmj_u64)budget_check_bytes)) {
             tb->budget_rejects++;
             rmj_mutex_unlock(&g_mem.lock);
             return NULL;
         }
-        /* Reserve budget atomically under lock before OS allocation */
+        rmj_mutex_unlock(&g_mem.lock);
+    }
+
+    rmj_usize eff_align = alignment < sizeof(void*) ? sizeof(void*) : alignment;
+    void* ptr = rmj_platform_aligned_alloc(size, eff_align);
+    if (!ptr) return NULL;
+
+    if (init) {
+        rmj_mutex_lock(&g_mem.lock);
+        rmj_mem_bucket_stats* tb = &g_mem.stats.by_tag[tag];
+        /* Re-verify budget under lock in case of concurrent allocations */
+        if (tb->budget_bytes > 0U && budget_check_bytes > 0U &&
+            ((rmj_u64)budget_check_bytes > tb->budget_bytes ||
+             tb->live_bytes > tb->budget_bytes - (rmj_u64)budget_check_bytes)) {
+            tb->budget_rejects++;
+            rmj_mutex_unlock(&g_mem.lock);
+            rmj_platform_aligned_free(ptr);
+            return NULL;
+        }
         g_mem.stats.total_live_bytes += (rmj_u64)size;
         g_mem.stats.total_alloc_count++;
         if (g_mem.stats.total_live_bytes > g_mem.stats.total_peak_bytes) {
@@ -97,23 +121,18 @@ static void* rmj_default_alloc_cb(
         if (tb->live_bytes > tb->peak_bytes) tb->peak_bytes = tb->live_bytes;
         rmj_mutex_unlock(&g_mem.lock);
     }
-
-    rmj_usize eff_align = alignment < sizeof(void*) ? sizeof(void*) : alignment;
-    void* ptr = rmj_platform_aligned_alloc(size, eff_align);
-    if (!ptr) {
-        if (g_mem.initialized) {
-            rmj_mutex_lock(&g_mem.lock);
-            g_mem.stats.total_live_bytes -= (rmj_u64)size;
-            g_mem.stats.total_alloc_count--;
-            g_mem.stats.by_class[cls].live_bytes -= (rmj_u64)size;
-            g_mem.stats.by_class[cls].alloc_count--;
-            g_mem.stats.by_tag[tag].live_bytes -= (rmj_u64)size;
-            g_mem.stats.by_tag[tag].alloc_count--;
-            rmj_mutex_unlock(&g_mem.lock);
-        }
-        return NULL;
-    }
     return ptr;
+}
+
+static void* rmj_default_alloc_cb(
+    void* user_data,
+    rmj_usize size,
+    rmj_usize alignment,
+    rmj_alloc_class cls,
+    rmj_mem_tag tag
+) {
+    (void)user_data;
+    return rmj_default_alloc_with_delta(size, size, alignment, cls, tag);
 }
 
 static void rmj_default_free_cb(
@@ -128,7 +147,7 @@ static void rmj_default_free_cb(
 
     rmj_platform_aligned_free(ptr);
 
-    if (g_mem.initialized && rmj_valid_class_tag(cls, tag)) {
+    if (mem_is_init() && rmj_valid_class_tag(cls, tag)) {
         rmj_mutex_lock(&g_mem.lock);
         if (g_mem.stats.total_live_bytes >= (rmj_u64)size) {
             g_mem.stats.total_live_bytes -= (rmj_u64)size;
@@ -158,11 +177,15 @@ static void* rmj_default_realloc_cb(
     if (!ptr) {
         return rmj_default_alloc_cb(user_data, new_size, alignment, cls, tag);
     }
+    if (!RMJ_IS_POW2(alignment) || !rmj_valid_class_tag(cls, tag)) {
+        return NULL;
+    }
     if (new_size == 0U) {
         rmj_default_free_cb(user_data, ptr, old_size, cls, tag);
         return NULL;
     }
-    void* next = rmj_default_alloc_cb(user_data, new_size, alignment, cls, tag);
+    rmj_usize delta = (new_size > old_size) ? (new_size - old_size) : 0U;
+    void* next = rmj_default_alloc_with_delta(new_size, delta, alignment, cls, tag);
     if (!next) return NULL;
     rmj_usize copy_bytes = RMJ_MIN(old_size, new_size);
     if (copy_bytes > 0U) {
@@ -180,18 +203,18 @@ static const rmj_allocator g_default_allocator = {
 };
 
 rmj_result rmj_memory_init(void) {
-    if (g_mem.initialized) return RMJ_OK;
-    memset(&g_mem, 0, sizeof(g_mem));
+    if (mem_is_init()) return RMJ_OK;
+    memset(&g_mem.stats, 0, sizeof(g_mem.stats));
     rmj_result r = rmj_mutex_init(&g_mem.lock);
     if (!rmj_result_is_ok(r)) return r;
-    g_mem.initialized = true;
+    atomic_store_explicit(&g_mem.initialized, true, memory_order_release);
     return RMJ_OK;
 }
 
 void rmj_memory_shutdown(void) {
-    if (!g_mem.initialized) return;
+    if (!mem_is_init()) return;
     (void)rmj_memory_check_leaks(true);
-    g_mem.initialized = false;
+    atomic_store_explicit(&g_mem.initialized, false, memory_order_release);
     rmj_mutex_destroy(&g_mem.lock);
 }
 
@@ -200,7 +223,7 @@ const rmj_allocator* rmj_memory_default_allocator(void) {
 }
 
 rmj_result rmj_memory_set_tag_budget(rmj_mem_tag tag, rmj_u64 budget_bytes) {
-    if (!g_mem.initialized) return RMJ_ERR_INVALID_STATE;
+    if (!mem_is_init()) return RMJ_ERR_INVALID_STATE;
     if ((rmj_u32)tag >= (rmj_u32)RMJ_MEM_TAG_COUNT) return RMJ_ERR_INVALID_ARG;
     rmj_mutex_lock(&g_mem.lock);
     g_mem.stats.by_tag[tag].budget_bytes = budget_bytes;
@@ -210,7 +233,7 @@ rmj_result rmj_memory_set_tag_budget(rmj_mem_tag tag, rmj_u64 budget_bytes) {
 
 void rmj_memory_get_stats(rmj_mem_stats* out_stats) {
     if (!out_stats) return;
-    if (!g_mem.initialized) {
+    if (!mem_is_init()) {
         memset(out_stats, 0, sizeof(*out_stats));
         return;
     }
@@ -220,7 +243,7 @@ void rmj_memory_get_stats(rmj_mem_stats* out_stats) {
 }
 
 rmj_u64 rmj_memory_check_leaks(bool log_leaks) {
-    if (!g_mem.initialized) return 0U;
+    if (!mem_is_init()) return 0U;
     rmj_u64 leaks = 0U;
     rmj_mutex_lock(&g_mem.lock);
     if (g_mem.stats.total_alloc_count > g_mem.stats.total_free_count) {
@@ -323,14 +346,17 @@ void* rmj_arena_alloc(rmj_arena* arena, rmj_usize size, rmj_usize alignment) {
     if (!arena || !arena->base || size == 0U || !RMJ_IS_POW2(alignment)) {
         return NULL;
     }
-    rmj_usize aligned = RMJ_ALIGN_UP(arena->offset, alignment);
-    if (aligned < arena->offset || aligned > arena->capacity || size > arena->capacity - aligned) {
+    uintptr_t cur = (uintptr_t)(arena->base + arena->offset);
+    uintptr_t mask = (uintptr_t)(alignment - 1U);
+    if (cur > UINTPTR_MAX - mask) return NULL;
+    uintptr_t aligned_addr = (cur + mask) & ~mask;
+    rmj_usize pad = (rmj_usize)(aligned_addr - cur);
+    if (pad > arena->capacity - arena->offset || size > arena->capacity - arena->offset - pad) {
         return NULL;
     }
-    void* ptr = arena->base + aligned;
-    arena->offset = aligned + size;
+    arena->offset += pad + size;
     if (arena->offset > arena->peak) arena->peak = arena->offset;
-    return ptr;
+    return (void*)aligned_addr;
 }
 
 void rmj_arena_reset(rmj_arena* arena) {
@@ -344,7 +370,7 @@ rmj_arena_mark rmj_arena_mark_get(const rmj_arena* arena) {
 }
 
 void rmj_arena_rewind(rmj_arena* arena, rmj_arena_mark mark) {
-    if (!arena) return;
+    if (!arena || !arena->base) return;
     if (mark.offset <= arena->offset) {
         arena->offset = mark.offset;
     }
@@ -366,12 +392,15 @@ rmj_result rmj_pool_init(rmj_pool* pool, const rmj_pool_desc* desc) {
     if (!RMJ_IS_POW2(align)) return RMJ_ERR_INVALID_ARG;
     if (align < sizeof(void*)) align = sizeof(void*);
 
-    rmj_usize stride = RMJ_ALIGN_UP(desc->block_size, align);
-    if (stride == 0U || (rmj_usize)desc->capacity > SIZE_MAX / stride) {
+    if (desc->block_size > SIZE_MAX - (align - 1U)) return RMJ_ERR_INVALID_ARG;
+    rmj_usize stride = (rmj_usize)RMJ_ALIGN_UP(desc->block_size, align);
+    rmj_usize data_bytes = 0U;
+    rmj_usize free_bytes = 0U;
+    if (stride == 0U ||
+        !rmj_mul_size_checked((rmj_usize)desc->capacity, stride, &data_bytes) ||
+        !rmj_mul_size_checked((rmj_usize)desc->capacity, sizeof(rmj_u32), &free_bytes)) {
         return RMJ_ERR_OUT_OF_MEMORY;
     }
-    rmj_usize data_bytes = stride * (rmj_usize)desc->capacity;
-    rmj_usize free_bytes = sizeof(rmj_u32) * (rmj_usize)desc->capacity;
 
     memset(pool, 0, sizeof(*pool));
     const rmj_allocator* parent = desc->parent ? desc->parent : &g_default_allocator;
@@ -428,12 +457,13 @@ void* rmj_pool_alloc(rmj_pool* pool) {
 rmj_result rmj_pool_free(rmj_pool* pool, void* ptr) {
     if (!pool || !pool->base) return RMJ_ERR_INVALID_STATE;
     if (!ptr) return RMJ_OK;
-    rmj_u8* p = (rmj_u8*)ptr;
+    uintptr_t p_addr = (uintptr_t)ptr;
+    uintptr_t base_addr = (uintptr_t)pool->base;
     rmj_usize total = pool->block_size * (rmj_usize)pool->capacity;
-    if (p < pool->base || p >= pool->base + total) {
+    if (p_addr < base_addr || p_addr >= base_addr + total) {
         return RMJ_ERR_INVALID_ARG;
     }
-    rmj_usize offset = (rmj_usize)(p - pool->base);
+    rmj_usize offset = (rmj_usize)(p_addr - base_addr);
     if ((offset % pool->block_size) != 0U) {
         return RMJ_ERR_INVALID_ARG;
     }

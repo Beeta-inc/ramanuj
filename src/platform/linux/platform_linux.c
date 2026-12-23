@@ -1,9 +1,18 @@
 #include "ramanuj/core/platform.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+typedef struct rmj_linux_thread_impl {
+    pthread_t handle;
+    rmj_thread_fn fn;
+    void* user_data;
+    bool active;
+} rmj_linux_thread_impl;
 
 _Static_assert(sizeof(pthread_mutex_t) <= sizeof(((rmj_mutex*)0)->storage),
                "rmj_mutex storage too small for pthread_mutex_t");
@@ -13,22 +22,14 @@ _Static_assert(sizeof(pthread_cond_t) <= sizeof(((rmj_cond*)0)->storage),
                "rmj_cond storage too small for pthread_cond_t");
 _Static_assert(_Alignof(pthread_cond_t) <= _Alignof(rmj_cond),
                "rmj_cond alignment too weak for pthread_cond_t");
-_Static_assert(sizeof(pthread_t) <= sizeof(((rmj_thread*)0)->storage),
-               "rmj_thread storage too small for pthread_t");
-_Static_assert(_Alignof(pthread_t) <= _Alignof(rmj_thread),
-               "rmj_thread alignment too weak for pthread_t");
-
-typedef struct rmj_thread_trampoline {
-    rmj_thread_fn fn;
-    void* user_data;
-} rmj_thread_trampoline;
+_Static_assert(sizeof(rmj_linux_thread_impl) <= sizeof(((rmj_thread*)0)->storage),
+               "rmj_thread storage too small for rmj_linux_thread_impl");
+_Static_assert(_Alignof(rmj_linux_thread_impl) <= _Alignof(rmj_thread),
+               "rmj_thread alignment too weak for rmj_linux_thread_impl");
 
 static void* rmj_linux_thread_entry(void* arg) {
-    rmj_thread_trampoline* tramp = (rmj_thread_trampoline*)arg;
-    rmj_thread_fn fn = tramp->fn;
-    void* ud = tramp->user_data;
-    free(tramp);
-    fn(ud);
+    rmj_linux_thread_impl* impl = (rmj_linux_thread_impl*)arg;
+    impl->fn(impl->user_data);
     return NULL;
 }
 
@@ -65,7 +66,7 @@ void rmj_platform_sleep_ms(rmj_u32 ms) {
     struct timespec req;
     req.tv_sec = (time_t)(ms / 1000U);
     req.tv_nsec = (long)((ms % 1000U) * 1000000U);
-    while (nanosleep(&req, &req) == -1) {
+    while (nanosleep(&req, &req) == -1 && errno == EINTR) {
         /* Interrupted by signal; continue sleeping remaining time */
     }
 }
@@ -73,7 +74,16 @@ void rmj_platform_sleep_ms(rmj_u32 ms) {
 rmj_result rmj_mutex_init(rmj_mutex* m) {
     if (!m) return RMJ_ERR_INVALID_ARG;
     pthread_mutex_t* pm = (pthread_mutex_t*)(void*)m->storage;
+#ifndef NDEBUG
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) != 0) return RMJ_ERR_INTERNAL;
+    (void)pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK);
+    int rc = pthread_mutex_init(pm, &attr);
+    (void)pthread_mutexattr_destroy(&attr);
+    return (rc == 0) ? RMJ_OK : RMJ_ERR_INTERNAL;
+#else
     return (pthread_mutex_init(pm, NULL) == 0) ? RMJ_OK : RMJ_ERR_INTERNAL;
+#endif
 }
 
 void rmj_mutex_destroy(rmj_mutex* m) {
@@ -97,7 +107,12 @@ void rmj_mutex_unlock(rmj_mutex* m) {
 rmj_result rmj_cond_init(rmj_cond* c) {
     if (!c) return RMJ_ERR_INVALID_ARG;
     pthread_cond_t* pc = (pthread_cond_t*)(void*)c->storage;
-    return (pthread_cond_init(pc, NULL) == 0) ? RMJ_OK : RMJ_ERR_INTERNAL;
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) != 0) return RMJ_ERR_INTERNAL;
+    (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    int rc = pthread_cond_init(pc, &attr);
+    (void)pthread_condattr_destroy(&attr);
+    return (rc == 0) ? RMJ_OK : RMJ_ERR_INTERNAL;
 }
 
 void rmj_cond_destroy(rmj_cond* c) {
@@ -127,14 +142,14 @@ void rmj_cond_broadcast(rmj_cond* c) {
 
 rmj_result rmj_thread_create(rmj_thread* t, rmj_thread_fn fn, void* user_data) {
     if (!t || !fn) return RMJ_ERR_INVALID_ARG;
-    rmj_thread_trampoline* tramp = (rmj_thread_trampoline*)malloc(sizeof(*tramp));
-    if (!tramp) return RMJ_ERR_OUT_OF_MEMORY;
-    tramp->fn = fn;
-    tramp->user_data = user_data;
+    rmj_linux_thread_impl* impl = (rmj_linux_thread_impl*)(void*)t->storage;
+    memset(impl, 0, sizeof(*impl));
+    impl->fn = fn;
+    impl->user_data = user_data;
+    impl->active = true;
 
-    pthread_t* pt = (pthread_t*)(void*)t->storage;
-    if (pthread_create(pt, NULL, rmj_linux_thread_entry, tramp) != 0) {
-        free(tramp);
+    if (pthread_create(&impl->handle, NULL, rmj_linux_thread_entry, impl) != 0) {
+        impl->active = false;
         return RMJ_ERR_INTERNAL;
     }
     return RMJ_OK;
@@ -142,6 +157,9 @@ rmj_result rmj_thread_create(rmj_thread* t, rmj_thread_fn fn, void* user_data) {
 
 rmj_result rmj_thread_join(rmj_thread* t) {
     if (!t) return RMJ_ERR_INVALID_ARG;
-    pthread_t* pt = (pthread_t*)(void*)t->storage;
-    return (pthread_join(*pt, NULL) == 0) ? RMJ_OK : RMJ_ERR_INTERNAL;
+    rmj_linux_thread_impl* impl = (rmj_linux_thread_impl*)(void*)t->storage;
+    if (!impl->active) return RMJ_ERR_INVALID_STATE;
+    int rc = pthread_join(impl->handle, NULL);
+    impl->active = false;
+    return (rc == 0) ? RMJ_OK : RMJ_ERR_INTERNAL;
 }
