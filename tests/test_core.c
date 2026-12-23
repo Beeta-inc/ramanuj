@@ -150,6 +150,7 @@ static int test_arena_and_pool(void) {
     ASSERT_TRUE(rmj_pool_free(&pool, (rmj_u8*)slots[0] + 1U) == RMJ_ERR_INVALID_ARG);
 
     ASSERT_TRUE(rmj_result_is_ok(rmj_pool_free(&pool, slots[1])));
+    ASSERT_TRUE(rmj_pool_free(&pool, slots[1]) == RMJ_ERR_INVALID_ARG); /* double-free rejected */
     ASSERT_TRUE(rmj_pool_live_count(&pool) == 3U);
     void* reused = rmj_pool_alloc(&pool);
     ASSERT_TRUE(reused == slots[1]);

@@ -685,11 +685,17 @@ rmj_dquat rmj_dquat_norm(rmj_dquat dq) {
 
 rmj_dquat rmj_dquat_blend4(const rmj_dquat dqs[4], const rmj_f32 weights[4]) {
     rmj_dquat out = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
-    rmj_quat ref = dqs[0].real;
+    rmj_quat ref = rmj_quat_id();
+    bool has_ref = false;
     for (int i = 0; i < 4; ++i) {
         rmj_f32 w = weights[i];
         if (w <= 0.0f) continue;
-        if (rmj_quat_dot(ref, dqs[i].real) < 0.0f) w = -w;
+        if (!has_ref) {
+            ref = dqs[i].real;
+            has_ref = true;
+        } else if (rmj_quat_dot(ref, dqs[i].real) < 0.0f) {
+            w = -w;
+        }
         out.real.x += dqs[i].real.x * w;
         out.real.y += dqs[i].real.y * w;
         out.real.z += dqs[i].real.z * w;
@@ -699,6 +705,7 @@ rmj_dquat rmj_dquat_blend4(const rmj_dquat dqs[4], const rmj_f32 weights[4]) {
         out.dual.z += dqs[i].dual.z * w;
         out.dual.w += dqs[i].dual.w * w;
     }
+    if (!has_ref) return rmj_dquat_id();
     return rmj_dquat_norm(out);
 }
 

@@ -27,7 +27,6 @@ struct rmj_event_bus {
     rmj_u32 max_listeners;
 
     rmj_event_record* queue;
-    rmj_event_record* dispatch_buf;
     rmj_u32 max_events;
     rmj_u32 queue_count;
 };
@@ -71,11 +70,7 @@ rmj_result rmj_event_bus_create(const rmj_event_bus_desc* desc, rmj_event_bus** 
         alloc, sizeof(rmj_event_record) * (rmj_usize)bus->max_events,
         _Alignof(rmj_event_record), RMJ_ALLOC_PERSISTENT, RMJ_MEM_EVENTS
     );
-    bus->dispatch_buf = (rmj_event_record*)rmj_alloc_aligned(
-        alloc, sizeof(rmj_event_record) * (rmj_usize)bus->max_events,
-        _Alignof(rmj_event_record), RMJ_ALLOC_PERSISTENT, RMJ_MEM_EVENTS
-    );
-    if (!bus->listeners || !bus->queue || !bus->dispatch_buf) {
+    if (!bus->listeners || !bus->queue) {
         rmj_event_bus_destroy(bus);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
@@ -93,10 +88,6 @@ void rmj_event_bus_destroy(rmj_event_bus* bus) {
     }
     if (bus->queue) {
         rmj_free_aligned(alloc, bus->queue, sizeof(rmj_event_record) * (rmj_usize)bus->max_events,
-                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_EVENTS);
-    }
-    if (bus->dispatch_buf) {
-        rmj_free_aligned(alloc, bus->dispatch_buf, sizeof(rmj_event_record) * (rmj_usize)bus->max_events,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_EVENTS);
     }
     rmj_handle_pool_destroy(&bus->sub_handles);
@@ -180,12 +171,39 @@ rmj_result rmj_event_publish(
 rmj_u32 rmj_event_dispatch_phase(rmj_event_bus* bus, rmj_u32 phase) {
     if (!bus) return 0U;
 
-    rmj_mutex_lock(&bus->lock);
+    rmj_event_record stack_evs[16];
+    rmj_event_record* evs = stack_evs;
+    rmj_u32 ev_cap = (rmj_u32)RMJ_ARRAY_COUNT(stack_evs);
+    bool evs_heap = false;
     rmj_u32 disp_count = 0U;
+
+    rmj_mutex_lock(&bus->lock);
+    rmj_u32 match_count = 0U;
+    for (rmj_u32 i = 0U; i < bus->queue_count; ++i) {
+        if (bus->queue[i].phase == phase) match_count++;
+    }
+    if (match_count == 0U) {
+        rmj_mutex_unlock(&bus->lock);
+        return 0U;
+    }
+    if (match_count > ev_cap) {
+        rmj_event_record* heap_evs = (rmj_event_record*)rmj_alloc_aligned(
+            bus->alloc, sizeof(rmj_event_record) * (rmj_usize)match_count,
+            _Alignof(rmj_event_record), RMJ_ALLOC_SCRATCH, RMJ_MEM_EVENTS
+        );
+        if (!heap_evs) {
+            rmj_mutex_unlock(&bus->lock);
+            return 0U;
+        }
+        evs = heap_evs;
+        ev_cap = match_count;
+        evs_heap = true;
+    }
+
     rmj_u32 keep_count = 0U;
     for (rmj_u32 i = 0U; i < bus->queue_count; ++i) {
         if (bus->queue[i].phase == phase) {
-            bus->dispatch_buf[disp_count++] = bus->queue[i];
+            evs[disp_count++] = bus->queue[i];
         } else {
             if (keep_count != i) bus->queue[keep_count] = bus->queue[i];
             keep_count++;
@@ -194,24 +212,63 @@ rmj_u32 rmj_event_dispatch_phase(rmj_event_bus* bus, rmj_u32 phase) {
     bus->queue_count = keep_count;
     rmj_mutex_unlock(&bus->lock);
 
+    typedef struct listener_call {
+        rmj_event_handler_fn handler;
+        void* user_data;
+        rmj_u32 event_type;
+    } listener_call;
+
+    listener_call stack_ls[32];
+    listener_call* lcalls = stack_ls;
+    bool ls_heap = false;
+    rmj_u32 lcount = 0U;
+
+    rmj_mutex_lock(&bus->lock);
+    rmj_u32 active_count = 0U;
+    for (rmj_u32 li = 0U; li < bus->max_listeners; ++li) {
+        if (bus->listeners[li].active && bus->listeners[li].phase == phase) {
+            active_count++;
+        }
+    }
+    if (active_count > (rmj_u32)RMJ_ARRAY_COUNT(stack_ls)) {
+        listener_call* heap_ls = (listener_call*)rmj_alloc_aligned(
+            bus->alloc, sizeof(listener_call) * (rmj_usize)active_count,
+            _Alignof(listener_call), RMJ_ALLOC_SCRATCH, RMJ_MEM_EVENTS
+        );
+        if (heap_ls) {
+            lcalls = heap_ls;
+            ls_heap = true;
+        } else {
+            active_count = (rmj_u32)RMJ_ARRAY_COUNT(stack_ls);
+        }
+    }
+    for (rmj_u32 li = 0U; li < bus->max_listeners && lcount < active_count; ++li) {
+        if (bus->listeners[li].active && bus->listeners[li].phase == phase) {
+            lcalls[lcount++] = (listener_call){
+                .handler = bus->listeners[li].handler,
+                .user_data = bus->listeners[li].user_data,
+                .event_type = bus->listeners[li].event_type
+            };
+        }
+    }
+    rmj_mutex_unlock(&bus->lock);
+
     for (rmj_u32 i = 0U; i < disp_count; ++i) {
-        const rmj_event_record* rec = &bus->dispatch_buf[i];
-        /* Snapshot active matching listeners so callbacks may safely subscribe/unsubscribe/publish */
-        for (rmj_u32 li = 0U; li < bus->max_listeners; ++li) {
-            rmj_event_handler_fn fn = NULL;
-            void* ud = NULL;
-            rmj_mutex_lock(&bus->lock);
-            if (bus->listeners[li].active &&
-                bus->listeners[li].phase == phase &&
-                bus->listeners[li].event_type == rec->event_type) {
-                fn = bus->listeners[li].handler;
-                ud = bus->listeners[li].user_data;
-            }
-            rmj_mutex_unlock(&bus->lock);
-            if (fn) {
-                fn(rec->event_type, rec->phase, rec->payload, rec->size, ud);
+        const rmj_event_record* rec = &evs[i];
+        for (rmj_u32 li = 0U; li < lcount; ++li) {
+            if (lcalls[li].event_type == rec->event_type) {
+                lcalls[li].handler(rec->event_type, rec->phase, rec->payload, rec->size, lcalls[li].user_data);
             }
         }
+    }
+
+    if (ls_heap) {
+        rmj_free_aligned(bus->alloc, lcalls, sizeof(listener_call) * (rmj_usize)active_count,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_EVENTS);
+    }
+    if (evs_heap) {
+        rmj_free_aligned(bus->alloc, evs, sizeof(rmj_event_record) * (rmj_usize)ev_cap,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_EVENTS);
     }
     return disp_count;
 }

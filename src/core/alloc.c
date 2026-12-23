@@ -80,15 +80,7 @@ static void* rmj_default_alloc_cb(
             rmj_mutex_unlock(&g_mem.lock);
             return NULL;
         }
-        rmj_mutex_unlock(&g_mem.lock);
-    }
-
-    rmj_usize eff_align = alignment < sizeof(void*) ? sizeof(void*) : alignment;
-    void* ptr = rmj_platform_aligned_alloc(size, eff_align);
-    if (!ptr) return NULL;
-
-    if (g_mem.initialized) {
-        rmj_mutex_lock(&g_mem.lock);
+        /* Reserve budget atomically under lock before OS allocation */
         g_mem.stats.total_live_bytes += (rmj_u64)size;
         g_mem.stats.total_alloc_count++;
         if (g_mem.stats.total_live_bytes > g_mem.stats.total_peak_bytes) {
@@ -100,11 +92,26 @@ static void* rmj_default_alloc_cb(
         cb->alloc_count++;
         if (cb->live_bytes > cb->peak_bytes) cb->peak_bytes = cb->live_bytes;
 
-        rmj_mem_bucket_stats* tb = &g_mem.stats.by_tag[tag];
         tb->live_bytes += (rmj_u64)size;
         tb->alloc_count++;
         if (tb->live_bytes > tb->peak_bytes) tb->peak_bytes = tb->live_bytes;
         rmj_mutex_unlock(&g_mem.lock);
+    }
+
+    rmj_usize eff_align = alignment < sizeof(void*) ? sizeof(void*) : alignment;
+    void* ptr = rmj_platform_aligned_alloc(size, eff_align);
+    if (!ptr) {
+        if (g_mem.initialized) {
+            rmj_mutex_lock(&g_mem.lock);
+            g_mem.stats.total_live_bytes -= (rmj_u64)size;
+            g_mem.stats.total_alloc_count--;
+            g_mem.stats.by_class[cls].live_bytes -= (rmj_u64)size;
+            g_mem.stats.by_class[cls].alloc_count--;
+            g_mem.stats.by_tag[tag].live_bytes -= (rmj_u64)size;
+            g_mem.stats.by_tag[tag].alloc_count--;
+            rmj_mutex_unlock(&g_mem.lock);
+        }
+        return NULL;
     }
     return ptr;
 }
@@ -371,18 +378,23 @@ rmj_result rmj_pool_init(rmj_pool* pool, const rmj_pool_desc* desc) {
     rmj_u8* base = (rmj_u8*)rmj_alloc_aligned(parent, data_bytes, align, desc->cls, desc->tag);
     if (!base) return RMJ_ERR_OUT_OF_MEMORY;
     rmj_u32* fstack = (rmj_u32*)rmj_alloc_aligned(parent, free_bytes, _Alignof(rmj_u32), desc->cls, desc->tag);
-    if (!fstack) {
+    rmj_u8* occ = (rmj_u8*)rmj_alloc_aligned(parent, (rmj_usize)desc->capacity, _Alignof(rmj_u8), desc->cls, desc->tag);
+    if (!fstack || !occ) {
+        rmj_free_aligned(parent, occ, (rmj_usize)desc->capacity, desc->cls, desc->tag);
+        rmj_free_aligned(parent, fstack, free_bytes, desc->cls, desc->tag);
         rmj_free_aligned(parent, base, data_bytes, desc->cls, desc->tag);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
 
     for (rmj_u32 i = 0U; i < desc->capacity; ++i) {
         fstack[i] = desc->capacity - 1U - i;
+        occ[i] = 0U;
     }
 
     pool->parent = parent;
     pool->base = base;
     pool->free_stack = fstack;
+    pool->occupied = occ;
     pool->block_size = stride;
     pool->block_align = align;
     pool->capacity = desc->capacity;
@@ -400,12 +412,16 @@ void rmj_pool_destroy(rmj_pool* pool) {
     if (pool->free_stack) {
         rmj_free_aligned(pool->parent, pool->free_stack, sizeof(rmj_u32) * (rmj_usize)pool->capacity, pool->cls, pool->tag);
     }
+    if (pool->occupied) {
+        rmj_free_aligned(pool->parent, pool->occupied, (rmj_usize)pool->capacity, pool->cls, pool->tag);
+    }
     memset(pool, 0, sizeof(*pool));
 }
 
 void* rmj_pool_alloc(rmj_pool* pool) {
     if (!pool || !pool->base || pool->free_top == 0U) return NULL;
     rmj_u32 slot = pool->free_stack[--pool->free_top];
+    pool->occupied[slot] = 1U;
     return pool->base + (rmj_usize)slot * pool->block_size;
 }
 
@@ -421,10 +437,14 @@ rmj_result rmj_pool_free(rmj_pool* pool, void* ptr) {
     if ((offset % pool->block_size) != 0U) {
         return RMJ_ERR_INVALID_ARG;
     }
+    rmj_u32 slot = (rmj_u32)(offset / pool->block_size);
+    if (!pool->occupied[slot]) {
+        return RMJ_ERR_INVALID_ARG; /* Double-free rejected */
+    }
     if (pool->free_top >= pool->capacity) {
         return RMJ_ERR_INVALID_STATE;
     }
-    rmj_u32 slot = (rmj_u32)(offset / pool->block_size);
+    pool->occupied[slot] = 0U;
     pool->free_stack[pool->free_top++] = slot;
     return RMJ_OK;
 }

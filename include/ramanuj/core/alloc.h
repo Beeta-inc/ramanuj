@@ -151,6 +151,7 @@ typedef struct rmj_pool {
     const rmj_allocator* parent;
     rmj_u8* base;
     rmj_u32* free_stack;
+    rmj_u8* occupied;
     rmj_usize block_size;
     rmj_usize block_align;
     rmj_u32 capacity;

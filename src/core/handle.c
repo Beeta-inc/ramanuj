@@ -4,36 +4,44 @@
 
 static rmj_result rmj_handle_pool_grow(rmj_handle_pool* pool, rmj_u32 new_cap) {
     if (new_cap <= pool->capacity) return RMJ_OK;
-    const rmj_usize old_u32_bytes = sizeof(rmj_u32) * (rmj_usize)pool->capacity;
+    const rmj_usize old_cap = (rmj_usize)pool->capacity;
+    const rmj_usize old_u32_bytes = sizeof(rmj_u32) * old_cap;
     const rmj_usize new_u32_bytes = sizeof(rmj_u32) * (rmj_usize)new_cap;
-    const rmj_usize old_u8_bytes  = sizeof(rmj_u8) * (rmj_usize)pool->capacity;
+    const rmj_usize old_u8_bytes  = sizeof(rmj_u8) * old_cap;
     const rmj_usize new_u8_bytes  = sizeof(rmj_u8) * (rmj_usize)new_cap;
 
-    rmj_u32* gens = (rmj_u32*)rmj_realloc_aligned(
-        pool->alloc, pool->generations, old_u32_bytes, new_u32_bytes,
-        _Alignof(rmj_u32), RMJ_ALLOC_PERSISTENT, pool->tag
+    rmj_u32* gens = (rmj_u32*)rmj_alloc_aligned(
+        pool->alloc, new_u32_bytes, _Alignof(rmj_u32), RMJ_ALLOC_PERSISTENT, pool->tag
     );
-    if (!gens) return RMJ_ERR_OUT_OF_MEMORY;
-    pool->generations = gens;
+    rmj_u8* alive = (rmj_u8*)rmj_alloc_aligned(
+        pool->alloc, new_u8_bytes, _Alignof(rmj_u8), RMJ_ALLOC_PERSISTENT, pool->tag
+    );
+    rmj_u32* flist = (rmj_u32*)rmj_alloc_aligned(
+        pool->alloc, new_u32_bytes, _Alignof(rmj_u32), RMJ_ALLOC_PERSISTENT, pool->tag
+    );
+    if (!gens || !alive || !flist) {
+        rmj_free_aligned(pool->alloc, gens, new_u32_bytes, RMJ_ALLOC_PERSISTENT, pool->tag);
+        rmj_free_aligned(pool->alloc, alive, new_u8_bytes, RMJ_ALLOC_PERSISTENT, pool->tag);
+        rmj_free_aligned(pool->alloc, flist, new_u32_bytes, RMJ_ALLOC_PERSISTENT, pool->tag);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
 
-    rmj_u8* alive = (rmj_u8*)rmj_realloc_aligned(
-        pool->alloc, pool->alive, old_u8_bytes, new_u8_bytes,
-        _Alignof(rmj_u8), RMJ_ALLOC_PERSISTENT, pool->tag
-    );
-    if (!alive) return RMJ_ERR_OUT_OF_MEMORY;
-    pool->alive = alive;
-
-    rmj_u32* flist = (rmj_u32*)rmj_realloc_aligned(
-        pool->alloc, pool->free_list, old_u32_bytes, new_u32_bytes,
-        _Alignof(rmj_u32), RMJ_ALLOC_PERSISTENT, pool->tag
-    );
-    if (!flist) return RMJ_ERR_OUT_OF_MEMORY;
-    pool->free_list = flist;
+    if (old_cap > 0U) {
+        memcpy(gens, pool->generations, old_u32_bytes);
+        memcpy(alive, pool->alive, old_u8_bytes);
+        memcpy(flist, pool->free_list, old_u32_bytes);
+        rmj_free_aligned(pool->alloc, pool->generations, old_u32_bytes, RMJ_ALLOC_PERSISTENT, pool->tag);
+        rmj_free_aligned(pool->alloc, pool->alive, old_u8_bytes, RMJ_ALLOC_PERSISTENT, pool->tag);
+        rmj_free_aligned(pool->alloc, pool->free_list, old_u32_bytes, RMJ_ALLOC_PERSISTENT, pool->tag);
+    }
 
     for (rmj_u32 i = pool->capacity; i < new_cap; ++i) {
-        pool->generations[i] = 1U;
-        pool->alive[i] = 0U;
+        gens[i] = 1U;
+        alive[i] = 0U;
     }
+    pool->generations = gens;
+    pool->alive = alive;
+    pool->free_list = flist;
     pool->capacity = new_cap;
     return RMJ_OK;
 }

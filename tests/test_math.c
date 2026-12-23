@@ -138,6 +138,15 @@ static int test_dquat_spline_and_qem(void) {
     rmj_dquat blended = rmj_dquat_blend4(dqs, w);
     ASSERT_TRUE(rmj_v3_approx_eq(rmj_dquat_transform_point(blended, p), tp, 1e-5f));
 
+    /* Zero-weight dqs[0] must not corrupt hemisphere reference for bones 1..2 */
+    rmj_dquat dqs_z[4] = { neg_dq1, dq1, neg_dq1, rmj_dquat_id() };
+    rmj_f32 w_z[4] = { 0.0f, 0.5f, 0.5f, 0.0f };
+    rmj_dquat blended_z = rmj_dquat_blend4(dqs_z, w_z);
+    ASSERT_TRUE(rmj_v3_approx_eq(rmj_dquat_transform_point(blended_z, p), tp, 1e-5f));
+    rmj_f32 w_none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    rmj_dquat id_b = rmj_dquat_blend4(dqs_z, w_none);
+    ASSERT_TRUE(rmj_approx_eqf(id_b.real.w, 1.0f, 1e-5f));
+
     /* Catmull-Rom endpoint interpolation & tangent matches central diff */
     rmj_vec3 p0 = rmj_v3(-2.0f, 0.0f, 0.0f);
     rmj_vec3 p1 = rmj_v3( 0.0f, 1.0f, 0.0f);

@@ -142,9 +142,15 @@ RMJ_API rmj_mat4 rmj_mat4_translate(rmj_vec3 t);
 RMJ_API rmj_mat4 rmj_mat4_scale(rmj_vec3 s);
 RMJ_API rmj_mat4 rmj_mat4_from_trs(rmj_vec3 pos, rmj_quat rot, rmj_vec3 scale);
 RMJ_API rmj_mat4 rmj_mat4_look_at_rh(rmj_vec3 eye, rmj_vec3 target, rmj_vec3 up);
-/* Standard Vulkan perspective: maps view -z in [near_z, far_z] to NDC z in [0, 1], Y-up clip. */
+/*
+ * Standard Vulkan perspective: maps view -z in [near_z, far_z] to NDC z in [0, 1].
+ * Uses Y-up clip space (m[5] = +f), paired with Vulkan 1.1+ negative viewport height.
+ */
 RMJ_API rmj_mat4 rmj_mat4_perspective_vk(rmj_f32 fov_y_rad, rmj_f32 aspect, rmj_f32 near_z, rmj_f32 far_z);
-/* Reverse-Z infinite perspective: near_z -> 1.0, infinity -> 0.0 (high precision for open worlds). */
+/*
+ * Reverse-Z infinite perspective: near_z -> 1.0, infinity -> 0.0 (open-world precision).
+ * Uses Y-up clip space (m[5] = +f), paired with Vulkan 1.1+ negative viewport height.
+ */
 RMJ_API rmj_mat4 rmj_mat4_perspective_vk_reverse_z_inf(rmj_f32 fov_y_rad, rmj_f32 aspect, rmj_f32 near_z);
 /* Orthographic Vulkan projection: depth [near_z, far_z] -> [0, 1]. */
 RMJ_API rmj_mat4 rmj_mat4_ortho_vk(rmj_f32 left, rmj_f32 right, rmj_f32 bottom, rmj_f32 top,

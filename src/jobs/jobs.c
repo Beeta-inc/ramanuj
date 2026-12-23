@@ -565,16 +565,31 @@ rmj_result rmj_job_cancel(rmj_job_system* js, rmj_job_fence fence) {
         }
         cur = js->jobs[cur].next;
     }
-    /* Mark cancellable waiting jobs targeting this fence across all active fences */
+    /* Immediately unlink & retire cancellable waiting jobs targeting this fence */
+    rmj_u32 completed = 0U;
     for (rmj_u32 f = 0U; f < js->max_fences; ++f) {
+        rmj_u32 prev = RMJ_JOB_NONE;
         rmj_u32 w = js->fences[f].waiters_head;
         while (w != RMJ_JOB_NONE) {
+            rmj_u32 next_w = js->jobs[w].next;
             if (js->jobs[w].cancellable &&
                 rmj_handle_eq(js->jobs[w].signal_fence.handle, fence.handle)) {
-                js->jobs[w].cancelled = true;
+                if (prev == RMJ_JOB_NONE) {
+                    js->fences[f].waiters_head = next_w;
+                } else {
+                    js->jobs[prev].next = next_w;
+                }
+                js->stats.cancelled_count++;
+                free_job_slot_locked(js, w);
+                completed++;
+            } else {
+                prev = w;
             }
-            w = js->jobs[w].next;
+            w = next_w;
         }
+    }
+    for (rmj_u32 k = 0U; k < completed; ++k) {
+        complete_fence_one_locked(js, fence);
     }
     rmj_cond_broadcast(&js->cv_work);
     rmj_mutex_unlock(&js->lock);

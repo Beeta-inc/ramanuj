@@ -132,6 +132,19 @@ typedef struct ev_ctx {
     rmj_u32 sum_p2;
 } ev_ctx;
 
+static void slow_parent_fn(void* ud, rmj_u32 wi) {
+    (void)wi;
+    rmj_u32* flag = (rmj_u32*)ud;
+    rmj_platform_sleep_ms(20U);
+    (void)flag;
+}
+
+static void cancelled_child_fn(void* ud, rmj_u32 wi) {
+    (void)wi;
+    rmj_u32* ran = (rmj_u32*)ud;
+    *ran = 1U;
+}
+
 static void on_ev_p1(rmj_u32 type, rmj_u32 phase, const void* payload, rmj_usize size, void* ud) {
     (void)type; (void)phase;
     ev_ctx* ctx = (ev_ctx*)ud;
@@ -139,9 +152,10 @@ static void on_ev_p1(rmj_u32 type, rmj_u32 phase, const void* payload, rmj_usize
         rmj_u32 v = 0U;
         memcpy(&v, payload, sizeof(v));
         ctx->sum_p1 += v;
-        /* Re-entrantly publish follow-up event for phase 2 */
+        /* Re-entrantly publish and recursively dispatch phase 2 mid-loop */
         rmj_u32 v2 = v * 10U;
         (void)rmj_event_publish(ctx->bus, 2U, 2U, &v2, sizeof(v2));
+        (void)rmj_event_dispatch_phase(ctx->bus, 2U);
     }
 }
 
@@ -153,6 +167,36 @@ static void on_ev_p2(rmj_u32 type, rmj_u32 phase, const void* payload, rmj_usize
         memcpy(&v, payload, sizeof(v));
         ctx->sum_p2 += v;
     }
+}
+
+static int test_waiting_job_cancel_and_reentrant_events(void) {
+    /* Waiting DAG job cancelled immediately unblocks target fence before parent finishes */
+    rmj_job_system* js = NULL;
+    rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
+    jd.worker_count = 1U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_system_create(&jd, &js)));
+
+    rmj_job_fence fp, fc;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &fp)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &fc)));
+
+    rmj_u32 dummy = 0U, child_ran = 0U;
+    rmj_job_desc jp = RMJ_DESC_INIT(rmj_job_desc);
+    jp.fn = slow_parent_fn; jp.user_data = &dummy; jp.signal_fence = fp; jp.cancellable = false;
+    rmj_job_desc jc = RMJ_DESC_INIT(rmj_job_desc);
+    jc.fn = cancelled_child_fn; jc.user_data = &child_ran;
+    jc.wait_for = fp; jc.signal_fence = fc; jc.cancellable = true;
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jp)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jc)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_cancel(js, fc)));
+    ASSERT_TRUE(rmj_job_fence_is_done(js, fc)); /* unblocked immediately without waiting on fp */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_wait(js, fp)));
+    ASSERT_TRUE(child_ran == 0U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, fc)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, fp)));
+    rmj_job_system_destroy(js);
+    return 0;
 }
 
 static int test_event_bus_phases(void) {
@@ -170,9 +214,7 @@ static int test_event_bus_phases(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_event_publish(bus, 1U, 1U, &b, sizeof(b))));
 
     ASSERT_TRUE(rmj_event_dispatch_phase(bus, 1U) == 2U);
-    ASSERT_TRUE(ctx.sum_p1 == 7U && ctx.sum_p2 == 0U);
-    ASSERT_TRUE(rmj_event_dispatch_phase(bus, 2U) == 2U);
-    ASSERT_TRUE(ctx.sum_p2 == 70U);
+    ASSERT_TRUE(ctx.sum_p1 == 7U && ctx.sum_p2 == 70U); /* dispatched recursively inside p1 */
 
     ASSERT_TRUE(rmj_result_is_ok(rmj_event_unsubscribe(bus, s1)));
     ASSERT_TRUE(rmj_event_unsubscribe(bus, s1) == RMJ_ERR_STALE_HANDLE);
@@ -191,8 +233,11 @@ int main(void) {
     ASSERT_TRUE(test_job_system_dag_and_range() == 0);
     printf("[PASS] job system worker pool, parallel-for & DAG dependencies\n");
 
+    ASSERT_TRUE(test_waiting_job_cancel_and_reentrant_events() == 0);
+    printf("[PASS] waiting DAG job immediate cancellation\n");
+
     ASSERT_TRUE(test_event_bus_phases() == 0);
-    printf("[PASS] phase-delivered event bus, re-entrancy & stale handles\n");
+    printf("[PASS] phase-delivered event bus, recursive dispatch & stale handles\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();
