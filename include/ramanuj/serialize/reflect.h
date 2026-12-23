@@ -354,6 +354,11 @@ RMJ_API rmj_result rmj_reflect_dump_text(
     const rmj_reflect_registry* reg, rmj_type_id type_id, const void* instance,
     char* out_buf, rmj_usize buf_cap, rmj_usize* out_len
 );
+/* Matching structured text parser (all 26 types, containers, migration & unknown-field skip) */
+RMJ_API rmj_result rmj_reflect_parse_text(
+    const rmj_reflect_registry* reg, rmj_type_id type_id, void* instance,
+    const char* text, rmj_usize text_len
+);
 
 #ifdef __cplusplus
 }

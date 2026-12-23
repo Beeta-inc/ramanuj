@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define RMJ_REFLECT_MAX_ARRAY_ELEMS 1048576U
@@ -834,5 +835,489 @@ rmj_result rmj_reflect_dump_text(const rmj_reflect_registry* reg, rmj_type_id ty
     r = tb_append_raw(&tb, "\n", 1U);
     if (!rmj_result_is_ok(r)) return r;
     if (out_len) *out_len = tb.off;
+    return RMJ_OK;
+}
+
+/* ---- Matching Structured Text Parser (All 26 Types, Containers, Migration & Unknown-Field Skip) ---- */
+
+typedef struct text_parser {
+    const char* s;
+    rmj_usize len;
+    rmj_usize pos;
+} text_parser;
+
+static void tp_skip_ws(text_parser* tp) {
+    while (tp->pos < tp->len) {
+        char c = tp->s[tp->pos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') tp->pos++;
+        else break;
+    }
+}
+
+static bool tp_eat_char(text_parser* tp, char ch) {
+    tp_skip_ws(tp);
+    if (tp->pos < tp->len && tp->s[tp->pos] == ch) { tp->pos++; return true; }
+    return false;
+}
+
+static bool tp_eat_lit(text_parser* tp, const char* lit) {
+    tp_skip_ws(tp);
+    rmj_usize n = strlen(lit);
+    if (tp->len - tp->pos >= n && memcmp(tp->s + tp->pos, lit, n) == 0) {
+        tp->pos += n;
+        return true;
+    }
+    return false;
+}
+
+static bool tp_read_ident(text_parser* tp, char* out, rmj_usize cap) {
+    tp_skip_ws(tp);
+    rmj_usize start = tp->pos;
+    while (tp->pos < tp->len) {
+        unsigned char c = (unsigned char)tp->s[tp->pos];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-') {
+            tp->pos++;
+        } else {
+            break;
+        }
+    }
+    rmj_usize n = tp->pos - start;
+    if (n == 0U || n >= cap) return false;
+    memcpy(out, tp->s + start, n);
+    out[n] = '\0';
+    return true;
+}
+
+static bool tp_read_i64(text_parser* tp, rmj_i64* out) {
+    tp_skip_ws(tp);
+    char buf[64];
+    rmj_usize i = 0U;
+    while (tp->pos < tp->len && i + 1U < sizeof(buf)) {
+        char c = tp->s[tp->pos];
+        if ((c >= '0' && c <= '9') || c == '-' || c == '+') { buf[i++] = c; tp->pos++; }
+        else break;
+    }
+    if (i == 0U) return false;
+    buf[i] = '\0';
+    char* end = NULL;
+    long long v = strtoll(buf, &end, 10);
+    if (end != buf + i) return false;
+    *out = (rmj_i64)v;
+    return true;
+}
+
+static bool tp_read_u64(text_parser* tp, rmj_u64* out) {
+    tp_skip_ws(tp);
+    char buf[64];
+    rmj_usize i = 0U;
+    while (tp->pos < tp->len && i + 1U < sizeof(buf)) {
+        char c = tp->s[tp->pos];
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == 'x' || c == 'X') {
+            buf[i++] = c; tp->pos++;
+        } else break;
+    }
+    if (i == 0U) return false;
+    buf[i] = '\0';
+    char* end = NULL;
+    unsigned long long v = strtoull(buf, &end, 0);
+    if (end != buf + i) return false;
+    *out = (rmj_u64)v;
+    return true;
+}
+
+static bool tp_read_f64(text_parser* tp, rmj_f64* out) {
+    tp_skip_ws(tp);
+    char buf[96];
+    rmj_usize i = 0U;
+    while (tp->pos < tp->len && i + 1U < sizeof(buf)) {
+        char c = tp->s[tp->pos];
+        if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
+            buf[i++] = c; tp->pos++;
+        } else break;
+    }
+    if (i == 0U) return false;
+    buf[i] = '\0';
+    char* end = NULL;
+    double v = strtod(buf, &end);
+    if (end != buf + i || !isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+static bool tp_read_f32_tuple(text_parser* tp, rmj_f32* out, rmj_u32 count) {
+    if (!tp_eat_char(tp, '(')) return false;
+    for (rmj_u32 i = 0U; i < count; ++i) {
+        if (i > 0U && !tp_eat_char(tp, ',')) return false;
+        rmj_f64 v = 0.0;
+        if (!tp_read_f64(tp, &v) || !isfinite((rmj_f32)v)) return false;
+        out[i] = (rmj_f32)v;
+    }
+    return tp_eat_char(tp, ')');
+}
+
+static int tp_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static bool tp_read_escaped_str(text_parser* tp, char* dst, rmj_usize cap) {
+    if (!tp_eat_char(tp, '"') || cap == 0U) return false;
+    rmj_usize out_i = 0U;
+    while (tp->pos < tp->len) {
+        char c = tp->s[tp->pos++];
+        if (c == '"') {
+            dst[out_i] = '\0';
+            return true;
+        }
+        if (c == '\\') {
+            if (tp->pos >= tp->len) return false;
+            char esc = tp->s[tp->pos++];
+            if (esc == '\\')      c = '\\';
+            else if (esc == '"')  c = '"';
+            else if (esc == 'n')  c = '\n';
+            else if (esc == 'r')  c = '\r';
+            else if (esc == 't')  c = '\t';
+            else if (esc == 'x') {
+                if (tp->len - tp->pos < 2U) return false;
+                int h1 = tp_hex_val(tp->s[tp->pos++]);
+                int h2 = tp_hex_val(tp->s[tp->pos++]);
+                if (h1 < 0 || h2 < 0) return false;
+                c = (char)((h1 << 4) | h2);
+            } else {
+                return false;
+            }
+        }
+        if (out_i + 1U >= cap) return false;
+        dst[out_i++] = c;
+    }
+    return false;
+}
+
+static bool tp_skip_value(text_parser* tp) {
+    tp_skip_ws(tp);
+    int depth = 0;
+    bool in_str = false;
+    while (tp->pos < tp->len) {
+        char c = tp->s[tp->pos];
+        if (in_str) {
+            tp->pos++;
+            if (c == '\\' && tp->pos < tp->len) tp->pos++;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') { in_str = true; tp->pos++; continue; }
+        if (c == '{' || c == '[' || c == '(') { depth++; tp->pos++; continue; }
+        if (c == '}' || c == ']' || c == ')') {
+            if (depth == 0) return true;
+            depth--; tp->pos++; continue;
+        }
+        if (depth == 0 && (c == '\n' || c == ',')) {
+            if (c == '\n') tp->pos++;
+            return true;
+        }
+        tp->pos++;
+    }
+    return !in_str && depth == 0;
+}
+
+static rmj_result parse_object_impl(const rmj_reflect_registry* reg, rmj_type_id tid,
+                                    void* instance, text_parser* tp, rmj_u32 depth);
+
+static rmj_result write_enum_bytes(void* p, rmj_usize esz, rmj_u64 uv, rmj_i64 iv, bool is_unsigned) {
+    switch (esz) {
+        case 1U: if (is_unsigned) { rmj_u8 v = (rmj_u8)uv; memcpy(p, &v, 1U); } else { rmj_i8 v = (rmj_i8)iv; memcpy(p, &v, 1U); } return RMJ_OK;
+        case 2U: if (is_unsigned) { rmj_u16 v = (rmj_u16)uv; memcpy(p, &v, 2U); } else { rmj_i16 v = (rmj_i16)iv; memcpy(p, &v, 2U); } return RMJ_OK;
+        case 4U: if (is_unsigned) { rmj_u32 v = (rmj_u32)uv; memcpy(p, &v, 4U); } else { rmj_i32 v = (rmj_i32)iv; memcpy(p, &v, 4U); } return RMJ_OK;
+        case 8U: if (is_unsigned) { memcpy(p, &uv, 8U); } else { memcpy(p, &iv, 8U); } return RMJ_OK;
+        default: return RMJ_ERR_INTERNAL;
+    }
+}
+
+static rmj_result parse_scalar_text(const rmj_reflect_registry* reg, const rmj_field_desc* f,
+                                    void* p, text_parser* tp, rmj_u32 depth) {
+    switch (f->type) {
+        case RMJ_FIELD_BOOL: {
+            bool v = false;
+            if (tp_eat_lit(tp, "true")) v = true;
+            else if (tp_eat_lit(tp, "false")) v = false;
+            else return RMJ_ERR_CORRUPT_DATA;
+            memcpy(p, &v, sizeof(v));
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_I8:
+        case RMJ_FIELD_I16:
+        case RMJ_FIELD_I32:
+        case RMJ_FIELD_I64: {
+            rmj_i64 iv = 0;
+            if (!tp_read_i64(tp, &iv)) return RMJ_ERR_CORRUPT_DATA;
+            if (f->type == RMJ_FIELD_I8  && (iv < INT8_MIN  || iv > INT8_MAX))  return RMJ_ERR_CORRUPT_DATA;
+            if (f->type == RMJ_FIELD_I16 && (iv < INT16_MIN || iv > INT16_MAX)) return RMJ_ERR_CORRUPT_DATA;
+            if (f->type == RMJ_FIELD_I32 && (iv < INT32_MIN || iv > INT32_MAX)) return RMJ_ERR_CORRUPT_DATA;
+            if (f->type == RMJ_FIELD_I8)  { rmj_i8 v = (rmj_i8)iv; memcpy(p, &v, 1U); }
+            if (f->type == RMJ_FIELD_I16) { rmj_i16 v = (rmj_i16)iv; memcpy(p, &v, 2U); }
+            if (f->type == RMJ_FIELD_I32) { rmj_i32 v = (rmj_i32)iv; memcpy(p, &v, 4U); }
+            if (f->type == RMJ_FIELD_I64) { memcpy(p, &iv, 8U); }
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_U8:
+        case RMJ_FIELD_U16:
+        case RMJ_FIELD_U32:
+        case RMJ_FIELD_U64:
+        case RMJ_FIELD_ASSET_ID:
+        case RMJ_FIELD_TYPE_ID: {
+            rmj_u64 uv = 0ULL;
+            if (!tp_read_u64(tp, &uv)) return RMJ_ERR_CORRUPT_DATA;
+            if (f->type == RMJ_FIELD_U8  && uv > UINT8_MAX)  return RMJ_ERR_CORRUPT_DATA;
+            if (f->type == RMJ_FIELD_U16 && uv > UINT16_MAX) return RMJ_ERR_CORRUPT_DATA;
+            if (f->type == RMJ_FIELD_U32 && uv > UINT32_MAX) return RMJ_ERR_CORRUPT_DATA;
+            if (f->type == RMJ_FIELD_U8)  { rmj_u8 v = (rmj_u8)uv; memcpy(p, &v, 1U); }
+            else if (f->type == RMJ_FIELD_U16) { rmj_u16 v = (rmj_u16)uv; memcpy(p, &v, 2U); }
+            else if (f->type == RMJ_FIELD_U32) { rmj_u32 v = (rmj_u32)uv; memcpy(p, &v, 4U); }
+            else memcpy(p, &uv, 8U);
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_ENTITY: {
+            if (!tp_eat_lit(tp, "entity(")) return RMJ_ERR_CORRUPT_DATA;
+            rmj_u64 idx = 0ULL, gen = 0ULL;
+            if (!tp_read_u64(tp, &idx) || !tp_eat_char(tp, ':') || !tp_read_u64(tp, &gen) || !tp_eat_char(tp, ')')) {
+                return RMJ_ERR_CORRUPT_DATA;
+            }
+            if (idx > UINT32_MAX || gen > UINT32_MAX) return RMJ_ERR_CORRUPT_DATA;
+            rmj_u32 u0 = (rmj_u32)idx, u1 = (rmj_u32)gen;
+            memcpy(p, &u0, 4U);
+            memcpy((rmj_u8*)p + 4U, &u1, 4U);
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_F32: {
+            rmj_f64 dv = 0.0;
+            if (!tp_read_f64(tp, &dv) || !isfinite((rmj_f32)dv)) return RMJ_ERR_CORRUPT_DATA;
+            rmj_f32 v = (rmj_f32)dv;
+            memcpy(p, &v, 4U);
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_F64: {
+            rmj_f64 dv = 0.0;
+            if (!tp_read_f64(tp, &dv)) return RMJ_ERR_CORRUPT_DATA;
+            memcpy(p, &dv, 8U);
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_VEC2: {
+            rmj_f32 a[2];
+            if (!tp_read_f32_tuple(tp, a, 2U)) return RMJ_ERR_CORRUPT_DATA;
+            memcpy(p, a, sizeof(a));
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_VEC3: {
+            rmj_f32 a[3];
+            if (!tp_read_f32_tuple(tp, a, 3U)) return RMJ_ERR_CORRUPT_DATA;
+            memcpy(p, a, sizeof(a));
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_VEC4:
+        case RMJ_FIELD_COLOR_RGBA: {
+            rmj_f32 a[4];
+            if (!tp_read_f32_tuple(tp, a, 4U)) return RMJ_ERR_CORRUPT_DATA;
+            memcpy(p, a, sizeof(a));
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_QUAT: {
+            if (!tp_eat_lit(tp, "quat")) return RMJ_ERR_CORRUPT_DATA;
+            rmj_f32 a[4];
+            if (!tp_read_f32_tuple(tp, a, 4U)) return RMJ_ERR_CORRUPT_DATA;
+            memcpy(p, a, sizeof(a));
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_MAT4: {
+            if (!tp_eat_lit(tp, "mat4[")) return RMJ_ERR_CORRUPT_DATA;
+            rmj_mat4 m;
+            for (int i = 0; i < 16; ++i) {
+                if (i > 0 && !tp_eat_char(tp, ',')) return RMJ_ERR_CORRUPT_DATA;
+                rmj_f64 dv = 0.0;
+                if (!tp_read_f64(tp, &dv) || !isfinite((rmj_f32)dv)) return RMJ_ERR_CORRUPT_DATA;
+                m.m[i] = (rmj_f32)dv;
+            }
+            if (!tp_eat_char(tp, ']')) return RMJ_ERR_CORRUPT_DATA;
+            memcpy(p, &m, sizeof(m));
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_TRANSFORM: {
+            rmj_transform tr;
+            if (!tp_eat_lit(tp, "transform(") ||
+                !tp_eat_lit(tp, "pos=") || !tp_read_f32_tuple(tp, &tr.pos.x, 3U) || !tp_eat_char(tp, ',') ||
+                !tp_eat_lit(tp, "rot=") || !tp_read_f32_tuple(tp, &tr.rot.x, 4U) || !tp_eat_char(tp, ',') ||
+                !tp_eat_lit(tp, "scale=") || !tp_read_f32_tuple(tp, &tr.scale.x, 3U) || !tp_eat_char(tp, ')')) {
+                return RMJ_ERR_CORRUPT_DATA;
+            }
+            memcpy(p, &tr, sizeof(tr));
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_AABB: {
+            rmj_aabb b;
+            if (!tp_eat_lit(tp, "aabb(") ||
+                !tp_eat_lit(tp, "min=") || !tp_read_f32_tuple(tp, &b.min.x, 3U) || !tp_eat_char(tp, ',') ||
+                !tp_eat_lit(tp, "max=") || !tp_read_f32_tuple(tp, &b.max.x, 3U) || !tp_eat_char(tp, ')')) {
+                return RMJ_ERR_CORRUPT_DATA;
+            }
+            memcpy(p, &b, sizeof(b));
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_STRING: {
+            rmj_usize cap = f->elem_size ? f->elem_size : f->size;
+            return tp_read_escaped_str(tp, (char*)p, cap) ? RMJ_OK : RMJ_ERR_CORRUPT_DATA;
+        }
+        case RMJ_FIELD_ENUM: {
+            rmj_usize esz = f->elem_size ? f->elem_size : 4U;
+            const rmj_enum_desc* ed = rmj_reflect_find_enum_by_id(reg, f->sub_type_id);
+            tp_skip_ws(tp);
+            rmj_i64 iv = 0;
+            char tok[128];
+            if (tp->pos < tp->len && ((tp->s[tp->pos] >= '0' && tp->s[tp->pos] <= '9') || tp->s[tp->pos] == '-')) {
+                if (!tp_read_i64(tp, &iv)) return RMJ_ERR_CORRUPT_DATA;
+            } else {
+                if (!tp_read_ident(tp, tok, sizeof(tok))) return RMJ_ERR_CORRUPT_DATA;
+                if (!ed || !rmj_enum_value_from_name(ed, tok, &iv)) return RMJ_ERR_CORRUPT_DATA;
+            }
+            return write_enum_bytes(p, esz, (rmj_u64)iv, iv, false);
+        }
+        case RMJ_FIELD_BITFLAGS: {
+            rmj_usize esz = f->elem_size ? f->elem_size : 4U;
+            const rmj_enum_desc* ed = rmj_reflect_find_enum_by_id(reg, f->sub_type_id);
+            rmj_u64 combined = 0ULL;
+            for (;;) {
+                tp_skip_ws(tp);
+                if (tp->pos < tp->len && (tp->s[tp->pos] >= '0' && tp->s[tp->pos] <= '9')) {
+                    rmj_u64 bits = 0ULL;
+                    if (!tp_read_u64(tp, &bits)) return RMJ_ERR_CORRUPT_DATA;
+                    combined |= bits;
+                } else {
+                    char tok[128];
+                    if (!tp_read_ident(tp, tok, sizeof(tok))) return RMJ_ERR_CORRUPT_DATA;
+                    rmj_i64 iv = 0;
+                    if (!ed || !rmj_enum_value_from_name(ed, tok, &iv)) return RMJ_ERR_CORRUPT_DATA;
+                    combined |= (rmj_u64)iv;
+                }
+                if (!tp_eat_char(tp, '|')) break;
+            }
+            return write_enum_bytes(p, esz, combined, (rmj_i64)combined, true);
+        }
+        case RMJ_FIELD_STRUCT:
+            return parse_object_impl(reg, f->sub_type_id, p, tp, depth + 1U);
+    }
+    return RMJ_ERR_CORRUPT_DATA;
+}
+
+static const rmj_field_desc* find_field_or_deprecated(const rmj_reflect_registry* reg, rmj_type_id tid, const char* name) {
+    const rmj_field_desc* f = rmj_reflect_find_field(reg, tid, name);
+    if (f) return f;
+    const rmj_field_desc* fields[RMJ_REFLECT_MAX_FIELDS_FLAT];
+    rmj_u32 fcount = 0U;
+    if (!rmj_result_is_ok(rmj_reflect_collect_fields(reg, tid, fields, RMJ_REFLECT_MAX_FIELDS_FLAT, &fcount))) return NULL;
+    for (rmj_u32 i = fcount; i > 0U; --i) {
+        const rmj_field_desc* cand = fields[i - 1U];
+        if (cand->meta.deprecated_name && strcmp(cand->meta.deprecated_name, name) == 0) return cand;
+    }
+    return NULL;
+}
+
+static rmj_result parse_object_impl(const rmj_reflect_registry* reg, rmj_type_id tid,
+                                    void* instance, text_parser* tp, rmj_u32 depth) {
+    if (depth > RMJ_REFLECT_MAX_DEPTH) return RMJ_ERR_CORRUPT_DATA;
+    const rmj_type_desc* td = rmj_reflect_find_by_id(reg, tid);
+    if (!td) return RMJ_ERR_NOT_FOUND;
+
+    char tname[256];
+    if (!tp_read_ident(tp, tname, sizeof(tname))) return RMJ_ERR_CORRUPT_DATA;
+    if (strcmp(tname, td->name) != 0) return RMJ_ERR_CORRUPT_DATA;
+    if (!tp_eat_lit(tp, "(v")) return RMJ_ERR_CORRUPT_DATA;
+    rmj_u64 file_ver = 0ULL;
+    if (!tp_read_u64(tp, &file_ver) || !tp_eat_char(tp, ')') || !tp_eat_char(tp, '{')) {
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+    if (file_ver > UINT32_MAX) return RMJ_ERR_CORRUPT_DATA;
+    if ((rmj_u32)file_ver != td->version && !td->on_migrate) {
+        return RMJ_ERR_UNSUPPORTED_VERSION;
+    }
+
+    for (;;) {
+        tp_skip_ws(tp);
+        if (tp->pos >= tp->len) return RMJ_ERR_CORRUPT_DATA;
+        if (tp->s[tp->pos] == '}') { tp->pos++; break; }
+
+        char fname[256];
+        if (!tp_read_ident(tp, fname, sizeof(fname)) || !tp_eat_char(tp, '=')) {
+            return RMJ_ERR_CORRUPT_DATA;
+        }
+        const rmj_field_desc* f = find_field_or_deprecated(reg, tid, fname);
+        if (!f) {
+            if (!tp_skip_value(tp)) return RMJ_ERR_CORRUPT_DATA;
+            continue;
+        }
+
+        rmj_u8* fp = (rmj_u8*)instance + f->offset;
+        if (f->container == RMJ_CONTAINER_NONE) {
+            rmj_result r = parse_scalar_text(reg, f, fp, tp, depth);
+            if (!rmj_result_is_ok(r)) return r;
+        } else if (f->container == RMJ_CONTAINER_FIXED_ARRAY) {
+            if (!tp_eat_char(tp, '[')) return RMJ_ERR_CORRUPT_DATA;
+            rmj_u32 idx = 0U;
+            tp_skip_ws(tp);
+            if (tp->pos < tp->len && tp->s[tp->pos] == ']') { tp->pos++; }
+            else {
+                for (;;) {
+                    if (idx < f->array_len) {
+                        void* ep = fp + (rmj_usize)idx * f->elem_size;
+                        rmj_result r = parse_scalar_text(reg, f, ep, tp, depth);
+                        if (!rmj_result_is_ok(r)) return r;
+                    } else {
+                        if (!tp_skip_value(tp)) return RMJ_ERR_CORRUPT_DATA;
+                    }
+                    idx++;
+                    if (tp_eat_char(tp, ',')) continue;
+                    if (tp_eat_char(tp, ']')) break;
+                    return RMJ_ERR_CORRUPT_DATA;
+                }
+            }
+        } else if (f->container == RMJ_CONTAINER_DYNAMIC_ARRAY) {
+            if (!tp_eat_char(tp, '[')) return RMJ_ERR_CORRUPT_DATA;
+            f->array_ops->clear(fp);
+            rmj_u32 idx = 0U;
+            tp_skip_ws(tp);
+            if (tp->pos < tp->len && tp->s[tp->pos] == ']') { tp->pos++; }
+            else {
+                for (;;) {
+                    if (idx >= RMJ_REFLECT_MAX_ARRAY_ELEMS) { f->array_ops->clear(fp); return RMJ_ERR_CORRUPT_DATA; }
+                    rmj_result rr = f->array_ops->resize(fp, idx + 1U);
+                    if (!rmj_result_is_ok(rr)) { f->array_ops->clear(fp); return rr; }
+                    void* ep = f->array_ops->get_elem(fp, idx);
+                    if (!ep) { f->array_ops->clear(fp); return RMJ_ERR_INTERNAL; }
+                    rmj_result r = parse_scalar_text(reg, f, ep, tp, depth);
+                    if (!rmj_result_is_ok(r)) { f->array_ops->clear(fp); return r; }
+                    idx++;
+                    if (tp_eat_char(tp, ',')) continue;
+                    if (tp_eat_char(tp, ']')) break;
+                    f->array_ops->clear(fp);
+                    return RMJ_ERR_CORRUPT_DATA;
+                }
+            }
+        }
+    }
+
+    if ((rmj_u32)file_ver != td->version && td->on_migrate) {
+        return td->on_migrate((rmj_u32)file_ver, td->version, instance);
+    }
+    return RMJ_OK;
+}
+
+rmj_result rmj_reflect_parse_text(const rmj_reflect_registry* reg, rmj_type_id type_id,
+                                  void* instance, const char* text, rmj_usize text_len) {
+    if (!reg || !instance || !text) return RMJ_ERR_INVALID_ARG;
+    text_parser tp = { text, text_len, 0U };
+    rmj_result r = parse_object_impl(reg, type_id, instance, &tp, 0U);
+    if (!rmj_result_is_ok(r)) return r;
+    tp_skip_ws(&tp);
+    if (tp.pos != tp.len) return RMJ_ERR_CORRUPT_DATA;
     return RMJ_OK;
 }

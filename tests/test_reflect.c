@@ -421,8 +421,31 @@ static int test_reflect_wave1b_regressions(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_get_by_path(reg, tid, &obj, "bits", &out_v)));
     ASSERT_TRUE(out_v.val.u64 == 0x80000005ULL);
     char txt[1024];
-    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_dump_text(reg, tid, &obj, txt, sizeof(txt), NULL)));
+    rmj_usize txt_len = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_dump_text(reg, tid, &obj, txt, sizeof(txt), &txt_len)));
     ASSERT_TRUE(strstr(txt, "Read | Exec | 0x80000000") != NULL);
+
+    /* Matching text parser round-trip (bitflags, u64, vec3, dynamic array) */
+    obj.pos = rmj_v3(1.25f, -2.5f, 3.75f);
+    ASSERT_TRUE(rmj_result_is_ok(vec_resize(&obj.items, 1U)));
+    *(rmj_f32*)vec_elem(&obj.items, 0U) = 9.5f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_dump_text(reg, tid, &obj, txt, sizeof(txt), &txt_len)));
+    wave1b_root obj2;
+    memset(&obj2, 0, sizeof(obj2));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_parse_text(reg, tid, &obj2, txt, txt_len)));
+    ASSERT_TRUE(obj2.bits == 0x80000005ULL);
+    ASSERT_TRUE(obj2.big_id == 0xFFFFFFFFFFFFFFF5ULL);
+    ASSERT_TRUE(obj2.pos.x == 1.25f && obj2.pos.y == -2.5f && obj2.pos.z == 3.75f);
+    ASSERT_TRUE(vec_count(&obj2.items) == 1U && *(const rmj_f32*)vec_elem_c(&obj2.items, 0U) == 9.5f);
+    vec_clear(&obj2.items);
+    vec_clear(&obj.items);
+    /* Unknown field cleanly skipped, wrong type name rejected */
+    const char* unk = "wave1b_root (v3) { removed_future = { a = [1, 2], b = \"hi\" }\n  bits = Exec\n }\n";
+    memset(&obj2, 0, sizeof(obj2));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_parse_text(reg, tid, &obj2, unk, strlen(unk))));
+    ASSERT_TRUE(obj2.bits == 4U);
+    const char* wrong_t = "other_obj (v3) { }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(reg, tid, &obj2, wrong_t, strlen(wrong_t)) == RMJ_ERR_CORRUPT_DATA);
 
     /* Craft malicious dynamic array packet claiming 500,000 elements with 0 element bytes */
     rmj_bin_writer bad_w;
