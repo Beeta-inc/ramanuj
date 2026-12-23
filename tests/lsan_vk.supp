@@ -1,0 +1,5 @@
+# Mesa RADV Vulkan ICD allocates a 256-byte one-time pthread_once slot inside
+# its dlopen'd driver thread, which LeakSanitizer reports as <unknown module>
+# after vkDestroyInstance unloads the ICD. Engine memory is verified strictly
+# via rmj_memory_check_leaks(true) == 0 inside test_render.c.
+leak:__pthread_once_slow

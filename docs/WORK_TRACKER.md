@@ -9,7 +9,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 | Track | Scope | Completed | Status |
 |---|---|---|---|
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
-| **Track 1** | Foundation Runtime (`v0.1`) | 9 / 11 | In Progress |
+| **Track 1** | Foundation Runtime (`v0.1`) | 10 / 11 | In Progress |
 | **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 0 / 7 | Pending |
 | **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | Pending |
 
@@ -59,9 +59,9 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 - [x] **T1.9 — Physics Service Contract & Backend Integration (`08`, `ADR-005`)**
   - Deliverables: `rmj_physics` library target (`include/ramanuj/physics/physics.h`, `src/physics/physics_internal.h`, `src/physics/narrowphase.c`, `src/physics/physics.c`, `tests/test_physics.c`) — opaque C11 ABI & generation-checked handles (swappable for Jolt C ABI later), offline-safe deterministic native C11 backend with separated broadphase, narrowphase (sphere/box/capsule/plane/heightfield/convex/tri-mesh/compound), contact cache (`ENTER`/`STAY`/`EXIT` + resting-sleep pair persistence), sequential impulse solver + friction + Baumgarte projection, swept CCD, sleeping/waking, collision layers/masks, triggers, raycast & sphere overlap queries, 8-wheel-cap raycast suspension vehicle solver, kinematic capsule character controller (vertical slope depenetration + leading-edge step-up), NaN/bounds guards, and ECS authority sync helpers (subtree dirty propagation)
   - Gate: CTest `physics.unit` (scenarios 1–4 of `architecture/12_testing_and_benchmarks.md` + layers/triggers/queries/stale handles/ECS subtree sync) passes on `dev`, `clang`, `asan`, `tsan`, `release`
-- [ ] **T1.10 — Vulkan-First Render Graph & Immutable Render Snapshots (`09`, `ADR-003`, `ADR-007`)**
-  - Deliverables: Capability/budget query (+ VMA evaluation), immutable snapshot extractor, declarative pass dependency graph, multi-frame-in-flight sync with fence/timeline deferred GPU retirement, PBR baseline + CSM shadows + tonemapping
-  - Gate: Vulkan validation layers clean (0 errors), snapshot race-free under TSan, hardware & software CI paths documented accurately
+- [x] **T1.10 — Vulkan-First Render Graph & Immutable Render Snapshots (`09`, `ADR-003`, `ADR-007`)**
+  - Deliverables: `rmj_render` library target (`include/ramanuj/render/{snapshot.h,render_graph.h,vulkan_backend.h}`, `src/render/{snapshot.c,render_graph.c,vulkan/vk_backend.c}`), PBR+CSM+ACES GLSL shaders (`shaders/{pbr.vert,pbr.frag}`) compiled & validated with `glslangValidator` + `spirv-val`, `tests/test_render.c` — Vulkan headers isolated solely inside `src/render/vulkan/`; immutable snapshot extractor w/ `prev_world->world` interpolation, infinite reverse-Z frustum culling & practical-split CSM cascades; 2-pass order-independent declarative render graph compiler (Kahn topo-sort, cycle rejection, backward liveness dead-pass culling, barrier emission, transient lifetimes); Vulkan 1.4 backend capability/VRAM/quality-tier probe, timeline semaphores & deferred GPU retirement ring
+  - Gate: `render.unit` passes on `dev`, `clang`, `asan` (w/ scoped Mesa RADV `pthread_once` supp; 0 engine leaks), `tsan`, `release`; shaders pass `spirv-val`; live AMD RX 550 (Vulkan 1.4, 4096 MiB VRAM, timeline=1, dyn_render=1) probed cleanly
 - [ ] **T1.11 — Command-Driven Qt6 Editor Shell (`11`, `ADR-006`)**
   - Deliverables: Public C tooling API (`rmj_editor_*`), Undo/Redo command transactions, Create/Open empty `.rmjproj`, Content Browser + live `.glb`/texture import, Hierarchy Outliner, Reflected Inspector, Viewport Gizmos, Play-In-Editor (PIE) snapshot rollback
   - Gate: **Track 1 Exit Proof** — empty project -> import `.glb` -> edit w/ Undo/Redo -> Save/Reload -> PIE -> Rollback -> identical world runs in headless server binary

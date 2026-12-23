@@ -195,6 +195,62 @@ set_target_properties(rmj_physics PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
+find_package(Vulkan REQUIRED)
+add_library(rmj_render ${RMJ_LIB_TYPE}
+    src/render/snapshot.c
+    src/render/render_graph.c
+    src/render/vulkan/vk_backend.c
+)
+add_library(ramanuj::render ALIAS rmj_render)
+
+target_link_libraries(rmj_render
+    PUBLIC
+        ramanuj::core
+        ramanuj::ecs
+        ramanuj::assets
+    PRIVATE
+        Vulkan::Vulkan
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_render PRIVATE m)
+endif()
+set_target_properties(rmj_render PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
+# Optional SPIR-V shader compilation & validation
+find_program(RMJ_GLSLANG glslangValidator)
+find_program(RMJ_SPIRV_VAL spirv-val)
+if(RMJ_GLSLANG)
+    set(RMJ_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+    set(RMJ_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+    file(MAKE_DIRECTORY "${RMJ_SPV_DIR}")
+    set(RMJ_SPV_OUTPUTS "")
+    foreach(SH pbr.vert pbr.frag)
+        set(OUT_SPV "${RMJ_SPV_DIR}/${SH}.spv")
+        if(RMJ_SPIRV_VAL)
+            add_custom_command(
+                OUTPUT "${OUT_SPV}"
+                COMMAND "${RMJ_GLSLANG}" -V "${RMJ_SHADER_DIR}/${SH}" -o "${OUT_SPV}"
+                COMMAND "${RMJ_SPIRV_VAL}" "${OUT_SPV}"
+                DEPENDS "${RMJ_SHADER_DIR}/${SH}"
+                COMMENT "Compiling & validating SPIR-V shader ${SH}"
+            )
+        else()
+            add_custom_command(
+                OUTPUT "${OUT_SPV}"
+                COMMAND "${RMJ_GLSLANG}" -V "${RMJ_SHADER_DIR}/${SH}" -o "${OUT_SPV}"
+                DEPENDS "${RMJ_SHADER_DIR}/${SH}"
+                COMMENT "Compiling SPIR-V shader ${SH}"
+            )
+        endif()
+        list(APPEND RMJ_SPV_OUTPUTS "${OUT_SPV}")
+    endforeach()
+    add_custom_target(rmj_shaders ALL DEPENDS ${RMJ_SPV_OUTPUTS})
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(rmj_test_core tests/test_core.c)
@@ -249,4 +305,16 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_reflect PRIVATE m)
     endif()
     add_test(NAME reflect.unit COMMAND rmj_test_reflect)
+
+    add_executable(rmj_test_render tests/test_render.c)
+    target_link_libraries(rmj_test_render PRIVATE ramanuj::render)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_render PRIVATE m)
+    endif()
+    add_test(NAME render.unit COMMAND rmj_test_render)
+    if(RMJ_SANITIZE_ASAN)
+        set_tests_properties(render.unit PROPERTIES
+            ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"
+        )
+    endif()
 endif()
