@@ -2,11 +2,22 @@
 #include "ramanuj/serialize/codec.h"
 #include "ramanuj/serialize/reflect.h"
 
+#include <math.h>
 #include <string.h>
 
-#define RMJ_ASSET_MAX_DEPS 16U
-#define RMJ_MAX_COOKED_VERTS 1048576U
+#define RMJ_ASSET_MAX_DEPS     16U
+#define RMJ_MAX_COOKED_VERTS   1048576U
 #define RMJ_MAX_COOKED_INDICES 3145728U
+/* Wire size per vertex: 3+3+2+4+4 f32 (64B) + 4 u8 joints (4B) = 68B */
+#define RMJ_COOKED_VERT_WIRE_BYTES 68U
+/* Wire header after vc/ic: u64 mat_id (8B) + 6 f32 bounds (24B) = 32B */
+#define RMJ_COOKED_HDR_TAIL_BYTES  32U
+
+typedef struct rmj_asset_hash_slot {
+    rmj_u64 key;
+    rmj_u32 index;
+    rmj_u8 state; /* 0 = empty, 1 = occupied, 2 = tombstone */
+} rmj_asset_hash_slot;
 
 typedef struct rmj_asset_slot {
     rmj_asset_id id;
@@ -27,7 +38,96 @@ struct rmj_asset_manager {
     rmj_handle_pool handles;
     rmj_asset_slot* slots;
     rmj_u32 max_assets;
+    rmj_asset_hash_slot* id_map;
+    rmj_u32 id_map_cap;
+    rmj_u32 tombstones;
 };
+
+static bool f32s_all_finite(const rmj_f32* p, rmj_u32 n) {
+    for (rmj_u32 i = 0U; i < n; ++i) {
+        if (!isfinite(p[i])) return false;
+    }
+    return true;
+}
+
+static rmj_u32 next_pow2_u32(rmj_u32 v) {
+    if (v > (1U << 31U)) return 0U;
+    rmj_u32 p = 16U;
+    while (p < v) {
+        if (p >= (1U << 31U)) return 0U;
+        p *= 2U;
+    }
+    return p;
+}
+
+static bool amap_find(const rmj_asset_hash_slot* map, rmj_u32 cap, rmj_u64 key, rmj_u32* out_idx) {
+    if (!map || cap == 0U || !RMJ_IS_POW2(cap)) return false;
+    rmj_u32 mask = cap - 1U;
+    rmj_u32 pos = (rmj_u32)(key & (rmj_u64)mask);
+    for (rmj_u32 i = 0U; i < cap; ++i) {
+        const rmj_asset_hash_slot* s = &map[pos];
+        if (s->state == 0U) return false;
+        if (s->state == 1U && s->key == key) { *out_idx = s->index; return true; }
+        pos = (pos + 1U) & mask;
+    }
+    return false;
+}
+
+static bool amap_insert(rmj_asset_hash_slot* map, rmj_u32 cap, rmj_u64 key, rmj_u32 index, rmj_u32* tombs) {
+    if (!map || cap == 0U || !RMJ_IS_POW2(cap)) return false;
+    rmj_u32 mask = cap - 1U;
+    rmj_u32 pos = (rmj_u32)(key & (rmj_u64)mask);
+    rmj_u32 first_tomb = UINT32_MAX;
+    for (rmj_u32 i = 0U; i < cap; ++i) {
+        rmj_asset_hash_slot* s = &map[pos];
+        if (s->state == 0U) {
+            if (first_tomb != UINT32_MAX) {
+                s = &map[first_tomb];
+                if (tombs && *tombs > 0U) (*tombs)--;
+            }
+            s->key = key; s->index = index; s->state = 1U;
+            return true;
+        }
+        if (s->state == 2U && first_tomb == UINT32_MAX) first_tomb = pos;
+        if (s->state == 1U && s->key == key) { s->index = index; return true; }
+        pos = (pos + 1U) & mask;
+    }
+    if (first_tomb != UINT32_MAX) {
+        rmj_asset_hash_slot* s = &map[first_tomb];
+        if (tombs && *tombs > 0U) (*tombs)--;
+        s->key = key; s->index = index; s->state = 1U;
+        return true;
+    }
+    return false;
+}
+
+static void amap_remove(rmj_asset_hash_slot* map, rmj_u32 cap, rmj_u64 key, rmj_u32* tombs) {
+    if (!map || cap == 0U || !RMJ_IS_POW2(cap)) return;
+    rmj_u32 mask = cap - 1U;
+    rmj_u32 pos = (rmj_u32)(key & (rmj_u64)mask);
+    for (rmj_u32 i = 0U; i < cap; ++i) {
+        rmj_asset_hash_slot* s = &map[pos];
+        if (s->state == 0U) return;
+        if (s->state == 1U && s->key == key) {
+            s->state = 2U;
+            if (tombs) (*tombs)++;
+            return;
+        }
+        pos = (pos + 1U) & mask;
+    }
+}
+
+static void amap_rehash_inplace(rmj_asset_manager* mgr) {
+    if (!mgr->id_map || mgr->id_map_cap == 0U) return;
+    rmj_usize bytes = sizeof(rmj_asset_hash_slot) * (rmj_usize)mgr->id_map_cap;
+    memset(mgr->id_map, 0, bytes);
+    mgr->tombstones = 0U;
+    for (rmj_u32 i = 0U; i < mgr->max_assets; ++i) {
+        if (mgr->slots[i].active) {
+            (void)amap_insert(mgr->id_map, mgr->id_map_cap, mgr->slots[i].id.value, i, NULL);
+        }
+    }
+}
 
 rmj_asset_id rmj_asset_id_from_key(const char* logical_key) {
     rmj_asset_id id = { rmj_hash_cstr_64(logical_key) };
@@ -41,6 +141,15 @@ rmj_result rmj_asset_manager_create(const rmj_asset_manager_desc* desc, rmj_asse
     *out_mgr = NULL;
     const rmj_allocator* a = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
     rmj_u32 cap = desc->max_assets ? desc->max_assets : 1024U;
+    if (cap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
+    rmj_u32 mcap = next_pow2_u32(cap * 2U);
+    if (mcap == 0U) return RMJ_ERR_CAPACITY;
+
+    rmj_usize slots_bytes = 0U, map_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)cap, sizeof(rmj_asset_slot), &slots_bytes) ||
+        !rmj_mul_size_checked((rmj_usize)mcap, sizeof(rmj_asset_hash_slot), &map_bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
 
     rmj_asset_manager* mgr = (rmj_asset_manager*)rmj_alloc_aligned(
         a, sizeof(rmj_asset_manager), _Alignof(rmj_asset_manager),
@@ -50,6 +159,7 @@ rmj_result rmj_asset_manager_create(const rmj_asset_manager_desc* desc, rmj_asse
     memset(mgr, 0, sizeof(*mgr));
     mgr->alloc = a;
     mgr->max_assets = cap;
+    mgr->id_map_cap = mcap;
 
     rmj_handle_pool_desc hpd = RMJ_DESC_INIT(rmj_handle_pool_desc);
     hpd.alloc = a;
@@ -62,15 +172,17 @@ rmj_result rmj_asset_manager_create(const rmj_asset_manager_desc* desc, rmj_asse
     }
 
     mgr->slots = (rmj_asset_slot*)rmj_alloc_aligned(
-        a, sizeof(rmj_asset_slot) * (rmj_usize)cap, _Alignof(rmj_asset_slot),
-        RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS
+        a, slots_bytes, _Alignof(rmj_asset_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS
     );
-    if (!mgr->slots) {
-        rmj_handle_pool_destroy(&mgr->handles);
-        rmj_free_aligned(a, mgr, sizeof(*mgr), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS);
+    mgr->id_map = (rmj_asset_hash_slot*)rmj_alloc_aligned(
+        a, map_bytes, _Alignof(rmj_asset_hash_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS
+    );
+    if (!mgr->slots || !mgr->id_map) {
+        rmj_asset_manager_destroy(mgr);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
-    memset(mgr->slots, 0, sizeof(rmj_asset_slot) * (rmj_usize)cap);
+    memset(mgr->slots, 0, slots_bytes);
+    memset(mgr->id_map, 0, map_bytes);
     *out_mgr = mgr;
     return RMJ_OK;
 }
@@ -95,19 +207,21 @@ void rmj_asset_manager_destroy(rmj_asset_manager* mgr) {
         rmj_free_aligned(a, mgr->slots, sizeof(rmj_asset_slot) * (rmj_usize)mgr->max_assets,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS);
     }
+    if (mgr->id_map) {
+        rmj_free_aligned(a, mgr->id_map, sizeof(rmj_asset_hash_slot) * (rmj_usize)mgr->id_map_cap,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS);
+    }
     rmj_handle_pool_destroy(&mgr->handles);
     rmj_free_aligned(a, mgr, sizeof(*mgr), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS);
 }
 
 rmj_asset_h rmj_asset_find_by_id(const rmj_asset_manager* mgr, rmj_asset_id id) {
     if (!mgr || id.value == 0ULL) return RMJ_ASSET_H_INVALID;
-    for (rmj_u32 i = 0U; i < mgr->max_assets; ++i) {
-        if (mgr->slots[i].active && mgr->slots[i].id.value == id.value) {
-            rmj_asset_h h = mgr->slots[i].handle;
-            if (rmj_handle_pool_is_alive(&mgr->handles, h.handle)) return h;
-        }
-    }
-    return RMJ_ASSET_H_INVALID;
+    rmj_u32 idx = 0U;
+    if (!amap_find(mgr->id_map, mgr->id_map_cap, id.value, &idx)) return RMJ_ASSET_H_INVALID;
+    if (idx >= mgr->max_assets || !mgr->slots[idx].active) return RMJ_ASSET_H_INVALID;
+    rmj_asset_h h = mgr->slots[idx].handle;
+    return rmj_handle_pool_is_alive(&mgr->handles, h.handle) ? h : RMJ_ASSET_H_INVALID;
 }
 
 rmj_result rmj_asset_register(
@@ -121,29 +235,89 @@ rmj_result rmj_asset_register(
         return RMJ_ERR_INVALID_ARG;
     }
     *out_handle = RMJ_ASSET_H_INVALID;
+    rmj_usize nlen = 0U;
+    if (name) {
+        nlen = strlen(name);
+        if (nlen >= RMJ_ASSET_NAME_CAP) return RMJ_ERR_INVALID_ARG;
+    }
     if (rmj_handle_is_valid(rmj_asset_find_by_id(mgr, id).handle)) {
         return RMJ_ERR_INVALID_ARG;
     }
     if (rmj_handle_pool_live_count(&mgr->handles) >= mgr->max_assets) {
         return RMJ_ERR_CAPACITY;
     }
+    if (mgr->tombstones > mgr->id_map_cap / 4U) {
+        amap_rehash_inplace(mgr);
+    }
 
     rmj_handle h;
     rmj_result r = rmj_handle_pool_alloc(&mgr->handles, &h);
     if (!rmj_result_is_ok(r)) return r;
 
+    if (h.index >= mgr->max_assets) {
+        (void)rmj_handle_pool_free(&mgr->handles, h);
+        return RMJ_ERR_CAPACITY;
+    }
     rmj_asset_slot* s = &mgr->slots[h.index];
     memset(s, 0, sizeof(*s));
     s->id = id;
     s->handle.handle = h;
     s->type = type;
     s->state = RMJ_ASSET_STATE_UNLOADED;
-    if (name) {
-        strncpy(s->name, name, RMJ_ASSET_NAME_CAP - 1U);
+    if (name && nlen > 0U) {
+        memcpy(s->name, name, nlen + 1U);
+    }
+    if (!amap_insert(mgr->id_map, mgr->id_map_cap, id.value, h.index, &mgr->tombstones)) {
+        memset(s, 0, sizeof(*s));
+        (void)rmj_handle_pool_free(&mgr->handles, h);
+        return RMJ_ERR_CAPACITY;
     }
     s->active = true;
     out_handle->handle = h;
     return RMJ_OK;
+}
+
+static bool dep_would_cycle(const rmj_asset_manager* mgr, rmj_asset_id root_id, rmj_asset_id start_dep) {
+    if (root_id.value == start_dep.value) return true;
+    rmj_asset_id inline_stack[64];
+    rmj_asset_id* stack = inline_stack;
+    rmj_u32 cap = (rmj_u32)RMJ_ARRAY_COUNT(inline_stack);
+    bool heap = false;
+    rmj_u32 top = 0U;
+    stack[top++] = start_dep;
+
+    rmj_u32 max_visits = mgr->max_assets + 1U;
+    rmj_u32 visited = 0U;
+    bool cycle = false;
+
+    while (top > 0U && visited < max_visits) {
+        rmj_asset_id cur = stack[--top];
+        visited++;
+        if (cur.value == root_id.value) { cycle = true; break; }
+        rmj_asset_h ch = rmj_asset_find_by_id(mgr, cur);
+        if (!rmj_handle_is_valid(ch.handle)) continue;
+        const rmj_asset_slot* cs = &mgr->slots[ch.handle.index];
+        for (rmj_u32 i = 0U; i < cs->dep_count; ++i) {
+            if (cs->deps[i].value == root_id.value) { cycle = true; break; }
+            if (top >= cap) {
+                rmj_u32 nc = cap * 2U;
+                rmj_asset_id* ns = (rmj_asset_id*)rmj_alloc_aligned(
+                    mgr->alloc, sizeof(rmj_asset_id) * (rmj_usize)nc,
+                    _Alignof(rmj_asset_id), RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS
+                );
+                if (!ns) { cycle = true; break; } /* conservative fail on OOM */
+                memcpy(ns, stack, sizeof(rmj_asset_id) * (rmj_usize)top);
+                if (heap) rmj_free_aligned(mgr->alloc, stack, sizeof(rmj_asset_id) * (rmj_usize)cap,
+                                           RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+                stack = ns; cap = nc; heap = true;
+            }
+            stack[top++] = cs->deps[i];
+        }
+        if (cycle) break;
+    }
+    if (heap) rmj_free_aligned(mgr->alloc, stack, sizeof(rmj_asset_id) * (rmj_usize)cap,
+                               RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    return cycle;
 }
 
 rmj_result rmj_asset_add_dependency(rmj_asset_manager* mgr, rmj_asset_h asset, rmj_asset_id dep_id) {
@@ -151,10 +325,12 @@ rmj_result rmj_asset_add_dependency(rmj_asset_manager* mgr, rmj_asset_h asset, r
     rmj_result vr = rmj_handle_pool_validate(&mgr->handles, asset.handle);
     if (!rmj_result_is_ok(vr)) return vr;
     rmj_asset_slot* s = &mgr->slots[asset.handle.index];
+    if (s->id.value == dep_id.value) return RMJ_ERR_INVALID_ARG;
     for (rmj_u32 i = 0U; i < s->dep_count; ++i) {
         if (s->deps[i].value == dep_id.value) return RMJ_OK;
     }
     if (s->dep_count >= RMJ_ASSET_MAX_DEPS) return RMJ_ERR_CAPACITY;
+    if (dep_would_cycle(mgr, s->id, dep_id)) return RMJ_ERR_INVALID_ARG;
     s->deps[s->dep_count++] = dep_id;
     return RMJ_OK;
 }
@@ -169,6 +345,7 @@ rmj_result rmj_asset_set_payload(
     rmj_result vr = rmj_handle_pool_validate(&mgr->handles, handle.handle);
     if (!rmj_result_is_ok(vr)) return vr;
     rmj_asset_slot* s = &mgr->slots[handle.handle.index];
+    if (s->ref_count > 0U) return RMJ_ERR_INVALID_STATE; /* prevent UAF on active readers */
     free_slot_payload(mgr, s);
     s->payload = payload;
     s->destroy_fn = destroy_fn;
@@ -210,6 +387,17 @@ rmj_result rmj_asset_unload(rmj_asset_manager* mgr, rmj_asset_h handle) {
     if (!rmj_result_is_ok(vr)) return vr;
     rmj_asset_slot* s = &mgr->slots[handle.handle.index];
     if (s->ref_count > 0U) return RMJ_ERR_INVALID_STATE;
+
+    /* Reverse-dependency guard: cannot unload while another active asset depends on it */
+    for (rmj_u32 i = 0U; i < mgr->max_assets; ++i) {
+        if (i == handle.handle.index || !mgr->slots[i].active) continue;
+        const rmj_asset_slot* other = &mgr->slots[i];
+        for (rmj_u32 d = 0U; d < other->dep_count; ++d) {
+            if (other->deps[d].value == s->id.value) return RMJ_ERR_INVALID_STATE;
+        }
+    }
+
+    amap_remove(mgr->id_map, mgr->id_map_cap, s->id.value, &mgr->tombstones);
     free_slot_payload(mgr, s);
     memset(s, 0, sizeof(*s));
     return rmj_handle_pool_free(&mgr->handles, handle.handle);
@@ -278,10 +466,22 @@ void rmj_mesh_payload_recompute_bounds(rmj_mesh_payload* mesh) {
         return;
     }
     rmj_aabb b = rmj_aabb_empty();
+    bool any = false;
     for (rmj_u32 i = 0U; i < mesh->vertex_count; ++i) {
-        b = rmj_aabb_expand_point(b, mesh->vertices[i].pos);
+        rmj_vec3 p = mesh->vertices[i].pos;
+        if (!f32s_all_finite(&p.x, 3U)) continue;
+        b = rmj_aabb_expand_point(b, p);
+        any = true;
     }
-    mesh->bounds = b;
+    mesh->bounds = any ? b : (rmj_aabb){ { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } };
+}
+
+static bool vertex_is_finite(const rmj_vertex* v) {
+    return f32s_all_finite(&v->pos.x, 3U) &&
+           f32s_all_finite(&v->normal.x, 3U) &&
+           f32s_all_finite(&v->uv.x, 2U) &&
+           f32s_all_finite(&v->color.x, 4U) &&
+           f32s_all_finite(v->weights, 4U);
 }
 
 rmj_result rmj_mesh_cook_binary(
@@ -293,9 +493,16 @@ rmj_result rmj_mesh_cook_binary(
     if (!mesh || !out_buf || !out_size ||
         (mesh->vertex_count > 0U && !mesh->vertices) ||
         (mesh->index_count > 0U && (!mesh->indices || mesh->vertex_count == 0U)) ||
+        (mesh->index_count % 3U) != 0U ||
         mesh->vertex_count > RMJ_MAX_COOKED_VERTS ||
         mesh->index_count > RMJ_MAX_COOKED_INDICES) {
         return RMJ_ERR_INVALID_ARG;
+    }
+    if (!f32s_all_finite(&mesh->bounds.min.x, 3U) || !f32s_all_finite(&mesh->bounds.max.x, 3U)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    for (rmj_u32 i = 0U; i < mesh->vertex_count; ++i) {
+        if (!vertex_is_finite(&mesh->vertices[i])) return RMJ_ERR_INVALID_ARG;
     }
     for (rmj_u32 i = 0U; i < mesh->index_count; ++i) {
         if (mesh->indices[i] >= mesh->vertex_count) {
@@ -375,7 +582,21 @@ rmj_result rmj_mesh_load_cooked_binary(
     (void)rmj_bin_reader_read_u32(&rd, &vc);
     (void)rmj_bin_reader_read_u32(&rd, &ic);
     if (!rmj_result_is_ok(rd.error)) return rd.error;
-    if (vc > RMJ_MAX_COOKED_VERTS || ic > RMJ_MAX_COOKED_INDICES || (ic > 0U && vc == 0U)) {
+    if (vc > RMJ_MAX_COOKED_VERTS || ic > RMJ_MAX_COOKED_INDICES ||
+        (ic % 3U) != 0U || (ic > 0U && vc == 0U)) {
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+
+    /* Validate EXACT payload byte size BEFORE allocating vertices/indices (blocks alloc DoS) */
+    rmj_usize vert_wire = 0U, idx_wire = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)vc, RMJ_COOKED_VERT_WIRE_BYTES, &vert_wire) ||
+        !rmj_mul_size_checked((rmj_usize)ic, sizeof(rmj_u32), &idx_wire) ||
+        RMJ_COOKED_HDR_TAIL_BYTES > SIZE_MAX - vert_wire ||
+        (RMJ_COOKED_HDR_TAIL_BYTES + vert_wire) > SIZE_MAX - idx_wire) {
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+    rmj_usize expected_rem = RMJ_COOKED_HDR_TAIL_BYTES + vert_wire + idx_wire;
+    if (rd.size - rd.cursor != expected_rem) {
         return RMJ_ERR_CORRUPT_DATA;
     }
 
@@ -388,13 +609,17 @@ rmj_result rmj_mesh_load_cooked_binary(
     (void)rmj_bin_reader_read_f32(&rd, &out_mesh->bounds.max.y);
     (void)rmj_bin_reader_read_f32(&rd, &out_mesh->bounds.max.z);
     if (!rmj_result_is_ok(rd.error)) return rd.error;
+    if (!f32s_all_finite(&out_mesh->bounds.min.x, 3U) || !f32s_all_finite(&out_mesh->bounds.max.x, 3U)) {
+        memset(out_mesh, 0, sizeof(*out_mesh));
+        return RMJ_ERR_CORRUPT_DATA;
+    }
 
     if (vc > 0U) {
         out_mesh->vertices = (rmj_vertex*)rmj_alloc_aligned(
             a, sizeof(rmj_vertex) * (rmj_usize)vc, _Alignof(rmj_vertex),
             RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS
         );
-        if (!out_mesh->vertices) return RMJ_ERR_OUT_OF_MEMORY;
+        if (!out_mesh->vertices) { memset(out_mesh, 0, sizeof(*out_mesh)); return RMJ_ERR_OUT_OF_MEMORY; }
         out_mesh->vertex_count = vc;
     }
     if (ic > 0U) {
@@ -428,22 +653,21 @@ rmj_result rmj_mesh_load_cooked_binary(
         (void)rmj_bin_reader_read_f32(&rd, &v->weights[1]);
         (void)rmj_bin_reader_read_f32(&rd, &v->weights[2]);
         (void)rmj_bin_reader_read_f32(&rd, &v->weights[3]);
+        if (!rmj_result_is_ok(rd.error) || !vertex_is_finite(v)) {
+            rmj_mesh_payload_destroy(out_mesh, a);
+            return RMJ_ERR_CORRUPT_DATA;
+        }
     }
     for (rmj_u32 i = 0U; i < ic; ++i) {
         rmj_u32 idx = 0U;
         (void)rmj_bin_reader_read_u32(&rd, &idx);
-        if (idx >= vc) {
+        if (!rmj_result_is_ok(rd.error) || idx >= vc) {
             rmj_mesh_payload_destroy(out_mesh, a);
             return RMJ_ERR_CORRUPT_DATA;
         }
         out_mesh->indices[i] = idx;
     }
 
-    if (!rmj_result_is_ok(rd.error)) {
-        rmj_result err = rd.error;
-        rmj_mesh_payload_destroy(out_mesh, a);
-        return err;
-    }
     if (rd.cursor != rd.size) {
         rmj_mesh_payload_destroy(out_mesh, a);
         return RMJ_ERR_CORRUPT_DATA;

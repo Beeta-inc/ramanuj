@@ -3,14 +3,40 @@
 
 #include "ramanuj/physics/physics.h"
 
-#define RMJ_PHYS_MAX_CONTACTS_CAP 2048U
-#define RMJ_PHYS_MAX_EVENTS_CAP   2048U
+#define RMJ_PHYS_INITIAL_CONTACTS_CAP 2048U
+#define RMJ_PHYS_INITIAL_EVENTS_CAP   2048U
+#define RMJ_PHYS_MAX_MANIFOLD_PTS     4U
+#define RMJ_PHYS_MAX_CONVEX_PTS       4096U
+
+typedef struct rmj_phys_pair_id {
+    rmj_phys_body_h a;
+    rmj_phys_body_h b;
+} rmj_phys_pair_id;
+
+static inline bool rmj_phys_pair_id_eq(rmj_phys_pair_id x, rmj_phys_pair_id y) {
+    return rmj_handle_eq(x.a.handle, y.a.handle) && rmj_handle_eq(x.b.handle, y.b.handle);
+}
+
+static inline rmj_phys_pair_id rmj_phys_make_pair_id(rmj_phys_body_h a, rmj_phys_body_h b) {
+    if (a.handle.index > b.handle.index ||
+        (a.handle.index == b.handle.index && a.handle.generation > b.handle.generation)) {
+        rmj_phys_body_h t = a; a = b; b = t;
+    }
+    return (rmj_phys_pair_id){ a, b };
+}
+
+typedef struct rmj_phys_manifold {
+    rmj_vec3 points[RMJ_PHYS_MAX_MANIFOLD_PTS];
+    rmj_f32 penetrations[RMJ_PHYS_MAX_MANIFOLD_PTS];
+    rmj_u32 feature_ids[RMJ_PHYS_MAX_MANIFOLD_PTS];
+    rmj_vec3 normal; /* points from B to A */
+    rmj_u32 count;
+} rmj_phys_manifold;
 
 typedef struct rmj_phys_shape_owned {
     rmj_phys_shape_type type;
     rmj_vec3 local_pos;
     rmj_quat local_rot;
-    rmj_vec3 sphere_pad; /* unused alignment */
     rmj_f32 radius;
     rmj_f32 half_height;
     rmj_vec3 half_extents;
@@ -43,6 +69,8 @@ typedef struct rmj_phys_body {
 
     rmj_vec3 position;
     rmj_quat rotation;
+    rmj_vec3 prev_position;
+    rmj_quat prev_rotation;
     rmj_vec3 linear_vel;
     rmj_vec3 angular_vel;
     rmj_vec3 force_accum;
@@ -73,22 +101,33 @@ typedef struct rmj_phys_body {
 typedef struct rmj_phys_contact {
     rmj_u32 idx_a;
     rmj_u32 idx_b;
-    rmj_u64 pair_key;
+    rmj_phys_pair_id pair_id;
+    rmj_u32 feature_id;
+    rmj_u32 event_index; /* index in w->events, or UINT32_MAX if none */
     rmj_vec3 point;
-    rmj_vec3 normal; /* points from B to A */
+    rmj_vec3 normal;     /* points from B to A */
+    rmj_vec3 tangent[2]; /* orthonormal tangent basis */
     rmj_f32 penetration;
     rmj_f32 normal_impulse;
+    rmj_f32 tangent_impulse[2];
     rmj_f32 friction;
     rmj_f32 restitution;
+    rmj_f32 bias_vel;
     bool is_trigger;
 } rmj_phys_contact;
 
+typedef struct rmj_phys_warm_point {
+    rmj_u32 feature_id;
+    rmj_f32 normal_impulse;
+    rmj_f32 tangent_impulse[2];
+} rmj_phys_warm_point;
+
 typedef struct rmj_phys_pair_prev {
-    rmj_u64 pair_key;
-    rmj_phys_body_h body_a;
-    rmj_phys_body_h body_b;
+    rmj_phys_pair_id pair_id;
     rmj_entity entity_a;
     rmj_entity entity_b;
+    rmj_phys_warm_point warm[RMJ_PHYS_MAX_MANIFOLD_PTS];
+    rmj_u32 warm_count;
     bool is_trigger;
     bool seen;
 } rmj_phys_pair_prev;
@@ -121,13 +160,19 @@ struct rmj_physics_world {
 
     rmj_phys_contact* contacts;
     rmj_u32 contact_count;
+    rmj_u32 contact_cap;
 
     rmj_phys_pair_prev* prev_pairs;
     rmj_u32 prev_pair_count;
     rmj_phys_pair_prev* next_pairs;
+    rmj_u32 pair_cap;
 
     rmj_phys_contact_event* events;
     rmj_u32 event_count;
+    rmj_u32 event_cap;
+
+    rmj_u32 overflow_contacts;
+    rmj_u32 overflow_events;
 
     rmj_physics_stats stats;
 };
@@ -136,6 +181,8 @@ struct rmj_physics_world {
 void rmj_phys_leaf_world_pose(const rmj_phys_body* b, const rmj_phys_shape_owned* leaf,
                               rmj_vec3* out_pos, rmj_quat* out_rot);
 rmj_aabb rmj_phys_compute_body_aabb(const rmj_phys_body* b, bool* out_unbounded);
+bool rmj_phys_collide_bodies_manifold(const rmj_phys_body* a, const rmj_phys_body* b,
+                                      rmj_phys_manifold* out_manifold);
 bool rmj_phys_collide_bodies(const rmj_phys_body* a, const rmj_phys_body* b,
                              rmj_vec3* out_point, rmj_vec3* out_normal,
                              rmj_f32* out_penetration);

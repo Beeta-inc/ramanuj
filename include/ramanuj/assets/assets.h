@@ -106,6 +106,7 @@ RMJ_API rmj_result rmj_asset_add_dependency(rmj_asset_manager* mgr, rmj_asset_h 
 /*
  * Transfer ownership of a CPU payload into the asset slot and mark state READY.
  * destroy_fn will be called on unload/manager destroy.
+ * Fails with RMJ_ERR_INVALID_STATE if ref_count > 0.
  */
 RMJ_API rmj_result rmj_asset_set_payload(
     rmj_asset_manager* mgr,
@@ -121,8 +122,8 @@ RMJ_API rmj_result rmj_asset_release(rmj_asset_manager* mgr, rmj_asset_h handle)
 
 /*
  * Unload asset payload & invalidate existing runtime handle (bumped generation).
- * Fails with RMJ_ERR_INVALID_STATE if ref_count > 0.
- * If out_reloaded_handle is non-NULL, caller may re-register under the same stable asset ID.
+ * Fails with RMJ_ERR_INVALID_STATE if ref_count > 0 or another loaded asset depends on it.
+ * Caller may subsequently re-register under the same stable asset ID.
  */
 RMJ_API rmj_result rmj_asset_unload(rmj_asset_manager* mgr, rmj_asset_h handle);
 

@@ -437,6 +437,134 @@ static int test_queries_layers_triggers_and_ecs_sync(void) {
     return 0;
 }
 
+static int test_wave1c_solver_and_narrowphase(void) {
+    rmj_physics_world* w = create_default_world(false);
+    ASSERT_TRUE(w != NULL);
+
+    /* Ground plane */
+    rmj_phys_body_desc fl = RMJ_DESC_INIT(rmj_phys_body_desc);
+    fl.type = RMJ_PHYS_BODY_STATIC;
+    fl.shape.type = RMJ_PHYS_SHAPE_PLANE;
+    fl.shape.leaf.data.plane.normal = rmj_v3(0.0f, 1.0f, 0.0f);
+    fl.shape.leaf.data.plane.distance = 0.0f;
+    rmj_phys_body_h floor_b;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &fl, &floor_b)));
+
+    /* 3-box vertical stack tests Sutherland-Hodgman 4-pt manifold + accumulated SI + warm starting */
+    rmj_phys_body_h boxes[3];
+    for (int i = 0; i < 3; ++i) {
+        rmj_phys_body_desc bd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        bd.type = RMJ_PHYS_BODY_DYNAMIC;
+        bd.shape.type = RMJ_PHYS_SHAPE_BOX;
+        bd.shape.leaf.data.box.half_extents = rmj_v3(0.5f, 0.5f, 0.5f);
+        bd.position = rmj_v3(0.0f, 0.5f + (rmj_f32)i * 1.02f, 0.0f);
+        bd.mass = 2.0f;
+        bd.friction = 0.7f;
+        bd.restitution = 0.0f;
+        bd.allow_sleep = true;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bd, &boxes[i])));
+    }
+
+    bool saw_positive_impulse = false;
+    for (int s = 0; s < 300; ++s) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        const rmj_phys_contact_event* evs = NULL;
+        rmj_u32 ec = rmj_physics_get_contact_events(w, &evs);
+        for (rmj_u32 e = 0U; e < ec; ++e) {
+            if (!evs[e].is_trigger && evs[e].normal_impulse > 0.05f) {
+                saw_positive_impulse = true;
+            }
+        }
+    }
+    ASSERT_TRUE(saw_positive_impulse);
+    rmj_phys_body_state b0, b1, b2;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, boxes[0], &b0)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, boxes[1], &b1)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, boxes[2], &b2)));
+    ASSERT_TRUE(fabsf(b0.position.y - 0.5f) < 0.06f);
+    ASSERT_TRUE(fabsf(b1.position.y - 1.5f) < 0.08f);
+    ASSERT_TRUE(fabsf(b2.position.y - 2.5f) < 0.12f);
+    ASSERT_TRUE(fabsf(b2.position.x) < 0.15f && fabsf(b2.position.z) < 0.15f);
+
+    /* Convex hull GJK/EPA collision against static trimesh floor at x=20 */
+    rmj_vec3 tv[4] = {
+        { 15.0f, 0.0f, -5.0f }, { 25.0f, 0.0f, -5.0f },
+        { 25.0f, 0.0f,  5.0f }, { 15.0f, 0.0f,  5.0f }
+    };
+    rmj_u32 ti[6] = { 0U, 2U, 1U, 0U, 3U, 2U };
+    rmj_phys_body_desc tm_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+    tm_d.type = RMJ_PHYS_BODY_STATIC;
+    tm_d.shape.type = RMJ_PHYS_SHAPE_TRI_MESH;
+    tm_d.shape.leaf.data.trimesh.vertices = tv;
+    tm_d.shape.leaf.data.trimesh.vertex_count = 4U;
+    tm_d.shape.leaf.data.trimesh.indices = ti;
+    tm_d.shape.leaf.data.trimesh.index_count = 6U;
+    rmj_phys_body_h tm_floor;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &tm_d, &tm_floor)));
+
+    rmj_vec3 cv_pts[8] = {
+        { -0.4f, -0.4f, -0.4f }, { 0.4f, -0.4f, -0.4f }, { -0.4f, 0.4f, -0.4f }, { 0.4f, 0.4f, -0.4f },
+        { -0.4f, -0.4f,  0.4f }, { 0.4f, -0.4f,  0.4f }, { -0.4f, 0.4f,  0.4f }, { 0.4f, 0.4f,  0.4f }
+    };
+    rmj_phys_body_desc cv_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+    cv_d.type = RMJ_PHYS_BODY_DYNAMIC;
+    cv_d.shape.type = RMJ_PHYS_SHAPE_CONVEX_HULL;
+    cv_d.shape.leaf.data.convex.points = cv_pts;
+    cv_d.shape.leaf.data.convex.point_count = 8U;
+    cv_d.position = rmj_v3(20.0f, 1.5f, 0.0f);
+    cv_d.mass = 1.0f;
+    rmj_phys_body_h cv_body;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &cv_d, &cv_body)));
+    for (int s = 0; s < 120; ++s) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    }
+    rmj_phys_body_state cv_st;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, cv_body, &cv_st)));
+    ASSERT_TRUE(fabsf(cv_st.position.y - 0.4f) < 0.08f);
+
+    /* Exact 2D DDA heightfield raycast (vertical & angled) */
+    rmj_f32 hf_h[4 * 4];
+    for (int i = 0; i < 16; ++i) hf_h[i] = 2.0f;
+    rmj_phys_body_desc hfd = RMJ_DESC_INIT(rmj_phys_body_desc);
+    hfd.type = RMJ_PHYS_BODY_STATIC;
+    hfd.position = rmj_v3(50.0f, 0.0f, 50.0f);
+    hfd.shape.type = RMJ_PHYS_SHAPE_HEIGHTFIELD;
+    hfd.shape.leaf.data.heightfield.heights = hf_h;
+    hfd.shape.leaf.data.heightfield.width = 4U;
+    hfd.shape.leaf.data.heightfield.depth = 4U;
+    hfd.shape.leaf.data.heightfield.cell_size_x = 1.0f;
+    hfd.shape.leaf.data.heightfield.cell_size_z = 1.0f;
+    hfd.shape.leaf.data.heightfield.height_scale = 1.0f;
+    rmj_phys_body_h hfb;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &hfd, &hfb)));
+    rmj_phys_ray_hit rhit;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_raycast(w, rmj_v3(51.5f, 10.0f, 51.5f),
+                                                     rmj_v3(0.0f, -1.0f, 0.0f), 20.0f, 0U,
+                                                     RMJ_PHYS_BODY_INVALID, &rhit)));
+    ASSERT_TRUE(rhit.hit && fabsf(rhit.distance - 8.0f) < 1e-3f);
+
+    /* Vehicle auto-detaches when chassis destroyed */
+    rmj_phys_vehicle_desc vd = RMJ_DESC_INIT(rmj_phys_vehicle_desc);
+    vd.chassis = boxes[0];
+    vd.wheel_count = 1U;
+    vd.wheels[0].hardpoint_local = rmj_v3(0.0f, 0.0f, 0.0f);
+    vd.wheels[0].rest_length = 0.5f;
+    vd.wheels[0].wheel_radius = 0.3f;
+    vd.wheels[0].suspension_stiffness = 1000.0f;
+    vd.wheels[0].suspension_damping = 100.0f;
+    rmj_phys_vehicle_h vh;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_vehicle_create(w, &vd, &vh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, boxes[0])));
+    ASSERT_TRUE(rmj_physics_vehicle_destroy(w, vh) == RMJ_ERR_STALE_HANDLE);
+
+    /* NaN rejection on setters */
+    ASSERT_TRUE(rmj_physics_body_add_force(w, boxes[1], rmj_v3(NAN, 0.0f, 0.0f)) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_physics_body_set_pose(w, boxes[1], rmj_v3(0.0f, INFINITY, 0.0f), rmj_quat_id()) == RMJ_ERR_INVALID_ARG);
+
+    rmj_physics_destroy(w);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -455,6 +583,9 @@ int main(void) {
 
     ASSERT_TRUE(test_queries_layers_triggers_and_ecs_sync() == 0);
     printf("[PASS] Layers, triggers, trimesh raycast, stale handles & ECS subtree sync\n");
+
+    ASSERT_TRUE(test_wave1c_solver_and_narrowphase() == 0);
+    printf("[PASS] Wave 1C: 3-box SI stack, solved impulse events, GJK/EPA convex-trimesh, HF DDA, vehicle detach & NaN\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

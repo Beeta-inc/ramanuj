@@ -286,16 +286,39 @@ static int test_asset_manager_cook_and_glb_import(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_asset_set_payload(mgr, mh, loaded, free_mesh_payload_cb)));
     ASSERT_TRUE(rmj_asset_get_state(mgr, mh) == RMJ_ASSET_STATE_READY);
 
-    /* Refcount prevents premature unload */
+    /* Refcount prevents premature unload AND prevents set_payload UAF */
     ASSERT_TRUE(rmj_result_is_ok(rmj_asset_acquire(mgr, mh)));
     ASSERT_TRUE(rmj_asset_unload(mgr, mh) == RMJ_ERR_INVALID_STATE);
+    ASSERT_TRUE(rmj_asset_set_payload(mgr, mh, NULL, NULL) == RMJ_ERR_INVALID_STATE);
     ASSERT_TRUE(rmj_result_is_ok(rmj_asset_release(mgr, mh)));
+
+    /* Reverse dependency guard & cycle rejection */
+    rmj_asset_h mat_h;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_asset_register(mgr, mat_id, RMJ_ASSET_MATERIAL, "red_metal", &mat_h)));
+    ASSERT_TRUE(rmj_asset_add_dependency(mgr, mat_h, mesh_id) == RMJ_ERR_INVALID_ARG); /* cycle mat->mesh->mat */
+    ASSERT_TRUE(rmj_asset_add_dependency(mgr, mh, mesh_id) == RMJ_ERR_INVALID_ARG);    /* self cycle */
+    ASSERT_TRUE(rmj_asset_unload(mgr, mat_h) == RMJ_ERR_INVALID_STATE);                /* mesh depends on mat */
+
     ASSERT_TRUE(rmj_result_is_ok(rmj_asset_unload(mgr, mh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_asset_unload(mgr, mat_h)));
 
     /* Unloaded handle is now permanently stale and ID lookup misses */
     ASSERT_TRUE(rmj_asset_validate(mgr, mh) == RMJ_ERR_STALE_HANDLE);
     ASSERT_TRUE(rmj_asset_get_payload(mgr, mh) == NULL);
     ASSERT_TRUE(!rmj_handle_is_valid(rmj_asset_find_by_id(mgr, mesh_id).handle));
+
+    /* Pre-alloc DoS check: crafted .rmjmesh claiming 1,000,000 verts with 0 payload bytes */
+    rmj_bin_writer dos_w;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&dos_w, NULL, 16U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&dos_w, 1000000U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&dos_w, 0U)));
+    rmj_u8* dos_pkg = NULL; rmj_usize dos_sz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_pack_container(
+        NULL, RMJ_COOKED_MESH_MAGIC, RMJ_COOKED_MESH_VERSION, dos_w.data, dos_w.size, &dos_pkg, &dos_sz)));
+    rmj_mesh_payload dos_mesh;
+    ASSERT_TRUE(rmj_mesh_load_cooked_binary(dos_pkg, dos_sz, NULL, &dos_mesh) == RMJ_ERR_CORRUPT_DATA);
+    rmj_free_aligned(NULL, dos_pkg, dos_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    rmj_bin_writer_destroy(&dos_w);
 
     rmj_asset_manager_destroy(mgr);
     return 0;
