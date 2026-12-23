@@ -173,6 +173,26 @@ set_target_properties(rmj_assets PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Physics Service & native deterministic C11 backend (ADR-005)
+add_library(rmj_physics ${RMJ_LIB_TYPE}
+    src/physics/narrowphase.c
+    src/physics/physics.c
+)
+add_library(ramanuj::physics ALIAS rmj_physics)
+
+target_link_libraries(rmj_physics
+    PUBLIC
+        ramanuj::core
+        ramanuj::ecs
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_physics PRIVATE m)
+endif()
+set_target_properties(rmj_physics PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(rmj_test_core tests/test_core.c)
@@ -213,4 +233,11 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_serialize_assets PRIVATE m)
     endif()
     add_test(NAME serialize_assets.unit COMMAND rmj_test_serialize_assets)
+
+    add_executable(rmj_test_physics tests/test_physics.c)
+    target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_physics PRIVATE m)
+    endif()
+    add_test(NAME physics.unit COMMAND rmj_test_physics)
 endif()

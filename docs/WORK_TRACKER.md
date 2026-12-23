@@ -9,7 +9,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 | Track | Scope | Completed | Status |
 |---|---|---|---|
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
-| **Track 1** | Foundation Runtime (`v0.1`) | 8 / 11 | In Progress |
+| **Track 1** | Foundation Runtime (`v0.1`) | 9 / 11 | In Progress |
 | **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 0 / 7 | Pending |
 | **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | Pending |
 
@@ -56,9 +56,9 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 - [x] **T1.8 — Asset Manager & Real Import Pipeline (`10`)**
   - Deliverables: `rmj_assets` library target (`include/ramanuj/assets/{assets.h,gltf_import.h}`, `src/assets/{assets.c,gltf_import.c}`) — stable 64-bit asset IDs, encapsulated generation-checked handles, dependency tracking, load/unload state machine, ref-counted unload guard, CPU payload ownership, cooked `.rmjmesh` v1 (`RMJM`) binary format with index & exact-size validation, zero-dependency glTF 2.0 `.glb` importer (v1: first mesh primitive, `POSITION`/`NORMAL`/`TEXCOORD_0`/`COLOR_0`/`JOINTS_0`/`WEIGHTS_0`, U8/U16/U32 indices, PBR factors, smooth normal fallback, strict numeric/bounds/overflow checks), `tests/test_serialize_assets.c`
   - Gate: CTest `serialize_assets.unit` passes on `dev`, `clang`, `asan`, `tsan`, `release` (GLB import, cooked round-trip, trailing/invalid-index rejection, refcount guard, stale handle rejection)
-- [ ] **T1.9 — Physics Service Contract & Backend Integration (`08`, `ADR-005`)**
-  - Deliverables: Fixed-step C API, explicit dynamic-body ownership boundary, static/dynamic sync commands, collision layers/masks, shapes (sphere/box/capsule/plane/convex/tri-mesh/heightfield), ray/shape queries; evaluate Jolt Physics C ABI wrapper vs ported solver
-  - Gate: Scenarios 1–4 of `architecture/12_testing_and_benchmarks.md` pass deterministically headless
+- [x] **T1.9 — Physics Service Contract & Backend Integration (`08`, `ADR-005`)**
+  - Deliverables: `rmj_physics` library target (`include/ramanuj/physics/physics.h`, `src/physics/physics_internal.h`, `src/physics/narrowphase.c`, `src/physics/physics.c`, `tests/test_physics.c`) — opaque C11 ABI & generation-checked handles (swappable for Jolt C ABI later), offline-safe deterministic native C11 backend with separated broadphase, narrowphase (sphere/box/capsule/plane/heightfield/convex/tri-mesh/compound), contact cache (`ENTER`/`STAY`/`EXIT` + resting-sleep pair persistence), sequential impulse solver + friction + Baumgarte projection, swept CCD, sleeping/waking, collision layers/masks, triggers, raycast & sphere overlap queries, 8-wheel-cap raycast suspension vehicle solver, kinematic capsule character controller (vertical slope depenetration + leading-edge step-up), NaN/bounds guards, and ECS authority sync helpers (subtree dirty propagation)
+  - Gate: CTest `physics.unit` (scenarios 1–4 of `architecture/12_testing_and_benchmarks.md` + layers/triggers/queries/stale handles/ECS subtree sync) passes on `dev`, `clang`, `asan`, `tsan`, `release`
 - [ ] **T1.10 — Vulkan-First Render Graph & Immutable Render Snapshots (`09`, `ADR-003`, `ADR-007`)**
   - Deliverables: Capability/budget query (+ VMA evaluation), immutable snapshot extractor, declarative pass dependency graph, multi-frame-in-flight sync with fence/timeline deferred GPU retirement, PBR baseline + CSM shadows + tonemapping
   - Gate: Vulkan validation layers clean (0 errors), snapshot race-free under TSan, hardware & software CI paths documented accurately
