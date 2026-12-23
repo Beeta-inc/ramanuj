@@ -131,12 +131,52 @@ int main(void) {
     ASSERT_TRUE(st.clamped_frames >= 1U);
     ASSERT_TRUE(st.dropped_sim_time_sec > 0.8);
 
+    /* Wave 1B: reject non-finite / negative timing params and oversized system names */
+    ASSERT_TRUE(rmj_runtime_step(rt, -1.0f) == RMJ_ERR_INVALID_ARG);
+    rmj_runtime_desc bad_rd = RMJ_DESC_INIT(rmj_runtime_desc);
+    bad_rd.fixed_dt = -0.1f;
+    rmj_runtime* bad_rt = NULL;
+    ASSERT_TRUE(rmj_runtime_create(&bad_rd, &bad_rt) == RMJ_ERR_INVALID_ARG);
+    bad_rd.fixed_dt = 0.0f / 0.0f;
+    ASSERT_TRUE(rmj_runtime_create(&bad_rd, &bad_rt) == RMJ_ERR_INVALID_ARG);
+    char long_sys[80];
+    memset(long_sys, 's', sizeof(long_sys) - 1U);
+    long_sys[sizeof(long_sys) - 1U] = '\0';
+    rmj_system_desc bad_sys = RMJ_DESC_INIT(rmj_system_desc);
+    bad_sys.name = long_sys;
+    bad_sys.phase = RMJ_SIM_PHASE_PRE_SIM;
+    bad_sys.fn = sys_input;
+    ASSERT_TRUE(rmj_runtime_register_system(rt, &bad_sys) == RMJ_ERR_INVALID_ARG);
+
     rmj_runtime_destroy(rt);
+
+    /* >128 pre-sorted systems all execute in order without silent drop or heap alloc per frame */
+    rmj_runtime_desc big_rd = RMJ_DESC_INIT(rmj_runtime_desc);
+    big_rd.headless = true;
+    big_rd.worker_count = 1U;
+    big_rd.max_systems = 200U;
+    rmj_runtime* big_rt = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_create(&big_rd, &big_rt)));
+    sched_ctx big_ctx;
+    memset(&big_ctx, 0, sizeof(big_ctx));
+    for (rmj_u32 i = 0U; i < 150U; ++i) {
+        rmj_system_desc sd = RMJ_DESC_INIT(rmj_system_desc);
+        sd.name = "many";
+        sd.phase = RMJ_SIM_PHASE_PHYSICS;
+        sd.priority = (rmj_i32)(150U - i);
+        sd.fn = sys_physics;
+        sd.user_data = &big_ctx;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_register_system(big_rt, &sd)));
+    }
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(big_rt, 1.0f / 60.0f)));
+    ASSERT_TRUE(big_ctx.phys_ticks == 150U);
+    rmj_runtime_destroy(big_rt);
+
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();
     rmj_log_shutdown();
     ASSERT_TRUE(leaks == 0U);
-    printf("[PASS] headless runtime lifecycle, fixed-step catch-up, priority order & transform sync\n");
+    printf("[PASS] headless runtime lifecycle, fixed-step catch-up, priority order, transform sync & >128 systems\n");
     printf("All runtime tests passed!\n");
     return 0;
 }

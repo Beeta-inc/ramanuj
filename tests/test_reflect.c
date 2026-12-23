@@ -275,10 +275,11 @@ static int test_full_reflection_pipeline(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_invoke(reg, veh_tid, &a, "boost", &barg, 1U, &bret)));
     ASSERT_TRUE(rmj_approx_eqf(a.max_speed, 70.0f, 1e-5f) && fabs(bret.val.f64 - 70.0) < 1e-5);
 
-    /* Text dump */
-    char txt[1024];
+    /* Text dump (now emits all 26 types, nested structs, and containers) */
+    char txt[2048];
     ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_dump_text(reg, veh_tid, &a, txt, sizeof(txt), NULL)));
-    ASSERT_TRUE(strstr(txt, "vehicle_cfg") != NULL && strstr(txt, "Movable") != NULL);
+    ASSERT_TRUE(strstr(txt, "vehicle_cfg") != NULL && strstr(txt, "Movable") != NULL &&
+                strstr(txt, "wheel_cfg") != NULL && strstr(txt, "gear_ratios") != NULL);
 
     /* Hash table auto-grow stress & module unregister (hot-reload .so simulation) */
     const rmj_module_id MOD_GAME = 42ULL;
@@ -343,6 +344,142 @@ static int test_schema_migration(void) {
     return 0;
 }
 
+static rmj_u32 g_dos_resize_calls = 0U;
+static rmj_result dos_resize(void* c, rmj_u32 n) {
+    g_dos_resize_calls++;
+    return vec_resize(c, n);
+}
+static const rmj_array_vtable g_dos_vec_vt = { vec_count, vec_elem, vec_elem_c, dos_resize, vec_clear };
+
+typedef struct wave1b_root {
+    dyn_f32_vec items;
+    rmj_u32 bits;
+    rmj_u64 big_id;
+    rmj_vec3 pos;
+    rmj_u32 notifies;
+} wave1b_root;
+
+static void on_w1b_changed(void* inst, const rmj_field_desc* f, void* ctx) {
+    (void)f; (void)ctx;
+    ((wave1b_root*)inst)->notifies++;
+}
+
+static int test_reflect_wave1b_regressions(void) {
+    rmj_reflect_registry* reg = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_create(NULL, 8U, &reg)));
+
+    static const rmj_enum_entry bf_entries[] = {
+        { "Read",  "Read",  NULL, NULL, 1 },
+        { "Write", "Write", NULL, NULL, 2 },
+        { "Exec",  "Exec",  NULL, NULL, 4 }
+    };
+    rmj_enum_desc bfd = RMJ_DESC_INIT(rmj_enum_desc);
+    bfd.name = "EAccess"; bfd.is_bitflags = true; bfd.underlying_size = 4U;
+    bfd.entries = bf_entries; bfd.entry_count = 3U;
+    rmj_type_id bf_tid = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register_enum(reg, &bfd, &bf_tid)));
+
+    rmj_field_desc fields[] = {
+        { .name = "items",  .type = RMJ_FIELD_F32, .container = RMJ_CONTAINER_DYNAMIC_ARRAY,
+          .array_ops = &g_dos_vec_vt, .offset = offsetof(wave1b_root, items),
+          .size = sizeof(dyn_f32_vec), .elem_size = sizeof(rmj_f32), .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "bits",   .type = RMJ_FIELD_BITFLAGS, .sub_type_id = bf_tid,
+          .offset = offsetof(wave1b_root, bits), .size = 4U, .elem_size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "big_id", .type = RMJ_FIELD_U64,
+          .offset = offsetof(wave1b_root, big_id), .size = 8U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "pos",    .type = RMJ_FIELD_VEC3,
+          .offset = offsetof(wave1b_root, pos), .size = sizeof(rmj_vec3), .flags = RMJ_FIELD_FLAG_SERIALIZE }
+    };
+    rmj_type_desc td = RMJ_DESC_INIT(rmj_type_desc);
+    td.name = "wave1b_root"; td.version = 3U; td.size = sizeof(wave1b_root);
+    td.fields = fields; td.field_count = 4U; td.on_property_changed = on_w1b_changed;
+    rmj_type_id tid = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(reg, &td, &tid)));
+
+    wave1b_root obj;
+    memset(&obj, 0, sizeof(obj));
+    obj.bits = 1U | 4U;
+    obj.big_id = 0xFFFFFFFFFFFFFFF5ULL;
+
+    /* Type mismatch rejected */
+    rmj_variant wrong = { .type = RMJ_FIELD_F64, .val = { .f64 = 1.0 } };
+    ASSERT_TRUE(rmj_reflect_set_by_path(reg, tid, &obj, "big_id", &wrong, NULL) == RMJ_ERR_INVALID_ARG);
+
+    /* NaN rejected on VEC3 */
+    rmj_variant nan_v = { .type = RMJ_FIELD_VEC3, .val = { .v3 = rmj_v3(0.0f, 0.0f / 0.0f, 1.0f) } };
+    ASSERT_TRUE(rmj_reflect_set_by_path(reg, tid, &obj, "pos", &nan_v, NULL) == RMJ_ERR_INVALID_ARG);
+
+    /* Invalid path syntax rejected */
+    rmj_variant out_v;
+    ASSERT_TRUE(rmj_reflect_get_by_path(reg, tid, &obj, "items[0]junk", &out_v) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_reflect_get_by_path(reg, tid, &obj, "items", &out_v) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_reflect_get_by_path(reg, tid, &obj, "big_id[0]", &out_v) == RMJ_ERR_INVALID_ARG);
+
+    /* Bitflags unsigned round-trip & text dump */
+    rmj_variant bv = { .type = RMJ_FIELD_BITFLAGS, .val = { .u64 = 0x80000005ULL } };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_set_by_path(reg, tid, &obj, "bits", &bv, NULL)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_get_by_path(reg, tid, &obj, "bits", &out_v)));
+    ASSERT_TRUE(out_v.val.u64 == 0x80000005ULL);
+    char txt[1024];
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_dump_text(reg, tid, &obj, txt, sizeof(txt), NULL)));
+    ASSERT_TRUE(strstr(txt, "Read | Exec | 0x80000000") != NULL);
+
+    /* Craft malicious dynamic array packet claiming 500,000 elements with 0 element bytes */
+    rmj_bin_writer bad_w;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&bad_w, NULL, 64U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&bad_w, 3U))); /* version */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&bad_w, 1U))); /* 1 field */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u64(&bad_w, rmj_hash_cstr_64("items"))));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&bad_w, (rmj_u8)RMJ_FIELD_F32)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&bad_w, (rmj_u8)RMJ_CONTAINER_DYNAMIC_ARRAY)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&bad_w, 4U))); /* payload size = 4B */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&bad_w, 500000U))); /* fake count */
+
+    g_dos_resize_calls = 0U;
+    rmj_bin_reader bad_r = { bad_w.data, bad_w.size, 0U, RMJ_OK };
+    ASSERT_TRUE(rmj_reflect_deserialize_binary(reg, tid, &obj, NULL, &bad_r) == RMJ_ERR_CORRUPT_DATA);
+    ASSERT_TRUE(g_dos_resize_calls == 0U); /* rejected BEFORE resize */
+    rmj_bin_writer_destroy(&bad_w);
+
+    /* Unmigrated version mismatch returns RMJ_ERR_UNSUPPORTED_VERSION */
+    rmj_bin_writer ver_w;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&ver_w, NULL, 16U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&ver_w, 2U))); /* v2 != v3, no on_migrate */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&ver_w, 0U)));
+    rmj_bin_reader ver_r = { ver_w.data, ver_w.size, 0U, RMJ_OK };
+    ASSERT_TRUE(rmj_reflect_deserialize_binary(reg, tid, &obj, NULL, &ver_r) == RMJ_ERR_UNSUPPORTED_VERSION);
+    rmj_bin_writer_destroy(&ver_w);
+
+    /* Module unregister dependency guard blocks unloading base type still referenced by derived */
+    const rmj_module_id MOD_A = 10ULL, MOD_B = 20ULL;
+    rmj_type_desc ta = RMJ_DESC_INIT(rmj_type_desc);
+    ta.module_id = MOD_A; ta.name = "modA_base"; ta.size = 8U;
+    rmj_type_id ta_id = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(reg, &ta, &ta_id)));
+    rmj_type_desc tb = RMJ_DESC_INIT(rmj_type_desc);
+    tb.module_id = MOD_B; tb.name = "modB_child"; tb.base_type_id = ta_id; tb.size = 16U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(reg, &tb, NULL)));
+    ASSERT_TRUE(rmj_reflect_unregister_module(reg, MOD_A) == 0U);
+    ASSERT_TRUE(rmj_reflect_find_by_id(reg, ta_id) != NULL);
+    ASSERT_TRUE(rmj_reflect_unregister_module(reg, MOD_B) == 1U);
+    ASSERT_TRUE(rmj_reflect_unregister_module(reg, MOD_A) == 1U);
+
+    /* Trailing byte inside valid RMJR container rejected */
+    rmj_bin_writer tw;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&tw, NULL, 64U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_serialize_binary(reg, tid, &obj, NULL, &tw)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&tw, 0xFFU)));
+    rmj_u8* pkg = NULL; rmj_usize pkg_sz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_pack_container(NULL, RMJ_REFLECT_SERDE_MAGIC,
+                                                        RMJ_REFLECT_SERDE_VERSION, tw.data, tw.size, &pkg, &pkg_sz)));
+    ASSERT_TRUE(rmj_reflect_unpack_binary(reg, tid, &obj, NULL, pkg, pkg_sz) == RMJ_ERR_CORRUPT_DATA);
+    rmj_free_aligned(NULL, pkg, pkg_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    rmj_bin_writer_destroy(&tw);
+
+    rmj_reflect_destroy(reg);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -352,6 +489,9 @@ int main(void) {
 
     ASSERT_TRUE(test_schema_migration() == 0);
     printf("[PASS] Reflection v2: schema migration (rename, unknown skip, F32->F64 coercion, CDO default, on_migrate)\n");
+
+    ASSERT_TRUE(test_reflect_wave1b_regressions() == 0);
+    printf("[PASS] Reflection v2 Wave 1B: type/NaN guards, bitflags, DoS pre-resize, version/trailing checks, module deps\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

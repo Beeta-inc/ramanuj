@@ -1,7 +1,9 @@
 #include "ramanuj/core/platform.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -162,4 +164,76 @@ rmj_result rmj_thread_join(rmj_thread* t) {
     int rc = pthread_join(impl->handle, NULL);
     impl->active = false;
     return (rc == 0) ? RMJ_OK : RMJ_ERR_INTERNAL;
+}
+
+rmj_result rmj_platform_write_file_atomic(const char* filepath, const void* data, rmj_usize size) {
+    if (!filepath || !filepath[0] || (size > 0U && !data)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+
+    rmj_usize path_len = strlen(filepath);
+    const char* suffix = ".tmp.XXXXXX";
+    rmj_usize suf_len = strlen(suffix);
+    if (path_len > SIZE_MAX - suf_len - 1U) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    rmj_usize need = path_len + suf_len + 1U;
+    char stack_tmp[512];
+    char* tmp_path = stack_tmp;
+    bool heap_tmp = false;
+    if (need > sizeof(stack_tmp)) {
+        tmp_path = (char*)rmj_platform_aligned_alloc(need, 8U);
+        if (!tmp_path) return RMJ_ERR_OUT_OF_MEMORY;
+        heap_tmp = true;
+    }
+    memcpy(tmp_path, filepath, path_len);
+    memcpy(tmp_path + path_len, suffix, suf_len + 1U);
+
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) {
+        if (heap_tmp) rmj_platform_aligned_free(tmp_path);
+        return RMJ_ERR_IO;
+    }
+
+    rmj_result res = RMJ_OK;
+    const rmj_u8* ptr = (const rmj_u8*)data;
+    rmj_usize remaining = size;
+    while (remaining > 0U) {
+        ssize_t wrote = write(fd, ptr, remaining);
+        if (wrote < 0) {
+            if (errno == EINTR) continue;
+            res = RMJ_ERR_IO;
+            break;
+        }
+        ptr += (rmj_usize)wrote;
+        remaining -= (rmj_usize)wrote;
+    }
+
+    if (rmj_result_is_ok(res)) {
+        while (fsync(fd) != 0) {
+            if (errno == EINTR) continue;
+            /* Some pseudo-filesystems return EINVAL/EROFS on fsync; treat real I/O errors as failure */
+            if (errno != EINVAL) {
+                res = RMJ_ERR_IO;
+            }
+            break;
+        }
+    }
+
+    if (close(fd) != 0 && rmj_result_is_ok(res)) {
+        res = RMJ_ERR_IO;
+    }
+
+    if (rmj_result_is_ok(res)) {
+        if (rename(tmp_path, filepath) != 0) {
+            res = RMJ_ERR_IO;
+        }
+    }
+
+    if (!rmj_result_is_ok(res)) {
+        (void)unlink(tmp_path);
+    }
+
+    if (heap_tmp) rmj_platform_aligned_free(tmp_path);
+    return res;
 }

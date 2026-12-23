@@ -2,6 +2,7 @@
 #include "ramanuj/core/log.h"
 #include "ramanuj/core/platform.h"
 
+#include <math.h>
 #include <string.h>
 
 #define RMJ_SYS_NAME_CAP 64U
@@ -17,8 +18,6 @@ typedef struct rmj_system_entry {
 
 struct rmj_runtime {
     const rmj_allocator* alloc;
-    bool owns_log;
-    bool owns_mem;
     bool headless;
     bool should_quit;
 
@@ -32,6 +31,10 @@ struct rmj_runtime {
     rmj_u32 system_count;
     rmj_u32 max_systems;
 
+    /* Pre-sorted index lists per simulation phase (zero per-frame alloc, zero cap truncation) */
+    rmj_u32* phase_order[RMJ_SIM_PHASE_COUNT];
+    rmj_u32 phase_counts[RMJ_SIM_PHASE_COUNT];
+
     rmj_f32 fixed_dt;
     rmj_f32 max_frame_dt;
     rmj_u32 max_ticks_per_frame;
@@ -41,62 +44,20 @@ struct rmj_runtime {
     rmj_runtime_stats stats;
 };
 
-static void run_phase_systems(rmj_runtime* rt, rmj_sim_phase phase, rmj_f32 dt) {
-    (void)rmj_event_dispatch_phase(rt->events, (rmj_u32)phase);
-
-    /* Collect matching indices sorted stably by (priority, reg_order) */
-    rmj_u32 stack_idx[128];
-    rmj_u32* indices = stack_idx;
-    rmj_u32 cap = (rmj_u32)RMJ_ARRAY_COUNT(stack_idx);
-    bool heap = false;
-    if (rt->system_count > cap) {
-        rmj_u32* grown = (rmj_u32*)rmj_alloc_aligned(
-            rt->alloc, sizeof(rmj_u32) * (rmj_usize)rt->system_count,
-            _Alignof(rmj_u32), RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE
-        );
-        if (grown) {
-            indices = grown;
-            cap = rt->system_count;
-            heap = true;
-        }
-    }
-
-    rmj_u32 count = 0U;
-    for (rmj_u32 i = 0U; i < rt->system_count && count < cap; ++i) {
-        if (rt->systems[i].phase == phase && rt->systems[i].fn) {
-            indices[count++] = i;
-        }
-    }
-    for (rmj_u32 i = 1U; i < count; ++i) {
-        rmj_u32 key = indices[i];
-        rmj_i32 kp = rt->systems[key].priority;
-        rmj_u32 ko = rt->systems[key].reg_order;
-        rmj_u32 j = i;
-        while (j > 0U) {
-            rmj_u32 prev = indices[j - 1U];
-            if (rt->systems[prev].priority < kp ||
-                (rt->systems[prev].priority == kp && rt->systems[prev].reg_order <= ko)) {
-                break;
-            }
-            indices[j] = prev;
-            j--;
-        }
-        indices[j] = key;
-    }
-
+static rmj_result run_phase_systems(rmj_runtime* rt, rmj_sim_phase phase, rmj_f32 dt) {
+    rmj_result evr = rmj_event_dispatch_phase(rt->events, (rmj_u32)phase);
+    const rmj_u32* order = rt->phase_order[phase];
+    rmj_u32 count = rt->phase_counts[phase];
     for (rmj_u32 i = 0U; i < count; ++i) {
-        const rmj_system_entry* s = &rt->systems[indices[i]];
-        s->fn(rt, dt, s->user_data);
-    }
-
-    if (heap) {
-        rmj_free_aligned(rt->alloc, indices, sizeof(rmj_u32) * (rmj_usize)cap,
-                         RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        const rmj_system_entry* s = &rt->systems[order[i]];
+        if (s->fn) s->fn(rt, dt, s->user_data);
     }
 
     if (phase == RMJ_SIM_PHASE_TRANSFORM_SYNC && rt->ecs) {
-        (void)rmj_ecs_propagate_transforms(rt->ecs);
+        rmj_result tr = rmj_ecs_propagate_transforms(rt->ecs);
+        if (!rmj_result_is_ok(tr)) return tr;
     }
+    return evr;
 }
 
 rmj_result rmj_runtime_create(const rmj_runtime_desc* desc, rmj_runtime** out_rt) {
@@ -105,11 +66,23 @@ rmj_result rmj_runtime_create(const rmj_runtime_desc* desc, rmj_runtime** out_rt
     }
     *out_rt = NULL;
 
+    /* Validate timing parameters strictly before allocating resources */
+    if (!isfinite(desc->fixed_dt) || desc->fixed_dt < 0.0f) return RMJ_ERR_INVALID_ARG;
+    if (!isfinite(desc->max_frame_dt) || desc->max_frame_dt < 0.0f) return RMJ_ERR_INVALID_ARG;
+    rmj_f32 fixed_dt = desc->fixed_dt > 0.0f ? desc->fixed_dt : (1.0f / 60.0f);
+    rmj_f32 max_frame_dt = desc->max_frame_dt > 0.0f ? desc->max_frame_dt : 0.25f;
+    rmj_u32 max_systems = desc->max_systems ? desc->max_systems : 128U;
+
+    rmj_usize sys_bytes = 0U, ord_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)max_systems, sizeof(rmj_system_entry), &sys_bytes) ||
+        !rmj_mul_size_checked((rmj_usize)max_systems, sizeof(rmj_u32), &ord_bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
+
     rmj_result lr = rmj_log_init();
     if (!rmj_result_is_ok(lr)) return lr;
     rmj_result mr = rmj_memory_init();
     if (!rmj_result_is_ok(mr)) {
-        rmj_log_shutdown();
         return mr;
     }
 
@@ -120,13 +93,11 @@ rmj_result rmj_runtime_create(const rmj_runtime_desc* desc, rmj_runtime** out_rt
     if (!rt) return RMJ_ERR_OUT_OF_MEMORY;
     memset(rt, 0, sizeof(*rt));
     rt->alloc = alloc;
-    rt->owns_log = false; /* Caller or app owns global log/mem lifecycle cleanly */
-    rt->owns_mem = false;
     rt->headless = desc->headless;
-    rt->fixed_dt = desc->fixed_dt > 0.0f ? desc->fixed_dt : (1.0f / 60.0f);
-    rt->max_frame_dt = desc->max_frame_dt > 0.0f ? desc->max_frame_dt : 0.25f;
+    rt->fixed_dt = fixed_dt;
+    rt->max_frame_dt = max_frame_dt;
     rt->max_ticks_per_frame = desc->max_ticks_per_frame ? desc->max_ticks_per_frame : 5U;
-    rt->max_systems = desc->max_systems ? desc->max_systems : 128U;
+    rt->max_systems = max_systems;
 
     rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
     jd.alloc = alloc;
@@ -171,16 +142,26 @@ rmj_result rmj_runtime_create(const rmj_runtime_desc* desc, rmj_runtime** out_rt
     rt->frame_arena_ready = true;
 
     rt->systems = (rmj_system_entry*)rmj_alloc_aligned(
-        alloc, sizeof(rmj_system_entry) * (rmj_usize)rt->max_systems,
-        _Alignof(rmj_system_entry), RMJ_ALLOC_PERSISTENT, RMJ_MEM_CORE
+        alloc, sys_bytes, _Alignof(rmj_system_entry), RMJ_ALLOC_PERSISTENT, RMJ_MEM_CORE
     );
     if (!rt->systems) {
         rmj_runtime_destroy(rt);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
-    memset(rt->systems, 0, sizeof(rmj_system_entry) * (rmj_usize)rt->max_systems);
-    rt->last_time_ns = rmj_platform_time_ns();
+    memset(rt->systems, 0, sys_bytes);
 
+    for (rmj_u32 p = 0U; p < (rmj_u32)RMJ_SIM_PHASE_COUNT; ++p) {
+        rt->phase_order[p] = (rmj_u32*)rmj_alloc_aligned(
+            alloc, ord_bytes, _Alignof(rmj_u32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_CORE
+        );
+        if (!rt->phase_order[p]) {
+            rmj_runtime_destroy(rt);
+            return RMJ_ERR_OUT_OF_MEMORY;
+        }
+        memset(rt->phase_order[p], 0, ord_bytes);
+    }
+
+    rt->last_time_ns = rmj_platform_time_ns();
     *out_rt = rt;
     return RMJ_OK;
 }
@@ -189,6 +170,12 @@ void rmj_runtime_destroy(rmj_runtime* rt) {
     if (!rt) return;
     const rmj_allocator* alloc = rt->alloc;
     /* Reverse dependency teardown (architecture/07_runtime_lifecycle.md) */
+    for (rmj_u32 p = 0U; p < (rmj_u32)RMJ_SIM_PHASE_COUNT; ++p) {
+        if (rt->phase_order[p]) {
+            rmj_free_aligned(alloc, rt->phase_order[p], sizeof(rmj_u32) * (rmj_usize)rt->max_systems,
+                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_CORE);
+        }
+    }
     if (rt->systems) {
         rmj_free_aligned(alloc, rt->systems, sizeof(rmj_system_entry) * (rmj_usize)rt->max_systems,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_CORE);
@@ -213,27 +200,50 @@ rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system_desc* d
         !desc->fn || (rmj_u32)desc->phase >= (rmj_u32)RMJ_SIM_PHASE_COUNT) {
         return RMJ_ERR_INVALID_ARG;
     }
+    if (desc->name) {
+        if (strlen(desc->name) >= RMJ_SYS_NAME_CAP) return RMJ_ERR_INVALID_ARG;
+    }
     if (rt->system_count >= rt->max_systems) return RMJ_ERR_CAPACITY;
 
-    rmj_system_entry* e = &rt->systems[rt->system_count];
+    rmj_u32 idx = rt->system_count;
+    rmj_system_entry* e = &rt->systems[idx];
     memset(e, 0, sizeof(*e));
-    if (desc->name) strncpy(e->name, desc->name, RMJ_SYS_NAME_CAP - 1U);
+    if (desc->name) {
+        rmj_usize nlen = strlen(desc->name);
+        memcpy(e->name, desc->name, nlen + 1U);
+    }
     e->phase = desc->phase;
     e->priority = desc->priority;
-    e->reg_order = rt->system_count;
+    e->reg_order = idx;
     e->fn = desc->fn;
     e->user_data = desc->user_data;
     rt->system_count++;
+
+    /* Insert stably into pre-sorted phase array by (priority, reg_order) */
+    rmj_u32* order = rt->phase_order[desc->phase];
+    rmj_u32 pos = rt->phase_counts[desc->phase]++;
+    while (pos > 0U) {
+        rmj_u32 prev = order[pos - 1U];
+        if (rt->systems[prev].priority < e->priority ||
+            (rt->systems[prev].priority == e->priority && rt->systems[prev].reg_order <= e->reg_order)) {
+            break;
+        }
+        order[pos] = prev;
+        pos--;
+    }
+    order[pos] = idx;
     return RMJ_OK;
 }
 
 rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
     if (!rt) return RMJ_ERR_INVALID_ARG;
+    if (!isfinite(dt_override) || dt_override < 0.0f) return RMJ_ERR_INVALID_ARG;
 
     rmj_u64 frame_start_ns = rmj_platform_time_ns();
     rmj_f64 dt = 0.0;
     if (dt_override > 0.0f) {
         dt = (rmj_f64)dt_override;
+        rt->last_time_ns = frame_start_ns; /* Prevent wall-clock jump if switching back to live dt */
     } else {
         rmj_u64 now_ns = frame_start_ns;
         dt = (now_ns >= rt->last_time_ns)
@@ -249,20 +259,27 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
     }
     rt->accumulator += dt;
 
-    /* Phase 0: frame input commands */
-    run_phase_systems(rt, RMJ_SIM_PHASE_INPUT_COMMANDS, (rmj_f32)dt);
+    rmj_result first_err = RMJ_OK;
+    rmj_result pr = run_phase_systems(rt, RMJ_SIM_PHASE_INPUT_COMMANDS, (rmj_f32)dt);
+    if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
 
     /* Fixed-timestep simulation loop with bounded catch-up */
     rmj_u64 sim_start_ns = rmj_platform_time_ns();
     rmj_u32 ticks = 0U;
     const rmj_f64 fdt = (rmj_f64)rt->fixed_dt;
     while (rt->accumulator + 1e-9 >= fdt && ticks < rt->max_ticks_per_frame) {
-        run_phase_systems(rt, RMJ_SIM_PHASE_PRE_SIM, rt->fixed_dt);
-        run_phase_systems(rt, RMJ_SIM_PHASE_AI_MOVEMENT, rt->fixed_dt);
-        run_phase_systems(rt, RMJ_SIM_PHASE_ANIMATION, rt->fixed_dt);
-        run_phase_systems(rt, RMJ_SIM_PHASE_PHYSICS, rt->fixed_dt);
-        run_phase_systems(rt, RMJ_SIM_PHASE_POST_SIM, rt->fixed_dt);
-        run_phase_systems(rt, RMJ_SIM_PHASE_TRANSFORM_SYNC, rt->fixed_dt);
+        static const rmj_sim_phase sim_phases[] = {
+            RMJ_SIM_PHASE_PRE_SIM,
+            RMJ_SIM_PHASE_AI_MOVEMENT,
+            RMJ_SIM_PHASE_ANIMATION,
+            RMJ_SIM_PHASE_PHYSICS,
+            RMJ_SIM_PHASE_POST_SIM,
+            RMJ_SIM_PHASE_TRANSFORM_SYNC
+        };
+        for (rmj_usize i = 0U; i < RMJ_ARRAY_COUNT(sim_phases); ++i) {
+            pr = run_phase_systems(rt, sim_phases[i], rt->fixed_dt);
+            if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
+        }
 
         rt->accumulator -= fdt;
         if (rt->accumulator < 0.0) rt->accumulator = 0.0;
@@ -285,7 +302,8 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
     rt->stats.last_alpha = alpha;
     rt->stats.last_ticks_run = ticks;
     rt->stats.accumulator_sec = rt->accumulator;
-    run_phase_systems(rt, RMJ_SIM_PHASE_SNAPSHOT, alpha);
+    pr = run_phase_systems(rt, RMJ_SIM_PHASE_SNAPSHOT, alpha);
+    if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
 
     /* Reset frame arena strictly after all frame consumers finish */
     rt->stats.frame_arena_peak = rt->frame_arena.peak;
@@ -295,7 +313,7 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
     rt->stats.frame_count++;
     rt->stats.last_frame_ns = (frame_end_ns >= frame_start_ns) ? (frame_end_ns - frame_start_ns) : 0U;
     rt->stats.last_sim_ns = (sim_end_ns >= sim_start_ns) ? (sim_end_ns - sim_start_ns) : 0U;
-    return RMJ_OK;
+    return first_err;
 }
 
 void rmj_runtime_request_quit(rmj_runtime* rt) {

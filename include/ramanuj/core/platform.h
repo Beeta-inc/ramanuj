@@ -65,6 +65,12 @@ RMJ_API void       rmj_cond_broadcast(rmj_cond* c);
 RMJ_API rmj_result rmj_thread_create(rmj_thread* t, rmj_thread_fn fn, void* user_data);
 RMJ_API rmj_result rmj_thread_join(rmj_thread* t);
 
+/*
+ * Atomically write data to filepath via unique temp file in same directory,
+ * fsync, close, and rename. Removes temp file on any failure.
+ */
+RMJ_API rmj_result rmj_platform_write_file_atomic(const char* filepath, const void* data, rmj_usize size);
+
 #ifdef __cplusplus
 }
 #endif

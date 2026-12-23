@@ -29,6 +29,7 @@ struct rmj_ecs_world {
     rmj_u32 pool_count;
     rmj_u32 max_pools;
     rmj_u32 query_depth;
+    rmj_u32 destroy_depth;
 };
 
 typedef enum rmj_ecs_cmd_kind {
@@ -63,11 +64,18 @@ static rmj_result pool_ensure_sparse(rmj_ecs_world* w, rmj_comp_pool* p, rmj_u32
     if (index < p->sparse_cap) return RMJ_OK;
     rmj_u32 new_cap = p->sparse_cap ? p->sparse_cap : 64U;
     while (new_cap <= index) {
-        if (new_cap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
+        if (new_cap > UINT32_MAX / 2U) {
+            if (index == UINT32_MAX) return RMJ_ERR_CAPACITY;
+            new_cap = index + 1U;
+            break;
+        }
         new_cap *= 2U;
     }
-    rmj_usize old_bytes = sizeof(rmj_u32) * (rmj_usize)p->sparse_cap;
-    rmj_usize new_bytes = sizeof(rmj_u32) * (rmj_usize)new_cap;
+    rmj_usize old_bytes = 0U, new_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)p->sparse_cap, sizeof(rmj_u32), &old_bytes) ||
+        !rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_u32), &new_bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
     rmj_u32* ns = (rmj_u32*)rmj_alloc_aligned(w->alloc, new_bytes, _Alignof(rmj_u32),
                                               RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
     if (!ns) return RMJ_ERR_OUT_OF_MEMORY;
@@ -87,22 +95,31 @@ static rmj_result pool_ensure_dense(rmj_ecs_world* w, rmj_comp_pool* p, rmj_u32 
     if (need <= p->dense_cap) return RMJ_OK;
     rmj_u32 new_cap = p->dense_cap ? p->dense_cap : 64U;
     while (new_cap < need) {
-        if (new_cap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
+        if (new_cap > UINT32_MAX / 2U) {
+            new_cap = need;
+            break;
+        }
         new_cap *= 2U;
     }
-    rmj_usize old_ent_bytes = sizeof(rmj_entity) * (rmj_usize)p->dense_cap;
-    rmj_usize new_ent_bytes = sizeof(rmj_entity) * (rmj_usize)new_cap;
+    rmj_usize old_ent_bytes = 0U, new_ent_bytes = 0U;
+    rmj_usize old_data_bytes = 0U, new_data_bytes = 0U;
+    rmj_usize live_data_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)p->dense_cap, sizeof(rmj_entity), &old_ent_bytes) ||
+        !rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_entity), &new_ent_bytes) ||
+        !rmj_mul_size_checked((rmj_usize)p->dense_cap, p->stride, &old_data_bytes) ||
+        !rmj_mul_size_checked((rmj_usize)new_cap, p->stride, &new_data_bytes) ||
+        !rmj_mul_size_checked((rmj_usize)p->dense_count, p->stride, &live_data_bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
     rmj_entity* ne = (rmj_entity*)rmj_alloc_aligned(w->alloc, new_ent_bytes, _Alignof(rmj_entity),
                                                     RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
     rmj_u8* nd = NULL;
-    rmj_usize old_data_bytes = p->stride * (rmj_usize)p->dense_cap;
-    rmj_usize new_data_bytes = p->stride * (rmj_usize)new_cap;
     if (p->stride > 0U) {
         nd = (rmj_u8*)rmj_alloc_aligned(w->alloc, new_data_bytes, p->elem_align,
                                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
     }
     if (!ne || (p->stride > 0U && !nd)) {
-        rmj_free_aligned(w->alloc, ne, new_ent_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
+        if (ne) rmj_free_aligned(w->alloc, ne, new_ent_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
         if (nd) rmj_free_aligned(w->alloc, nd, new_data_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
@@ -110,7 +127,7 @@ static rmj_result pool_ensure_dense(rmj_ecs_world* w, rmj_comp_pool* p, rmj_u32 
         memcpy(ne, p->dense_entities, old_ent_bytes);
         rmj_free_aligned(w->alloc, p->dense_entities, old_ent_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
         if (p->stride > 0U) {
-            memcpy(nd, p->dense_data, p->stride * (rmj_usize)p->dense_count);
+            if (live_data_bytes > 0U) memcpy(nd, p->dense_data, live_data_bytes);
             rmj_free_aligned(w->alloc, p->dense_data, old_data_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
         }
     }
@@ -122,10 +139,12 @@ static rmj_result pool_ensure_dense(rmj_ecs_world* w, rmj_comp_pool* p, rmj_u32 
 
 static void pool_destroy(rmj_ecs_world* w, rmj_comp_pool* p) {
     if (p->on_destroy) {
+        w->destroy_depth++;
         for (rmj_u32 i = 0U; i < p->dense_count; ++i) {
             void* ptr = (p->stride > 0U) ? (void*)(p->dense_data + (rmj_usize)i * p->stride) : NULL;
             p->on_destroy(ptr, p->dense_entities[i], p->user_data);
         }
+        w->destroy_depth--;
     }
     if (p->sparse) {
         rmj_free_aligned(w->alloc, p->sparse, sizeof(rmj_u32) * (rmj_usize)p->sparse_cap,
@@ -148,13 +167,19 @@ rmj_result rmj_ecs_world_create(const rmj_ecs_world_desc* desc, rmj_ecs_world** 
     }
     *out_world = NULL;
     const rmj_allocator* alloc = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
+    rmj_u32 max_pools = desc->max_components ? desc->max_components : 64U;
+    rmj_usize pools_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)max_pools, sizeof(rmj_comp_pool), &pools_bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
+
     rmj_ecs_world* w = (rmj_ecs_world*)rmj_alloc_aligned(
         alloc, sizeof(rmj_ecs_world), _Alignof(rmj_ecs_world), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS
     );
     if (!w) return RMJ_ERR_OUT_OF_MEMORY;
     memset(w, 0, sizeof(*w));
     w->alloc = alloc;
-    w->max_pools = desc->max_components ? desc->max_components : 64U;
+    w->max_pools = max_pools;
 
     rmj_handle_pool_desc hpd = RMJ_DESC_INIT(rmj_handle_pool_desc);
     hpd.alloc = alloc;
@@ -167,15 +192,14 @@ rmj_result rmj_ecs_world_create(const rmj_ecs_world_desc* desc, rmj_ecs_world** 
     }
 
     w->pools = (rmj_comp_pool*)rmj_alloc_aligned(
-        alloc, sizeof(rmj_comp_pool) * (rmj_usize)w->max_pools,
-        _Alignof(rmj_comp_pool), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS
+        alloc, pools_bytes, _Alignof(rmj_comp_pool), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS
     );
     if (!w->pools) {
         rmj_handle_pool_destroy(&w->entities);
         rmj_free_aligned(alloc, w, sizeof(*w), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
-    memset(w->pools, 0, sizeof(rmj_comp_pool) * (rmj_usize)w->max_pools);
+    memset(w->pools, 0, pools_bytes);
     *out_world = w;
     return RMJ_OK;
 }
@@ -199,23 +223,26 @@ rmj_result rmj_ecs_register_component(rmj_ecs_world* w, const rmj_comp_desc* des
         return RMJ_ERR_INVALID_ARG;
     }
     *out_id = RMJ_COMP_INVALID;
-    if (w->query_depth > 0U) return RMJ_ERR_INVALID_STATE;
+    if (w->query_depth > 0U || w->destroy_depth > 0U) return RMJ_ERR_INVALID_STATE;
+    rmj_usize name_len = strlen(desc->name);
+    if (name_len >= RMJ_ECS_NAME_CAP) return RMJ_ERR_INVALID_ARG;
     if (rmj_ecs_find_component(w, desc->name) != RMJ_COMP_INVALID) {
         return RMJ_ERR_INVALID_ARG;
     }
     if (w->pool_count >= w->max_pools) return RMJ_ERR_CAPACITY;
 
     rmj_usize align = desc->alignment ? desc->alignment : 16U;
-    if (!RMJ_IS_POW2(align)) return RMJ_ERR_INVALID_ARG;
+    if (!RMJ_IS_POW2(align) || align > SIZE_MAX / 2U) return RMJ_ERR_INVALID_ARG;
     if (align < sizeof(void*)) align = sizeof(void*);
+    if (desc->size > 0U && desc->size > SIZE_MAX - (align - 1U)) return RMJ_ERR_CAPACITY;
 
     rmj_comp_id id = w->pool_count++;
     rmj_comp_pool* p = &w->pools[id];
     memset(p, 0, sizeof(*p));
-    strncpy(p->name, desc->name, RMJ_ECS_NAME_CAP - 1U);
+    memcpy(p->name, desc->name, name_len + 1U);
     p->elem_size = desc->size;
     p->elem_align = align;
-    p->stride = (desc->size > 0U) ? RMJ_ALIGN_UP(desc->size, align) : 0U;
+    p->stride = (desc->size > 0U) ? (rmj_usize)RMJ_ALIGN_UP(desc->size, align) : 0U;
     p->on_destroy = desc->on_destroy;
     p->user_data = desc->user_data;
     *out_id = id;
@@ -233,20 +260,21 @@ rmj_comp_id rmj_ecs_find_component(const rmj_ecs_world* w, const char* name) {
 rmj_result rmj_ecs_entity_create(rmj_ecs_world* w, rmj_entity* out_entity) {
     if (!w || !out_entity) return RMJ_ERR_INVALID_ARG;
     *out_entity = RMJ_ENTITY_INVALID;
-    if (w->query_depth > 0U) return RMJ_ERR_INVALID_STATE;
+    if (w->query_depth > 0U || w->destroy_depth > 0U) return RMJ_ERR_INVALID_STATE;
     return rmj_handle_pool_alloc(&w->entities, &out_entity->handle);
 }
 
 static rmj_result pool_remove_internal(rmj_ecs_world* w, rmj_comp_pool* p, rmj_entity entity, bool invoke_hook) {
-    (void)w;
     if (entity.handle.index >= p->sparse_cap) return RMJ_ERR_NOT_FOUND;
     rmj_u32 di = p->sparse[entity.handle.index];
-    if (di == RMJ_ECS_SPARSE_NONE || !rmj_entity_eq(p->dense_entities[di], entity)) {
+    if (di == RMJ_ECS_SPARSE_NONE || di >= p->dense_count || !rmj_entity_eq(p->dense_entities[di], entity)) {
         return RMJ_ERR_NOT_FOUND;
     }
     if (invoke_hook && p->on_destroy) {
         void* ptr = (p->stride > 0U) ? (void*)(p->dense_data + (rmj_usize)di * p->stride) : NULL;
+        w->destroy_depth++;
         p->on_destroy(ptr, entity, p->user_data);
+        w->destroy_depth--;
     }
 
     rmj_u32 last = p->dense_count - 1U;
@@ -267,7 +295,7 @@ static rmj_result pool_remove_internal(rmj_ecs_world* w, rmj_comp_pool* p, rmj_e
 
 rmj_result rmj_ecs_entity_destroy(rmj_ecs_world* w, rmj_entity entity) {
     if (!w) return RMJ_ERR_INVALID_ARG;
-    if (w->query_depth > 0U) return RMJ_ERR_INVALID_STATE;
+    if (w->query_depth > 0U || w->destroy_depth > 0U) return RMJ_ERR_INVALID_STATE;
     rmj_result vr = rmj_handle_pool_validate(&w->entities, entity.handle);
     if (!rmj_result_is_ok(vr)) return vr;
 
@@ -288,7 +316,7 @@ rmj_u32 rmj_ecs_entity_count(const rmj_ecs_world* w) {
 
 rmj_result rmj_ecs_add(rmj_ecs_world* w, rmj_entity entity, rmj_comp_id comp, const void* init_data) {
     if (!w || !comp_valid(w, comp)) return RMJ_ERR_INVALID_ARG;
-    if (w->query_depth > 0U) return RMJ_ERR_INVALID_STATE;
+    if (w->query_depth > 0U || w->destroy_depth > 0U) return RMJ_ERR_INVALID_STATE;
     rmj_result vr = rmj_handle_pool_validate(&w->entities, entity.handle);
     if (!rmj_result_is_ok(vr)) return vr;
 
@@ -296,11 +324,23 @@ rmj_result rmj_ecs_add(rmj_ecs_world* w, rmj_entity entity, rmj_comp_id comp, co
     if (rmj_ecs_has(w, entity, comp)) {
         if (init_data && p->elem_size > 0U) {
             void* dst = rmj_ecs_get(w, entity, comp);
-            memcpy(dst, init_data, p->elem_size);
+            if (dst && dst != init_data) {
+                /* Safe self-overlap check: only fire on_destroy when source does not alias dst */
+                const rmj_u8* d0 = (const rmj_u8*)dst;
+                const rmj_u8* s0 = (const rmj_u8*)init_data;
+                bool overlaps = (s0 < d0 + p->elem_size) && (d0 < s0 + p->elem_size);
+                if (p->on_destroy && !overlaps) {
+                    w->destroy_depth++;
+                    p->on_destroy(dst, entity, p->user_data);
+                    w->destroy_depth--;
+                }
+                memmove(dst, init_data, p->elem_size);
+            }
         }
         return RMJ_OK;
     }
 
+    if (p->dense_count == UINT32_MAX) return RMJ_ERR_CAPACITY;
     rmj_result sr = pool_ensure_sparse(w, p, entity.handle.index);
     if (!rmj_result_is_ok(sr)) return sr;
     rmj_result dr = pool_ensure_dense(w, p, p->dense_count + 1U);
@@ -319,7 +359,7 @@ rmj_result rmj_ecs_add(rmj_ecs_world* w, rmj_entity entity, rmj_comp_id comp, co
 
 rmj_result rmj_ecs_remove(rmj_ecs_world* w, rmj_entity entity, rmj_comp_id comp) {
     if (!w || !comp_valid(w, comp)) return RMJ_ERR_INVALID_ARG;
-    if (w->query_depth > 0U) return RMJ_ERR_INVALID_STATE;
+    if (w->query_depth > 0U || w->destroy_depth > 0U) return RMJ_ERR_INVALID_STATE;
     rmj_result vr = rmj_handle_pool_validate(&w->entities, entity.handle);
     if (!rmj_result_is_ok(vr)) return vr;
     return pool_remove_internal(w, &w->pools[comp], entity, true);
@@ -363,8 +403,16 @@ rmj_result rmj_ecs_query_begin(rmj_ecs_world* w, const rmj_ecs_query_desc* desc,
         return RMJ_ERR_INVALID_ARG;
     }
     memset(out_it, 0, sizeof(*out_it));
+    if (desc->read_count > RMJ_ECS_MAX_QUERY_COMPS ||
+        desc->write_count > RMJ_ECS_MAX_QUERY_COMPS - desc->read_count) {
+        return RMJ_ERR_INVALID_ARG;
+    }
     rmj_u32 total = desc->read_count + desc->write_count;
-    if (total == 0U || total > RMJ_ECS_MAX_QUERY_COMPS) return RMJ_ERR_INVALID_ARG;
+    if (total == 0U) return RMJ_ERR_INVALID_ARG;
+    if ((desc->read_count > 0U && !desc->read_comps) ||
+        (desc->write_count > 0U && !desc->write_comps)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
 
     for (rmj_u32 r = 0U; r < desc->read_count; ++r) {
         if (!comp_valid(w, desc->read_comps[r])) return RMJ_ERR_INVALID_ARG;
@@ -375,6 +423,9 @@ rmj_result rmj_ecs_query_begin(rmj_ecs_world* w, const rmj_ecs_query_desc* desc,
     }
     for (rmj_u32 wr = 0U; wr < desc->write_count; ++wr) {
         if (!comp_valid(w, desc->write_comps[wr])) return RMJ_ERR_INVALID_ARG;
+        for (rmj_u32 wr2 = wr + 1U; wr2 < desc->write_count; ++wr2) {
+            if (desc->write_comps[wr] == desc->write_comps[wr2]) return RMJ_ERR_INVALID_ARG;
+        }
         out_it->all_comps[out_it->all_count++] = desc->write_comps[wr];
     }
 
@@ -434,22 +485,38 @@ void rmj_ecs_query_end(rmj_ecs_query_iter* it) {
 
 static rmj_result cmd_ensure_cap(rmj_ecs_cmd_buf* buf, rmj_u32 need_cmds, rmj_usize need_bytes) {
     if (need_cmds > buf->cmd_cap) {
-        rmj_u32 nc = buf->cmd_cap ? buf->cmd_cap * 2U : 64U;
-        while (nc < need_cmds) nc *= 2U;
-        rmj_usize ob = sizeof(rmj_ecs_cmd_rec) * (rmj_usize)buf->cmd_cap;
-        rmj_usize nb = sizeof(rmj_ecs_cmd_rec) * (rmj_usize)nc;
+        rmj_u32 nc = buf->cmd_cap ? buf->cmd_cap : 64U;
+        while (nc < need_cmds) {
+            if (nc > UINT32_MAX / 2U) {
+                nc = need_cmds;
+                break;
+            }
+            nc *= 2U;
+        }
+        rmj_usize ob = 0U, nb = 0U, live_b = 0U;
+        if (!rmj_mul_size_checked((rmj_usize)buf->cmd_cap, sizeof(rmj_ecs_cmd_rec), &ob) ||
+            !rmj_mul_size_checked((rmj_usize)nc, sizeof(rmj_ecs_cmd_rec), &nb) ||
+            !rmj_mul_size_checked((rmj_usize)buf->cmd_count, sizeof(rmj_ecs_cmd_rec), &live_b)) {
+            return RMJ_ERR_CAPACITY;
+        }
         rmj_ecs_cmd_rec* arr = (rmj_ecs_cmd_rec*)rmj_alloc_aligned(
             buf->alloc, nb, _Alignof(rmj_ecs_cmd_rec), RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS
         );
         if (!arr) return RMJ_ERR_OUT_OF_MEMORY;
-        if (buf->cmd_count > 0U) memcpy(arr, buf->cmds, sizeof(rmj_ecs_cmd_rec) * (rmj_usize)buf->cmd_count);
+        if (live_b > 0U) memcpy(arr, buf->cmds, live_b);
         if (buf->cmds) rmj_free_aligned(buf->alloc, buf->cmds, ob, RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
         buf->cmds = arr;
         buf->cmd_cap = nc;
     }
     if (need_bytes > buf->payload_cap) {
-        rmj_usize np = buf->payload_cap ? buf->payload_cap * 2U : 1024U;
-        while (np < need_bytes) np *= 2U;
+        rmj_usize np = buf->payload_cap ? buf->payload_cap : 1024U;
+        while (np < need_bytes) {
+            if (np > SIZE_MAX / 2U) {
+                np = need_bytes;
+                break;
+            }
+            np *= 2U;
+        }
         rmj_u8* pl = (rmj_u8*)rmj_alloc_aligned(buf->alloc, np, 16U, RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
         if (!pl) return RMJ_ERR_OUT_OF_MEMORY;
         if (buf->payload_used > 0U) memcpy(pl, buf->payload, buf->payload_used);
@@ -495,6 +562,7 @@ void rmj_ecs_cmd_buf_clear(rmj_ecs_cmd_buf* buf) {
 
 rmj_result rmj_ecs_cmd_destroy_entity(rmj_ecs_cmd_buf* buf, rmj_entity entity) {
     if (!buf) return RMJ_ERR_INVALID_ARG;
+    if (buf->cmd_count == UINT32_MAX) return RMJ_ERR_CAPACITY;
     rmj_result r = cmd_ensure_cap(buf, buf->cmd_count + 1U, buf->payload_used);
     if (!rmj_result_is_ok(r)) return r;
     buf->cmds[buf->cmd_count++] = (rmj_ecs_cmd_rec){
@@ -513,12 +581,16 @@ rmj_result rmj_ecs_cmd_add(
     rmj_usize data_size
 ) {
     if (!buf || (data_size > 0U && !data)) return RMJ_ERR_INVALID_ARG;
-    rmj_usize aligned_off = RMJ_ALIGN_UP(buf->payload_used, 16U);
-    rmj_result r = cmd_ensure_cap(buf, buf->cmd_count + 1U, aligned_off + data_size);
+    if (buf->cmd_count == UINT32_MAX) return RMJ_ERR_CAPACITY;
+    if (buf->payload_used > SIZE_MAX - 15U) return RMJ_ERR_CAPACITY;
+    rmj_usize aligned_off = (rmj_usize)RMJ_ALIGN_UP(buf->payload_used, 16U);
+    if (data_size > SIZE_MAX - aligned_off) return RMJ_ERR_CAPACITY;
+    rmj_usize need_bytes = aligned_off + data_size;
+    rmj_result r = cmd_ensure_cap(buf, buf->cmd_count + 1U, need_bytes);
     if (!rmj_result_is_ok(r)) return r;
     if (data_size > 0U) {
         memcpy(buf->payload + aligned_off, data, data_size);
-        buf->payload_used = aligned_off + data_size;
+        buf->payload_used = need_bytes;
     }
     buf->cmds[buf->cmd_count++] = (rmj_ecs_cmd_rec){
         .kind = RMJ_CMD_ADD_COMP,
@@ -532,6 +604,7 @@ rmj_result rmj_ecs_cmd_add(
 
 rmj_result rmj_ecs_cmd_remove(rmj_ecs_cmd_buf* buf, rmj_entity entity, rmj_comp_id comp) {
     if (!buf) return RMJ_ERR_INVALID_ARG;
+    if (buf->cmd_count == UINT32_MAX) return RMJ_ERR_CAPACITY;
     rmj_result r = cmd_ensure_cap(buf, buf->cmd_count + 1U, buf->payload_used);
     if (!rmj_result_is_ok(r)) return r;
     buf->cmds[buf->cmd_count++] = (rmj_ecs_cmd_rec){
@@ -544,32 +617,41 @@ rmj_result rmj_ecs_cmd_remove(rmj_ecs_cmd_buf* buf, rmj_entity entity, rmj_comp_
 
 rmj_result rmj_ecs_cmd_flush(rmj_ecs_world* w, rmj_ecs_cmd_buf* buf) {
     if (!w || !buf) return RMJ_ERR_INVALID_ARG;
-    if (w->query_depth > 0U) return RMJ_ERR_INVALID_STATE;
+    if (w->query_depth > 0U || w->destroy_depth > 0U) return RMJ_ERR_INVALID_STATE;
 
     rmj_result first_err = RMJ_OK;
     for (rmj_u32 i = 0U; i < buf->cmd_count; ++i) {
         const rmj_ecs_cmd_rec* rec = &buf->cmds[i];
+        rmj_result cr = RMJ_OK;
         switch (rec->kind) {
             case RMJ_CMD_DESTROY_ENTITY:
-                (void)rmj_ecs_entity_destroy(w, rec->entity);
+                cr = rmj_ecs_entity_destroy(w, rec->entity);
                 break;
             case RMJ_CMD_ADD_COMP: {
                 if (!comp_valid(w, rec->comp)) {
-                    if (rmj_result_is_ok(first_err)) first_err = RMJ_ERR_INVALID_ARG;
+                    cr = RMJ_ERR_INVALID_ARG;
                     break;
                 }
                 rmj_usize expected = w->pools[rec->comp].elem_size;
                 if (rec->data_size != 0U && rec->data_size != expected) {
-                    if (rmj_result_is_ok(first_err)) first_err = RMJ_ERR_INVALID_ARG;
+                    cr = RMJ_ERR_INVALID_ARG;
+                    break;
+                }
+                if (rec->data_size > 0U &&
+                    (rec->data_offset > buf->payload_cap || rec->data_size > buf->payload_cap - rec->data_offset)) {
+                    cr = RMJ_ERR_CORRUPT_DATA;
                     break;
                 }
                 const void* data = (rec->data_size > 0U) ? (const void*)(buf->payload + rec->data_offset) : NULL;
-                (void)rmj_ecs_add(w, rec->entity, rec->comp, data);
+                cr = rmj_ecs_add(w, rec->entity, rec->comp, data);
                 break;
             }
             case RMJ_CMD_REMOVE_COMP:
-                (void)rmj_ecs_remove(w, rec->entity, rec->comp);
+                cr = rmj_ecs_remove(w, rec->entity, rec->comp);
                 break;
+        }
+        if (!rmj_result_is_ok(cr) && rmj_result_is_ok(first_err)) {
+            first_err = cr;
         }
     }
     rmj_ecs_cmd_buf_clear(buf);

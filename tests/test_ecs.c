@@ -3,6 +3,7 @@
 #include "ramanuj/ecs/transform.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #define ASSERT_TRUE(cond) do {                                           \
     if (!(cond)) {                                                       \
@@ -173,6 +174,83 @@ static int test_transform_hierarchy_and_cycles(void) {
     return 0;
 }
 
+static int test_ecs_wave1b_regressions(void) {
+    rmj_ecs_world* w = NULL;
+    rmj_ecs_world_desc wd = RMJ_DESC_INIT(rmj_ecs_world_desc);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_world_create(&wd, &w)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_transform_components(w, NULL, NULL)));
+
+    /* Reject oversized component name (>= 64B) */
+    char long_name[80];
+    memset(long_name, 'c', sizeof(long_name) - 1U);
+    long_name[sizeof(long_name) - 1U] = '\0';
+    rmj_comp_id dummy = RMJ_COMP_INVALID;
+    rmj_comp_desc bad_name = RMJ_DESC_INIT(rmj_comp_desc);
+    bad_name.name = long_name;
+    bad_name.size = 4U;
+    ASSERT_TRUE(rmj_ecs_register_component(w, &bad_name, &dummy) == RMJ_ERR_INVALID_ARG);
+
+    /* Reject duplicate write_comps aliasing and NULL comps array */
+    rmj_comp_id tid = rmj_ecs_transform_comp_id(w);
+    rmj_comp_id dup_w[2] = { tid, tid };
+    rmj_ecs_query_desc qd = RMJ_DESC_INIT(rmj_ecs_query_desc);
+    qd.write_comps = dup_w;
+    qd.write_count = 2U;
+    rmj_ecs_query_iter it;
+    ASSERT_TRUE(rmj_ecs_query_begin(w, &qd, &it) == RMJ_ERR_INVALID_ARG);
+
+    qd.write_comps = NULL;
+    qd.write_count = 1U;
+    ASSERT_TRUE(rmj_ecs_query_begin(w, &qd, &it) == RMJ_ERR_INVALID_ARG);
+
+    /* Deep chain (>128) exercises iterative heap-grown stack with zero recursion */
+    rmj_entity prev = RMJ_ENTITY_INVALID;
+    rmj_entity root = RMJ_ENTITY_INVALID;
+    rmj_entity leaf = RMJ_ENTITY_INVALID;
+    for (int i = 0; i < 160; ++i) {
+        rmj_entity e;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &e)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, e, (rmj_transform){
+            rmj_v3(1.0f, 0.0f, 0.0f), rmj_quat_id(), rmj_v3(1.0f, 1.0f, 1.0f)
+        })));
+        if (i == 0) root = e;
+        else ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(w, e, prev)));
+        prev = e;
+        leaf = e;
+    }
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+    const rmj_comp_transform* ltr = (const rmj_comp_transform*)rmj_ecs_get_const(w, leaf, tid);
+    ASSERT_TRUE(ltr && rmj_approx_eqf(ltr->world.m[12], 160.0f, 1e-3f));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_mark_transform_dirty(w, root)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+
+    /* cmd_flush propagates stale destroy error */
+    rmj_ecs_cmd_buf* cb = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_cmd_buf_create(NULL, &cb)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_cmd_destroy_entity(cb, RMJ_ENTITY_INVALID)));
+    ASSERT_TRUE(rmj_ecs_cmd_flush(w, cb) != RMJ_OK);
+    rmj_ecs_cmd_buf_destroy(cb);
+
+    /* Overwrite invokes on_destroy when non-aliasing */
+    rmj_u32 destroy_calls = 0U;
+    rmj_comp_id pid = RMJ_COMP_INVALID;
+    rmj_comp_desc pd = RMJ_DESC_INIT(rmj_comp_desc);
+    pd.name = "ov_pos"; pd.size = sizeof(pos_comp); pd.on_destroy = on_pos_destroy; pd.user_data = &destroy_calls;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_component(w, &pd, &pid)));
+    pos_comp p1 = { 1.0f, 2.0f, 3.0f };
+    pos_comp p2 = { 4.0f, 5.0f, 6.0f };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_add(w, root, pid, &p1)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_add(w, root, pid, &p2)));
+    ASSERT_TRUE(destroy_calls == 1U);
+    /* Self-overwrite is safe no-op */
+    pos_comp* self_p = (pos_comp*)rmj_ecs_get(w, root, pid);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_add(w, root, pid, self_p)));
+    ASSERT_TRUE(destroy_calls == 1U && rmj_approx_eqf(self_p->x, 4.0f, 1e-6f));
+
+    rmj_ecs_world_destroy(w);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -182,6 +260,9 @@ int main(void) {
 
     ASSERT_TRUE(test_transform_hierarchy_and_cycles() == 0);
     printf("[PASS] transform hierarchy, cycle rejection & safe orphan detach\n");
+
+    ASSERT_TRUE(test_ecs_wave1b_regressions() == 0);
+    printf("[PASS] Wave 1B ECS/transform regressions (aliasing, >128 chain, cmd_flush errors, overwrite)\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

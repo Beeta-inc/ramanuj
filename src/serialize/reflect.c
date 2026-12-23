@@ -1,6 +1,7 @@
-#include "ramanuj/serialize/reflect.h"
+#include "reflect_internal.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,11 +48,13 @@ struct rmj_reflect_registry {
     rmj_u32 type_count;
     rmj_u32 type_cap;
     rmj_u32 live_types;
+    rmj_u32 type_tombstones;
 
     rmj_enum_entry_owned* enums;
     rmj_u32 enum_count;
     rmj_u32 enum_cap;
     rmj_u32 live_enums;
+    rmj_u32 enum_tombstones;
 
     rmj_hash_slot* type_map;
     rmj_u32 type_map_cap;
@@ -62,6 +65,7 @@ struct rmj_reflect_registry {
 /* ---- Deterministic FNV-1a 64-bit ---- */
 
 rmj_u64 rmj_hash_fnv1a_64(const void* data, rmj_usize size) {
+    if (!data && size > 0U) return 0ULL;
     const rmj_u8* bytes = (const rmj_u8*)data;
     rmj_u64 h = 14695981039346656037ULL;
     for (rmj_usize i = 0U; i < size; ++i) {
@@ -78,13 +82,15 @@ rmj_u64 rmj_hash_cstr_64(const char* str) {
 
 /* ---- Allocation Helpers ---- */
 
-static char* dup_str(const rmj_allocator* a, const char* src) {
-    if (!src) return NULL;
+static bool dup_opt_str(const rmj_allocator* a, const char* src, char** out_str) {
+    *out_str = NULL;
+    if (!src) return true;
     rmj_usize len = strlen(src) + 1U;
     char* p = (char*)rmj_alloc_aligned(a, len, 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
-    if (!p) return NULL;
+    if (!p) return false;
     memcpy(p, src, len);
-    return p;
+    *out_str = p;
+    return true;
 }
 
 static void free_str(const rmj_allocator* a, char* s) {
@@ -93,22 +99,27 @@ static void free_str(const rmj_allocator* a, char* s) {
 }
 
 static rmj_u32 next_pow2(rmj_u32 v) {
+    if (v > (1U << 31U)) return 0U; /* overflow */
     rmj_u32 p = 16U;
     while (p < v) {
-        if (p > UINT32_MAX / 2U) return UINT32_MAX;
+        if (p >= (1U << 31U)) return 0U;
         p *= 2U;
     }
     return p;
 }
 
-static bool hmap_insert(rmj_hash_slot* map, rmj_u32 cap, rmj_u64 key, rmj_u32 index) {
+static bool hmap_insert(rmj_hash_slot* map, rmj_u32 cap, rmj_u64 key, rmj_u32 index, rmj_u32* tomb_counter) {
+    if (!map || cap == 0U || !RMJ_IS_POW2(cap)) return false;
     rmj_u32 mask = cap - 1U;
     rmj_u32 pos = (rmj_u32)(key & (rmj_u64)mask);
     rmj_u32 first_tomb = UINT32_MAX;
     for (rmj_u32 i = 0U; i < cap; ++i) {
         rmj_hash_slot* s = &map[pos];
         if (s->state == 0U) {
-            if (first_tomb != UINT32_MAX) s = &map[first_tomb];
+            if (first_tomb != UINT32_MAX) {
+                s = &map[first_tomb];
+                if (tomb_counter && *tomb_counter > 0U) (*tomb_counter)--;
+            }
             s->key = key; s->index = index; s->state = 1U;
             return true;
         }
@@ -116,11 +127,17 @@ static bool hmap_insert(rmj_hash_slot* map, rmj_u32 cap, rmj_u64 key, rmj_u32 in
         if (s->state == 1U && s->key == key) { s->index = index; return true; }
         pos = (pos + 1U) & mask;
     }
+    if (first_tomb != UINT32_MAX) {
+        rmj_hash_slot* s = &map[first_tomb];
+        if (tomb_counter && *tomb_counter > 0U) (*tomb_counter)--;
+        s->key = key; s->index = index; s->state = 1U;
+        return true;
+    }
     return false;
 }
 
 static bool hmap_find(const rmj_hash_slot* map, rmj_u32 cap, rmj_u64 key, rmj_u32* out_idx) {
-    if (!map || cap == 0U) return false;
+    if (!map || cap == 0U || !RMJ_IS_POW2(cap)) return false;
     rmj_u32 mask = cap - 1U;
     rmj_u32 pos = (rmj_u32)(key & (rmj_u64)mask);
     for (rmj_u32 i = 0U; i < cap; ++i) {
@@ -132,84 +149,116 @@ static bool hmap_find(const rmj_hash_slot* map, rmj_u32 cap, rmj_u64 key, rmj_u3
     return false;
 }
 
-static void hmap_remove(rmj_hash_slot* map, rmj_u32 cap, rmj_u64 key) {
-    if (!map || cap == 0U) return;
+static void hmap_remove(rmj_hash_slot* map, rmj_u32 cap, rmj_u64 key, rmj_u32* tomb_counter) {
+    if (!map || cap == 0U || !RMJ_IS_POW2(cap)) return;
     rmj_u32 mask = cap - 1U;
     rmj_u32 pos = (rmj_u32)(key & (rmj_u64)mask);
     for (rmj_u32 i = 0U; i < cap; ++i) {
         rmj_hash_slot* s = &map[pos];
         if (s->state == 0U) return;
-        if (s->state == 1U && s->key == key) { s->state = 2U; return; }
+        if (s->state == 1U && s->key == key) {
+            s->state = 2U;
+            if (tomb_counter) (*tomb_counter)++;
+            return;
+        }
         pos = (pos + 1U) & mask;
     }
 }
 
-static rmj_result grow_type_storage(rmj_reflect_registry* reg) {
-    rmj_u32 new_cap = reg->type_cap ? reg->type_cap * 2U : 64U;
-    rmj_u32 new_mcap = next_pow2(new_cap * 2U);
-    rmj_type_entry_owned* nt = (rmj_type_entry_owned*)rmj_realloc_aligned(
-        reg->alloc, reg->types,
-        sizeof(rmj_type_entry_owned) * (rmj_usize)reg->type_cap,
-        sizeof(rmj_type_entry_owned) * (rmj_usize)new_cap,
-        _Alignof(rmj_type_entry_owned), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
-    );
-    if (!nt) return RMJ_ERR_OUT_OF_MEMORY;
-    memset(nt + reg->type_cap, 0, sizeof(rmj_type_entry_owned) * (rmj_usize)(new_cap - reg->type_cap));
+static rmj_result rehash_type_map(rmj_reflect_registry* reg, rmj_u32 new_mcap) {
+    if (new_mcap == 0U || !RMJ_IS_POW2(new_mcap)) return RMJ_ERR_CAPACITY;
+    rmj_usize bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)new_mcap, sizeof(rmj_hash_slot), &bytes)) return RMJ_ERR_CAPACITY;
     rmj_hash_slot* nm = (rmj_hash_slot*)rmj_alloc_aligned(
-        reg->alloc, sizeof(rmj_hash_slot) * (rmj_usize)new_mcap,
-        _Alignof(rmj_hash_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+        reg->alloc, bytes, _Alignof(rmj_hash_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
     );
-    if (!nm) {
-        reg->types = nt; reg->type_cap = new_cap;
-        return RMJ_ERR_OUT_OF_MEMORY;
-    }
-    memset(nm, 0, sizeof(rmj_hash_slot) * (rmj_usize)new_mcap);
+    if (!nm) return RMJ_ERR_OUT_OF_MEMORY;
+    memset(nm, 0, bytes);
     for (rmj_u32 i = 0U; i < reg->type_count; ++i) {
-        if (nt[i].alive) (void)hmap_insert(nm, new_mcap, nt[i].type_id, i);
+        if (reg->types[i].alive) {
+            (void)hmap_insert(nm, new_mcap, reg->types[i].type_id, i, NULL);
+        }
     }
     if (reg->type_map) {
         rmj_free_aligned(reg->alloc, reg->type_map, sizeof(rmj_hash_slot) * (rmj_usize)reg->type_map_cap,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
     }
-    reg->types = nt;
-    reg->type_cap = new_cap;
     reg->type_map = nm;
     reg->type_map_cap = new_mcap;
+    reg->type_tombstones = 0U;
     return RMJ_OK;
 }
 
-static rmj_result grow_enum_storage(rmj_reflect_registry* reg) {
-    rmj_u32 new_cap = reg->enum_cap ? reg->enum_cap * 2U : 32U;
-    rmj_u32 new_mcap = next_pow2(new_cap * 2U);
-    rmj_enum_entry_owned* ne = (rmj_enum_entry_owned*)rmj_realloc_aligned(
-        reg->alloc, reg->enums,
-        sizeof(rmj_enum_entry_owned) * (rmj_usize)reg->enum_cap,
-        sizeof(rmj_enum_entry_owned) * (rmj_usize)new_cap,
-        _Alignof(rmj_enum_entry_owned), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
-    );
-    if (!ne) return RMJ_ERR_OUT_OF_MEMORY;
-    memset(ne + reg->enum_cap, 0, sizeof(rmj_enum_entry_owned) * (rmj_usize)(new_cap - reg->enum_cap));
+static rmj_result rehash_enum_map(rmj_reflect_registry* reg, rmj_u32 new_mcap) {
+    if (new_mcap == 0U || !RMJ_IS_POW2(new_mcap)) return RMJ_ERR_CAPACITY;
+    rmj_usize bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)new_mcap, sizeof(rmj_hash_slot), &bytes)) return RMJ_ERR_CAPACITY;
     rmj_hash_slot* nm = (rmj_hash_slot*)rmj_alloc_aligned(
-        reg->alloc, sizeof(rmj_hash_slot) * (rmj_usize)new_mcap,
-        _Alignof(rmj_hash_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+        reg->alloc, bytes, _Alignof(rmj_hash_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
     );
-    if (!nm) {
-        reg->enums = ne; reg->enum_cap = new_cap;
-        return RMJ_ERR_OUT_OF_MEMORY;
-    }
-    memset(nm, 0, sizeof(rmj_hash_slot) * (rmj_usize)new_mcap);
+    if (!nm) return RMJ_ERR_OUT_OF_MEMORY;
+    memset(nm, 0, bytes);
     for (rmj_u32 i = 0U; i < reg->enum_count; ++i) {
-        if (ne[i].alive) (void)hmap_insert(nm, new_mcap, ne[i].type_id, i);
+        if (reg->enums[i].alive) {
+            (void)hmap_insert(nm, new_mcap, reg->enums[i].type_id, i, NULL);
+        }
     }
     if (reg->enum_map) {
         rmj_free_aligned(reg->alloc, reg->enum_map, sizeof(rmj_hash_slot) * (rmj_usize)reg->enum_map_cap,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
     }
-    reg->enums = ne;
-    reg->enum_cap = new_cap;
     reg->enum_map = nm;
     reg->enum_map_cap = new_mcap;
+    reg->enum_tombstones = 0U;
     return RMJ_OK;
+}
+
+static rmj_result grow_type_storage(rmj_reflect_registry* reg) {
+    if (reg->type_cap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
+    rmj_u32 new_cap = reg->type_cap ? reg->type_cap * 2U : 64U;
+    if (new_cap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
+    rmj_u32 new_mcap = next_pow2(new_cap * 2U);
+    if (new_mcap == 0U) return RMJ_ERR_CAPACITY;
+
+    rmj_usize old_b = 0U, new_b = 0U, map_b = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)reg->type_cap, sizeof(rmj_type_entry_owned), &old_b) ||
+        !rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_type_entry_owned), &new_b) ||
+        !rmj_mul_size_checked((rmj_usize)new_mcap, sizeof(rmj_hash_slot), &map_b)) {
+        return RMJ_ERR_CAPACITY;
+    }
+    rmj_type_entry_owned* nt = (rmj_type_entry_owned*)rmj_realloc_aligned(
+        reg->alloc, reg->types, old_b, new_b,
+        _Alignof(rmj_type_entry_owned), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+    );
+    if (!nt) return RMJ_ERR_OUT_OF_MEMORY;
+    memset(nt + reg->type_cap, 0, sizeof(rmj_type_entry_owned) * (rmj_usize)(new_cap - reg->type_cap));
+    reg->types = nt;
+    reg->type_cap = new_cap;
+    return rehash_type_map(reg, new_mcap);
+}
+
+static rmj_result grow_enum_storage(rmj_reflect_registry* reg) {
+    if (reg->enum_cap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
+    rmj_u32 new_cap = reg->enum_cap ? reg->enum_cap * 2U : 32U;
+    if (new_cap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
+    rmj_u32 new_mcap = next_pow2(new_cap * 2U);
+    if (new_mcap == 0U) return RMJ_ERR_CAPACITY;
+
+    rmj_usize old_b = 0U, new_b = 0U, map_b = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)reg->enum_cap, sizeof(rmj_enum_entry_owned), &old_b) ||
+        !rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_enum_entry_owned), &new_b) ||
+        !rmj_mul_size_checked((rmj_usize)new_mcap, sizeof(rmj_hash_slot), &map_b)) {
+        return RMJ_ERR_CAPACITY;
+    }
+    rmj_enum_entry_owned* ne = (rmj_enum_entry_owned*)rmj_realloc_aligned(
+        reg->alloc, reg->enums, old_b, new_b,
+        _Alignof(rmj_enum_entry_owned), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+    );
+    if (!ne) return RMJ_ERR_OUT_OF_MEMORY;
+    memset(ne + reg->enum_cap, 0, sizeof(rmj_enum_entry_owned) * (rmj_usize)(new_cap - reg->enum_cap));
+    reg->enums = ne;
+    reg->enum_cap = new_cap;
+    return rehash_enum_map(reg, new_mcap);
 }
 
 static void destroy_enum_owned(const rmj_allocator* a, rmj_enum_entry_owned* e) {
@@ -292,18 +341,24 @@ rmj_result rmj_reflect_create(const rmj_allocator* alloc, rmj_u32 initial_capaci
     reg->alloc = a;
 
     rmj_u32 tcap = initial_capacity ? initial_capacity : 64U;
+    if (tcap > UINT32_MAX / 2U) { rmj_reflect_destroy(reg); return RMJ_ERR_CAPACITY; }
     rmj_u32 tmcap = next_pow2(tcap * 2U);
+    if (tmcap == 0U) { rmj_reflect_destroy(reg); return RMJ_ERR_CAPACITY; }
+    rmj_usize tb = 0U, tmb = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)tcap, sizeof(rmj_type_entry_owned), &tb) ||
+        !rmj_mul_size_checked((rmj_usize)tmcap, sizeof(rmj_hash_slot), &tmb)) {
+        rmj_reflect_destroy(reg);
+        return RMJ_ERR_CAPACITY;
+    }
     reg->types = (rmj_type_entry_owned*)rmj_alloc_aligned(
-        a, sizeof(rmj_type_entry_owned) * (rmj_usize)tcap,
-        _Alignof(rmj_type_entry_owned), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+        a, tb, _Alignof(rmj_type_entry_owned), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
     );
     reg->type_map = (rmj_hash_slot*)rmj_alloc_aligned(
-        a, sizeof(rmj_hash_slot) * (rmj_usize)tmcap,
-        _Alignof(rmj_hash_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+        a, tmb, _Alignof(rmj_hash_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
     );
     if (!reg->types || !reg->type_map) { rmj_reflect_destroy(reg); return RMJ_ERR_OUT_OF_MEMORY; }
-    memset(reg->types, 0, sizeof(rmj_type_entry_owned) * (rmj_usize)tcap);
-    memset(reg->type_map, 0, sizeof(rmj_hash_slot) * (rmj_usize)tmcap);
+    memset(reg->types, 0, tb);
+    memset(reg->type_map, 0, tmb);
     reg->type_cap = tcap;
     reg->type_map_cap = tmcap;
 
@@ -357,6 +412,10 @@ void rmj_reflect_destroy(rmj_reflect_registry* reg) {
 
 /* ---- Enum Registration ---- */
 
+static bool valid_enum_size(rmj_usize sz) {
+    return sz == 1U || sz == 2U || sz == 4U || sz == 8U;
+}
+
 rmj_result rmj_reflect_register_enum(rmj_reflect_registry* reg, const rmj_enum_desc* desc,
                                      rmj_type_id* out_type_id) {
     if (!reg || !desc || desc->struct_size < sizeof(rmj_enum_desc) ||
@@ -365,18 +424,31 @@ rmj_result rmj_reflect_register_enum(rmj_reflect_registry* reg, const rmj_enum_d
         return RMJ_ERR_INVALID_ARG;
     }
     rmj_usize usz = desc->underlying_size ? desc->underlying_size : 4U;
-    if (usz != 1U && usz != 2U && usz != 4U && usz != 8U) return RMJ_ERR_INVALID_ARG;
+    if (!valid_enum_size(usz)) return RMJ_ERR_INVALID_ARG;
 
     rmj_type_id tid = rmj_hash_cstr_64(desc->name);
+    if (tid == RMJ_TYPE_ID_INVALID) return RMJ_ERR_INVALID_ARG;
     rmj_u32 existing = 0U;
     if (hmap_find(reg->enum_map, reg->enum_map_cap, tid, &existing)) return RMJ_ERR_INVALID_ARG;
 
-    if (reg->enum_count >= reg->enum_cap) {
-        rmj_result gr = grow_enum_storage(reg);
-        if (!rmj_result_is_ok(gr)) return gr;
+    /* Find reusable dead slot or append */
+    rmj_u32 slot = UINT32_MAX;
+    for (rmj_u32 i = 0U; i < reg->enum_count; ++i) {
+        if (!reg->enums[i].alive) { slot = i; break; }
+    }
+    if (slot == UINT32_MAX) {
+        if (reg->enum_count >= reg->enum_cap) {
+            rmj_result gr = grow_enum_storage(reg);
+            if (!rmj_result_is_ok(gr)) return gr;
+        }
+        slot = reg->enum_count;
+    }
+    if (reg->enum_tombstones > reg->enum_map_cap / 4U) {
+        rmj_result rr = rehash_enum_map(reg, reg->enum_map_cap);
+        if (!rmj_result_is_ok(rr)) return rr;
     }
 
-    rmj_enum_entry_owned* e = &reg->enums[reg->enum_count];
+    rmj_enum_entry_owned* e = &reg->enums[slot];
     memset(e, 0, sizeof(*e));
     e->type_id = tid;
     e->module_id = desc->module_id ? desc->module_id : RMJ_MODULE_ENGINE;
@@ -384,36 +456,45 @@ rmj_result rmj_reflect_register_enum(rmj_reflect_registry* reg, const rmj_enum_d
     e->desc.underlying_size = usz;
     e->desc.module_id = e->module_id;
     e->desc.entries = NULL;
-    e->name = dup_str(reg->alloc, desc->name);
-    if (!e->name) return RMJ_ERR_OUT_OF_MEMORY;
+    if (!dup_opt_str(reg->alloc, desc->name, &e->name)) return RMJ_ERR_OUT_OF_MEMORY;
     e->desc.name = e->name;
 
     if (desc->entry_count > 0U) {
+        rmj_usize ent_b = 0U, str_cnt = 0U, str_b = 0U;
+        if (!rmj_mul_size_checked((rmj_usize)desc->entry_count, sizeof(rmj_enum_entry), &ent_b) ||
+            !rmj_mul_size_checked((rmj_usize)desc->entry_count, 4U, &str_cnt) ||
+            !rmj_mul_size_checked(str_cnt, sizeof(char*), &str_b)) {
+            destroy_enum_owned(reg->alloc, e);
+            return RMJ_ERR_CAPACITY;
+        }
         e->entries = (rmj_enum_entry*)rmj_alloc_aligned(
-            reg->alloc, sizeof(rmj_enum_entry) * (rmj_usize)desc->entry_count,
-            _Alignof(rmj_enum_entry), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+            reg->alloc, ent_b, _Alignof(rmj_enum_entry), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
         e->entry_strs = (char**)rmj_alloc_aligned(
-            reg->alloc, sizeof(char*) * (rmj_usize)desc->entry_count * 4U,
-            _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+            reg->alloc, str_b, _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
         if (!e->entries || !e->entry_strs) {
             destroy_enum_owned(reg->alloc, e);
             return RMJ_ERR_OUT_OF_MEMORY;
         }
-        memset(e->entry_strs, 0, sizeof(char*) * (rmj_usize)desc->entry_count * 4U);
+        memset(e->entry_strs, 0, str_b);
         for (rmj_u32 i = 0U; i < desc->entry_count; ++i) {
             const rmj_enum_entry* se = &desc->entries[i];
             if (!se->name || !se->name[0]) {
                 destroy_enum_owned(reg->alloc, e);
                 return RMJ_ERR_INVALID_ARG;
             }
+            for (rmj_u32 j = 0U; j < i; ++j) {
+                if (strcmp(desc->entries[j].name, se->name) == 0) {
+                    destroy_enum_owned(reg->alloc, e);
+                    return RMJ_ERR_INVALID_ARG;
+                }
+            }
             rmj_u32 base = i * 4U;
-            e->entry_strs[base + 0U] = dup_str(reg->alloc, se->name);
-            e->entry_strs[base + 1U] = dup_str(reg->alloc, se->display_name);
-            e->entry_strs[base + 2U] = dup_str(reg->alloc, se->tooltip);
-            e->entry_strs[base + 3U] = dup_str(reg->alloc, se->deprecated_alias);
-            if (!e->entry_strs[base + 0U]) {
+            if (!dup_opt_str(reg->alloc, se->name, &e->entry_strs[base + 0U]) ||
+                !dup_opt_str(reg->alloc, se->display_name, &e->entry_strs[base + 1U]) ||
+                !dup_opt_str(reg->alloc, se->tooltip, &e->entry_strs[base + 2U]) ||
+                !dup_opt_str(reg->alloc, se->deprecated_alias, &e->entry_strs[base + 3U])) {
                 destroy_enum_owned(reg->alloc, e);
                 return RMJ_ERR_OUT_OF_MEMORY;
             }
@@ -426,9 +507,12 @@ rmj_result rmj_reflect_register_enum(rmj_reflect_registry* reg, const rmj_enum_d
         e->desc.entries = e->entries;
     }
 
+    if (!hmap_insert(reg->enum_map, reg->enum_map_cap, tid, slot, &reg->enum_tombstones)) {
+        destroy_enum_owned(reg->alloc, e);
+        return RMJ_ERR_CAPACITY;
+    }
     e->alive = true;
-    (void)hmap_insert(reg->enum_map, reg->enum_map_cap, tid, reg->enum_count);
-    reg->enum_count++;
+    if (slot == reg->enum_count) reg->enum_count++;
     reg->live_enums++;
     if (out_type_id) *out_type_id = tid;
     return RMJ_OK;
@@ -444,7 +528,17 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
         (desc->method_count > 0U && !desc->methods)) {
         return RMJ_ERR_INVALID_ARG;
     }
+    if (desc->alignment != 0U && (!RMJ_IS_POW2(desc->alignment) || desc->alignment > SIZE_MAX / 2U)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (desc->size == 0U && desc->field_count > 0U) return RMJ_ERR_INVALID_ARG;
+    /* Prevent shallow-copy double-free when type owns destructible resources */
+    if (desc->default_instance && desc->size > 0U && desc->destruct && !desc->copy) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+
     rmj_type_id tid = rmj_hash_cstr_64(desc->name);
+    if (tid == RMJ_TYPE_ID_INVALID) return RMJ_ERR_INVALID_ARG;
     rmj_u32 existing = 0U;
     if (hmap_find(reg->type_map, reg->type_map_cap, tid, &existing)) return RMJ_ERR_INVALID_ARG;
     if (desc->base_type_id != RMJ_TYPE_ID_INVALID) {
@@ -452,12 +546,24 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
         if (!rmj_reflect_find_by_id(reg, desc->base_type_id)) return RMJ_ERR_NOT_FOUND;
     }
 
-    if (reg->type_count >= reg->type_cap) {
-        rmj_result gr = grow_type_storage(reg);
-        if (!rmj_result_is_ok(gr)) return gr;
+    /* Find reusable dead slot or append */
+    rmj_u32 slot = UINT32_MAX;
+    for (rmj_u32 i = 0U; i < reg->type_count; ++i) {
+        if (!reg->types[i].alive) { slot = i; break; }
+    }
+    if (slot == UINT32_MAX) {
+        if (reg->type_count >= reg->type_cap) {
+            rmj_result gr = grow_type_storage(reg);
+            if (!rmj_result_is_ok(gr)) return gr;
+        }
+        slot = reg->type_count;
+    }
+    if (reg->type_tombstones > reg->type_map_cap / 4U) {
+        rmj_result rr = rehash_type_map(reg, reg->type_map_cap);
+        if (!rmj_result_is_ok(rr)) return rr;
     }
 
-    rmj_type_entry_owned* t = &reg->types[reg->type_count];
+    rmj_type_entry_owned* t = &reg->types[slot];
     memset(t, 0, sizeof(*t));
     t->type_id = tid;
     t->module_id = desc->module_id ? desc->module_id : RMJ_MODULE_ENGINE;
@@ -467,16 +573,19 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
     t->desc.methods = NULL;
     t->desc.default_instance = NULL;
 
-    t->name = dup_str(reg->alloc, desc->name);
-    t->category = dup_str(reg->alloc, desc->category);
-    t->tooltip = dup_str(reg->alloc, desc->tooltip);
-    if (!t->name) { destroy_type_owned(reg->alloc, t); return RMJ_ERR_OUT_OF_MEMORY; }
+    if (!dup_opt_str(reg->alloc, desc->name, &t->name) ||
+        !dup_opt_str(reg->alloc, desc->category, &t->category) ||
+        !dup_opt_str(reg->alloc, desc->tooltip, &t->tooltip)) {
+        destroy_type_owned(reg->alloc, t);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
     t->desc.name = t->name;
     t->desc.category = t->category;
     t->desc.tooltip = t->tooltip;
 
     if (desc->default_instance && desc->size > 0U) {
-        rmj_usize al = desc->alignment >= sizeof(void*) ? desc->alignment : 16U;
+        rmj_usize al = desc->alignment ? desc->alignment : 16U;
+        if (al < sizeof(void*)) al = sizeof(void*);
         t->default_instance = rmj_alloc_aligned(reg->alloc, desc->size, al,
                                                 RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
         if (!t->default_instance) { destroy_type_owned(reg->alloc, t); return RMJ_ERR_OUT_OF_MEMORY; }
@@ -491,19 +600,24 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
     }
 
     if (desc->field_count > 0U) {
+        rmj_usize fb = 0U, str_cnt = 0U, str_b = 0U;
+        if (!rmj_mul_size_checked((rmj_usize)desc->field_count, sizeof(rmj_field_desc), &fb) ||
+            !rmj_mul_size_checked((rmj_usize)desc->field_count, 8U, &str_cnt) ||
+            !rmj_mul_size_checked(str_cnt, sizeof(char*), &str_b)) {
+            destroy_type_owned(reg->alloc, t);
+            return RMJ_ERR_CAPACITY;
+        }
         t->fields = (rmj_field_desc*)rmj_alloc_aligned(
-            reg->alloc, sizeof(rmj_field_desc) * (rmj_usize)desc->field_count,
-            _Alignof(rmj_field_desc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+            reg->alloc, fb, _Alignof(rmj_field_desc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
         t->field_strs = (char**)rmj_alloc_aligned(
-            reg->alloc, sizeof(char*) * (rmj_usize)desc->field_count * 8U,
-            _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+            reg->alloc, str_b, _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
         if (!t->fields || !t->field_strs) {
             destroy_type_owned(reg->alloc, t);
             return RMJ_ERR_OUT_OF_MEMORY;
         }
-        memset(t->field_strs, 0, sizeof(char*) * (rmj_usize)desc->field_count * 8U);
+        memset(t->field_strs, 0, str_b);
 
         for (rmj_u32 i = 0U; i < desc->field_count; ++i) {
             const rmj_field_desc* sf = &desc->fields[i];
@@ -511,38 +625,91 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
                 destroy_type_owned(reg->alloc, t);
                 return RMJ_ERR_INVALID_ARG;
             }
-            if (desc->size > 0U && (sf->offset > desc->size || sf->size > desc->size - sf->offset)) {
+            if ((rmj_u32)sf->type > (rmj_u32)RMJ_FIELD_STRUCT ||
+                (rmj_u32)sf->container > (rmj_u32)RMJ_CONTAINER_DYNAMIC_ARRAY) {
                 destroy_type_owned(reg->alloc, t);
                 return RMJ_ERR_INVALID_ARG;
             }
-            if (sf->container == RMJ_CONTAINER_FIXED_ARRAY && sf->array_len == 0U) {
+            if (sf->offset > desc->size || sf->size > desc->size - sf->offset) {
                 destroy_type_owned(reg->alloc, t);
                 return RMJ_ERR_INVALID_ARG;
             }
-            if (sf->container == RMJ_CONTAINER_DYNAMIC_ARRAY && !sf->array_ops) {
+            if ((sf->flags & RMJ_FIELD_FLAG_CLAMPED) != 0U) {
+                if (!isfinite(sf->meta.clamp_min) || !isfinite(sf->meta.clamp_max) ||
+                    sf->meta.clamp_min > sf->meta.clamp_max) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_INVALID_ARG;
+                }
+            }
+            rmj_usize esz = sf->elem_size;
+            if (sf->container == RMJ_CONTAINER_FIXED_ARRAY) {
+                if (sf->array_len == 0U) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_INVALID_ARG;
+                }
+                if (esz == 0U) esz = sf->size / sf->array_len;
+                rmj_usize arr_bytes = 0U;
+                if (esz == 0U ||
+                    !rmj_mul_size_checked((rmj_usize)sf->array_len, esz, &arr_bytes) ||
+                    arr_bytes > sf->size) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_INVALID_ARG;
+                }
+            } else if (sf->container == RMJ_CONTAINER_DYNAMIC_ARRAY) {
+                if (!sf->array_ops ||
+                    !sf->array_ops->get_count ||
+                    !sf->array_ops->get_elem ||
+                    !sf->array_ops->get_elem_const ||
+                    !sf->array_ops->resize) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_INVALID_ARG;
+                }
+                if (esz == 0U) esz = sf->size;
+            } else {
+                if (esz == 0U) esz = sf->size;
+            }
+            if (sf->type == RMJ_FIELD_ENUM || sf->type == RMJ_FIELD_BITFLAGS) {
+                rmj_usize ebytes = esz ? esz : 4U;
+                if (!valid_enum_size(ebytes)) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_INVALID_ARG;
+                }
+            }
+            if (sf->type == RMJ_FIELD_STRUCT && sf->sub_type_id == tid &&
+                sf->container != RMJ_CONTAINER_DYNAMIC_ARRAY) {
                 destroy_type_owned(reg->alloc, t);
                 return RMJ_ERR_INVALID_ARG;
             }
+
+            rmj_u64 nh = rmj_hash_cstr_64(sf->name);
+            rmj_u64 dh = (sf->meta.deprecated_name && sf->meta.deprecated_name[0])
+                ? rmj_hash_cstr_64(sf->meta.deprecated_name) : 0ULL;
+            for (rmj_u32 j = 0U; j < i; ++j) {
+                if (t->fields[j].name_hash == nh ||
+                    (dh != 0ULL && (t->fields[j].name_hash == dh || t->fields[j].deprecated_hash == dh)) ||
+                    (t->fields[j].deprecated_hash != 0ULL && t->fields[j].deprecated_hash == nh)) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_INVALID_ARG;
+                }
+            }
+
             rmj_u32 b = i * 8U;
-            t->field_strs[b + 0U] = dup_str(reg->alloc, sf->name);
-            t->field_strs[b + 1U] = dup_str(reg->alloc, sf->meta.display_name);
-            t->field_strs[b + 2U] = dup_str(reg->alloc, sf->meta.category);
-            t->field_strs[b + 3U] = dup_str(reg->alloc, sf->meta.tooltip);
-            t->field_strs[b + 4U] = dup_str(reg->alloc, sf->meta.units);
-            t->field_strs[b + 5U] = dup_str(reg->alloc, sf->meta.edit_condition);
-            t->field_strs[b + 6U] = dup_str(reg->alloc, sf->meta.asset_filter);
-            t->field_strs[b + 7U] = dup_str(reg->alloc, sf->meta.deprecated_name);
-            if (!t->field_strs[b + 0U]) {
+            if (!dup_opt_str(reg->alloc, sf->name, &t->field_strs[b + 0U]) ||
+                !dup_opt_str(reg->alloc, sf->meta.display_name, &t->field_strs[b + 1U]) ||
+                !dup_opt_str(reg->alloc, sf->meta.category, &t->field_strs[b + 2U]) ||
+                !dup_opt_str(reg->alloc, sf->meta.tooltip, &t->field_strs[b + 3U]) ||
+                !dup_opt_str(reg->alloc, sf->meta.units, &t->field_strs[b + 4U]) ||
+                !dup_opt_str(reg->alloc, sf->meta.edit_condition, &t->field_strs[b + 5U]) ||
+                !dup_opt_str(reg->alloc, sf->meta.asset_filter, &t->field_strs[b + 6U]) ||
+                !dup_opt_str(reg->alloc, sf->meta.deprecated_name, &t->field_strs[b + 7U])) {
                 destroy_type_owned(reg->alloc, t);
                 return RMJ_ERR_OUT_OF_MEMORY;
             }
             t->fields[i] = *sf;
             t->fields[i].name = t->field_strs[b + 0U];
-            t->fields[i].name_hash = rmj_hash_cstr_64(sf->name);
-            t->fields[i].deprecated_hash = (sf->meta.deprecated_name && sf->meta.deprecated_name[0])
-                ? rmj_hash_cstr_64(sf->meta.deprecated_name) : 0ULL;
-            t->fields[i].elem_size = sf->elem_size ? sf->elem_size
-                : (sf->container == RMJ_CONTAINER_FIXED_ARRAY ? (sf->size / sf->array_len) : sf->size);
+            t->fields[i].name_hash = nh;
+            t->fields[i].deprecated_hash = dh;
+            t->fields[i].elem_size = esz;
             t->fields[i].meta.display_name = t->field_strs[b + 1U];
             t->fields[i].meta.category = t->field_strs[b + 2U];
             t->fields[i].meta.tooltip = t->field_strs[b + 3U];
@@ -555,29 +722,34 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
     }
 
     if (desc->method_count > 0U) {
+        rmj_usize mb = 0U, ms_cnt = 0U, ms_b = 0U, mp_b = 0U, mpn_b = 0U;
+        if (!rmj_mul_size_checked((rmj_usize)desc->method_count, sizeof(rmj_method_desc), &mb) ||
+            !rmj_mul_size_checked((rmj_usize)desc->method_count, 3U, &ms_cnt) ||
+            !rmj_mul_size_checked(ms_cnt, sizeof(char*), &ms_b) ||
+            !rmj_mul_size_checked((rmj_usize)desc->method_count, sizeof(rmj_param_desc*), &mp_b) ||
+            !rmj_mul_size_checked((rmj_usize)desc->method_count, sizeof(char**), &mpn_b)) {
+            destroy_type_owned(reg->alloc, t);
+            return RMJ_ERR_CAPACITY;
+        }
         t->methods = (rmj_method_desc*)rmj_alloc_aligned(
-            reg->alloc, sizeof(rmj_method_desc) * (rmj_usize)desc->method_count,
-            _Alignof(rmj_method_desc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+            reg->alloc, mb, _Alignof(rmj_method_desc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
         t->method_strs = (char**)rmj_alloc_aligned(
-            reg->alloc, sizeof(char*) * (rmj_usize)desc->method_count * 3U,
-            _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+            reg->alloc, ms_b, _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
         t->method_params = (rmj_param_desc**)rmj_alloc_aligned(
-            reg->alloc, sizeof(rmj_param_desc*) * (rmj_usize)desc->method_count,
-            _Alignof(rmj_param_desc*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+            reg->alloc, mp_b, _Alignof(rmj_param_desc*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
         t->method_param_names = (char***)rmj_alloc_aligned(
-            reg->alloc, sizeof(char**) * (rmj_usize)desc->method_count,
-            _Alignof(char**), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+            reg->alloc, mpn_b, _Alignof(char**), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
         if (!t->methods || !t->method_strs || !t->method_params || !t->method_param_names) {
             destroy_type_owned(reg->alloc, t);
             return RMJ_ERR_OUT_OF_MEMORY;
         }
-        memset(t->method_strs, 0, sizeof(char*) * (rmj_usize)desc->method_count * 3U);
-        memset(t->method_params, 0, sizeof(rmj_param_desc*) * (rmj_usize)desc->method_count);
-        memset(t->method_param_names, 0, sizeof(char**) * (rmj_usize)desc->method_count);
+        memset(t->method_strs, 0, ms_b);
+        memset(t->method_params, 0, mp_b);
+        memset(t->method_param_names, 0, mpn_b);
 
         for (rmj_u32 i = 0U; i < desc->method_count; ++i) {
             const rmj_method_desc* sm = &desc->methods[i];
@@ -586,30 +758,40 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
                 return RMJ_ERR_INVALID_ARG;
             }
             rmj_u32 b = i * 3U;
-            t->method_strs[b + 0U] = dup_str(reg->alloc, sm->name);
-            t->method_strs[b + 1U] = dup_str(reg->alloc, sm->category);
-            t->method_strs[b + 2U] = dup_str(reg->alloc, sm->tooltip);
+            if (!dup_opt_str(reg->alloc, sm->name, &t->method_strs[b + 0U]) ||
+                !dup_opt_str(reg->alloc, sm->category, &t->method_strs[b + 1U]) ||
+                !dup_opt_str(reg->alloc, sm->tooltip, &t->method_strs[b + 2U])) {
+                destroy_type_owned(reg->alloc, t);
+                return RMJ_ERR_OUT_OF_MEMORY;
+            }
             t->methods[i] = *sm;
             t->methods[i].name = t->method_strs[b + 0U];
             t->methods[i].category = t->method_strs[b + 1U];
             t->methods[i].tooltip = t->method_strs[b + 2U];
             t->methods[i].params = NULL;
             if (sm->param_count > 0U) {
+                rmj_usize pb = 0U, pnb = 0U;
+                if (!rmj_mul_size_checked((rmj_usize)sm->param_count, sizeof(rmj_param_desc), &pb) ||
+                    !rmj_mul_size_checked((rmj_usize)sm->param_count, sizeof(char*), &pnb)) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_CAPACITY;
+                }
                 t->method_params[i] = (rmj_param_desc*)rmj_alloc_aligned(
-                    reg->alloc, sizeof(rmj_param_desc) * (rmj_usize)sm->param_count,
-                    _Alignof(rmj_param_desc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+                    reg->alloc, pb, _Alignof(rmj_param_desc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
                 );
                 t->method_param_names[i] = (char**)rmj_alloc_aligned(
-                    reg->alloc, sizeof(char*) * (rmj_usize)sm->param_count,
-                    _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
+                    reg->alloc, pnb, _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
                 );
                 if (!t->method_params[i] || !t->method_param_names[i]) {
                     destroy_type_owned(reg->alloc, t);
                     return RMJ_ERR_OUT_OF_MEMORY;
                 }
-                memset(t->method_param_names[i], 0, sizeof(char*) * (rmj_usize)sm->param_count);
+                memset(t->method_param_names[i], 0, pnb);
                 for (rmj_u32 p = 0U; p < sm->param_count; ++p) {
-                    t->method_param_names[i][p] = dup_str(reg->alloc, sm->params[p].name);
+                    if (!dup_opt_str(reg->alloc, sm->params[p].name, &t->method_param_names[i][p])) {
+                        destroy_type_owned(reg->alloc, t);
+                        return RMJ_ERR_OUT_OF_MEMORY;
+                    }
                     t->method_params[i][p] = sm->params[p];
                     t->method_params[i][p].name = t->method_param_names[i][p];
                 }
@@ -619,20 +801,55 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
         t->desc.methods = t->methods;
     }
 
+    if (!hmap_insert(reg->type_map, reg->type_map_cap, tid, slot, &reg->type_tombstones)) {
+        destroy_type_owned(reg->alloc, t);
+        return RMJ_ERR_CAPACITY;
+    }
     t->alive = true;
-    (void)hmap_insert(reg->type_map, reg->type_map_cap, tid, reg->type_count);
-    reg->type_count++;
+    if (slot == reg->type_count) reg->type_count++;
     reg->live_types++;
     if (out_type_id) *out_type_id = tid;
     return RMJ_OK;
 }
 
+static bool type_belongs_to_module(const rmj_reflect_registry* reg, rmj_type_id tid, rmj_module_id mod) {
+    if (tid == RMJ_TYPE_ID_INVALID) return false;
+    rmj_u32 idx = 0U;
+    if (!hmap_find(reg->type_map, reg->type_map_cap, tid, &idx)) return false;
+    return reg->types[idx].alive && reg->types[idx].module_id == mod;
+}
+
+static bool enum_belongs_to_module(const rmj_reflect_registry* reg, rmj_type_id tid, rmj_module_id mod) {
+    if (tid == RMJ_TYPE_ID_INVALID) return false;
+    rmj_u32 idx = 0U;
+    if (!hmap_find(reg->enum_map, reg->enum_map_cap, tid, &idx)) return false;
+    return reg->enums[idx].alive && reg->enums[idx].module_id == mod;
+}
+
 rmj_u32 rmj_reflect_unregister_module(rmj_reflect_registry* reg, rmj_module_id module_id) {
     if (!reg || module_id == 0ULL) return 0U;
+
+    /* Dependency guard: refuse unload if any surviving type references a type/enum in module_id */
+    for (rmj_u32 i = 0U; i < reg->type_count; ++i) {
+        const rmj_type_entry_owned* t = &reg->types[i];
+        if (!t->alive || t->module_id == module_id) continue;
+        if (type_belongs_to_module(reg, t->desc.base_type_id, module_id)) return 0U;
+        for (rmj_u32 f = 0U; f < t->desc.field_count; ++f) {
+            const rmj_field_desc* fd = &t->fields[f];
+            if (fd->type == RMJ_FIELD_STRUCT && type_belongs_to_module(reg, fd->sub_type_id, module_id)) {
+                return 0U;
+            }
+            if ((fd->type == RMJ_FIELD_ENUM || fd->type == RMJ_FIELD_BITFLAGS) &&
+                enum_belongs_to_module(reg, fd->sub_type_id, module_id)) {
+                return 0U;
+            }
+        }
+    }
+
     rmj_u32 removed = 0U;
     for (rmj_u32 i = 0U; i < reg->type_count; ++i) {
         if (reg->types[i].alive && reg->types[i].module_id == module_id) {
-            hmap_remove(reg->type_map, reg->type_map_cap, reg->types[i].type_id);
+            hmap_remove(reg->type_map, reg->type_map_cap, reg->types[i].type_id, &reg->type_tombstones);
             destroy_type_owned(reg->alloc, &reg->types[i]);
             reg->live_types--;
             removed++;
@@ -640,11 +857,17 @@ rmj_u32 rmj_reflect_unregister_module(rmj_reflect_registry* reg, rmj_module_id m
     }
     for (rmj_u32 i = 0U; i < reg->enum_count; ++i) {
         if (reg->enums[i].alive && reg->enums[i].module_id == module_id) {
-            hmap_remove(reg->enum_map, reg->enum_map_cap, reg->enums[i].type_id);
+            hmap_remove(reg->enum_map, reg->enum_map_cap, reg->enums[i].type_id, &reg->enum_tombstones);
             destroy_enum_owned(reg->alloc, &reg->enums[i]);
             reg->live_enums--;
             removed++;
         }
+    }
+    if (reg->type_tombstones > reg->type_map_cap / 2U) {
+        (void)rehash_type_map(reg, reg->type_map_cap);
+    }
+    if (reg->enum_tombstones > reg->enum_map_cap / 2U) {
+        (void)rehash_enum_map(reg, reg->enum_map_cap);
     }
     return removed;
 }
@@ -764,18 +987,145 @@ const rmj_method_desc* rmj_reflect_find_method(const rmj_reflect_registry* reg, 
         const rmj_type_desc* td = rmj_reflect_find_by_id(reg, cur);
         if (!td) return NULL;
         for (rmj_u32 i = 0U; i < td->method_count; ++i) {
-            if (strcmp(td->methods[i].name, method_name) == 0) return &td->methods[i];
+            if (td->methods[i].name && strcmp(td->methods[i].name, method_name) == 0) return &td->methods[i];
         }
         cur = td->base_type_id;
     }
     return NULL;
 }
 
-/* ---- CDO Defaults ---- */
+/* ---- Type-Aware Equality & CDO Defaults ---- */
+
+bool rmj_reflect_scalar_equal(const rmj_reflect_registry* reg, const rmj_field_desc* f,
+                              const void* ap, const void* bp, rmj_u32 depth) {
+    if (depth > RMJ_REFLECT_MAX_DEPTH) return false;
+    switch (f->type) {
+        case RMJ_FIELD_BOOL: {
+            bool a = false, b = false;
+            memcpy(&a, ap, sizeof(a));
+            memcpy(&b, bp, sizeof(b));
+            return a == b;
+        }
+        case RMJ_FIELD_I8:
+        case RMJ_FIELD_U8:
+            return memcmp(ap, bp, 1U) == 0;
+        case RMJ_FIELD_I16:
+        case RMJ_FIELD_U16:
+            return memcmp(ap, bp, 2U) == 0;
+        case RMJ_FIELD_I32:
+        case RMJ_FIELD_U32:
+            return memcmp(ap, bp, 4U) == 0;
+        case RMJ_FIELD_I64:
+        case RMJ_FIELD_U64:
+        case RMJ_FIELD_ASSET_ID:
+        case RMJ_FIELD_TYPE_ID:
+        case RMJ_FIELD_ENTITY:
+            return memcmp(ap, bp, 8U) == 0;
+        case RMJ_FIELD_F32:
+        case RMJ_FIELD_VEC2:
+        case RMJ_FIELD_VEC3:
+        case RMJ_FIELD_VEC4:
+        case RMJ_FIELD_COLOR_RGBA:
+        case RMJ_FIELD_QUAT:
+        case RMJ_FIELD_MAT4:
+        case RMJ_FIELD_TRANSFORM:
+        case RMJ_FIELD_AABB: {
+            rmj_usize n = f->elem_size / sizeof(rmj_f32);
+            if (n == 0U) return memcmp(ap, bp, f->elem_size) == 0;
+            rmj_f32 fa, fb;
+            for (rmj_usize i = 0U; i < n; ++i) {
+                memcpy(&fa, (const rmj_u8*)ap + i * 4U, 4U);
+                memcpy(&fb, (const rmj_u8*)bp + i * 4U, 4U);
+                if (isnan(fa) && isnan(fb)) continue;
+                if (fa != fb) return false; /* treats +0.0f == -0.0f properly */
+            }
+            return true;
+        }
+        case RMJ_FIELD_F64: {
+            rmj_f64 a = 0.0, b = 0.0;
+            memcpy(&a, ap, 8U);
+            memcpy(&b, bp, 8U);
+            if (isnan(a) && isnan(b)) return true;
+            return a == b;
+        }
+        case RMJ_FIELD_STRING: {
+            rmj_usize cap = f->elem_size ? f->elem_size : f->size;
+            return strncmp((const char*)ap, (const char*)bp, cap) == 0;
+        }
+        case RMJ_FIELD_ENUM:
+        case RMJ_FIELD_BITFLAGS: {
+            rmj_usize esz = f->elem_size ? f->elem_size : 4U;
+            return memcmp(ap, bp, esz) == 0;
+        }
+        case RMJ_FIELD_STRUCT: {
+            const rmj_field_desc* sfields[RMJ_REFLECT_MAX_FIELDS_FLAT];
+            rmj_u32 scnt = 0U;
+            if (!rmj_result_is_ok(rmj_reflect_collect_fields(reg, f->sub_type_id, sfields,
+                                                             RMJ_REFLECT_MAX_FIELDS_FLAT, &scnt)) ||
+                scnt > RMJ_REFLECT_MAX_FIELDS_FLAT) {
+                return false;
+            }
+            for (rmj_u32 i = 0U; i < scnt; ++i) {
+                if (!rmj_reflect_field_equal(reg, sfields[i], ap, bp, depth + 1U)) return false;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool rmj_reflect_field_equal(const rmj_reflect_registry* reg, const rmj_field_desc* f,
+                             const void* inst_a, const void* inst_b, rmj_u32 depth) {
+    if (!inst_a || !inst_b || !f || depth > RMJ_REFLECT_MAX_DEPTH) return false;
+    const rmj_u8* ap = (const rmj_u8*)inst_a + f->offset;
+    const rmj_u8* bp = (const rmj_u8*)inst_b + f->offset;
+    if (f->container == RMJ_CONTAINER_NONE) {
+        return rmj_reflect_scalar_equal(reg, f, ap, bp, depth);
+    }
+    if (f->container == RMJ_CONTAINER_FIXED_ARRAY) {
+        for (rmj_u32 i = 0U; i < f->array_len; ++i) {
+            if (!rmj_reflect_scalar_equal(reg, f,
+                                          ap + (rmj_usize)i * f->elem_size,
+                                          bp + (rmj_usize)i * f->elem_size, depth)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (f->container == RMJ_CONTAINER_DYNAMIC_ARRAY) {
+        if (!f->array_ops) return false;
+        rmj_u32 na = f->array_ops->get_count(ap);
+        rmj_u32 nb = f->array_ops->get_count(bp);
+        if (na != nb) return false;
+        for (rmj_u32 i = 0U; i < na; ++i) {
+            const void* ea = f->array_ops->get_elem_const(ap, i);
+            const void* eb = f->array_ops->get_elem_const(bp, i);
+            if (!ea || !eb || !rmj_reflect_scalar_equal(reg, f, ea, eb, depth)) return false;
+        }
+        return true;
+    }
+    return false;
+}
 
 const void* rmj_reflect_get_default(const rmj_reflect_registry* reg, rmj_type_id type_id) {
     const rmj_type_desc* td = rmj_reflect_find_by_id(reg, type_id);
     return td ? td->default_instance : NULL;
+}
+
+const void* rmj_reflect_find_default_for_field(const rmj_reflect_registry* reg,
+                                               rmj_type_id type_id,
+                                               const rmj_field_desc* field) {
+    if (!reg || !field) return NULL;
+    rmj_type_id cur = type_id;
+    for (rmj_u32 depth = 0U; depth < RMJ_REFLECT_MAX_DEPTH && cur != RMJ_TYPE_ID_INVALID; ++depth) {
+        const rmj_type_desc* td = rmj_reflect_find_by_id(reg, cur);
+        if (!td) break;
+        if (td->default_instance && field->offset <= td->size && field->size <= td->size - field->offset) {
+            return td->default_instance;
+        }
+        cur = td->base_type_id;
+    }
+    return NULL;
 }
 
 rmj_result rmj_reflect_construct_default(const rmj_reflect_registry* reg, rmj_type_id type_id,
@@ -790,10 +1140,30 @@ rmj_result rmj_reflect_construct_default(const rmj_reflect_registry* reg, rmj_ty
         } else {
             memcpy(out_instance, td->default_instance, td->size);
         }
-    } else if (td->construct) {
+        return RMJ_OK;
+    }
+    if (td->construct) {
         td->construct(out_instance);
-    } else if (td->size > 0U) {
+        return RMJ_OK;
+    }
+    if (td->size > 0U) {
         memset(out_instance, 0, td->size);
+        /* Seed base CDO prefix if present */
+        rmj_type_id cur = td->base_type_id;
+        for (rmj_u32 depth = 0U; depth < RMJ_REFLECT_MAX_DEPTH && cur != RMJ_TYPE_ID_INVALID; ++depth) {
+            const rmj_type_desc* btd = rmj_reflect_find_by_id(reg, cur);
+            if (!btd) break;
+            if (btd->default_instance && btd->size <= td->size) {
+                if (btd->copy) {
+                    if (btd->construct) btd->construct(out_instance);
+                    btd->copy(out_instance, btd->default_instance);
+                } else {
+                    memcpy(out_instance, btd->default_instance, btd->size);
+                }
+                break;
+            }
+            cur = btd->base_type_id;
+        }
     }
     return RMJ_OK;
 }
@@ -801,31 +1171,16 @@ rmj_result rmj_reflect_construct_default(const rmj_reflect_registry* reg, rmj_ty
 bool rmj_reflect_field_is_default(const rmj_reflect_registry* reg, rmj_type_id type_id,
                                   const void* instance, const rmj_field_desc* field) {
     if (!reg || !instance || !field) return false;
-    const void* def = rmj_reflect_get_default(reg, type_id);
+    const void* def = rmj_reflect_find_default_for_field(reg, type_id, field);
     if (!def) return false;
-    if (field->container == RMJ_CONTAINER_DYNAMIC_ARRAY) {
-        const void* ac = (const rmj_u8*)instance + field->offset;
-        const void* bc = (const rmj_u8*)def + field->offset;
-        rmj_u32 na = field->array_ops->get_count(ac);
-        rmj_u32 nb = field->array_ops->get_count(bc);
-        if (na != nb) return false;
-        for (rmj_u32 i = 0U; i < na; ++i) {
-            if (memcmp(field->array_ops->get_elem_const(ac, i),
-                       field->array_ops->get_elem_const(bc, i), field->elem_size) != 0) {
-                return false;
-            }
-        }
-        return true;
-    }
-    return memcmp((const rmj_u8*)instance + field->offset,
-                  (const rmj_u8*)def + field->offset, field->size) == 0;
+    return rmj_reflect_field_equal(reg, field, instance, def, 0U);
 }
 
 /* ---- Typed Property Get / Set ---- */
 
 static void* resolve_elem_ptr(void* instance, const rmj_field_desc* field, rmj_u32 array_index) {
     rmj_u8* base = (rmj_u8*)instance + field->offset;
-    if (field->container == RMJ_CONTAINER_NONE) return base;
+    if (field->container == RMJ_CONTAINER_NONE) return (array_index == 0U) ? base : NULL;
     if (field->container == RMJ_CONTAINER_FIXED_ARRAY) {
         if (array_index >= field->array_len) return NULL;
         return base + (rmj_usize)array_index * field->elem_size;
@@ -839,7 +1194,7 @@ static void* resolve_elem_ptr(void* instance, const rmj_field_desc* field, rmj_u
 
 static const void* resolve_elem_ptr_const(const void* instance, const rmj_field_desc* field, rmj_u32 array_index) {
     const rmj_u8* base = (const rmj_u8*)instance + field->offset;
-    if (field->container == RMJ_CONTAINER_NONE) return base;
+    if (field->container == RMJ_CONTAINER_NONE) return (array_index == 0U) ? base : NULL;
     if (field->container == RMJ_CONTAINER_FIXED_ARRAY) {
         if (array_index >= field->array_len) return NULL;
         return base + (rmj_usize)array_index * field->elem_size;
@@ -885,15 +1240,14 @@ rmj_result rmj_reflect_get_field(const rmj_reflect_registry* reg, rmj_type_id ty
         case RMJ_FIELD_TRANSFORM: { memcpy(&out_val->val.tr, p, sizeof(rmj_transform)); return RMJ_OK; }
         case RMJ_FIELD_AABB: { memcpy(&out_val->val.aabb, p, sizeof(rmj_aabb)); return RMJ_OK; }
         case RMJ_FIELD_STRING: { out_val->val.str = (const char*)p; return RMJ_OK; }
-        case RMJ_FIELD_ENUM:
-        case RMJ_FIELD_BITFLAGS: {
-            rmj_i64 iv = 0;
+        case RMJ_FIELD_ENUM: {
             rmj_usize esz = field->elem_size ? field->elem_size : 4U;
-            if (esz == 1U) { rmj_i8 v; memcpy(&v, p, 1U); iv = v; }
-            else if (esz == 2U) { rmj_i16 v; memcpy(&v, p, 2U); iv = v; }
-            else if (esz == 4U) { rmj_i32 v; memcpy(&v, p, 4U); iv = v; }
-            else { memcpy(&iv, p, 8U); }
-            out_val->val.i64 = iv;
+            if (!rmj_reflect_read_enum_val(p, esz, false, &out_val->val.i64, NULL)) return RMJ_ERR_INVALID_ARG;
+            return RMJ_OK;
+        }
+        case RMJ_FIELD_BITFLAGS: {
+            rmj_usize esz = field->elem_size ? field->elem_size : 4U;
+            if (!rmj_reflect_read_enum_val(p, esz, true, NULL, &out_val->val.u64)) return RMJ_ERR_INVALID_ARG;
             return RMJ_OK;
         }
         case RMJ_FIELD_STRUCT:
@@ -910,31 +1264,90 @@ static rmj_f64 clamp_f64(const rmj_field_desc* f, rmj_f64 v) {
     return v;
 }
 
+static rmj_i64 clamp_i64(const rmj_field_desc* f, rmj_i64 v, rmj_i64 tmin, rmj_i64 tmax) {
+    if ((f->flags & RMJ_FIELD_FLAG_CLAMPED) != 0U) {
+        rmj_f64 cmin = f->meta.clamp_min;
+        rmj_f64 cmax = f->meta.clamp_max;
+        if (cmin > (rmj_f64)tmin && cmin <= (rmj_f64)tmax) {
+            rmj_i64 lo = (rmj_i64)ceil(cmin);
+            if (v < lo) v = lo;
+        } else if (cmin > (rmj_f64)tmax) {
+            v = tmax;
+        }
+        if (cmax < (rmj_f64)tmax && cmax >= (rmj_f64)tmin) {
+            rmj_i64 hi = (rmj_i64)floor(cmax);
+            if (v > hi) v = hi;
+        } else if (cmax < (rmj_f64)tmin) {
+            v = tmin;
+        }
+    }
+    if (v < tmin) v = tmin;
+    if (v > tmax) v = tmax;
+    return v;
+}
+
+static rmj_u64 clamp_u64(const rmj_field_desc* f, rmj_u64 v, rmj_u64 tmax) {
+    if ((f->flags & RMJ_FIELD_FLAG_CLAMPED) != 0U) {
+        rmj_f64 cmin = f->meta.clamp_min;
+        rmj_f64 cmax = f->meta.clamp_max;
+        if (cmin > 0.0) {
+            if (cmin >= 18446744073709551616.0) v = tmax;
+            else {
+                rmj_u64 lo = (rmj_u64)ceil(cmin);
+                if (v < lo) v = lo;
+            }
+        }
+        if (cmax < 0.0) {
+            v = 0ULL;
+        } else if (cmax < 18446744073709551616.0) {
+            rmj_u64 hi = (rmj_u64)floor(cmax);
+            if (v > hi) v = hi;
+        }
+    }
+    if (v > tmax) v = tmax;
+    return v;
+}
+
+static void notify_property_chain(const rmj_reflect_registry* reg, rmj_type_id type_id,
+                                  void* instance, const rmj_field_desc* field, void* notify_ctx) {
+    rmj_type_id cur = type_id;
+    for (rmj_u32 depth = 0U; depth < RMJ_REFLECT_MAX_DEPTH && cur != RMJ_TYPE_ID_INVALID; ++depth) {
+        const rmj_type_desc* td = rmj_reflect_find_by_id(reg, cur);
+        if (!td) break;
+        if (td->on_property_changed) {
+            td->on_property_changed(instance, field, notify_ctx);
+        }
+        cur = td->base_type_id;
+    }
+}
+
 rmj_result rmj_reflect_set_field(const rmj_reflect_registry* reg, rmj_type_id type_id,
                                  void* instance, const rmj_field_desc* field,
                                  rmj_u32 array_index, const rmj_variant* val,
                                  void* notify_ctx) {
     if (!reg || !instance || !field || !val) return RMJ_ERR_INVALID_ARG;
     if ((field->flags & RMJ_FIELD_FLAG_READ_ONLY) != 0U) return RMJ_ERR_INVALID_STATE;
+    if (val->type != field->type) return RMJ_ERR_INVALID_ARG;
     void* p = resolve_elem_ptr(instance, field, array_index);
     if (!p) return RMJ_ERR_INVALID_ARG;
 
     switch (field->type) {
         case RMJ_FIELD_BOOL: { bool v = val->val.b; memcpy(p, &v, sizeof(v)); break; }
-        case RMJ_FIELD_I8:   { rmj_i8 v = (rmj_i8)clamp_f64(field, (rmj_f64)val->val.i64); memcpy(p, &v, 1U); break; }
-        case RMJ_FIELD_I16:  { rmj_i16 v = (rmj_i16)clamp_f64(field, (rmj_f64)val->val.i64); memcpy(p, &v, 2U); break; }
-        case RMJ_FIELD_I32:  { rmj_i32 v = (rmj_i32)clamp_f64(field, (rmj_f64)val->val.i64); memcpy(p, &v, 4U); break; }
-        case RMJ_FIELD_I64:  { rmj_i64 v = val->val.i64; memcpy(p, &v, 8U); break; }
-        case RMJ_FIELD_U8:   { rmj_u8 v = (rmj_u8)clamp_f64(field, (rmj_f64)val->val.u64); memcpy(p, &v, 1U); break; }
-        case RMJ_FIELD_U16:  { rmj_u16 v = (rmj_u16)clamp_f64(field, (rmj_f64)val->val.u64); memcpy(p, &v, 2U); break; }
-        case RMJ_FIELD_U32:  { rmj_u32 v = (rmj_u32)clamp_f64(field, (rmj_f64)val->val.u64); memcpy(p, &v, 4U); break; }
-        case RMJ_FIELD_U64:
+        case RMJ_FIELD_I8:   { rmj_i8 v = (rmj_i8)clamp_i64(field, val->val.i64, INT8_MIN, INT8_MAX); memcpy(p, &v, 1U); break; }
+        case RMJ_FIELD_I16:  { rmj_i16 v = (rmj_i16)clamp_i64(field, val->val.i64, INT16_MIN, INT16_MAX); memcpy(p, &v, 2U); break; }
+        case RMJ_FIELD_I32:  { rmj_i32 v = (rmj_i32)clamp_i64(field, val->val.i64, INT32_MIN, INT32_MAX); memcpy(p, &v, 4U); break; }
+        case RMJ_FIELD_I64:  { rmj_i64 v = clamp_i64(field, val->val.i64, INT64_MIN, INT64_MAX); memcpy(p, &v, 8U); break; }
+        case RMJ_FIELD_U8:   { rmj_u8 v = (rmj_u8)clamp_u64(field, val->val.u64, UINT8_MAX); memcpy(p, &v, 1U); break; }
+        case RMJ_FIELD_U16:  { rmj_u16 v = (rmj_u16)clamp_u64(field, val->val.u64, UINT16_MAX); memcpy(p, &v, 2U); break; }
+        case RMJ_FIELD_U32:  { rmj_u32 v = (rmj_u32)clamp_u64(field, val->val.u64, UINT32_MAX); memcpy(p, &v, 4U); break; }
+        case RMJ_FIELD_U64:  { rmj_u64 v = clamp_u64(field, val->val.u64, UINT64_MAX); memcpy(p, &v, 8U); break; }
         case RMJ_FIELD_ASSET_ID:
         case RMJ_FIELD_TYPE_ID:
         case RMJ_FIELD_ENTITY: { rmj_u64 v = val->val.u64; memcpy(p, &v, 8U); break; }
         case RMJ_FIELD_F32: {
             if (!isfinite(val->val.f64)) return RMJ_ERR_INVALID_ARG;
             rmj_f32 v = (rmj_f32)clamp_f64(field, val->val.f64);
+            if (!isfinite(v)) return RMJ_ERR_INVALID_ARG;
             memcpy(p, &v, 4U);
             break;
         }
@@ -944,21 +1357,34 @@ rmj_result rmj_reflect_set_field(const rmj_reflect_registry* reg, rmj_type_id ty
             memcpy(p, &v, 8U);
             break;
         }
-        case RMJ_FIELD_VEC2: memcpy(p, &val->val.v2, sizeof(rmj_vec2)); break;
-        case RMJ_FIELD_VEC3: memcpy(p, &val->val.v3, sizeof(rmj_vec3)); break;
+        case RMJ_FIELD_VEC2:
+            if (!rmj_reflect_f32s_finite(&val->val.v2.x, 2U)) return RMJ_ERR_INVALID_ARG;
+            memcpy(p, &val->val.v2, sizeof(rmj_vec2)); break;
+        case RMJ_FIELD_VEC3:
+            if (!rmj_reflect_f32s_finite(&val->val.v3.x, 3U)) return RMJ_ERR_INVALID_ARG;
+            memcpy(p, &val->val.v3, sizeof(rmj_vec3)); break;
         case RMJ_FIELD_VEC4:
-        case RMJ_FIELD_COLOR_RGBA: memcpy(p, &val->val.v4, sizeof(rmj_vec4)); break;
-        case RMJ_FIELD_QUAT: memcpy(p, &val->val.quat, sizeof(rmj_quat)); break;
-        case RMJ_FIELD_MAT4: memcpy(p, &val->val.mat4, sizeof(rmj_mat4)); break;
-        case RMJ_FIELD_TRANSFORM: memcpy(p, &val->val.tr, sizeof(rmj_transform)); break;
-        case RMJ_FIELD_AABB: memcpy(p, &val->val.aabb, sizeof(rmj_aabb)); break;
+        case RMJ_FIELD_COLOR_RGBA:
+            if (!rmj_reflect_f32s_finite(&val->val.v4.x, 4U)) return RMJ_ERR_INVALID_ARG;
+            memcpy(p, &val->val.v4, sizeof(rmj_vec4)); break;
+        case RMJ_FIELD_QUAT:
+            if (!rmj_reflect_f32s_finite(&val->val.quat.x, 4U)) return RMJ_ERR_INVALID_ARG;
+            memcpy(p, &val->val.quat, sizeof(rmj_quat)); break;
+        case RMJ_FIELD_MAT4:
+            if (!rmj_reflect_f32s_finite(val->val.mat4.m, 16U)) return RMJ_ERR_INVALID_ARG;
+            memcpy(p, &val->val.mat4, sizeof(rmj_mat4)); break;
+        case RMJ_FIELD_TRANSFORM:
+            if (!rmj_reflect_f32s_finite(&val->val.tr.pos.x, 10U)) return RMJ_ERR_INVALID_ARG;
+            memcpy(p, &val->val.tr, sizeof(rmj_transform)); break;
+        case RMJ_FIELD_AABB:
+            if (!rmj_reflect_f32s_finite(&val->val.aabb.min.x, 6U)) return RMJ_ERR_INVALID_ARG;
+            memcpy(p, &val->val.aabb, sizeof(rmj_aabb)); break;
         case RMJ_FIELD_STRING: {
             rmj_usize cap = field->elem_size ? field->elem_size : field->size;
             if (cap == 0U) return RMJ_ERR_INVALID_ARG;
             const char* s = val->val.str ? val->val.str : "";
-            rmj_usize n = strlen(s);
-            if (n >= cap) n = cap - 1U;
-            memcpy(p, s, n);
+            rmj_usize n = strnlen(s, cap - 1U);
+            memmove(p, s, n);
             ((char*)p)[n] = '\0';
             break;
         }
@@ -971,25 +1397,25 @@ rmj_result rmj_reflect_set_field(const rmj_reflect_registry* reg, rmj_type_id ty
             if (esz == 1U) { rmj_i8 v = (rmj_i8)val->val.i64; memcpy(p, &v, 1U); }
             else if (esz == 2U) { rmj_i16 v = (rmj_i16)val->val.i64; memcpy(p, &v, 2U); }
             else if (esz == 4U) { rmj_i32 v = (rmj_i32)val->val.i64; memcpy(p, &v, 4U); }
-            else { rmj_i64 v = val->val.i64; memcpy(p, &v, 8U); }
+            else if (esz == 8U) { rmj_i64 v = val->val.i64; memcpy(p, &v, 8U); }
+            else return RMJ_ERR_INVALID_ARG;
             break;
         }
         case RMJ_FIELD_BITFLAGS: {
             rmj_usize esz = field->elem_size ? field->elem_size : 4U;
-            if (esz == 1U) { rmj_u8 v = (rmj_u8)val->val.i64; memcpy(p, &v, 1U); }
-            else if (esz == 2U) { rmj_u16 v = (rmj_u16)val->val.i64; memcpy(p, &v, 2U); }
-            else if (esz == 4U) { rmj_u32 v = (rmj_u32)val->val.i64; memcpy(p, &v, 4U); }
-            else { rmj_i64 v = val->val.i64; memcpy(p, &v, 8U); }
+            rmj_u64 uv = val->val.u64;
+            if (esz == 1U) { rmj_u8 v = (rmj_u8)uv; memcpy(p, &v, 1U); }
+            else if (esz == 2U) { rmj_u16 v = (rmj_u16)uv; memcpy(p, &v, 2U); }
+            else if (esz == 4U) { rmj_u32 v = (rmj_u32)uv; memcpy(p, &v, 4U); }
+            else if (esz == 8U) { memcpy(p, &uv, 8U); }
+            else return RMJ_ERR_INVALID_ARG;
             break;
         }
         case RMJ_FIELD_STRUCT:
             return RMJ_ERR_INVALID_ARG;
     }
 
-    const rmj_type_desc* td = rmj_reflect_find_by_id(reg, type_id);
-    if (td && td->on_property_changed) {
-        td->on_property_changed(instance, field, notify_ctx);
-    }
+    notify_property_chain(reg, type_id, instance, field, notify_ctx);
     return RMJ_OK;
 }
 
@@ -997,9 +1423,13 @@ rmj_result rmj_reflect_set_field(const rmj_reflect_registry* reg, rmj_type_id ty
 
 static bool parse_path_segment(const char** p, char* name_out, rmj_usize cap, rmj_u32* out_idx, bool* out_has_idx) {
     const char* s = *p;
-    if (*s == '.') s++;
+    if (*s == '.') {
+        s++;
+        if (*s == '\0') return false;
+    }
     rmj_usize n = 0U;
     while (*s && *s != '.' && *s != '[') {
+        if (*s == ']') return false;
         if (n + 1U >= cap) return false;
         name_out[n++] = *s++;
     }
@@ -1010,12 +1440,14 @@ static bool parse_path_segment(const char** p, char* name_out, rmj_usize cap, rm
     if (*s == '[') {
         s++;
         if (!isdigit((unsigned char)*s)) return false;
+        errno = 0;
         char* endp = NULL;
         unsigned long iv = strtoul(s, &endp, 10);
-        if (!endp || *endp != ']' || iv > UINT32_MAX) return false;
+        if (errno != 0 || !endp || *endp != ']' || iv > UINT32_MAX) return false;
         *out_idx = (rmj_u32)iv;
         *out_has_idx = true;
         s = endp + 1;
+        if (*s != '\0' && *s != '.') return false; /* reject "foo[0]bar" or "foo[0][1]" */
     }
     *p = s;
     return true;
@@ -1034,6 +1466,8 @@ rmj_result rmj_reflect_get_by_path(const rmj_reflect_registry* reg, rmj_type_id 
         if (!parse_path_segment(&cur, seg, sizeof(seg), &idx, &has_idx)) return RMJ_ERR_INVALID_ARG;
         const rmj_field_desc* f = rmj_reflect_find_field(reg, cur_tid, seg);
         if (!f) return RMJ_ERR_NOT_FOUND;
+        if (f->container == RMJ_CONTAINER_NONE && has_idx) return RMJ_ERR_INVALID_ARG;
+        if (f->container != RMJ_CONTAINER_NONE && !has_idx) return RMJ_ERR_INVALID_ARG;
         if (*cur == '\0') {
             return rmj_reflect_get_field(reg, cur_tid, cur_inst, f, has_idx ? idx : 0U, out_val);
         }
@@ -1050,6 +1484,15 @@ rmj_result rmj_reflect_set_by_path(const rmj_reflect_registry* reg, rmj_type_id 
                                    void* instance, const char* path,
                                    const rmj_variant* val, void* notify_ctx) {
     if (!reg || !instance || !path || !path[0] || !val) return RMJ_ERR_INVALID_ARG;
+    typedef struct ancestor_ref {
+        rmj_type_id tid;
+        void* inst;
+        const rmj_field_desc* field;
+    } ancestor_ref;
+
+    ancestor_ref ancestors[RMJ_REFLECT_MAX_DEPTH];
+    rmj_u32 anc_count = 0U;
+
     const char* cur = path;
     rmj_type_id cur_tid = type_id;
     void* cur_inst = instance;
@@ -1060,12 +1503,23 @@ rmj_result rmj_reflect_set_by_path(const rmj_reflect_registry* reg, rmj_type_id 
         if (!parse_path_segment(&cur, seg, sizeof(seg), &idx, &has_idx)) return RMJ_ERR_INVALID_ARG;
         const rmj_field_desc* f = rmj_reflect_find_field(reg, cur_tid, seg);
         if (!f) return RMJ_ERR_NOT_FOUND;
+        if (f->container == RMJ_CONTAINER_NONE && has_idx) return RMJ_ERR_INVALID_ARG;
+        if (f->container != RMJ_CONTAINER_NONE && !has_idx) return RMJ_ERR_INVALID_ARG;
         if (*cur == '\0') {
-            return rmj_reflect_set_field(reg, cur_tid, cur_inst, f, has_idx ? idx : 0U, val, notify_ctx);
+            rmj_result sr = rmj_reflect_set_field(reg, cur_tid, cur_inst, f, has_idx ? idx : 0U, val, notify_ctx);
+            if (!rmj_result_is_ok(sr)) return sr;
+            /* Bubble property-changed notifications up to owning ancestor/root objects */
+            for (rmj_u32 ai = anc_count; ai > 0U; --ai) {
+                const ancestor_ref* a = &ancestors[ai - 1U];
+                notify_property_chain(reg, a->tid, a->inst, a->field, notify_ctx);
+            }
+            return RMJ_OK;
         }
+        if ((f->flags & RMJ_FIELD_FLAG_READ_ONLY) != 0U) return RMJ_ERR_INVALID_STATE;
         if (f->type != RMJ_FIELD_STRUCT) return RMJ_ERR_INVALID_ARG;
         void* next_p = resolve_elem_ptr(cur_inst, f, has_idx ? idx : 0U);
         if (!next_p) return RMJ_ERR_INVALID_ARG;
+        ancestors[anc_count++] = (ancestor_ref){ cur_tid, cur_inst, f };
         cur_tid = f->sub_type_id;
         cur_inst = next_p;
     }
@@ -1082,5 +1536,8 @@ rmj_result rmj_reflect_invoke(const rmj_reflect_registry* reg, rmj_type_id type_
     const rmj_method_desc* m = rmj_reflect_find_method(reg, type_id, method_name);
     if (!m || !m->invoke) return RMJ_ERR_NOT_FOUND;
     if (arg_count != m->param_count) return RMJ_ERR_INVALID_ARG;
+    for (rmj_u32 i = 0U; i < arg_count; ++i) {
+        if (args[i].type != m->params[i].type) return RMJ_ERR_INVALID_ARG;
+    }
     return m->invoke(instance, args, arg_count, out_return, m->user_data);
 }

@@ -124,6 +124,14 @@ static int test_project_format(void) {
     ASSERT_TRUE(rmj_project_parse(inf_dt, strlen(inf_dt), &loaded) == RMJ_ERR_CORRUPT_DATA);
     const char* malformed = "not_a_key_value_line\n";
     ASSERT_TRUE(rmj_project_parse(malformed, strlen(malformed), &loaded) == RMJ_ERR_CORRUPT_DATA);
+    const char* unknown_k = "format_version = 1\nunknown_field = 123\n";
+    ASSERT_TRUE(rmj_project_parse(unknown_k, strlen(unknown_k), &loaded) == RMJ_ERR_CORRUPT_DATA);
+    const char* dup_k = "format_version = 1\nproject_name = A\nproject_name = B\n";
+    ASSERT_TRUE(rmj_project_parse(dup_k, strlen(dup_k), &loaded) == RMJ_ERR_CORRUPT_DATA);
+    const char* underflow_dt = "format_version = 1\nfixed_dt = 1e-300\n";
+    ASSERT_TRUE(rmj_project_parse(underflow_dt, strlen(underflow_dt), &loaded) == RMJ_ERR_CORRUPT_DATA);
+    const char embedded_nul[] = "format_version = 1\0project_name = Evil\n";
+    ASSERT_TRUE(rmj_project_parse(embedded_nul, sizeof(embedded_nul) - 1U, &loaded) == RMJ_ERR_CORRUPT_DATA);
 
     rmj_project_desc nl_proj;
     rmj_project_set_defaults(&nl_proj, "Bad\nName");

@@ -1,4 +1,6 @@
 #include "ramanuj/serialize/project.h"
+#include "ramanuj/core/alloc.h"
+#include "ramanuj/core/platform.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -57,7 +59,7 @@ rmj_result rmj_project_serialize(const rmj_project_desc* desc, char* out_buf, rm
         "cooked_dir = %s\n"
         "startup_scene = %s\n"
         "renderer_tier = %s\n"
-        "fixed_dt = %.7g\n",
+        "fixed_dt = %.9g\n",
         desc->format_version ? desc->format_version : RMJ_PROJECT_FORMAT_VERSION,
         desc->project_name,
         desc->asset_dir,
@@ -80,10 +82,22 @@ static char* trim_ws(char* s) {
     return s;
 }
 
+enum {
+    PROJ_KEY_VERSION       = 1U << 0,
+    PROJ_KEY_NAME          = 1U << 1,
+    PROJ_KEY_ASSET_DIR     = 1U << 2,
+    PROJ_KEY_COOKED_DIR    = 1U << 3,
+    PROJ_KEY_STARTUP_SCENE = 1U << 4,
+    PROJ_KEY_RENDERER_TIER = 1U << 5,
+    PROJ_KEY_FIXED_DT      = 1U << 6
+};
+
 rmj_result rmj_project_parse(const char* text, rmj_usize text_len, rmj_project_desc* out_desc) {
     if (!text || !out_desc || text_len == 0U) return RMJ_ERR_INVALID_ARG;
+    if (memchr(text, '\0', text_len) != NULL) return RMJ_ERR_CORRUPT_DATA;
+
     rmj_project_set_defaults(out_desc, "Untitled");
-    bool saw_version = false;
+    rmj_u32 seen = 0U;
 
     rmj_usize pos = 0U;
     char line[640];
@@ -106,6 +120,7 @@ rmj_result rmj_project_parse(const char* text, rmj_usize text_len, rmj_project_d
         char* val = trim_ws(eq + 1);
 
         if (strcmp(key, "format_version") == 0) {
+            if (seen & PROJ_KEY_VERSION) return RMJ_ERR_CORRUPT_DATA;
             if (!isdigit((unsigned char)val[0])) return RMJ_ERR_CORRUPT_DATA;
             errno = 0;
             char* endp = NULL;
@@ -113,34 +128,52 @@ rmj_result rmj_project_parse(const char* text, rmj_usize text_len, rmj_project_d
             if (errno != 0 || !endp || *endp != '\0') return RMJ_ERR_CORRUPT_DATA;
             if (ver == 0UL || ver > RMJ_PROJECT_FORMAT_VERSION) return RMJ_ERR_UNSUPPORTED_VERSION;
             out_desc->format_version = (rmj_u32)ver;
-            saw_version = true;
+            seen |= PROJ_KEY_VERSION;
         } else if (strcmp(key, "project_name") == 0) {
+            if (seen & PROJ_KEY_NAME) return RMJ_ERR_CORRUPT_DATA;
             if (strlen(val) >= RMJ_PROJECT_STR_CAP) return RMJ_ERR_CORRUPT_DATA;
             copy_str_safe(out_desc->project_name, sizeof(out_desc->project_name), val);
+            seen |= PROJ_KEY_NAME;
         } else if (strcmp(key, "asset_dir") == 0) {
+            if (seen & PROJ_KEY_ASSET_DIR) return RMJ_ERR_CORRUPT_DATA;
             if (strlen(val) >= RMJ_PROJECT_STR_CAP) return RMJ_ERR_CORRUPT_DATA;
             copy_str_safe(out_desc->asset_dir, sizeof(out_desc->asset_dir), val);
+            seen |= PROJ_KEY_ASSET_DIR;
         } else if (strcmp(key, "cooked_dir") == 0) {
+            if (seen & PROJ_KEY_COOKED_DIR) return RMJ_ERR_CORRUPT_DATA;
             if (strlen(val) >= RMJ_PROJECT_STR_CAP) return RMJ_ERR_CORRUPT_DATA;
             copy_str_safe(out_desc->cooked_dir, sizeof(out_desc->cooked_dir), val);
+            seen |= PROJ_KEY_COOKED_DIR;
         } else if (strcmp(key, "startup_scene") == 0) {
+            if (seen & PROJ_KEY_STARTUP_SCENE) return RMJ_ERR_CORRUPT_DATA;
             if (strlen(val) >= RMJ_PROJECT_STR_CAP) return RMJ_ERR_CORRUPT_DATA;
             copy_str_safe(out_desc->startup_scene, sizeof(out_desc->startup_scene), val);
+            seen |= PROJ_KEY_STARTUP_SCENE;
         } else if (strcmp(key, "renderer_tier") == 0) {
+            if (seen & PROJ_KEY_RENDERER_TIER) return RMJ_ERR_CORRUPT_DATA;
             if (strlen(val) >= sizeof(out_desc->renderer_tier)) return RMJ_ERR_CORRUPT_DATA;
             copy_str_safe(out_desc->renderer_tier, sizeof(out_desc->renderer_tier), val);
+            seen |= PROJ_KEY_RENDERER_TIER;
         } else if (strcmp(key, "fixed_dt") == 0) {
-            if (val[0] == '\0') return RMJ_ERR_CORRUPT_DATA;
+            if (seen & PROJ_KEY_FIXED_DT) return RMJ_ERR_CORRUPT_DATA;
+            if (val[0] == '\0' || isspace((unsigned char)val[0])) return RMJ_ERR_CORRUPT_DATA;
             errno = 0;
             char* endp = NULL;
             double dt = strtod(val, &endp);
-            if (errno != 0 || !endp || *endp != '\0' || !isfinite(dt) || dt <= 0.0 || dt > 0.5) {
+            if (errno != 0 || !endp || *endp != '\0' || !isfinite(dt)) {
                 return RMJ_ERR_CORRUPT_DATA;
             }
-            out_desc->fixed_dt = (rmj_f32)dt;
+            rmj_f32 fdt = (rmj_f32)dt;
+            if (!isfinite(fdt) || fdt <= 0.0f || fdt > 0.5f) {
+                return RMJ_ERR_CORRUPT_DATA;
+            }
+            out_desc->fixed_dt = fdt;
+            seen |= PROJ_KEY_FIXED_DT;
+        } else {
+            return RMJ_ERR_CORRUPT_DATA;
         }
     }
-    return saw_version ? RMJ_OK : RMJ_ERR_CORRUPT_DATA;
+    return (seen & PROJ_KEY_VERSION) ? RMJ_OK : RMJ_ERR_CORRUPT_DATA;
 }
 
 rmj_result rmj_project_save_file(const rmj_project_desc* desc, const char* filepath) {
@@ -149,24 +182,7 @@ rmj_result rmj_project_save_file(const rmj_project_desc* desc, const char* filep
     rmj_usize len = 0U;
     rmj_result r = rmj_project_serialize(desc, buf, sizeof(buf), &len);
     if (!rmj_result_is_ok(r)) return r;
-
-    char tmp_path[512];
-    int pn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", filepath);
-    if (pn < 0 || (rmj_usize)pn >= sizeof(tmp_path)) return RMJ_ERR_INVALID_ARG;
-
-    FILE* f = fopen(tmp_path, "wb");
-    if (!f) return RMJ_ERR_IO;
-    rmj_usize wrote = fwrite(buf, 1U, len, f);
-    int close_rc = fclose(f);
-    if (wrote != len || close_rc != 0) {
-        (void)remove(tmp_path);
-        return RMJ_ERR_IO;
-    }
-    if (rename(tmp_path, filepath) != 0) {
-        (void)remove(tmp_path);
-        return RMJ_ERR_IO;
-    }
-    return RMJ_OK;
+    return rmj_platform_write_file_atomic(filepath, buf, len);
 }
 
 rmj_result rmj_project_load_file(const char* filepath, rmj_project_desc* out_desc) {
@@ -178,9 +194,14 @@ rmj_result rmj_project_load_file(const char* filepath, rmj_project_desc* out_des
     if (sz <= 0 || sz > 65536) { fclose(f); return RMJ_ERR_CORRUPT_DATA; }
     if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return RMJ_ERR_IO; }
 
-    char buf[65536];
-    rmj_usize nread = fread(buf, 1U, (rmj_usize)sz, f);
+    rmj_usize usz = (rmj_usize)sz;
+    const rmj_allocator* alloc = rmj_memory_default_allocator();
+    char* buf = (char*)rmj_alloc_aligned(alloc, usz, 8U, RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
+    if (!buf) { fclose(f); return RMJ_ERR_OUT_OF_MEMORY; }
+
+    rmj_usize nread = fread(buf, 1U, usz, f);
     fclose(f);
-    if (nread != (rmj_usize)sz) return RMJ_ERR_IO;
-    return rmj_project_parse(buf, nread, out_desc);
+    rmj_result res = (nread == usz) ? rmj_project_parse(buf, nread, out_desc) : RMJ_ERR_IO;
+    rmj_free_aligned(alloc, buf, usz, RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
+    return res;
 }
