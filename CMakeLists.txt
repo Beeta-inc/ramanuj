@@ -142,6 +142,7 @@ set_target_properties(rmj_runtime PROPERTIES
 # Serialization & Reflection services
 add_library(rmj_serialize ${RMJ_LIB_TYPE}
     src/serialize/reflect.c
+    src/serialize/reflect_serde.c
     src/serialize/codec.c
     src/serialize/project.c
 )
@@ -240,4 +241,11 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_physics PRIVATE m)
     endif()
     add_test(NAME physics.unit COMMAND rmj_test_physics)
+
+    add_executable(rmj_test_reflect tests/test_reflect.c)
+    target_link_libraries(rmj_test_reflect PRIVATE ramanuj::serialize)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_reflect PRIVATE m)
+    endif()
+    add_test(NAME reflect.unit COMMAND rmj_test_reflect)
 endif()

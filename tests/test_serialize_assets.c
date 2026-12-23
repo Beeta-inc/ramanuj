@@ -26,9 +26,9 @@ static int test_reflection_and_codec(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_create(NULL, 16U, &reg)));
 
     static const rmj_field_desc fields[] = {
-        { "speed", RMJ_FIELD_F32,    offsetof(sample_comp, speed), sizeof(rmj_f32), 0.0f, 100.0f, RMJ_FIELD_FLAG_SERIALIZE },
-        { "count", RMJ_FIELD_U32,    offsetof(sample_comp, count), sizeof(rmj_u32), 0.0f, 0.0f,   RMJ_FIELD_FLAG_SERIALIZE },
-        { "label", RMJ_FIELD_STRING, offsetof(sample_comp, label), 32U,             0.0f, 0.0f,   RMJ_FIELD_FLAG_SERIALIZE }
+        { .name = "speed", .type = RMJ_FIELD_F32,    .offset = offsetof(sample_comp, speed), .size = sizeof(rmj_f32), .flags = RMJ_FIELD_FLAG_SERIALIZE, .meta = { .clamp_min = 0.0, .clamp_max = 100.0 } },
+        { .name = "count", .type = RMJ_FIELD_U32,    .offset = offsetof(sample_comp, count), .size = sizeof(rmj_u32), .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "label", .type = RMJ_FIELD_STRING, .offset = offsetof(sample_comp, label), .size = 32U,             .flags = RMJ_FIELD_FLAG_SERIALIZE }
     };
     rmj_type_desc td = RMJ_DESC_INIT(rmj_type_desc);
     td.name = "sample_comp";
@@ -45,13 +45,16 @@ static int test_reflection_and_codec(void) {
     /* Duplicate name rejected */
     ASSERT_TRUE(rmj_reflect_register(reg, &td, &tid) == RMJ_ERR_INVALID_ARG);
     /* Oversized type name rejected */
+    char too_long[300];
+    memset(too_long, 'a', sizeof(too_long) - 1U);
+    too_long[sizeof(too_long) - 1U] = '\0';
     rmj_type_desc long_td = RMJ_DESC_INIT(rmj_type_desc);
-    long_td.name = "this_reflection_type_name_is_intentionally_way_too_long_to_fit_64_bytes";
+    long_td.name = too_long;
     long_td.size = sizeof(sample_comp);
     ASSERT_TRUE(rmj_reflect_register(reg, &long_td, &tid) == RMJ_ERR_INVALID_ARG);
     /* Out-of-bounds field offset rejected */
     static const rmj_field_desc bad_fields[] = {
-        { "overflow", RMJ_FIELD_U32, sizeof(sample_comp) - 2U, sizeof(rmj_u32), 0.0f, 0.0f, RMJ_FIELD_FLAG_SERIALIZE }
+        { .name = "overflow", .type = RMJ_FIELD_U32, .offset = sizeof(sample_comp) - 2U, .size = sizeof(rmj_u32), .flags = RMJ_FIELD_FLAG_SERIALIZE }
     };
     rmj_type_desc bad_td = RMJ_DESC_INIT(rmj_type_desc);
     bad_td.name = "bad_comp";

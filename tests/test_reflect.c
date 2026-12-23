@@ -1,0 +1,362 @@
+#include "ramanuj/core/log.h"
+#include "ramanuj/serialize/reflect.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#define ASSERT_TRUE(cond) do {                                           \
+    if (!(cond)) {                                                       \
+        fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        return 1;                                                        \
+    }                                                                    \
+} while (0)
+
+typedef struct dyn_f32_vec {
+    rmj_f32 data[16];
+    rmj_u32 count;
+} dyn_f32_vec;
+
+static rmj_u32 vec_count(const void* c) { return ((const dyn_f32_vec*)c)->count; }
+static void* vec_elem(void* c, rmj_u32 i) { return &((dyn_f32_vec*)c)->data[i]; }
+static const void* vec_elem_c(const void* c, rmj_u32 i) { return &((const dyn_f32_vec*)c)->data[i]; }
+static rmj_result vec_resize(void* c, rmj_u32 n) {
+    if (n > 16U) return RMJ_ERR_CAPACITY;
+    ((dyn_f32_vec*)c)->count = n;
+    return RMJ_OK;
+}
+static void vec_clear(void* c) { ((dyn_f32_vec*)c)->count = 0U; }
+
+static const rmj_array_vtable g_f32_vec_vt = { vec_count, vec_elem, vec_elem_c, vec_resize, vec_clear };
+
+typedef struct wheel_cfg {
+    rmj_f32 stiffness;
+    rmj_f32 radius;
+} wheel_cfg;
+
+typedef struct actor_base {
+    char name[32];
+    rmj_i32 id;
+    rmj_u32 mobility; /* enum */
+} actor_base;
+
+typedef struct vehicle_cfg {
+    actor_base base;
+    rmj_f32 max_speed;
+    rmj_f32 locked_id;
+    wheel_cfg wheels[4];
+    dyn_f32_vec gear_ratios;
+    rmj_u32 notify_count;
+} vehicle_cfg;
+
+static void on_veh_prop_changed(void* inst, const rmj_field_desc* field, void* ctx) {
+    (void)field;
+    vehicle_cfg* v = (vehicle_cfg*)inst;
+    v->notify_count++;
+    if (ctx) (*(rmj_u32*)ctx)++;
+}
+
+static rmj_result on_veh_validate(const void* inst, char* out_err, rmj_usize err_cap) {
+    const vehicle_cfg* v = (const vehicle_cfg*)inst;
+    if (v->max_speed < 0.0f) {
+        if (out_err && err_cap > 0U) snprintf(out_err, err_cap, "max_speed must be >= 0");
+        return RMJ_ERR_INVALID_ARG;
+    }
+    return RMJ_OK;
+}
+
+static rmj_result method_boost(void* inst, const rmj_variant* args, rmj_u32 argc,
+                               rmj_variant* out_ret, void* user_data) {
+    (void)user_data;
+    if (argc != 1U) return RMJ_ERR_INVALID_ARG;
+    vehicle_cfg* v = (vehicle_cfg*)inst;
+    v->max_speed += (rmj_f32)args[0].val.f64;
+    if (out_ret) {
+        out_ret->type = RMJ_FIELD_F32;
+        out_ret->val.f64 = (rmj_f64)v->max_speed;
+    }
+    return RMJ_OK;
+}
+
+/* Schema evolution test types (v1 -> v2) */
+typedef struct save_v1 {
+    rmj_f32 old_mass;
+    rmj_f32 speed;
+    rmj_u32 removed_field;
+} save_v1;
+
+typedef struct save_v2 {
+    rmj_f32 mass;      /* renamed from old_mass */
+    rmj_f64 speed;     /* widened F32 -> F64 */
+    rmj_i32 new_level; /* new field -> CDO default */
+    rmj_u32 migrated_from;
+} save_v2;
+
+static rmj_result on_save_v2_migrate(rmj_u32 from_ver, rmj_u32 to_ver, void* inst) {
+    (void)to_ver;
+    ((save_v2*)inst)->migrated_from = from_ver;
+    return RMJ_OK;
+}
+
+static int test_full_reflection_pipeline(void) {
+    rmj_reflect_registry* reg = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_create(NULL, 8U, &reg)));
+
+    /* 1. Enum with deprecated alias */
+    static const rmj_enum_entry mob_entries[] = {
+        { "Static",     "Static",     "Immovable",   NULL,       0 },
+        { "Stationary", "Stationary", "Fixed pos",   NULL,       1 },
+        { "Movable",    "Movable",    "Dynamic",     "Dynamic",  2 }
+    };
+    rmj_enum_desc ed = RMJ_DESC_INIT(rmj_enum_desc);
+    ed.name = "EMobility";
+    ed.underlying_size = sizeof(rmj_u32);
+    ed.entries = mob_entries;
+    ed.entry_count = 3U;
+    rmj_type_id mob_tid = RMJ_TYPE_ID_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register_enum(reg, &ed, &mob_tid)));
+
+    rmj_i64 ev = 0;
+    ASSERT_TRUE(rmj_enum_value_from_name(rmj_reflect_find_enum_by_id(reg, mob_tid), "Dynamic", &ev) && ev == 2);
+    ASSERT_TRUE(strcmp(rmj_enum_name_from_value(rmj_reflect_find_enum_by_id(reg, mob_tid), 1), "Stationary") == 0);
+
+    /* 2. Nested struct wheel_cfg */
+    static const rmj_field_desc wheel_fields[] = {
+        { .name = "stiffness", .type = RMJ_FIELD_F32, .offset = offsetof(wheel_cfg, stiffness), .size = sizeof(rmj_f32),
+          .flags = RMJ_FIELD_FLAG_SERIALIZE | RMJ_FIELD_FLAG_CLAMPED,
+          .meta = { .units = "N/m", .clamp_min = 1000.0, .clamp_max = 100000.0 } },
+        { .name = "radius",    .type = RMJ_FIELD_F32, .offset = offsetof(wheel_cfg, radius),    .size = sizeof(rmj_f32),
+          .flags = RMJ_FIELD_FLAG_SERIALIZE, .meta = { .units = "m" } }
+    };
+    rmj_type_desc wtd = RMJ_DESC_INIT(rmj_type_desc);
+    wtd.name = "wheel_cfg"; wtd.kind = RMJ_TYPE_STRUCT; wtd.size = sizeof(wheel_cfg);
+    wtd.fields = wheel_fields; wtd.field_count = 2U;
+    rmj_type_id wheel_tid = RMJ_TYPE_ID_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(reg, &wtd, &wheel_tid)));
+
+    /* 3. Base class actor_base */
+    static const rmj_field_desc base_fields[] = {
+        { .name = "name",     .type = RMJ_FIELD_STRING, .offset = offsetof(actor_base, name),     .size = 32U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "id",       .type = RMJ_FIELD_I32,    .offset = offsetof(actor_base, id),       .size = 4U,  .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "mobility", .type = RMJ_FIELD_ENUM,   .sub_type_id = 0, .offset = offsetof(actor_base, mobility), .size = 4U, .elem_size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE }
+    };
+    rmj_field_desc bf_copy[3];
+    memcpy(bf_copy, base_fields, sizeof(bf_copy));
+    bf_copy[2].sub_type_id = mob_tid;
+
+    actor_base base_cdo;
+    memset(&base_cdo, 0, sizeof(base_cdo));
+    strcpy(base_cdo.name, "Actor");
+    base_cdo.id = 1;
+    base_cdo.mobility = 2U;
+
+    rmj_type_desc btd = RMJ_DESC_INIT(rmj_type_desc);
+    btd.name = "actor_base"; btd.kind = RMJ_TYPE_CLASS; btd.size = sizeof(actor_base);
+    btd.default_instance = &base_cdo; btd.fields = bf_copy; btd.field_count = 3U;
+    rmj_type_id base_tid = RMJ_TYPE_ID_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(reg, &btd, &base_tid)));
+
+    /* 4. Derived class vehicle_cfg with CDO, fixed array of structs, dynamic array, callbacks & method */
+    static const rmj_param_desc boost_params[] = { { "delta", RMJ_FIELD_F32, 0 } };
+    static const rmj_method_desc veh_methods[] = {
+        { .name = "boost", .flags = RMJ_METHOD_FLAG_EDITOR_CALLABLE,
+          .params = boost_params, .param_count = 1U, .return_type = RMJ_FIELD_F32,
+          .has_return = true, .invoke = method_boost }
+    };
+    rmj_field_desc veh_fields[4] = {
+        { .name = "max_speed",   .type = RMJ_FIELD_F32, .offset = offsetof(vehicle_cfg, max_speed), .size = 4U,
+          .flags = RMJ_FIELD_FLAG_SERIALIZE | RMJ_FIELD_FLAG_CLAMPED, .meta = { .units = "m/s", .clamp_min = 0.0, .clamp_max = 120.0 } },
+        { .name = "locked_id",   .type = RMJ_FIELD_F32, .offset = offsetof(vehicle_cfg, locked_id), .size = 4U,
+          .flags = RMJ_FIELD_FLAG_READ_ONLY | RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "wheels",      .type = RMJ_FIELD_STRUCT, .sub_type_id = wheel_tid,
+          .container = RMJ_CONTAINER_FIXED_ARRAY, .array_len = 4U,
+          .offset = offsetof(vehicle_cfg, wheels), .size = sizeof(wheel_cfg) * 4U, .elem_size = sizeof(wheel_cfg),
+          .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "gear_ratios", .type = RMJ_FIELD_F32,
+          .container = RMJ_CONTAINER_DYNAMIC_ARRAY, .array_ops = &g_f32_vec_vt,
+          .offset = offsetof(vehicle_cfg, gear_ratios), .size = sizeof(dyn_f32_vec), .elem_size = sizeof(rmj_f32),
+          .flags = RMJ_FIELD_FLAG_SERIALIZE }
+    };
+
+    vehicle_cfg cdo;
+    memset(&cdo, 0, sizeof(cdo));
+    cdo.base = base_cdo;
+    cdo.max_speed = 40.0f;
+    cdo.locked_id = 7.0f;
+    for (int i = 0; i < 4; ++i) { cdo.wheels[i].stiffness = 22000.0f; cdo.wheels[i].radius = 0.35f; }
+    cdo.gear_ratios.count = 2U;
+    cdo.gear_ratios.data[0] = 3.2f;
+    cdo.gear_ratios.data[1] = 2.1f;
+
+    rmj_type_desc vtd = RMJ_DESC_INIT(rmj_type_desc);
+    vtd.name = "vehicle_cfg"; vtd.version = 1U; vtd.kind = RMJ_TYPE_CLASS;
+    vtd.base_type_id = base_tid; vtd.size = sizeof(vehicle_cfg);
+    vtd.default_instance = &cdo; vtd.fields = veh_fields; vtd.field_count = 4U;
+    vtd.methods = veh_methods; vtd.method_count = 1U;
+    vtd.on_property_changed = on_veh_prop_changed;
+    vtd.on_validate = on_veh_validate;
+    rmj_type_id veh_tid = RMJ_TYPE_ID_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(reg, &vtd, &veh_tid)));
+
+    /* Inheritance check */
+    ASSERT_TRUE(rmj_reflect_is_derived_from(reg, veh_tid, base_tid));
+    const rmj_field_desc* flat[16];
+    rmj_u32 flat_cnt = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_collect_fields(reg, veh_tid, flat, 16U, &flat_cnt)));
+    ASSERT_TRUE(flat_cnt == 7U && strcmp(flat[0]->name, "name") == 0 && strcmp(flat[3]->name, "max_speed") == 0);
+
+    /* CDO construction, path get/set, clamping, READ_ONLY, enum validation, notify */
+    vehicle_cfg a;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_construct_default(reg, veh_tid, &a)));
+    ASSERT_TRUE(rmj_reflect_field_is_default(reg, veh_tid, &a, flat[3]));
+
+    rmj_u32 ctx_notifies = 0U;
+    rmj_variant vset = { .type = RMJ_FIELD_F32, .val = { .f64 = 999.0 } }; /* clamped to 120 */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_set_by_path(reg, veh_tid, &a, "max_speed", &vset, &ctx_notifies)));
+    ASSERT_TRUE(rmj_approx_eqf(a.max_speed, 120.0f, 1e-5f) && ctx_notifies == 1U && a.notify_count == 1U);
+    ASSERT_TRUE(!rmj_reflect_field_is_default(reg, veh_tid, &a, flat[3]));
+
+    /* READ_ONLY rejected */
+    ASSERT_TRUE(rmj_reflect_set_by_path(reg, veh_tid, &a, "locked_id", &vset, NULL) == RMJ_ERR_INVALID_STATE);
+
+    /* Invalid enum rejected */
+    rmj_variant bad_enum = { .type = RMJ_FIELD_ENUM, .val = { .i64 = 99 } };
+    ASSERT_TRUE(rmj_reflect_set_by_path(reg, veh_tid, &a, "mobility", &bad_enum, NULL) == RMJ_ERR_INVALID_ARG);
+
+    /* Nested fixed-array struct path edit */
+    rmj_variant wstiff = { .type = RMJ_FIELD_F32, .val = { .f64 = 35000.0 } };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_set_by_path(reg, veh_tid, &a, "wheels[2].stiffness", &wstiff, NULL)));
+    rmj_variant wout;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_get_by_path(reg, veh_tid, &a, "wheels[2].stiffness", &wout)));
+    ASSERT_TRUE(fabs(wout.val.f64 - 35000.0) < 1e-3);
+
+    /* Dynamic array append + full vs delta binary size */
+    a.gear_ratios.data[2] = 1.4f;
+    a.gear_ratios.count = 3U;
+
+    rmj_u8* full_buf = NULL; rmj_usize full_sz = 0U;
+    rmj_u8* delta_buf = NULL; rmj_usize delta_sz = 0U;
+    rmj_reflect_serde_opts delta_opts = { 0U, 0U, true, true };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_pack_binary(reg, NULL, veh_tid, &a, NULL, &full_buf, &full_sz)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_pack_binary(reg, NULL, veh_tid, &a, &delta_opts, &delta_buf, &delta_sz)));
+    ASSERT_TRUE(delta_sz < full_sz);
+
+    vehicle_cfg b;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_unpack_binary(reg, veh_tid, &b, &delta_opts, delta_buf, delta_sz)));
+    ASSERT_TRUE(rmj_approx_eqf(b.max_speed, 120.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(b.wheels[2].stiffness, 35000.0f, 1e-3f));
+    ASSERT_TRUE(b.gear_ratios.count == 3U && rmj_approx_eqf(b.gear_ratios.data[2], 1.4f, 1e-5f));
+    ASSERT_TRUE(strcmp(b.base.name, "Actor") == 0);
+
+    rmj_free_aligned(NULL, full_buf, full_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    rmj_free_aligned(NULL, delta_buf, delta_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+
+    /* Undo / Redo diff & patch */
+    vehicle_cfg prev = a;
+    a.max_speed = 55.0f;
+    rmj_bin_writer undo_w, redo_w;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&undo_w, NULL, 64U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&redo_w, NULL, 64U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_diff_binary(reg, veh_tid, &a, &prev, NULL, &undo_w)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_diff_binary(reg, veh_tid, &prev, &a, NULL, &redo_w)));
+
+    rmj_bin_reader undo_r = { undo_w.data, undo_w.size, 0U, RMJ_OK };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_patch_binary(reg, veh_tid, &a, NULL, &undo_r)));
+    ASSERT_TRUE(rmj_approx_eqf(a.max_speed, 120.0f, 1e-5f));
+    rmj_bin_reader redo_r = { redo_w.data, redo_w.size, 0U, RMJ_OK };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_patch_binary(reg, veh_tid, &a, NULL, &redo_r)));
+    ASSERT_TRUE(rmj_approx_eqf(a.max_speed, 55.0f, 1e-5f));
+    rmj_bin_writer_destroy(&undo_w);
+    rmj_bin_writer_destroy(&redo_w);
+
+    /* Method reflection invocation */
+    rmj_variant barg = { .type = RMJ_FIELD_F32, .val = { .f64 = 15.0 } };
+    rmj_variant bret;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_invoke(reg, veh_tid, &a, "boost", &barg, 1U, &bret)));
+    ASSERT_TRUE(rmj_approx_eqf(a.max_speed, 70.0f, 1e-5f) && fabs(bret.val.f64 - 70.0) < 1e-5);
+
+    /* Text dump */
+    char txt[1024];
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_dump_text(reg, veh_tid, &a, txt, sizeof(txt), NULL)));
+    ASSERT_TRUE(strstr(txt, "vehicle_cfg") != NULL && strstr(txt, "Movable") != NULL);
+
+    /* Hash table auto-grow stress & module unregister (hot-reload .so simulation) */
+    const rmj_module_id MOD_GAME = 42ULL;
+    for (int i = 0; i < 200; ++i) {
+        char nm[64];
+        snprintf(nm, sizeof(nm), "game::DynType_%d", i);
+        rmj_type_desc dt = RMJ_DESC_INIT(rmj_type_desc);
+        dt.module_id = MOD_GAME; dt.name = nm; dt.size = 16U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(reg, &dt, NULL)));
+    }
+    ASSERT_TRUE(rmj_reflect_find_by_name(reg, "game::DynType_199") != NULL);
+    ASSERT_TRUE(rmj_reflect_unregister_module(reg, MOD_GAME) == 200U);
+    ASSERT_TRUE(rmj_reflect_find_by_name(reg, "game::DynType_199") == NULL);
+    ASSERT_TRUE(rmj_reflect_find_by_name(reg, "vehicle_cfg") != NULL);
+
+    rmj_reflect_destroy(reg);
+    return 0;
+}
+
+static int test_schema_migration(void) {
+    rmj_reflect_registry* r1 = NULL;
+    rmj_reflect_registry* r2 = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_create(NULL, 8U, &r1)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_create(NULL, 8U, &r2)));
+
+    static const rmj_field_desc f1[] = {
+        { .name = "old_mass",      .type = RMJ_FIELD_F32, .offset = offsetof(save_v1, old_mass),      .size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "speed",         .type = RMJ_FIELD_F32, .offset = offsetof(save_v1, speed),         .size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "removed_field", .type = RMJ_FIELD_U32, .offset = offsetof(save_v1, removed_field), .size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE }
+    };
+    rmj_type_desc t1 = RMJ_DESC_INIT(rmj_type_desc);
+    t1.name = "player_save"; t1.version = 1U; t1.size = sizeof(save_v1); t1.fields = f1; t1.field_count = 3U;
+    rmj_type_id tid1 = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(r1, &t1, &tid1)));
+
+    static const rmj_field_desc f2[] = {
+        { .name = "mass",      .type = RMJ_FIELD_F32, .offset = offsetof(save_v2, mass),      .size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE, .meta = { .deprecated_name = "old_mass" } },
+        { .name = "speed",     .type = RMJ_FIELD_F64, .offset = offsetof(save_v2, speed),     .size = 8U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "new_level", .type = RMJ_FIELD_I32, .offset = offsetof(save_v2, new_level), .size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE }
+    };
+    save_v2 def2 = { 10.0f, 1.0, 5, 0U };
+    rmj_type_desc t2 = RMJ_DESC_INIT(rmj_type_desc);
+    t2.name = "player_save"; t2.version = 2U; t2.size = sizeof(save_v2);
+    t2.default_instance = &def2; t2.fields = f2; t2.field_count = 3U; t2.on_migrate = on_save_v2_migrate;
+    rmj_type_id tid2 = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(r2, &t2, &tid2)));
+
+    save_v1 src = { 75.5f, 12.25f, 999U };
+    rmj_u8* blob = NULL; rmj_usize blob_sz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_pack_binary(r1, NULL, tid1, &src, NULL, &blob, &blob_sz)));
+
+    save_v2 dst;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_unpack_binary(r2, tid2, &dst, NULL, blob, blob_sz)));
+    ASSERT_TRUE(rmj_approx_eqf(dst.mass, 75.5f, 1e-5f)); /* renamed from old_mass */
+    ASSERT_TRUE(fabs(dst.speed - 12.25) < 1e-5);         /* coerced F32 -> F64 */
+    ASSERT_TRUE(dst.new_level == 5);                     /* default from CDO */
+    ASSERT_TRUE(dst.migrated_from == 1U);                /* on_migrate invoked */
+
+    rmj_free_aligned(NULL, blob, blob_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    rmj_reflect_destroy(r1);
+    rmj_reflect_destroy(r2);
+    return 0;
+}
+
+int main(void) {
+    ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
+
+    ASSERT_TRUE(test_full_reflection_pipeline() == 0);
+    printf("[PASS] Reflection v2: enums, inheritance, arrays, paths, CDO delta, diff/patch, methods, module unload\n");
+
+    ASSERT_TRUE(test_schema_migration() == 0);
+    printf("[PASS] Reflection v2: schema migration (rename, unknown skip, F32->F64 coercion, CDO default, on_migrate)\n");
+
+    rmj_u64 leaks = rmj_memory_check_leaks(true);
+    rmj_memory_shutdown();
+    rmj_log_shutdown();
+    ASSERT_TRUE(leaks == 0U);
+    printf("All reflection v2 tests passed!\n");
+    return 0;
+}
