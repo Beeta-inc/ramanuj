@@ -67,6 +67,7 @@ add_library(rmj_core ${RMJ_LIB_TYPE}
     src/core/alloc.c
     src/core/handle.c
     src/core/log.c
+    src/core/math.c
 )
 add_library(ramanuj::core ALIAS rmj_core)
 
@@ -89,6 +90,22 @@ set_target_properties(rmj_core PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Services module: rmj_jobs (worker-pool DAG scheduler & phase event bus)
+add_library(rmj_jobs ${RMJ_LIB_TYPE}
+    src/jobs/jobs.c
+    src/jobs/events.c
+)
+add_library(ramanuj::jobs ALIAS rmj_jobs)
+
+target_link_libraries(rmj_jobs
+    PUBLIC
+        ramanuj::core
+)
+set_target_properties(rmj_jobs PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(rmj_test_core tests/test_core.c)
@@ -97,4 +114,15 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_core PRIVATE m)
     endif()
     add_test(NAME core.unit COMMAND rmj_test_core)
+
+    add_executable(rmj_test_math tests/test_math.c)
+    target_link_libraries(rmj_test_math PRIVATE ramanuj::core)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_math PRIVATE m)
+    endif()
+    add_test(NAME math.unit COMMAND rmj_test_math)
+
+    add_executable(rmj_test_jobs tests/test_jobs.c)
+    target_link_libraries(rmj_test_jobs PRIVATE ramanuj::jobs)
+    add_test(NAME jobs.unit COMMAND rmj_test_jobs)
 endif()

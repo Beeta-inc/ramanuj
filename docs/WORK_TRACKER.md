@@ -9,7 +9,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 | Track | Scope | Completed | Status |
 |---|---|---|---|
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
-| **Track 1** | Foundation Runtime (`v0.1`) | 2 / 11 | In Progress |
+| **Track 1** | Foundation Runtime (`v0.1`) | 4 / 11 | In Progress |
 | **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 0 / 7 | Pending |
 | **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | Pending |
 
@@ -38,12 +38,12 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
     - `include/ramanuj/core/log.h`, `src/core/log.c` (thread-safe structured logger with callback sink)
     - `tests/test_core.c`
   - Gate: CTest passes on `dev`, `clang`, `asan`, `tsan`, `release` with zero leaks, zero UB, zero races
-- [ ] **T1.3 — Core Math Library**
-  - Deliverables: `rmj_math` (vec2/3/4, quat, mat4, transform, AABB, ray, dual3 autodiff, dual quaternions, Catmull-Rom splines, QEM) — audited from `legacy-null` + unit tests
-  - Gate: Numerical accuracy & edge-case tests pass on GCC/Clang/ASan
-- [ ] **T1.4 — Job System & Event Bus (`06`)**
-  - Deliverables: Single configurable worker pool (`rmj_jobs`), job groups/fences, explicit dependency edges, main-thread pumping, clean cancellation & shutdown; typed phase-delivered event queues (`rmj_events`)
-  - Gate: Concurrency stress tests pass cleanly under **TSan** and **ASan**
+- [x] **T1.3 — Core Math Library**
+  - Deliverables: `include/ramanuj/core/math.h`, `src/core/math.c`, `tests/test_math.c` (`vec2/3/4`, `quat`, `mat4`, Vulkan `[0,1]` & reverse-Z infinite projections, normal cofactor, `rmj_transform`, `aabb`, `sphere`, `ray`, Möller-Trumbore triangle, `plane`, `frustum`, dual quaternions, Catmull-Rom splines, QEM)
+  - Gate: CTest `math.unit` passes on `dev`, `clang`, `asan`, `tsan`, `release` with zero warnings, zero leaks, zero UB
+- [x] **T1.4 — Job System & Event Bus (`06`)**
+  - Deliverables: `rmj_jobs` library target (`include/ramanuj/jobs/jobs.h`, `src/jobs/jobs.c`, `include/ramanuj/jobs/events.h`, `src/jobs/events.c`, `tests/test_jobs.c`) — configurable worker pool, generation-checked fences, DAG dependency edges, parallel-for dispatch, cancellation, caller-thread pumping, telemetry, and phase-delivered re-entrant event bus
+  - Gate: CTest `jobs.unit` passes on `dev`, `clang`, `asan`, `tsan`, `release` with zero leaks, zero UB, zero data races
 - [ ] **T1.5 — Runtime Lifecycle & Fixed-Step Frame Scheduler (`07`)**
   - Deliverables: Reverse-order unwind initialization/shutdown, bounded fixed-timestep accumulator, interpolation `alpha`, headless mode (`no window / no GPU`), frame telemetry
   - Gate: Headless runtime runs deterministic tick loop cleanly with zero GPU initialization
