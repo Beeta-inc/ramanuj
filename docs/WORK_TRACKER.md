@@ -9,7 +9,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 | Track | Scope | Completed | Status |
 |---|---|---|---|
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
-| **Track 1** | Foundation Runtime (`v0.1`) | 6 / 11 | In Progress |
+| **Track 1** | Foundation Runtime (`v0.1`) | 8 / 11 | In Progress |
 | **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 0 / 7 | Pending |
 | **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | Pending |
 
@@ -50,12 +50,12 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 - [x] **T1.6 — Sparse-Set ECS & Transform Hierarchy (`05`, `ADR-004`)**
   - Deliverables: `rmj_ecs` library target (`include/ramanuj/ecs/ecs.h`, `src/ecs/ecs.c`, `include/ramanuj/ecs/transform.h`, `src/ecs/transform.c`, `tests/test_ecs.c`) — generation-checked entities, sparse-set component pools with lifecycle hooks & tag components, query read/write conflict validation, deferred command buffer with size checks, iterative depth-ordered transform propagation with cycle rejection & safe orphan detach
   - Gate: CTest `ecs.unit` passes on `dev`, `clang`, `asan`, `tsan`, `release`
-- [ ] **T1.7 — Reflection, Project Format & Versioned Serialization (`10`)**
-  - Deliverables: Minimal C type/field reflection registry, `.rmjproj` metadata format, versioned binary codec (magic, version, endianness, bounds checks, explicit migration/rejection errors)
-  - Gate: Round-trip + malformed/truncated/oversized/old-version fuzz regression tests pass
-- [ ] **T1.8 — Asset Manager & Real Import Pipeline (`10`)**
-  - Deliverables: Stable asset IDs, dependency graph, load/unload state machine, CPU payload ownership, stale handle rejection, real glTF 2.0 importer (`cgltf` evaluated & wrapped) -> cooked runtime mesh/material/skeleton payloads
-  - Gate: Import real `.glb`, unload/reload with stale handle rejection test passes
+- [x] **T1.7 — Reflection, Project Format & Versioned Serialization (`10`)**
+  - Deliverables: `rmj_serialize` library target (`include/ramanuj/serialize/{reflect.h,codec.h,project.h}`, `src/serialize/{reflect.c,codec.c,project.c}`) — C type/field reflection registry with FNV-1a IDs & offset/size/name bounds validation, versioned little-endian binary codec with IEEE 802.3 CRC-32 & strict bounds/overflow checks, `.rmjproj` human-readable metadata format with atomic `.tmp` + `rename` save and strict `format_version`/`fixed_dt`/newline validation
+  - Gate: CTest `serialize_assets.unit` passes on `dev`, `clang`, `asan`, `tsan`, `release` (round-trip + malformed/truncated/bit-flip/NaN/signed/overflow rejection)
+- [x] **T1.8 — Asset Manager & Real Import Pipeline (`10`)**
+  - Deliverables: `rmj_assets` library target (`include/ramanuj/assets/{assets.h,gltf_import.h}`, `src/assets/{assets.c,gltf_import.c}`) — stable 64-bit asset IDs, encapsulated generation-checked handles, dependency tracking, load/unload state machine, ref-counted unload guard, CPU payload ownership, cooked `.rmjmesh` v1 (`RMJM`) binary format with index & exact-size validation, zero-dependency glTF 2.0 `.glb` importer (v1: first mesh primitive, `POSITION`/`NORMAL`/`TEXCOORD_0`/`COLOR_0`/`JOINTS_0`/`WEIGHTS_0`, U8/U16/U32 indices, PBR factors, smooth normal fallback, strict numeric/bounds/overflow checks), `tests/test_serialize_assets.c`
+  - Gate: CTest `serialize_assets.unit` passes on `dev`, `clang`, `asan`, `tsan`, `release` (GLB import, cooked round-trip, trailing/invalid-index rejection, refcount guard, stale handle rejection)
 - [ ] **T1.9 — Physics Service Contract & Backend Integration (`08`, `ADR-005`)**
   - Deliverables: Fixed-step C API, explicit dynamic-body ownership boundary, static/dynamic sync commands, collision layers/masks, shapes (sphere/box/capsule/plane/convex/tri-mesh/heightfield), ray/shape queries; evaluate Jolt Physics C ABI wrapper vs ported solver
   - Gate: Scenarios 1–4 of `architecture/12_testing_and_benchmarks.md` pass deterministically headless

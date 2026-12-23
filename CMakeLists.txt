@@ -139,6 +139,40 @@ set_target_properties(rmj_runtime PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Serialization & Reflection services
+add_library(rmj_serialize ${RMJ_LIB_TYPE}
+    src/serialize/reflect.c
+    src/serialize/codec.c
+    src/serialize/project.c
+)
+add_library(ramanuj::serialize ALIAS rmj_serialize)
+
+target_link_libraries(rmj_serialize
+    PUBLIC
+        ramanuj::core
+)
+set_target_properties(rmj_serialize PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
+# Asset Manager & glTF 2.0 Importer
+add_library(rmj_assets ${RMJ_LIB_TYPE}
+    src/assets/assets.c
+    src/assets/gltf_import.c
+)
+add_library(ramanuj::assets ALIAS rmj_assets)
+
+target_link_libraries(rmj_assets
+    PUBLIC
+        ramanuj::core
+        ramanuj::serialize
+)
+set_target_properties(rmj_assets PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(rmj_test_core tests/test_core.c)
@@ -172,4 +206,11 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_runtime PRIVATE m)
     endif()
     add_test(NAME runtime.unit COMMAND rmj_test_runtime)
+
+    add_executable(rmj_test_serialize_assets tests/test_serialize_assets.c)
+    target_link_libraries(rmj_test_serialize_assets PRIVATE ramanuj::assets)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_serialize_assets PRIVATE m)
+    endif()
+    add_test(NAME serialize_assets.unit COMMAND rmj_test_serialize_assets)
 endif()
