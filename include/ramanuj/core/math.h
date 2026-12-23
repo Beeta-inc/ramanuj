@@ -209,6 +209,74 @@ RMJ_API rmj_qem_sym4 rmj_qem_add(rmj_qem_sym4 a, rmj_qem_sym4 b);
 RMJ_API rmj_f64      rmj_qem_eval(rmj_qem_sym4 q, rmj_vec3 v);
 RMJ_API rmj_vec3     rmj_qem_solve_optimal(rmj_qem_sym4 q, rmj_vec3 v0, rmj_vec3 v1);
 
+/* ---- Large World Coordinates (Double-Precision World Origin Rebasing) ---- */
+typedef struct rmj_dvec3 {
+    rmj_f64 x, y, z;
+} rmj_dvec3;
+
+static inline rmj_dvec3 rmj_dv3(rmj_f64 x, rmj_f64 y, rmj_f64 z) {
+    return (rmj_dvec3){ x, y, z };
+}
+static inline rmj_dvec3 rmj_dv3_add(rmj_dvec3 a, rmj_dvec3 b) {
+    return (rmj_dvec3){ a.x + b.x, a.y + b.y, a.z + b.z };
+}
+static inline rmj_dvec3 rmj_dv3_sub(rmj_dvec3 a, rmj_dvec3 b) {
+    return (rmj_dvec3){ a.x - b.x, a.y - b.y, a.z - b.z };
+}
+static inline rmj_vec3 rmj_dv3_to_local_f32(rmj_dvec3 world_pos, rmj_dvec3 origin) {
+    return (rmj_vec3){
+        (rmj_f32)(world_pos.x - origin.x),
+        (rmj_f32)(world_pos.y - origin.y),
+        (rmj_f32)(world_pos.z - origin.z)
+    };
+}
+static inline rmj_dvec3 rmj_dv3_from_local_f32(rmj_vec3 local_pos, rmj_dvec3 origin) {
+    return (rmj_dvec3){
+        origin.x + (rmj_f64)local_pos.x,
+        origin.y + (rmj_f64)local_pos.y,
+        origin.z + (rmj_f64)local_pos.z
+    };
+}
+
+/* ---- Oriented Bounding Box & Capsule Primitives ---- */
+typedef struct rmj_obb {
+    rmj_vec3 center;
+    rmj_quat rotation;
+    rmj_vec3 half_extents;
+} rmj_obb;
+
+typedef struct rmj_capsule {
+    rmj_vec3 a;
+    rmj_vec3 b;
+    rmj_f32  radius;
+} rmj_capsule;
+
+/* ---- Deterministic PCG32 PRNG (Simulation, Procedural Gen & Fuzz Tests) ---- */
+typedef struct rmj_pcg32 {
+    rmj_u64 state;
+    rmj_u64 inc;
+} rmj_pcg32;
+
+static inline void rmj_pcg32_seed(rmj_pcg32* rng, rmj_u64 initstate, rmj_u64 initseq) {
+    rng->state = 0ULL;
+    rng->inc = (initseq << 1U) | 1ULL;
+    rng->state = rng->state * 6364136223846793005ULL + rng->inc;
+    rng->state += initstate;
+    rng->state = rng->state * 6364136223846793005ULL + rng->inc;
+}
+
+static inline rmj_u32 rmj_pcg32_next_u32(rmj_pcg32* rng) {
+    rmj_u64 old = rng->state;
+    rng->state = old * 6364136223846793005ULL + rng->inc;
+    rmj_u32 xorshifted = (rmj_u32)(((old >> 18U) ^ old) >> 27U);
+    rmj_u32 rot = (rmj_u32)(old >> 59U);
+    return (xorshifted >> rot) | (xorshifted << ((0U - rot) & 31U));
+}
+
+static inline rmj_f32 rmj_pcg32_next_f32(rmj_pcg32* rng) {
+    return (rmj_f32)(rmj_pcg32_next_u32(rng) >> 8U) * (1.0f / 16777216.0f);
+}
+
 #ifdef __cplusplus
 }
 #endif

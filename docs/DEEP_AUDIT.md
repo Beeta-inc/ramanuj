@@ -22,6 +22,11 @@ Cross-checked against `architecture/00_overview.md` through `architecture/14_arc
 
 ## Wave 1 — P0 Critical Correctness, Concurrency & Memory Safety Fixes
 
+> **Status: RESOLVED & VERIFIED (5/5 presets: `dev`, `clang`, `asan`, `tsan`, `release`, strict `-Werror`, 8/8 tests each)**
+> - **Wave 1A (`45002a9`)**: `core` / `platform` / `math` / `jobs` / `events`
+> - **Wave 1B (`afeaaa4`)**: `ecs` / `transform` / `runtime` / `serialize` (`reflect` v2, `codec`, `project`)
+> - **Wave 1C (`b4f9792`)**: `assets` / `gltf_import` / `physics` (`narrowphase`, `physics`)
+
 ### `core` / `platform` / `math`
 1. **`src/core/math.c:600-605, 620-622` (`rmj_frustum_from_vp_vk`)**: Infinite reverse-Z far plane `(0,0,0,near_z)` hits `norm_plane` zero-length fallback `{normal:(0,1,0), d:0}`, culling **everything below `y = 0`**. Handle infinite far plane explicitly and guard zero-normal planes in `frustum_test_*`.
 2. **`src/core/math.c:442-454` (`rmj_transform_inverse`)**: Mathematically wrong for non-uniform scale + rotation (and lets `NaN` pass). Return `false` on non-uniform scale with rotation (or document uniform-scale contract) and check `isfinite`.

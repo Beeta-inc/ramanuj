@@ -58,8 +58,38 @@ RMJ_API void       rmj_mutex_unlock(rmj_mutex* m);
 RMJ_API rmj_result rmj_cond_init(rmj_cond* c);
 RMJ_API void       rmj_cond_destroy(rmj_cond* c);
 RMJ_API void       rmj_cond_wait(rmj_cond* c, rmj_mutex* m);
+/* Wait up to timeout_ns nanoseconds (monotonic). Returns true if signaled, false on timeout. */
+RMJ_API bool       rmj_cond_wait_timeout_ns(rmj_cond* c, rmj_mutex* m, rmj_u64 timeout_ns);
 RMJ_API void       rmj_cond_signal(rmj_cond* c);
 RMJ_API void       rmj_cond_broadcast(rmj_cond* c);
+
+/* Reader-writer lock (opaque aligned storage). */
+typedef struct rmj_rwlock {
+    alignas(16) rmj_u8 storage[64];
+} rmj_rwlock;
+
+RMJ_API rmj_result rmj_rwlock_init(rmj_rwlock* rw);
+RMJ_API void       rmj_rwlock_destroy(rmj_rwlock* rw);
+RMJ_API void       rmj_rwlock_read_lock(rmj_rwlock* rw);
+RMJ_API void       rmj_rwlock_read_unlock(rmj_rwlock* rw);
+RMJ_API void       rmj_rwlock_write_lock(rmj_rwlock* rw);
+RMJ_API void       rmj_rwlock_write_unlock(rmj_rwlock* rw);
+
+/* Virtual memory reserve/commit/decommit/release for huge growable arenas and paging. */
+RMJ_API rmj_usize rmj_platform_page_size(void);
+RMJ_API void*     rmj_vm_reserve(rmj_usize size);
+RMJ_API bool      rmj_vm_commit(void* ptr, rmj_usize size);
+RMJ_API bool      rmj_vm_decommit(void* ptr, rmj_usize size);
+RMJ_API void      rmj_vm_release(void* ptr, rmj_usize size);
+
+/* Dynamic shared library loader for gameplay module hot-reload. */
+typedef struct rmj_dynlib {
+    void* handle;
+} rmj_dynlib;
+
+RMJ_API rmj_result rmj_dynlib_open(const char* path, rmj_dynlib* out_lib);
+RMJ_API void*      rmj_dynlib_symbol(rmj_dynlib lib, const char* symbol_name);
+RMJ_API void       rmj_dynlib_close(rmj_dynlib* lib);
 
 /* Thread creation & join. Caller owns rmj_thread handle until joined. */
 RMJ_API rmj_result rmj_thread_create(rmj_thread* t, rmj_thread_fn fn, void* user_data);

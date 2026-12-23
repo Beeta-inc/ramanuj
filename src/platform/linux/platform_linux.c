@@ -1,11 +1,16 @@
+#ifndef _GNU_SOURCE
+#  define _GNU_SOURCE
+#endif
 #include "ramanuj/core/platform.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -130,6 +135,24 @@ void rmj_cond_wait(rmj_cond* c, rmj_mutex* m) {
     (void)pthread_cond_wait(pc, pm);
 }
 
+bool rmj_cond_wait_timeout_ns(rmj_cond* c, rmj_mutex* m, rmj_u64 timeout_ns) {
+    if (!c || !m) return false;
+    pthread_cond_t* pc = (pthread_cond_t*)(void*)c->storage;
+    pthread_mutex_t* pm = (pthread_mutex_t*)(void*)m->storage;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return false;
+    rmj_u64 add_sec = timeout_ns / 1000000000ULL;
+    rmj_u64 add_nsec = timeout_ns % 1000000000ULL;
+    ts.tv_sec += (time_t)add_sec;
+    ts.tv_nsec += (long)add_nsec;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    int rc = pthread_cond_timedwait(pc, pm, &ts);
+    return (rc != ETIMEDOUT);
+}
+
 void rmj_cond_signal(rmj_cond* c) {
     if (!c) return;
     pthread_cond_t* pc = (pthread_cond_t*)(void*)c->storage;
@@ -140,6 +163,94 @@ void rmj_cond_broadcast(rmj_cond* c) {
     if (!c) return;
     pthread_cond_t* pc = (pthread_cond_t*)(void*)c->storage;
     (void)pthread_cond_broadcast(pc);
+}
+
+_Static_assert(sizeof(pthread_rwlock_t) <= sizeof(((rmj_rwlock*)0)->storage),
+               "rmj_rwlock storage too small for pthread_rwlock_t");
+_Static_assert(_Alignof(pthread_rwlock_t) <= _Alignof(rmj_rwlock),
+               "rmj_rwlock alignment too weak for pthread_rwlock_t");
+
+rmj_result rmj_rwlock_init(rmj_rwlock* rw) {
+    if (!rw) return RMJ_ERR_INVALID_ARG;
+    pthread_rwlock_t* prw = (pthread_rwlock_t*)(void*)rw->storage;
+    return (pthread_rwlock_init(prw, NULL) == 0) ? RMJ_OK : RMJ_ERR_INTERNAL;
+}
+
+void rmj_rwlock_destroy(rmj_rwlock* rw) {
+    if (!rw) return;
+    pthread_rwlock_t* prw = (pthread_rwlock_t*)(void*)rw->storage;
+    (void)pthread_rwlock_destroy(prw);
+}
+
+void rmj_rwlock_read_lock(rmj_rwlock* rw) {
+    if (!rw) return;
+    pthread_rwlock_t* prw = (pthread_rwlock_t*)(void*)rw->storage;
+    (void)pthread_rwlock_rdlock(prw);
+}
+
+void rmj_rwlock_read_unlock(rmj_rwlock* rw) {
+    if (!rw) return;
+    pthread_rwlock_t* prw = (pthread_rwlock_t*)(void*)rw->storage;
+    (void)pthread_rwlock_unlock(prw);
+}
+
+void rmj_rwlock_write_lock(rmj_rwlock* rw) {
+    if (!rw) return;
+    pthread_rwlock_t* prw = (pthread_rwlock_t*)(void*)rw->storage;
+    (void)pthread_rwlock_wrlock(prw);
+}
+
+void rmj_rwlock_write_unlock(rmj_rwlock* rw) {
+    if (!rw) return;
+    pthread_rwlock_t* prw = (pthread_rwlock_t*)(void*)rw->storage;
+    (void)pthread_rwlock_unlock(prw);
+}
+
+rmj_usize rmj_platform_page_size(void) {
+    long ps = sysconf(_SC_PAGESIZE);
+    return (ps > 0) ? (rmj_usize)ps : 4096U;
+}
+
+void* rmj_vm_reserve(rmj_usize size) {
+    if (size == 0U) return NULL;
+    void* p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+}
+
+bool rmj_vm_commit(void* ptr, rmj_usize size) {
+    if (!ptr || size == 0U) return false;
+    return mprotect(ptr, size, PROT_READ | PROT_WRITE) == 0;
+}
+
+bool rmj_vm_decommit(void* ptr, rmj_usize size) {
+    if (!ptr || size == 0U) return false;
+    (void)madvise(ptr, size, MADV_DONTNEED);
+    return mprotect(ptr, size, PROT_NONE) == 0;
+}
+
+void rmj_vm_release(void* ptr, rmj_usize size) {
+    if (!ptr || size == 0U) return;
+    (void)munmap(ptr, size);
+}
+
+rmj_result rmj_dynlib_open(const char* path, rmj_dynlib* out_lib) {
+    if (!path || !path[0] || !out_lib) return RMJ_ERR_INVALID_ARG;
+    out_lib->handle = NULL;
+    void* h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) return RMJ_ERR_IO;
+    out_lib->handle = h;
+    return RMJ_OK;
+}
+
+void* rmj_dynlib_symbol(rmj_dynlib lib, const char* symbol_name) {
+    if (!lib.handle || !symbol_name || !symbol_name[0]) return NULL;
+    return dlsym(lib.handle, symbol_name);
+}
+
+void rmj_dynlib_close(rmj_dynlib* lib) {
+    if (!lib || !lib->handle) return;
+    (void)dlclose(lib->handle);
+    lib->handle = NULL;
 }
 
 rmj_result rmj_thread_create(rmj_thread* t, rmj_thread_fn fn, void* user_data) {

@@ -1,9 +1,14 @@
 #include "ramanuj/jobs/jobs.h"
 #include "ramanuj/core/platform.h"
 
+#include <stdatomic.h>
+#include <stdint.h>
 #include <string.h>
 
 #define RMJ_JOB_NONE UINT32_MAX
+#define RMJ_WS_DEQUE_CAP 1024U
+#define RMJ_WS_DEQUE_MASK (RMJ_WS_DEQUE_CAP - 1U)
+#define RMJ_WS_BATCH_MAX 8U
 
 typedef struct rmj_range_payload {
     rmj_job_range_fn fn;
@@ -21,7 +26,7 @@ typedef struct rmj_job_slot {
     rmj_u64 submit_ns;
     rmj_u32 next;
     bool cancellable;
-    bool cancelled;
+    _Atomic bool cancelled;
     bool in_use;
     bool is_waiting;
 } rmj_job_slot;
@@ -31,6 +36,69 @@ typedef struct rmj_fence_slot {
     rmj_u32 waiters_head;
 } rmj_fence_slot;
 
+/* Per-worker Chase-Lev lock-free work-stealing ring deque (single owner push/pop, multi-thief steal). */
+typedef struct rmj_ws_deque {
+    alignas(64) _Atomic int64_t top;
+    alignas(64) _Atomic int64_t bottom;
+    _Atomic rmj_u32 items[RMJ_WS_DEQUE_CAP];
+} rmj_ws_deque;
+
+static void ws_deque_init(rmj_ws_deque* d) {
+    atomic_init(&d->top, 0);
+    atomic_init(&d->bottom, 0);
+    for (rmj_u32 i = 0U; i < RMJ_WS_DEQUE_CAP; ++i) {
+        atomic_init(&d->items[i], RMJ_JOB_NONE);
+    }
+}
+
+/* Owner-only push. Returns false if ring is full. */
+static bool ws_deque_push(rmj_ws_deque* d, rmj_u32 job_idx) {
+    int64_t b = atomic_load_explicit(&d->bottom, memory_order_relaxed);
+    int64_t t = atomic_load_explicit(&d->top, memory_order_acquire);
+    if (b - t >= (int64_t)RMJ_WS_DEQUE_CAP) {
+        return false;
+    }
+    atomic_store_explicit(&d->items[(rmj_u32)b & RMJ_WS_DEQUE_MASK], job_idx, memory_order_relaxed);
+    atomic_store_explicit(&d->bottom, b + 1, memory_order_release);
+    return true;
+}
+
+/* Owner-only LIFO pop. Returns RMJ_JOB_NONE if empty. */
+static rmj_u32 ws_deque_pop(rmj_ws_deque* d) {
+    int64_t b = atomic_load_explicit(&d->bottom, memory_order_relaxed) - 1;
+    atomic_store_explicit(&d->bottom, b, memory_order_seq_cst);
+    int64_t t = atomic_load_explicit(&d->top, memory_order_seq_cst);
+    rmj_u32 idx = RMJ_JOB_NONE;
+    if (t <= b) {
+        idx = atomic_load_explicit(&d->items[(rmj_u32)b & RMJ_WS_DEQUE_MASK], memory_order_relaxed);
+        if (t == b) {
+            int64_t expected = t;
+            if (!atomic_compare_exchange_strong_explicit(&d->top, &expected, t + 1,
+                                                         memory_order_seq_cst, memory_order_relaxed)) {
+                idx = RMJ_JOB_NONE;
+            }
+            atomic_store_explicit(&d->bottom, b + 1, memory_order_relaxed);
+        }
+    } else {
+        atomic_store_explicit(&d->bottom, b + 1, memory_order_relaxed);
+    }
+    return idx;
+}
+
+/* Any-thread FIFO steal. Returns RMJ_JOB_NONE if empty or lost CAS race. */
+static rmj_u32 ws_deque_steal(rmj_ws_deque* d) {
+    int64_t t = atomic_load_explicit(&d->top, memory_order_seq_cst);
+    int64_t b = atomic_load_explicit(&d->bottom, memory_order_seq_cst);
+    if (t < b) {
+        rmj_u32 idx = atomic_load_explicit(&d->items[(rmj_u32)t & RMJ_WS_DEQUE_MASK], memory_order_relaxed);
+        if (atomic_compare_exchange_strong_explicit(&d->top, &t, t + 1,
+                                                    memory_order_seq_cst, memory_order_relaxed)) {
+            return idx;
+        }
+    }
+    return RMJ_JOB_NONE;
+}
+
 struct rmj_job_system {
     const rmj_allocator* alloc;
     rmj_mutex lock;
@@ -38,6 +106,7 @@ struct rmj_job_system {
     rmj_cond cv_done;
 
     rmj_thread* workers;
+    rmj_ws_deque* deques;
     rmj_u32 worker_count;
     rmj_u32 worker_capacity;
     bool shutting_down;
@@ -52,6 +121,8 @@ struct rmj_job_system {
     rmj_u32 run_head;
     rmj_u32 run_tail;
     rmj_u32 queue_depth;
+    _Atomic rmj_u32 deque_queued;
+    _Atomic rmj_u64 stolen_count;
 
     rmj_job_stats stats;
 };
@@ -72,9 +143,17 @@ static rmj_u32 alloc_job_slot_locked(rmj_job_system* js) {
     if (js->free_job_head == RMJ_JOB_NONE) return RMJ_JOB_NONE;
     rmj_u32 idx = js->free_job_head;
     js->free_job_head = js->jobs[idx].next;
-    memset(&js->jobs[idx], 0, sizeof(js->jobs[idx]));
+    js->jobs[idx].fn = NULL;
+    js->jobs[idx].user_data = NULL;
+    js->jobs[idx].range_payload = NULL;
+    js->jobs[idx].wait_for = RMJ_JOB_FENCE_INVALID;
+    js->jobs[idx].signal_fence = RMJ_JOB_FENCE_INVALID;
+    js->jobs[idx].submit_ns = 0U;
     js->jobs[idx].next = RMJ_JOB_NONE;
+    js->jobs[idx].cancellable = false;
+    atomic_store_explicit(&js->jobs[idx].cancelled, false, memory_order_relaxed);
     js->jobs[idx].in_use = true;
+    js->jobs[idx].is_waiting = false;
     return idx;
 }
 
@@ -143,6 +222,53 @@ static void complete_fence_one_locked(rmj_job_system* js, rmj_job_fence fence) {
     }
 }
 
+static void execute_claimed_job_unlocked(rmj_job_system* js, rmj_u32 idx, rmj_u32 worker_index) {
+    rmj_job_fn fn = js->jobs[idx].fn;
+    void* ud = js->jobs[idx].user_data;
+    rmj_range_payload* rp = js->jobs[idx].range_payload;
+    rmj_job_fence sig = js->jobs[idx].signal_fence;
+    rmj_u64 sub_ns = js->jobs[idx].submit_ns;
+    bool cancelled = atomic_load_explicit(&js->jobs[idx].cancelled, memory_order_acquire);
+
+    if (cancelled) {
+        rmj_mutex_lock(&js->lock);
+        js->stats.cancelled_count++;
+        js->jobs[idx].range_payload = NULL;
+        free_job_slot_locked(js, idx);
+        complete_fence_one_locked(js, sig);
+        rmj_mutex_unlock(&js->lock);
+        if (rp) {
+            rmj_free_aligned(js->alloc, rp, sizeof(rmj_range_payload), RMJ_ALLOC_POOL, RMJ_MEM_JOBS);
+        }
+        return;
+    }
+
+    rmj_u64 start_ns = rmj_platform_time_ns();
+    if (fn) {
+        fn(ud, worker_index);
+    }
+    rmj_u64 end_ns = rmj_platform_time_ns();
+    if (rp) {
+        rmj_free_aligned(js->alloc, rp, sizeof(rmj_range_payload), RMJ_ALLOC_POOL, RMJ_MEM_JOBS);
+    }
+
+    rmj_mutex_lock(&js->lock);
+    js->jobs[idx].range_payload = NULL;
+    if (start_ns >= sub_ns) {
+        rmj_u64 lat = start_ns - sub_ns;
+        if (lat > js->stats.max_queue_latency_ns) {
+            js->stats.max_queue_latency_ns = lat;
+        }
+    }
+    js->stats.executed_count++;
+    if (end_ns >= start_ns) {
+        js->stats.total_exec_ns += (end_ns - start_ns);
+    }
+    free_job_slot_locked(js, idx);
+    complete_fence_one_locked(js, sig);
+    rmj_mutex_unlock(&js->lock);
+}
+
 static bool run_one_job_locked(rmj_job_system* js, rmj_u32 worker_index) {
     rmj_u32 idx = pop_runnable_locked(js);
     if (idx == RMJ_JOB_NONE) return false;
@@ -152,7 +278,7 @@ static bool run_one_job_locked(rmj_job_system* js, rmj_u32 worker_index) {
     rmj_range_payload* rp = js->jobs[idx].range_payload;
     rmj_job_fence sig = js->jobs[idx].signal_fence;
     rmj_u64 sub_ns = js->jobs[idx].submit_ns;
-    bool cancelled = js->jobs[idx].cancelled;
+    bool cancelled = atomic_load_explicit(&js->jobs[idx].cancelled, memory_order_acquire);
 
     /* Ownership of range_payload transfers to this execution frame before releasing lock */
     js->jobs[idx].range_payload = NULL;
@@ -193,26 +319,81 @@ static bool run_one_job_locked(rmj_job_system* js, rmj_u32 worker_index) {
     return true;
 }
 
+static rmj_u32 try_steal_any(rmj_job_system* js, rmj_u32 skip_deque_idx) {
+    rmj_u32 n = js->worker_capacity;
+    if (!js->deques || n == 0U) return RMJ_JOB_NONE;
+    rmj_u32 start = (skip_deque_idx < n) ? ((skip_deque_idx + 1U) % n) : 0U;
+    for (rmj_u32 k = 0U; k < n; ++k) {
+        rmj_u32 victim = (start + k) % n;
+        if (victim == skip_deque_idx) continue;
+        rmj_u32 idx = ws_deque_steal(&js->deques[victim]);
+        if (idx != RMJ_JOB_NONE) {
+            atomic_fetch_sub_explicit(&js->deque_queued, 1U, memory_order_relaxed);
+            atomic_fetch_add_explicit(&js->stolen_count, 1ULL, memory_order_relaxed);
+            return idx;
+        }
+    }
+    return RMJ_JOB_NONE;
+}
+
 static _Thread_local rmj_u32 t_worker_index = 0U;
 
 static void worker_thread_main(void* user_data) {
     rmj_worker_arg* arg = (rmj_worker_arg*)user_data;
     rmj_job_system* js = arg->js;
-    rmj_u32 widx = arg->worker_index;
+    rmj_u32 widx = arg->worker_index; /* 1..worker_count */
+    rmj_u32 didx = widx - 1U;
     t_worker_index = widx;
     rmj_free_aligned(js->alloc, arg, sizeof(rmj_worker_arg), RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS);
 
-    rmj_mutex_lock(&js->lock);
     for (;;) {
-        if (run_one_job_locked(js, widx)) {
+        /* 1. Lock-free LIFO pop from own Chase-Lev deque */
+        rmj_u32 job = ws_deque_pop(&js->deques[didx]);
+        if (job != RMJ_JOB_NONE) {
+            atomic_fetch_sub_explicit(&js->deque_queued, 1U, memory_order_relaxed);
+            execute_claimed_job_unlocked(js, job, widx);
             continue;
         }
-        if (js->shutting_down) {
+
+        /* 2. Lock-free FIFO steal from peer worker deques */
+        job = try_steal_any(js, didx);
+        if (job != RMJ_JOB_NONE) {
+            execute_claimed_job_unlocked(js, job, widx);
+            continue;
+        }
+
+        /* 3. Pull a batch from global FIFO queue (amortizes mutex lock by up to 8x) */
+        rmj_mutex_lock(&js->lock);
+        rmj_u32 first = pop_runnable_locked(js);
+        if (first != RMJ_JOB_NONE) {
+            rmj_u32 want = js->worker_capacity ? (js->queue_depth / js->worker_capacity) : 0U;
+            if (want > RMJ_WS_BATCH_MAX) want = RMJ_WS_BATCH_MAX;
+            rmj_u32 pushed = 0U;
+            for (rmj_u32 k = 0U; k < want; ++k) {
+                rmj_u32 extra = pop_runnable_locked(js);
+                if (extra == RMJ_JOB_NONE) break;
+                if (ws_deque_push(&js->deques[didx], extra)) {
+                    atomic_fetch_add_explicit(&js->deque_queued, 1U, memory_order_relaxed);
+                    pushed++;
+                } else {
+                    push_runnable_locked(js, extra);
+                    break;
+                }
+            }
+            rmj_mutex_unlock(&js->lock);
+            if (pushed > 0U) rmj_cond_broadcast(&js->cv_work);
+            execute_claimed_job_unlocked(js, first, widx);
+            continue;
+        }
+
+        if (js->shutting_down && atomic_load_explicit(&js->deque_queued, memory_order_acquire) == 0U) {
+            rmj_mutex_unlock(&js->lock);
             break;
         }
-        rmj_cond_wait(&js->cv_work, &js->lock);
+        /* Timed wait prevents missed wakeups while peers still hold deque work during shutdown */
+        (void)rmj_cond_wait_timeout_ns(&js->cv_work, &js->lock, 2000000ULL);
+        rmj_mutex_unlock(&js->lock);
     }
-    rmj_mutex_unlock(&js->lock);
 }
 
 rmj_result rmj_job_system_create(const rmj_job_system_desc* desc, rmj_job_system** out_js) {
@@ -257,7 +438,8 @@ rmj_result rmj_job_system_create(const rmj_job_system_desc* desc, rmj_job_system
     }
     if (!rmj_mul_size_checked((rmj_usize)js->max_fences, sizeof(rmj_fence_slot), NULL) ||
         !rmj_mul_size_checked((rmj_usize)js->max_jobs, sizeof(rmj_job_slot), NULL) ||
-        !rmj_mul_size_checked((rmj_usize)wcnt, sizeof(rmj_thread), NULL)) {
+        !rmj_mul_size_checked((rmj_usize)wcnt, sizeof(rmj_thread), NULL) ||
+        !rmj_mul_size_checked((rmj_usize)wcnt, sizeof(rmj_ws_deque), NULL)) {
         rmj_job_system_destroy(js);
         return RMJ_ERR_CAPACITY;
     }
@@ -284,9 +466,18 @@ rmj_result rmj_job_system_create(const rmj_job_system_desc* desc, rmj_job_system
         alloc, sizeof(rmj_thread) * (rmj_usize)wcnt,
         _Alignof(rmj_thread), RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS
     );
-    if (!js->fences || !js->jobs || !js->workers) {
+    js->deques = (rmj_ws_deque*)rmj_alloc_aligned(
+        alloc, sizeof(rmj_ws_deque) * (rmj_usize)wcnt,
+        _Alignof(rmj_ws_deque), RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS
+    );
+    if (!js->fences || !js->jobs || !js->workers || !js->deques) {
         rmj_job_system_destroy(js);
         return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    atomic_init(&js->deque_queued, 0U);
+    atomic_init(&js->stolen_count, 0ULL);
+    for (rmj_u32 i = 0U; i < wcnt; ++i) {
+        ws_deque_init(&js->deques[i]);
     }
 
     for (rmj_u32 i = 0U; i < js->max_fences; ++i) {
@@ -295,6 +486,7 @@ rmj_result rmj_job_system_create(const rmj_job_system_desc* desc, rmj_job_system
     }
     for (rmj_u32 i = 0U; i < js->max_jobs; ++i) {
         memset(&js->jobs[i], 0, sizeof(js->jobs[i]));
+        atomic_init(&js->jobs[i].cancelled, false);
         js->jobs[i].next = (i + 1U < js->max_jobs) ? (i + 1U) : RMJ_JOB_NONE;
     }
     js->free_job_head = 0U;
@@ -330,11 +522,11 @@ void rmj_job_system_destroy(rmj_job_system* js) {
 
     rmj_mutex_lock(&js->lock);
     js->shutting_down = true;
-    /* Cancel ALL cancellable jobs (both runnable AND parked on waiters_head). */
+    /* Cancel ALL cancellable jobs (runnable, in deques, AND parked on waiters_head). */
     if (js->jobs) {
         for (rmj_u32 i = 0U; i < js->max_jobs; ++i) {
             if (js->jobs[i].in_use && js->jobs[i].cancellable) {
-                js->jobs[i].cancelled = true;
+                atomic_store_explicit(&js->jobs[i].cancelled, true, memory_order_release);
             }
         }
     }
@@ -360,6 +552,10 @@ void rmj_job_system_destroy(rmj_job_system* js) {
     }
     if (js->fences) {
         rmj_free_aligned(alloc, js->fences, sizeof(rmj_fence_slot) * (rmj_usize)js->max_fences,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS);
+    }
+    if (js->deques) {
+        rmj_free_aligned(alloc, js->deques, sizeof(rmj_ws_deque) * (rmj_usize)js->worker_capacity,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS);
     }
     if (js->workers) {
@@ -609,7 +805,23 @@ rmj_result rmj_job_wait(rmj_job_system* js, rmj_job_fence fence) {
         if (run_one_job_locked(js, t_worker_index)) {
             continue;
         }
-        rmj_cond_wait(&js->cv_done, &js->lock);
+        rmj_u32 skip = (t_worker_index > 0U) ? (t_worker_index - 1U) : UINT32_MAX;
+        rmj_mutex_unlock(&js->lock);
+        rmj_u32 stolen = try_steal_any(js, skip);
+        if (stolen != RMJ_JOB_NONE) {
+            execute_claimed_job_unlocked(js, stolen, t_worker_index);
+            rmj_mutex_lock(&js->lock);
+            continue;
+        }
+        rmj_mutex_lock(&js->lock);
+        if (!rmj_handle_pool_is_alive(&js->fence_handles, fence.handle) ||
+            js->fences[fence.handle.index].remaining == 0U) {
+            break;
+        }
+        if (js->run_head != RMJ_JOB_NONE) {
+            continue;
+        }
+        (void)rmj_cond_wait_timeout_ns(&js->cv_done, &js->lock, 2000000ULL);
     }
     rmj_mutex_unlock(&js->lock);
     return RMJ_OK;
@@ -624,14 +836,12 @@ rmj_result rmj_job_cancel(rmj_job_system* js, rmj_job_fence fence) {
         return vr;
     }
 
-    /* Mark cancellable queued runnable jobs targeting this fence */
-    rmj_u32 cur = js->run_head;
-    while (cur != RMJ_JOB_NONE) {
-        if (js->jobs[cur].cancellable &&
-            rmj_handle_eq(js->jobs[cur].signal_fence.handle, fence.handle)) {
-            js->jobs[cur].cancelled = true;
+    /* Mark ALL cancellable in-use jobs (global queue AND worker deques) targeting this fence */
+    for (rmj_u32 i = 0U; i < js->max_jobs; ++i) {
+        if (js->jobs[i].in_use && !js->jobs[i].is_waiting && js->jobs[i].cancellable &&
+            rmj_handle_eq(js->jobs[i].signal_fence.handle, fence.handle)) {
+            atomic_store_explicit(&js->jobs[i].cancelled, true, memory_order_release);
         }
-        cur = js->jobs[cur].next;
     }
     /* Immediately unlink & retire cancellable waiting jobs targeting this fence */
     rmj_u32 completed = 0U;
@@ -669,7 +879,14 @@ bool rmj_job_pump_one(rmj_job_system* js) {
     rmj_mutex_lock(&js->lock);
     bool ran = run_one_job_locked(js, t_worker_index);
     rmj_mutex_unlock(&js->lock);
-    return ran;
+    if (ran) return true;
+    rmj_u32 skip = (t_worker_index > 0U) ? (t_worker_index - 1U) : UINT32_MAX;
+    rmj_u32 stolen = try_steal_any(js, skip);
+    if (stolen != RMJ_JOB_NONE) {
+        execute_claimed_job_unlocked(js, stolen, t_worker_index);
+        return true;
+    }
+    return false;
 }
 
 void rmj_job_get_stats(rmj_job_system* js, rmj_job_stats* out_stats) {
@@ -680,6 +897,7 @@ void rmj_job_get_stats(rmj_job_system* js, rmj_job_stats* out_stats) {
     }
     rmj_mutex_lock(&js->lock);
     *out_stats = js->stats;
-    out_stats->queue_depth = js->queue_depth;
+    out_stats->queue_depth = js->queue_depth + atomic_load_explicit(&js->deque_queued, memory_order_relaxed);
+    out_stats->stolen_count = atomic_load_explicit(&js->stolen_count, memory_order_relaxed);
     rmj_mutex_unlock(&js->lock);
 }

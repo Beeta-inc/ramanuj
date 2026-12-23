@@ -53,6 +53,7 @@ typedef struct rmj_job_stats {
     rmj_u64 submitted_count;
     rmj_u64 executed_count;
     rmj_u64 cancelled_count;
+    rmj_u64 stolen_count;
     rmj_u64 total_exec_ns;
     rmj_u64 max_queue_latency_ns;
 } rmj_job_stats;

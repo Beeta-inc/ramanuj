@@ -337,6 +337,20 @@ int main(void) {
     ASSERT_TRUE(test_asset_manager_cook_and_glb_import() == 0);
     printf("[PASS] GLB import, cooked .rmjmesh v1, asset manager & stale handles\n");
 
+    ASSERT_TRUE(rmj_crc32("123456789", 9U) == 0xCBF43926U);
+    ASSERT_TRUE(rmj_crc32("", 0U) == 0x00000000U);
+    const char* msg = "Ramanuj Slicing-by-8 IEEE 802.3 CRC32 verification buffer!";
+    rmj_usize mlen = strlen(msg);
+    rmj_u32 c_s8 = rmj_crc32(msg, mlen);
+    /* Independent bitwise IEEE 802.3 reference check */
+    rmj_u32 c_ref = 0xFFFFFFFFU;
+    for (rmj_usize i = 0U; i < mlen; ++i) {
+        c_ref ^= (rmj_u32)(unsigned char)msg[i];
+        for (int b = 0; b < 8; ++b) c_ref = (c_ref & 1U) ? ((c_ref >> 1U) ^ 0xEDB88320U) : (c_ref >> 1U);
+    }
+    ASSERT_TRUE(c_s8 == ~c_ref);
+    printf("[PASS] Slicing-by-8 CRC-32 IEEE 802.3 golden vectors\n");
+
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();
     rmj_log_shutdown();

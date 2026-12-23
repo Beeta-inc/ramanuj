@@ -83,7 +83,7 @@ target_link_libraries(rmj_core
         Threads::Threads
 )
 if(UNIX AND NOT APPLE)
-    target_link_libraries(rmj_core PRIVATE m)
+    target_link_libraries(rmj_core PRIVATE m ${CMAKE_DL_LIBS})
 endif()
 set_target_properties(rmj_core PROPERTIES
     POSITION_INDEPENDENT_CODE ON

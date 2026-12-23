@@ -1,6 +1,7 @@
 #include "ramanuj/core/alloc.h"
 #include "ramanuj/core/handle.h"
 #include "ramanuj/core/log.h"
+#include "ramanuj/core/math.h"
 #include "ramanuj/core/platform.h"
 
 #include <stdio.h>
@@ -267,6 +268,63 @@ static int test_log_and_platform_threads(void) {
     return 0;
 }
 
+static int test_wave2a_primitives(void) {
+    /* rwlock read/write */
+    rmj_rwlock rw;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rwlock_init(&rw)));
+    rmj_rwlock_write_lock(&rw);
+    rmj_rwlock_write_unlock(&rw);
+    rmj_rwlock_read_lock(&rw);
+    rmj_rwlock_read_unlock(&rw);
+    rmj_rwlock_destroy(&rw);
+
+    /* timed condvar wait returns false on timeout */
+    rmj_mutex m;
+    rmj_cond c;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_mutex_init(&m)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_cond_init(&c)));
+    rmj_mutex_lock(&m);
+    bool signaled = rmj_cond_wait_timeout_ns(&c, &m, 5000000ULL);
+    rmj_mutex_unlock(&m);
+    ASSERT_TRUE(!signaled);
+    rmj_cond_destroy(&c);
+    rmj_mutex_destroy(&m);
+
+    /* virtual memory reserve / commit / decommit / release */
+    rmj_usize ps = rmj_platform_page_size();
+    ASSERT_TRUE(ps >= 4096U && RMJ_IS_POW2(ps));
+    rmj_usize reserve_sz = ps * 16U;
+    void* vm = rmj_vm_reserve(reserve_sz);
+    ASSERT_TRUE(vm != NULL);
+    ASSERT_TRUE(rmj_vm_commit(vm, ps * 2U));
+    ((rmj_u32*)vm)[0] = 0xDEADBEEFU;
+    ASSERT_TRUE(((rmj_u32*)vm)[0] == 0xDEADBEEFU);
+    ASSERT_TRUE(rmj_vm_decommit(vm, ps * 2U));
+    ASSERT_TRUE(rmj_vm_commit(vm, ps));
+    /* freshly recommitted page is zeroed on Linux */
+    ASSERT_TRUE(((rmj_u32*)vm)[0] == 0U);
+    rmj_vm_release(vm, reserve_sz);
+
+    /* Large World Coordinates origin rebasing keeps millimeter precision far from origin */
+    rmj_dvec3 origin = rmj_dv3(1000000.0, 0.0, -2500000.0);
+    rmj_dvec3 player = rmj_dv3(1000001.25, 3.5, -2499999.5);
+    rmj_vec3 local = rmj_dv3_to_local_f32(player, origin);
+    ASSERT_TRUE(local.x == 1.25f && local.y == 3.5f && local.z == 0.5f);
+    rmj_dvec3 back = rmj_dv3_from_local_f32(local, origin);
+    ASSERT_TRUE(back.x == player.x && back.y == player.y && back.z == player.z);
+
+    /* Deterministic PCG32 sequence reproducibility */
+    rmj_pcg32 r1, r2;
+    rmj_pcg32_seed(&r1, 42ULL, 54ULL);
+    rmj_pcg32_seed(&r2, 42ULL, 54ULL);
+    for (int i = 0; i < 64; ++i) {
+        ASSERT_TRUE(rmj_pcg32_next_u32(&r1) == rmj_pcg32_next_u32(&r2));
+    }
+    rmj_f32 f = rmj_pcg32_next_f32(&r1);
+    ASSERT_TRUE(f >= 0.0f && f < 1.0f);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -285,6 +343,9 @@ int main(void) {
 
     ASSERT_TRUE(test_log_and_platform_threads() == 0);
     printf("[PASS] logger sink, platform clock & multithreaded stress\n");
+
+    ASSERT_TRUE(test_wave2a_primitives() == 0);
+    printf("[PASS] Wave 2A: rwlock, timed cond, mmap VM, LWC dvec3 & PCG32\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();
