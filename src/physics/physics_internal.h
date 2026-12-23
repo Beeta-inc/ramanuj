@@ -33,6 +33,60 @@ typedef struct rmj_phys_manifold {
     rmj_u32 count;
 } rmj_phys_manifold;
 
+/* ---- Spatial Acceleration: Dynamic BVH (DBVT) & Static Triangle BVH ---- */
+#define RMJ_PHYS_DBVT_NULL UINT32_MAX
+
+typedef struct rmj_dbvt_node {
+    rmj_aabb box;
+    rmj_u32 parent;
+    rmj_u32 child[2];
+    rmj_u32 user_id; /* body index for leaf nodes */
+    int height;
+} rmj_dbvt_node;
+
+typedef struct rmj_dbvt {
+    const rmj_allocator* alloc;
+    rmj_dbvt_node* nodes;
+    rmj_u32 cap;
+    rmj_u32 count;
+    rmj_u32 root;
+    rmj_u32 free_head;
+} rmj_dbvt;
+
+typedef struct rmj_tri_bvh_node {
+    rmj_aabb box;
+    rmj_u32 left;
+    rmj_u32 right;
+    rmj_u32 tri_start;
+    rmj_u32 tri_count; /* >0 means leaf */
+} rmj_tri_bvh_node;
+
+typedef struct rmj_tri_bvh {
+    const rmj_allocator* alloc;
+    rmj_tri_bvh_node* nodes;
+    rmj_u32 node_count;
+    rmj_u32 node_cap;
+    rmj_u32* tri_order;
+    rmj_u32 tri_count;
+} rmj_tri_bvh;
+
+typedef void (*rmj_dbvt_visit_fn)(rmj_u32 user_id, void* ctx);
+typedef void (*rmj_tri_visit_fn)(rmj_u32 tri_idx, void* ctx);
+
+rmj_result rmj_dbvt_init(rmj_dbvt* tree, const rmj_allocator* alloc, rmj_u32 initial_cap);
+void       rmj_dbvt_destroy(rmj_dbvt* tree);
+rmj_u32    rmj_dbvt_insert(rmj_dbvt* tree, rmj_aabb tight_box, rmj_u32 user_id);
+void       rmj_dbvt_remove(rmj_dbvt* tree, rmj_u32 proxy);
+void       rmj_dbvt_update(rmj_dbvt* tree, rmj_u32 proxy, rmj_aabb tight_box, rmj_vec3 disp);
+void       rmj_dbvt_query_aabb(const rmj_dbvt* tree, rmj_aabb query, rmj_dbvt_visit_fn fn, void* ctx);
+void       rmj_dbvt_query_ray(const rmj_dbvt* tree, rmj_ray ray, rmj_f32 max_t, rmj_dbvt_visit_fn fn, void* ctx);
+
+rmj_result rmj_tri_bvh_build(rmj_tri_bvh* bvh, const rmj_allocator* alloc,
+                             const rmj_vec3* verts, const rmj_u32* indices, rmj_u32 index_count);
+void       rmj_tri_bvh_destroy(rmj_tri_bvh* bvh);
+void       rmj_tri_bvh_query_aabb(const rmj_tri_bvh* bvh, rmj_aabb local_box, rmj_tri_visit_fn fn, void* ctx);
+void       rmj_tri_bvh_query_ray(const rmj_tri_bvh* bvh, rmj_ray local_ray, rmj_f32 max_t, rmj_tri_visit_fn fn, void* ctx);
+
 typedef struct rmj_phys_shape_owned {
     rmj_phys_shape_type type;
     rmj_vec3 local_pos;
@@ -53,6 +107,7 @@ typedef struct rmj_phys_shape_owned {
     rmj_u32 tri_vert_count;
     rmj_u32* tri_indices;
     rmj_u32 tri_index_count;
+    rmj_tri_bvh tri_bvh;
     rmj_vec3* convex_pts;
     rmj_u32 convex_count;
     rmj_aabb local_bounds; /* computed for convex/trimesh/hf */
@@ -95,6 +150,7 @@ typedef struct rmj_phys_body {
 
     rmj_aabb world_aabb;
     bool unbounded; /* true for infinite planes */
+    rmj_u32 bvh_proxy;
     rmj_f32 min_extent;
 } rmj_phys_body;
 
@@ -142,11 +198,27 @@ typedef struct rmj_phys_vehicle {
     rmj_phys_vehicle_input input;
 } rmj_phys_vehicle;
 
+typedef struct rmj_phys_joint {
+    bool active;
+    rmj_phys_joint_h handle;
+    rmj_phys_joint_type type;
+    rmj_phys_body_h body_a;
+    rmj_phys_body_h body_b;
+    rmj_vec3 local_anchor_a;
+    rmj_vec3 local_anchor_b;
+    rmj_f32 distance;
+    rmj_f32 stiffness;
+    bool collide_connected;
+    rmj_f32 lambda_dist;
+    rmj_vec3 lambda_ball;
+} rmj_phys_joint;
+
 struct rmj_physics_world {
     const rmj_allocator* alloc;
     rmj_vec3 gravity;
     rmj_u32 max_bodies;
     rmj_u32 max_vehicles;
+    rmj_u32 max_joints;
     rmj_u32 solver_iterations;
     rmj_f32 sleep_linear_eps;
     rmj_f32 sleep_angular_eps;
@@ -155,8 +227,14 @@ struct rmj_physics_world {
     rmj_handle_pool body_handles;
     rmj_phys_body* bodies;
 
+    rmj_dbvt dynamic_bvh;
+    rmj_dbvt static_bvh;
+
     rmj_handle_pool vehicle_handles;
     rmj_phys_vehicle* vehicles;
+
+    rmj_handle_pool joint_handles;
+    rmj_phys_joint* joints;
 
     rmj_phys_contact* contacts;
     rmj_u32 contact_count;

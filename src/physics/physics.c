@@ -77,6 +77,7 @@ static void free_leaf_owned(const rmj_allocator* a, rmj_phys_shape_owned* leaf) 
         rmj_usize sz = sizeof(rmj_u32) * (rmj_usize)leaf->tri_index_count;
         rmj_free_aligned(a, leaf->tri_indices, sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
     }
+    rmj_tri_bvh_destroy(&leaf->tri_bvh);
     if (leaf->convex_pts) {
         rmj_usize sz = sizeof(rmj_vec3) * (rmj_usize)leaf->convex_count;
         rmj_free_aligned(a, leaf->convex_pts, sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
@@ -214,6 +215,12 @@ static rmj_result copy_leaf(const rmj_allocator* a, const rmj_phys_shape_leaf* s
             memcpy(is, tm->indices, ib);
             rmj_aabb b = rmj_aabb_empty();
             for (rmj_u32 i = 0U; i < tm->vertex_count; ++i) b = rmj_aabb_expand_point(b, vs[i]);
+            rmj_result br = rmj_tri_bvh_build(&dst->tri_bvh, a, vs, is, tm->index_count);
+            if (!rmj_result_is_ok(br)) {
+                rmj_free_aligned(a, vs, vb, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+                rmj_free_aligned(a, is, ib, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+                return br;
+            }
             dst->tri_verts = vs;
             dst->tri_vert_count = tm->vertex_count;
             dst->tri_indices = is;
@@ -352,9 +359,11 @@ rmj_result rmj_physics_create(const rmj_physics_world_desc* desc, rmj_physics_wo
     const rmj_allocator* a = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
     rmj_u32 max_b = desc->max_bodies ? desc->max_bodies : 1024U;
     rmj_u32 max_v = desc->max_vehicles ? desc->max_vehicles : 64U;
-    rmj_usize bodies_b = 0U, veh_b = 0U;
+    rmj_u32 max_j = 512U;
+    rmj_usize bodies_b = 0U, veh_b = 0U, joint_b = 0U;
     if (!rmj_mul_size_checked((rmj_usize)max_b, sizeof(rmj_phys_body), &bodies_b) ||
-        !rmj_mul_size_checked((rmj_usize)max_v, sizeof(rmj_phys_vehicle), &veh_b)) {
+        !rmj_mul_size_checked((rmj_usize)max_v, sizeof(rmj_phys_vehicle), &veh_b) ||
+        !rmj_mul_size_checked((rmj_usize)max_j, sizeof(rmj_phys_joint), &joint_b)) {
         return RMJ_ERR_CAPACITY;
     }
 
@@ -367,6 +376,7 @@ rmj_result rmj_physics_create(const rmj_physics_world_desc* desc, rmj_physics_wo
     w->alloc = a;
     w->max_bodies = max_b;
     w->max_vehicles = max_v;
+    w->max_joints = max_j;
     w->solver_iterations = desc->solver_iterations ? desc->solver_iterations : 10U;
     w->sleep_linear_eps = desc->sleep_linear_eps > 0.0f ? desc->sleep_linear_eps : 0.05f;
     w->sleep_angular_eps = desc->sleep_angular_eps > 0.0f ? desc->sleep_angular_eps : 0.05f;
@@ -379,10 +389,19 @@ rmj_result rmj_physics_create(const rmj_physics_world_desc* desc, rmj_physics_wo
     bp.alloc = a; bp.initial_capacity = max_b; bp.tag = RMJ_MEM_PHYSICS;
     rmj_handle_pool_desc vp = RMJ_DESC_INIT(rmj_handle_pool_desc);
     vp.alloc = a; vp.initial_capacity = max_v; vp.tag = RMJ_MEM_PHYSICS;
+    rmj_handle_pool_desc jp = RMJ_DESC_INIT(rmj_handle_pool_desc);
+    jp.alloc = a; jp.initial_capacity = max_j; jp.tag = RMJ_MEM_PHYSICS;
 
     rmj_result r = rmj_handle_pool_init(&w->body_handles, &bp);
     if (!rmj_result_is_ok(r)) { rmj_physics_destroy(w); return r; }
     r = rmj_handle_pool_init(&w->vehicle_handles, &vp);
+    if (!rmj_result_is_ok(r)) { rmj_physics_destroy(w); return r; }
+    r = rmj_handle_pool_init(&w->joint_handles, &jp);
+    if (!rmj_result_is_ok(r)) { rmj_physics_destroy(w); return r; }
+
+    r = rmj_dbvt_init(&w->dynamic_bvh, a, max_b > 128U ? max_b * 2U : 256U);
+    if (!rmj_result_is_ok(r)) { rmj_physics_destroy(w); return r; }
+    r = rmj_dbvt_init(&w->static_bvh, a, max_b > 128U ? max_b * 2U : 256U);
     if (!rmj_result_is_ok(r)) { rmj_physics_destroy(w); return r; }
 
     w->contact_cap = RMJ_PHYS_INITIAL_CONTACTS_CAP;
@@ -393,6 +412,8 @@ rmj_result rmj_physics_create(const rmj_physics_world_desc* desc, rmj_physics_wo
                                                   RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
     w->vehicles = (rmj_phys_vehicle*)rmj_alloc_aligned(a, veh_b, _Alignof(rmj_phys_vehicle),
                                                        RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+    w->joints = (rmj_phys_joint*)rmj_alloc_aligned(a, joint_b, _Alignof(rmj_phys_joint),
+                                                   RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
     w->contacts = (rmj_phys_contact*)rmj_alloc_aligned(a, sizeof(rmj_phys_contact) * (rmj_usize)w->contact_cap,
                                                        _Alignof(rmj_phys_contact), RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
     w->prev_pairs = (rmj_phys_pair_prev*)rmj_alloc_aligned(a, sizeof(rmj_phys_pair_prev) * (rmj_usize)w->pair_cap,
@@ -402,12 +423,13 @@ rmj_result rmj_physics_create(const rmj_physics_world_desc* desc, rmj_physics_wo
     w->events = (rmj_phys_contact_event*)rmj_alloc_aligned(a, sizeof(rmj_phys_contact_event) * (rmj_usize)w->event_cap,
                                                            _Alignof(rmj_phys_contact_event), RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
 
-    if (!w->bodies || !w->vehicles || !w->contacts || !w->prev_pairs || !w->next_pairs || !w->events) {
+    if (!w->bodies || !w->vehicles || !w->joints || !w->contacts || !w->prev_pairs || !w->next_pairs || !w->events) {
         rmj_physics_destroy(w);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
     memset(w->bodies, 0, bodies_b);
     memset(w->vehicles, 0, veh_b);
+    memset(w->joints, 0, joint_b);
     *out_world = w;
     return RMJ_OK;
 }
@@ -426,6 +448,10 @@ void rmj_physics_destroy(rmj_physics_world* w) {
         rmj_free_aligned(a, w->vehicles, sizeof(rmj_phys_vehicle) * (rmj_usize)w->max_vehicles,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
     }
+    if (w->joints) {
+        rmj_free_aligned(a, w->joints, sizeof(rmj_phys_joint) * (rmj_usize)w->max_joints,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+    }
     if (w->contacts) {
         rmj_free_aligned(a, w->contacts, sizeof(rmj_phys_contact) * (rmj_usize)w->contact_cap,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
@@ -442,6 +468,9 @@ void rmj_physics_destroy(rmj_physics_world* w) {
         rmj_free_aligned(a, w->events, sizeof(rmj_phys_contact_event) * (rmj_usize)w->event_cap,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
     }
+    rmj_dbvt_destroy(&w->static_bvh);
+    rmj_dbvt_destroy(&w->dynamic_bvh);
+    rmj_handle_pool_destroy(&w->joint_handles);
     rmj_handle_pool_destroy(&w->vehicle_handles);
     rmj_handle_pool_destroy(&w->body_handles);
     rmj_free_aligned(a, w, sizeof(*w), RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
@@ -455,6 +484,12 @@ static rmj_phys_body* get_body_mut(rmj_physics_world* w, rmj_phys_body_h h) {
 static const rmj_phys_body* get_body_const(const rmj_physics_world* w, rmj_phys_body_h h) {
     if (!w || !rmj_result_is_ok(rmj_handle_pool_validate(&w->body_handles, h.handle))) return NULL;
     return &w->bodies[h.handle.index];
+}
+
+static inline void body_sync_bvh(rmj_physics_world* w, rmj_phys_body* b, rmj_vec3 disp) {
+    if (b->unbounded || b->bvh_proxy == RMJ_PHYS_DBVT_NULL) return;
+    rmj_dbvt* tree = (b->type == RMJ_PHYS_BODY_DYNAMIC) ? &w->dynamic_bvh : &w->static_bvh;
+    rmj_dbvt_update(tree, b->bvh_proxy, b->world_aabb, disp);
 }
 
 rmj_result rmj_physics_body_create(rmj_physics_world* w, const rmj_phys_body_desc* desc,
@@ -551,6 +586,11 @@ rmj_result rmj_physics_body_create(rmj_physics_world* w, const rmj_phys_body_des
 
     b->world_aabb = rmj_phys_compute_body_aabb(b, &b->unbounded);
     b->inv_inertia_local = compute_inv_inertia(b);
+    b->bvh_proxy = RMJ_PHYS_DBVT_NULL;
+    if (!b->unbounded) {
+        rmj_dbvt* tree = (b->type == RMJ_PHYS_BODY_DYNAMIC) ? &w->dynamic_bvh : &w->static_bvh;
+        b->bvh_proxy = rmj_dbvt_insert(tree, b->world_aabb, h.index);
+    }
 
     out_body->handle = h;
     return RMJ_OK;
@@ -568,6 +608,23 @@ rmj_result rmj_physics_body_destroy(rmj_physics_world* w, rmj_phys_body_h body) 
             v->active = false;
             (void)rmj_handle_pool_free(&w->vehicle_handles, vh.handle);
         }
+    }
+
+    /* Detach any joints referencing this body */
+    for (rmj_u32 ji = 0U; ji < w->max_joints; ++ji) {
+        rmj_phys_joint* j = &w->joints[ji];
+        if (j->active && (rmj_handle_eq(j->body_a.handle, body.handle) ||
+                          rmj_handle_eq(j->body_b.handle, body.handle))) {
+            rmj_phys_joint_h jh = j->handle;
+            j->active = false;
+            (void)rmj_handle_pool_free(&w->joint_handles, jh.handle);
+        }
+    }
+
+    if (!b->unbounded && b->bvh_proxy != RMJ_PHYS_DBVT_NULL) {
+        rmj_dbvt* tree = (b->type == RMJ_PHYS_BODY_DYNAMIC) ? &w->dynamic_bvh : &w->static_bvh;
+        rmj_dbvt_remove(tree, b->bvh_proxy);
+        b->bvh_proxy = RMJ_PHYS_DBVT_NULL;
     }
 
     wake_overlapping_bodies(w, b->world_aabb, b->unbounded, body.handle.index);
@@ -602,6 +659,7 @@ rmj_result rmj_physics_body_set_pose(rmj_physics_world* w, rmj_phys_body_h body,
     if (!b) return RMJ_ERR_STALE_HANDLE;
     rmj_aabb old_box = b->world_aabb;
     bool old_unb = b->unbounded;
+    rmj_vec3 disp = rmj_v3_sub(position, b->position);
     b->position = position;
     rmj_f32 qlen = rotation.x * rotation.x + rotation.y * rotation.y +
                    rotation.z * rotation.z + rotation.w * rotation.w;
@@ -609,6 +667,7 @@ rmj_result rmj_physics_body_set_pose(rmj_physics_world* w, rmj_phys_body_h body,
     b->prev_position = b->position;
     b->prev_rotation = b->rotation;
     b->world_aabb = rmj_phys_compute_body_aabb(b, &b->unbounded);
+    body_sync_bvh(w, b, disp);
     b->sleeping = false;
     b->sleep_timer = 0.0f;
     wake_overlapping_bodies(w, old_box, old_unb, body.handle.index);
@@ -890,6 +949,7 @@ static void stage_integrate(rmj_physics_world* w, rmj_f32 dt) {
                     b->position = rmj_v3_add(b->position, rmj_v3_scale(dir, safe_dist));
                     integrate_rotation(b, dt);
                     b->world_aabb = rmj_phys_compute_body_aabb(b, &b->unbounded);
+                    body_sync_bvh(w, b, rmj_v3_sub(b->position, b->prev_position));
                     w->stats.ccd_substeps++;
                     continue;
                 }
@@ -913,12 +973,14 @@ static void stage_integrate(rmj_physics_world* w, rmj_f32 dt) {
                 }
                 if (stop) break;
             }
+            body_sync_bvh(w, b, rmj_v3_sub(b->position, b->prev_position));
             continue;
         }
 
         b->position = rmj_v3_add(b->position, rmj_v3_scale(b->linear_vel, dt));
         integrate_rotation(b, dt);
         b->world_aabb = rmj_phys_compute_body_aabb(b, &b->unbounded);
+        body_sync_bvh(w, b, rmj_v3_sub(b->position, b->prev_position));
     }
 }
 
@@ -946,142 +1008,191 @@ static const rmj_phys_pair_prev* find_prev_pair(const rmj_physics_world* w, rmj_
     return NULL;
 }
 
-static void stage_broad_and_narrowphase(rmj_physics_world* w) {
-    w->contact_count = 0U;
-    w->event_count = 0U;
-    rmj_u32 next_pair_count = 0U;
-    rmj_u32 bp_pairs = 0U;
+typedef struct bp_query_ctx {
+    rmj_physics_world* w;
+    rmj_u32 i;
+    rmj_u32 bp_pairs;
+    rmj_u32 next_pair_count;
+} bp_query_ctx;
 
-    for (rmj_u32 p = 0U; p < w->prev_pair_count; ++p) w->prev_pairs[p].seen = false;
+static bool bodies_joint_disabled(const rmj_physics_world* w, rmj_phys_body_h a, rmj_phys_body_h b) {
+    for (rmj_u32 ji = 0U; ji < w->max_joints; ++ji) {
+        const rmj_phys_joint* j = &w->joints[ji];
+        if (!j->active || j->collide_connected) continue;
+        if ((rmj_handle_eq(j->body_a.handle, a.handle) && rmj_handle_eq(j->body_b.handle, b.handle)) ||
+            (rmj_handle_eq(j->body_a.handle, b.handle) && rmj_handle_eq(j->body_b.handle, a.handle))) {
+            return true;
+        }
+    }
+    return false;
+}
 
-    for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
-        rmj_phys_body* a = &w->bodies[i];
-        if (!a->active) continue;
-        for (rmj_u32 j = i + 1U; j < w->max_bodies; ++j) {
-            rmj_phys_body* b = &w->bodies[j];
-            if (!b->active) continue;
-            if (a->type != RMJ_PHYS_BODY_DYNAMIC && b->type != RMJ_PHYS_BODY_DYNAMIC) continue;
-            if ((a->type != RMJ_PHYS_BODY_DYNAMIC || a->sleeping) &&
-                (b->type != RMJ_PHYS_BODY_DYNAMIC || b->sleeping)) continue;
-            if (!layers_collide(a, b)) continue;
-            if (!a->unbounded && !b->unbounded && !rmj_aabb_intersects(a->world_aabb, b->world_aabb)) continue;
+static void bp_test_pair(bp_query_ctx* ctx, rmj_u32 j) {
+    rmj_physics_world* w = ctx->w;
+    rmj_u32 i = ctx->i;
+    if (i == j) return;
+    rmj_phys_body* a = &w->bodies[i];
+    rmj_phys_body* b = &w->bodies[j];
+    if (!a->active || !b->active) return;
+    /* Canonical ordering when both are awake dynamic; always test against sleeping dynamic or static */
+    if (b->type == RMJ_PHYS_BODY_DYNAMIC && !b->sleeping && j < i) return;
+    if (!layers_collide(a, b)) return;
+    if (!a->unbounded && !b->unbounded && !rmj_aabb_intersects(a->world_aabb, b->world_aabb)) return;
+    if (bodies_joint_disabled(w, a->handle, b->handle)) return;
 
-            bp_pairs++;
-            rmj_phys_manifold man;
-            if (!rmj_phys_collide_bodies_manifold(a, b, &man) || man.count == 0U) continue;
+    /* Ensure deterministic (min_idx, max_idx) contact ordering */
+    rmj_u32 ia = i, ib = j;
+    if (ia > ib) { ia = j; ib = i; a = &w->bodies[ia]; b = &w->bodies[ib]; }
 
-            if (a->sleeping && b->type == RMJ_PHYS_BODY_DYNAMIC && !b->sleeping) { a->sleeping = false; a->sleep_timer = 0.0f; }
-            if (b->sleeping && a->type == RMJ_PHYS_BODY_DYNAMIC && !a->sleeping) { b->sleeping = false; b->sleep_timer = 0.0f; }
+    ctx->bp_pairs++;
+    rmj_phys_manifold man;
+    if (!rmj_phys_collide_bodies_manifold(a, b, &man) || man.count == 0U) return;
 
-            rmj_phys_pair_id pid = rmj_phys_make_pair_id(a->handle, b->handle);
-            bool trig = a->is_trigger || b->is_trigger;
+    if (a->sleeping && b->type == RMJ_PHYS_BODY_DYNAMIC && !b->sleeping) { a->sleeping = false; a->sleep_timer = 0.0f; }
+    if (b->sleeping && a->type == RMJ_PHYS_BODY_DYNAMIC && !a->sleeping) { b->sleeping = false; b->sleep_timer = 0.0f; }
 
-            rmj_phys_pair_prev* prev_mut = NULL;
-            const rmj_phys_pair_prev* prev = find_prev_pair(w, pid, &prev_mut);
-            bool existed = (prev != NULL);
-            if (prev_mut) prev_mut->seen = true;
+    rmj_phys_pair_id pid = rmj_phys_make_pair_id(a->handle, b->handle);
+    bool trig = a->is_trigger || b->is_trigger;
 
-            /* Find deepest point for event metadata */
-            rmj_u32 deep_k = 0U;
-            for (rmj_u32 k = 1U; k < man.count; ++k) {
-                if (man.penetrations[k] > man.penetrations[deep_k]) deep_k = k;
+    rmj_phys_pair_prev* prev_mut = NULL;
+    const rmj_phys_pair_prev* prev = find_prev_pair(w, pid, &prev_mut);
+    bool existed = (prev != NULL);
+    if (prev_mut) prev_mut->seen = true;
+
+    /* Find deepest point for event metadata */
+    rmj_u32 deep_k = 0U;
+    for (rmj_u32 k = 1U; k < man.count; ++k) {
+        if (man.penetrations[k] > man.penetrations[deep_k]) deep_k = k;
+    }
+    rmj_phys_contact_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.body_a = a->handle;
+    ev.body_b = b->handle;
+    ev.entity_a = a->entity;
+    ev.entity_b = b->entity;
+    ev.point = man.points[deep_k];
+    ev.normal = man.normal;
+    ev.penetration = man.penetrations[deep_k];
+    ev.phase = existed ? RMJ_PHYS_CONTACT_STAY : RMJ_PHYS_CONTACT_ENTER;
+    ev.is_trigger = trig;
+    rmj_u32 ev_idx = push_event(w, &ev);
+
+    rmj_vec3 t0, t1;
+    build_tangent_basis(man.normal, &t0, &t1);
+    rmj_f32 mu = sqrtf(a->friction * b->friction);
+    rmj_f32 rest = a->restitution > b->restitution ? a->restitution : b->restitution;
+
+    for (rmj_u32 k = 0U; k < man.count; ++k) {
+        if (w->contact_count >= w->contact_cap) {
+            if (!rmj_result_is_ok(grow_array(w->alloc, (void**)&w->contacts, &w->contact_cap,
+                                             sizeof(rmj_phys_contact), _Alignof(rmj_phys_contact),
+                                             w->contact_count + 1U))) {
+                w->overflow_contacts++;
+                break;
             }
-            rmj_phys_contact_event ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.body_a = a->handle;
-            ev.body_b = b->handle;
-            ev.entity_a = a->entity;
-            ev.entity_b = b->entity;
-            ev.point = man.points[deep_k];
-            ev.normal = man.normal;
-            ev.penetration = man.penetrations[deep_k];
-            ev.phase = existed ? RMJ_PHYS_CONTACT_STAY : RMJ_PHYS_CONTACT_ENTER;
-            ev.is_trigger = trig;
-            rmj_u32 ev_idx = push_event(w, &ev);
+        }
+        rmj_phys_contact* c = &w->contacts[w->contact_count++];
+        c->idx_a = ia;
+        c->idx_b = ib;
+        c->pair_id = pid;
+        c->feature_id = man.feature_ids[k];
+        c->event_index = ev_idx;
+        c->point = man.points[k];
+        c->normal = man.normal;
+        c->tangent[0] = t0;
+        c->tangent[1] = t1;
+        c->penetration = man.penetrations[k];
+        c->normal_impulse = 0.0f;
+        c->tangent_impulse[0] = 0.0f;
+        c->tangent_impulse[1] = 0.0f;
+        c->friction = mu;
+        c->restitution = rest;
+        c->bias_vel = 0.0f;
+        c->is_trigger = trig;
 
-            rmj_vec3 t0, t1;
-            build_tangent_basis(man.normal, &t0, &t1);
-            rmj_f32 mu = sqrtf(a->friction * b->friction);
-            rmj_f32 rest = a->restitution > b->restitution ? a->restitution : b->restitution;
-
-            for (rmj_u32 k = 0U; k < man.count; ++k) {
-                if (w->contact_count >= w->contact_cap) {
-                    if (!rmj_result_is_ok(grow_array(w->alloc, (void**)&w->contacts, &w->contact_cap,
-                                                     sizeof(rmj_phys_contact), _Alignof(rmj_phys_contact),
-                                                     w->contact_count + 1U))) {
-                        w->overflow_contacts++;
-                        break;
-                    }
+        /* Warm-start cached impulse from previous step if feature matches */
+        if (prev && !trig) {
+            for (rmj_u32 wk = 0U; wk < prev->warm_count; ++wk) {
+                if (prev->warm[wk].feature_id == c->feature_id) {
+                    c->normal_impulse = prev->warm[wk].normal_impulse;
+                    c->tangent_impulse[0] = prev->warm[wk].tangent_impulse[0];
+                    c->tangent_impulse[1] = prev->warm[wk].tangent_impulse[1];
+                    break;
                 }
-                rmj_phys_contact* c = &w->contacts[w->contact_count++];
-                c->idx_a = i;
-                c->idx_b = j;
-                c->pair_id = pid;
-                c->feature_id = man.feature_ids[k];
-                c->event_index = ev_idx;
-                c->point = man.points[k];
-                c->normal = man.normal;
-                c->tangent[0] = t0;
-                c->tangent[1] = t1;
-                c->penetration = man.penetrations[k];
-                c->normal_impulse = 0.0f;
-                c->tangent_impulse[0] = 0.0f;
-                c->tangent_impulse[1] = 0.0f;
-                c->friction = mu;
-                c->restitution = rest;
-                c->bias_vel = 0.0f;
-                c->is_trigger = trig;
-
-                /* Warm-start cached impulse from previous step if feature matches */
-                if (prev && !trig) {
-                    for (rmj_u32 wk = 0U; wk < prev->warm_count; ++wk) {
-                        if (prev->warm[wk].feature_id == c->feature_id) {
-                            c->normal_impulse = prev->warm[wk].normal_impulse;
-                            c->tangent_impulse[0] = prev->warm[wk].tangent_impulse[0];
-                            c->tangent_impulse[1] = prev->warm[wk].tangent_impulse[1];
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (next_pair_count >= w->pair_cap) {
-                if (w->pair_cap <= UINT32_MAX / 2U) {
-                    rmj_u32 old_cap = w->pair_cap;
-                    rmj_u32 new_cap = old_cap ? old_cap * 2U : 256U;
-                    rmj_usize ob = 0U, nb = 0U;
-                    if (rmj_mul_size_checked((rmj_usize)old_cap, sizeof(rmj_phys_pair_prev), &ob) &&
-                        rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_phys_pair_prev), &nb)) {
-                        rmj_phys_pair_prev* np_buf = (rmj_phys_pair_prev*)rmj_alloc_aligned(
-                            w->alloc, nb, _Alignof(rmj_phys_pair_prev), RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
-                        rmj_phys_pair_prev* pp_buf = (rmj_phys_pair_prev*)rmj_alloc_aligned(
-                            w->alloc, nb, _Alignof(rmj_phys_pair_prev), RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
-                        if (np_buf && pp_buf) {
-                            memcpy(np_buf, w->next_pairs, ob);
-                            memcpy(pp_buf, w->prev_pairs, ob);
-                            rmj_free_aligned(w->alloc, w->next_pairs, ob, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
-                            rmj_free_aligned(w->alloc, w->prev_pairs, ob, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
-                            w->next_pairs = np_buf;
-                            w->prev_pairs = pp_buf;
-                            w->pair_cap = new_cap;
-                        } else {
-                            if (np_buf) rmj_free_aligned(w->alloc, np_buf, nb, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
-                            if (pp_buf) rmj_free_aligned(w->alloc, pp_buf, nb, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
-                        }
-                    }
-                }
-            }
-            if (next_pair_count < w->pair_cap) {
-                rmj_phys_pair_prev* np = &w->next_pairs[next_pair_count++];
-                memset(np, 0, sizeof(*np));
-                np->pair_id = pid;
-                np->entity_a = a->entity;
-                np->entity_b = b->entity;
-                np->is_trigger = trig;
-                np->seen = true;
             }
         }
     }
+
+    if (ctx->next_pair_count >= w->pair_cap) {
+        if (w->pair_cap <= UINT32_MAX / 2U) {
+            rmj_u32 old_cap = w->pair_cap;
+            rmj_u32 new_cap = old_cap ? old_cap * 2U : 256U;
+            rmj_usize ob = 0U, nb = 0U;
+            if (rmj_mul_size_checked((rmj_usize)old_cap, sizeof(rmj_phys_pair_prev), &ob) &&
+                rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_phys_pair_prev), &nb)) {
+                rmj_phys_pair_prev* np_buf = (rmj_phys_pair_prev*)rmj_alloc_aligned(
+                    w->alloc, nb, _Alignof(rmj_phys_pair_prev), RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+                rmj_phys_pair_prev* pp_buf = (rmj_phys_pair_prev*)rmj_alloc_aligned(
+                    w->alloc, nb, _Alignof(rmj_phys_pair_prev), RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+                if (np_buf && pp_buf) {
+                    memcpy(np_buf, w->next_pairs, ob);
+                    memcpy(pp_buf, w->prev_pairs, ob);
+                    rmj_free_aligned(w->alloc, w->next_pairs, ob, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+                    rmj_free_aligned(w->alloc, w->prev_pairs, ob, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+                    w->next_pairs = np_buf;
+                    w->prev_pairs = pp_buf;
+                    w->pair_cap = new_cap;
+                } else {
+                    if (np_buf) rmj_free_aligned(w->alloc, np_buf, nb, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+                    if (pp_buf) rmj_free_aligned(w->alloc, pp_buf, nb, RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+                }
+            }
+        }
+    }
+    if (ctx->next_pair_count < w->pair_cap) {
+        rmj_phys_pair_prev* np = &w->next_pairs[ctx->next_pair_count++];
+        memset(np, 0, sizeof(*np));
+        np->pair_id = pid;
+        np->entity_a = a->entity;
+        np->entity_b = b->entity;
+        np->is_trigger = trig;
+        np->seen = true;
+    }
+}
+
+static void bp_dbvt_visit(rmj_u32 body_idx, void* vctx) {
+    bp_test_pair((bp_query_ctx*)vctx, body_idx);
+}
+
+static void stage_broad_and_narrowphase(rmj_physics_world* w) {
+    w->contact_count = 0U;
+    w->event_count = 0U;
+    bp_query_ctx ctx = { w, 0U, 0U, 0U };
+
+    for (rmj_u32 p = 0U; p < w->prev_pair_count; ++p) w->prev_pairs[p].seen = false;
+
+    /* Gather unbounded (infinite plane) bodies once */
+    rmj_u32 unb_ids[64];
+    rmj_u32 unb_cnt = 0U;
+    for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
+        if (w->bodies[i].active && w->bodies[i].unbounded && unb_cnt < 64U) {
+            unb_ids[unb_cnt++] = i;
+        }
+    }
+
+    /* Split DBVT broadphase: only awake dynamic bodies initiate queries */
+    for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
+        const rmj_phys_body* a = &w->bodies[i];
+        if (!a->active || a->type != RMJ_PHYS_BODY_DYNAMIC || a->sleeping) continue;
+        ctx.i = i;
+        rmj_dbvt_query_aabb(&w->dynamic_bvh, a->world_aabb, bp_dbvt_visit, &ctx);
+        rmj_dbvt_query_aabb(&w->static_bvh, a->world_aabb, bp_dbvt_visit, &ctx);
+        for (rmj_u32 u = 0U; u < unb_cnt; ++u) {
+            bp_test_pair(&ctx, unb_ids[u]);
+        }
+    }
+    rmj_u32 next_pair_count = ctx.next_pair_count;
+    rmj_u32 bp_pairs = ctx.bp_pairs;
 
     for (rmj_u32 p = 0U; p < w->prev_pair_count; ++p) {
         if (!w->prev_pairs[p].seen) {
@@ -1145,7 +1256,7 @@ static void apply_pair_impulse(rmj_phys_body* a, rmj_phys_body* b, rmj_vec3 ra, 
 }
 
 /* Accumulated Sequential Impulses solver with warm-starting, 2-axis friction & NGS correction */
-static void stage_solve_contacts(rmj_physics_world* w) {
+static void stage_solve_contacts(rmj_physics_world* w, rmj_f32 dt) {
     /* 1. Compute restitution bias once from pre-solver relative velocity & apply warm-start */
     for (rmj_u32 ci = 0U; ci < w->contact_count; ++ci) {
         rmj_phys_contact* c = &w->contacts[ci];
@@ -1220,6 +1331,54 @@ static void stage_solve_contacts(rmj_physics_world* w) {
                 }
             }
         }
+
+        /* Solve active joints (Distance & Ball-Socket) using Sequential Impulses */
+        for (rmj_u32 ji = 0U; ji < w->max_joints; ++ji) {
+            rmj_phys_joint* j = &w->joints[ji];
+            if (!j->active) continue;
+            rmj_phys_body* a = get_body_mut(w, j->body_a);
+            rmj_phys_body* b = get_body_mut(w, j->body_b);
+            if (!a || !b || (a->inv_mass + b->inv_mass <= 0.0f)) continue;
+            rmj_vec3 ra = rmj_quat_rotate_v3(a->rotation, j->local_anchor_a);
+            rmj_vec3 rb = rmj_quat_rotate_v3(b->rotation, j->local_anchor_b);
+            rmj_vec3 pa = rmj_v3_add(a->position, ra);
+            rmj_vec3 pb = rmj_v3_add(b->position, rb);
+            rmj_vec3 diff = rmj_v3_sub(pa, pb);
+            rmj_vec3 va = rmj_v3_add(a->linear_vel, rmj_v3_cross(a->angular_vel, ra));
+            rmj_vec3 vb = rmj_v3_add(b->linear_vel, rmj_v3_cross(b->angular_vel, rb));
+            rmj_vec3 rv = rmj_v3_sub(va, vb);
+
+            if (j->type == RMJ_PHYS_JOINT_DISTANCE) {
+                rmj_f32 dist = rmj_v3_len(diff);
+                if (dist < 1e-6f) continue;
+                rmj_vec3 axis = rmj_v3_scale(diff, 1.0f / dist);
+                rmj_f32 err = dist - j->distance;
+                rmj_f32 k = effective_mass_along(a, b, ra, rb, axis);
+                if (k <= 0.0f) continue;
+                rmj_f32 bias = (j->stiffness / dt) * err;
+                rmj_f32 jv = rmj_v3_dot(rv, axis);
+                rmj_f32 dj = -(jv + bias) * k;
+                j->lambda_dist += dj;
+                apply_pair_impulse(a, b, ra, rb, rmj_v3_scale(axis, dj));
+            } else if (j->type == RMJ_PHYS_JOINT_BALL_SOCKET) {
+                static const rmj_vec3 axes[3] = {
+                    { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f }
+                };
+                for (int ax = 0; ax < 3; ++ax) {
+                    rmj_vec3 axis = axes[ax];
+                    rmj_f32 err = rmj_v3_dot(diff, axis);
+                    rmj_f32 k = effective_mass_along(a, b, ra, rb, axis);
+                    if (k <= 0.0f) continue;
+                    va = rmj_v3_add(a->linear_vel, rmj_v3_cross(a->angular_vel, ra));
+                    vb = rmj_v3_add(b->linear_vel, rmj_v3_cross(b->angular_vel, rb));
+                    rmj_f32 jv = rmj_v3_dot(rmj_v3_sub(va, vb), axis);
+                    rmj_f32 bias = (j->stiffness / dt) * err;
+                    rmj_f32 dj = -(jv + bias) * k;
+                    (&j->lambda_ball.x)[ax] += dj;
+                    apply_pair_impulse(a, b, ra, rb, rmj_v3_scale(axis, dj));
+                }
+            }
+        }
     }
 
     /* 3. Write back solved normal impulses into contact events + warm-start cache */
@@ -1265,12 +1424,16 @@ static void stage_solve_contacts(rmj_physics_world* w) {
         if (corr_mag > max_corr) corr_mag = max_corr;
         rmj_vec3 corr = rmj_v3_scale(best->normal, corr_mag / inv_m_sum);
         if (a->type == RMJ_PHYS_BODY_DYNAMIC) {
-            a->position = rmj_v3_add(a->position, rmj_v3_scale(corr, a->inv_mass));
+            rmj_vec3 d = rmj_v3_scale(corr, a->inv_mass);
+            a->position = rmj_v3_add(a->position, d);
             a->world_aabb = rmj_phys_compute_body_aabb(a, &a->unbounded);
+            body_sync_bvh(w, a, d);
         }
         if (b->type == RMJ_PHYS_BODY_DYNAMIC) {
-            b->position = rmj_v3_sub(b->position, rmj_v3_scale(corr, b->inv_mass));
+            rmj_vec3 d = rmj_v3_scale(corr, -b->inv_mass);
+            b->position = rmj_v3_add(b->position, d);
             b->world_aabb = rmj_phys_compute_body_aabb(b, &b->unbounded);
+            body_sync_bvh(w, b, d);
         }
     }
 }
@@ -1313,7 +1476,7 @@ rmj_result rmj_physics_step(rmj_physics_world* w, rmj_f32 fixed_dt) {
     stage_vehicles(w, fixed_dt);
     stage_integrate(w, fixed_dt);
     stage_broad_and_narrowphase(w);
-    stage_solve_contacts(w);
+    stage_solve_contacts(w, fixed_dt);
     stage_sleep_and_stats(w, fixed_dt);
     return RMJ_OK;
 }
@@ -1330,7 +1493,35 @@ rmj_u32 rmj_physics_get_contact_events(const rmj_physics_world* w,
     return w->event_count;
 }
 
-/* ---- Queries ---- */
+/* ---- Queries (Accelerated by Split Dynamic/Static DBVTs) ---- */
+
+typedef struct ray_q_ctx {
+    const rmj_physics_world* w;
+    rmj_vec3 origin;
+    rmj_vec3 ndir;
+    rmj_f32 best_t;
+    rmj_u32 mask;
+    rmj_phys_body_h ignore_body;
+    rmj_phys_ray_hit* out_hit;
+} ray_q_ctx;
+
+static void ray_q_visit(rmj_u32 body_idx, void* vctx) {
+    ray_q_ctx* c = (ray_q_ctx*)vctx;
+    const rmj_phys_body* b = &c->w->bodies[body_idx];
+    if (!b->active || b->is_trigger) return;
+    if (rmj_handle_is_valid(c->ignore_body.handle) && rmj_handle_eq(b->handle.handle, c->ignore_body.handle)) return;
+    if ((b->layer & c->mask) == 0U) return;
+    rmj_f32 t = 0.0f; rmj_vec3 n;
+    if (rmj_phys_raycast_body(b, c->origin, c->ndir, c->best_t, &t, &n) && t <= c->best_t) {
+        c->best_t = t;
+        c->out_hit->hit = true;
+        c->out_hit->body = b->handle;
+        c->out_hit->entity = b->entity;
+        c->out_hit->distance = t;
+        c->out_hit->point = rmj_v3_add(c->origin, rmj_v3_scale(c->ndir, t));
+        c->out_hit->normal = n;
+    }
+}
 
 rmj_result rmj_physics_raycast(
     const rmj_physics_world* w,
@@ -1349,24 +1540,37 @@ rmj_result rmj_physics_raycast(
     rmj_vec3 ndir = rmj_v3_scale(dir, 1.0f / dlen);
     rmj_u32 mask = layer_mask ? layer_mask : RMJ_PHYS_LAYER_ALL;
 
-    rmj_f32 best_t = max_dist;
+    ray_q_ctx ctx = { w, origin, ndir, max_dist, mask, ignore_body, out_hit };
+    rmj_ray r = { origin, ndir };
+    rmj_dbvt_query_ray(&w->dynamic_bvh, r, max_dist, ray_q_visit, &ctx);
+    rmj_dbvt_query_ray(&w->static_bvh, r, max_dist, ray_q_visit, &ctx);
     for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
-        const rmj_phys_body* b = &w->bodies[i];
-        if (!b->active || b->is_trigger) continue;
-        if (rmj_handle_is_valid(ignore_body.handle) && rmj_handle_eq(b->handle.handle, ignore_body.handle)) continue;
-        if ((b->layer & mask) == 0U) continue;
-        rmj_f32 t = 0.0f; rmj_vec3 n;
-        if (rmj_phys_raycast_body(b, origin, ndir, best_t, &t, &n) && t <= best_t) {
-            best_t = t;
-            out_hit->hit = true;
-            out_hit->body = b->handle;
-            out_hit->entity = b->entity;
-            out_hit->distance = t;
-            out_hit->point = rmj_v3_add(origin, rmj_v3_scale(ndir, t));
-            out_hit->normal = n;
-        }
+        if (w->bodies[i].active && w->bodies[i].unbounded) ray_q_visit(i, &ctx);
     }
     return RMJ_OK;
+}
+
+typedef struct ov_q_ctx {
+    const rmj_physics_world* w;
+    rmj_vec3 center;
+    rmj_f32 radius;
+    rmj_u32 mask;
+    rmj_aabb qbox;
+    rmj_phys_body_h* out_bodies;
+    rmj_u32 max_out;
+    rmj_u32 found;
+} ov_q_ctx;
+
+static void ov_q_visit(rmj_u32 body_idx, void* vctx) {
+    ov_q_ctx* c = (ov_q_ctx*)vctx;
+    const rmj_phys_body* b = &c->w->bodies[body_idx];
+    if (!b->active) return;
+    if ((b->layer & c->mask) == 0U) return;
+    if (!b->unbounded && !rmj_aabb_intersects(c->qbox, b->world_aabb)) return;
+    if (rmj_phys_overlap_body_sphere(b, c->center, c->radius)) {
+        if (c->found < c->max_out) c->out_bodies[c->found] = b->handle;
+        c->found++;
+    }
 }
 
 rmj_result rmj_physics_overlap_sphere(
@@ -1385,19 +1589,71 @@ rmj_result rmj_physics_overlap_sphere(
     *out_count = 0U;
     rmj_u32 mask = layer_mask ? layer_mask : RMJ_PHYS_LAYER_ALL;
     rmj_aabb qbox = rmj_aabb_from_center_extents(center, rmj_v3(radius, radius, radius));
-    rmj_u32 found = 0U;
+    ov_q_ctx ctx = { w, center, radius, mask, qbox, out_bodies, max_out, 0U };
+    rmj_dbvt_query_aabb(&w->dynamic_bvh, qbox, ov_q_visit, &ctx);
+    rmj_dbvt_query_aabb(&w->static_bvh, qbox, ov_q_visit, &ctx);
     for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
-        const rmj_phys_body* b = &w->bodies[i];
-        if (!b->active) continue;
-        if ((b->layer & mask) == 0U) continue;
-        if (!b->unbounded && !rmj_aabb_intersects(qbox, b->world_aabb)) continue;
-        if (rmj_phys_overlap_body_sphere(b, center, radius)) {
-            if (found < max_out) out_bodies[found] = b->handle;
-            found++;
+        if (w->bodies[i].active && w->bodies[i].unbounded) ov_q_visit(i, &ctx);
+    }
+    *out_count = ctx.found;
+    return RMJ_OK;
+}
+
+/* ---- Joints / Constraints ---- */
+
+rmj_result rmj_physics_joint_create(rmj_physics_world* w, const rmj_phys_joint_desc* desc,
+                                    rmj_phys_joint_h* out_joint) {
+    if (!w || !desc || !out_joint || desc->struct_size < sizeof(rmj_phys_joint_desc)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    *out_joint = RMJ_PHYS_JOINT_INVALID;
+    if (!v3_finite(desc->local_anchor_a) || !v3_finite(desc->local_anchor_b) ||
+        !isfinite(desc->distance) || !isfinite(desc->stiffness)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    rmj_phys_body* a = get_body_mut(w, desc->body_a);
+    rmj_phys_body* b = get_body_mut(w, desc->body_b);
+    if (!a || !b || a == b) return RMJ_ERR_INVALID_ARG;
+    if (desc->type != RMJ_PHYS_JOINT_DISTANCE && desc->type != RMJ_PHYS_JOINT_BALL_SOCKET) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (rmj_handle_pool_live_count(&w->joint_handles) >= w->max_joints) return RMJ_ERR_CAPACITY;
+
+    rmj_handle h;
+    rmj_result r = rmj_handle_pool_alloc(&w->joint_handles, &h);
+    if (!rmj_result_is_ok(r)) return r;
+    rmj_phys_joint* j = &w->joints[h.index];
+    memset(j, 0, sizeof(*j));
+    j->active = true;
+    j->handle.handle = h;
+    j->type = desc->type;
+    j->body_a = desc->body_a;
+    j->body_b = desc->body_b;
+    j->local_anchor_a = desc->local_anchor_a;
+    j->local_anchor_b = desc->local_anchor_b;
+    if (desc->type == RMJ_PHYS_JOINT_DISTANCE) {
+        if (desc->distance < 0.0f) {
+            rmj_vec3 pa = rmj_v3_add(a->position, rmj_quat_rotate_v3(a->rotation, desc->local_anchor_a));
+            rmj_vec3 pb = rmj_v3_add(b->position, rmj_quat_rotate_v3(b->rotation, desc->local_anchor_b));
+            j->distance = rmj_v3_len(rmj_v3_sub(pa, pb));
+        } else {
+            j->distance = desc->distance;
         }
     }
-    *out_count = found;
+    j->stiffness = (desc->stiffness > 0.0f) ? clampf(desc->stiffness, 0.01f, 1.0f) : 0.2f;
+    j->collide_connected = desc->collide_connected;
+    a->sleeping = false; a->sleep_timer = 0.0f;
+    b->sleeping = false; b->sleep_timer = 0.0f;
+    out_joint->handle = h;
     return RMJ_OK;
+}
+
+rmj_result rmj_physics_joint_destroy(rmj_physics_world* w, rmj_phys_joint_h joint) {
+    if (!w || !rmj_result_is_ok(rmj_handle_pool_validate(&w->joint_handles, joint.handle))) {
+        return RMJ_ERR_STALE_HANDLE;
+    }
+    w->joints[joint.handle.index].active = false;
+    return rmj_handle_pool_free(&w->joint_handles, joint.handle);
 }
 
 /* ---- Kinematic Capsule Character Controller ---- */

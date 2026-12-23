@@ -565,6 +565,114 @@ static int test_wave1c_solver_and_narrowphase(void) {
     return 0;
 }
 
+static int test_wave2b_bvh_and_joints(void) {
+    rmj_physics_world* w = create_default_world(false);
+    ASSERT_TRUE(w != NULL);
+
+    /* 1. Distance joint pendulum maintains exact length under gravity */
+    rmj_phys_body_desc anchor_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+    anchor_d.type = RMJ_PHYS_BODY_STATIC;
+    anchor_d.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+    anchor_d.shape.leaf.data.sphere.radius = 0.2f;
+    anchor_d.position = rmj_v3(0.0f, 10.0f, 0.0f);
+    rmj_phys_body_h anchor, bob;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &anchor_d, &anchor)));
+
+    rmj_phys_body_desc bob_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+    bob_d.type = RMJ_PHYS_BODY_DYNAMIC;
+    bob_d.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+    bob_d.shape.leaf.data.sphere.radius = 0.3f;
+    bob_d.position = rmj_v3(2.0f, 10.0f, 0.0f);
+    bob_d.mass = 1.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bob_d, &bob)));
+
+    rmj_phys_joint_desc jd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+    jd.type = RMJ_PHYS_JOINT_DISTANCE;
+    jd.body_a = anchor;
+    jd.body_b = bob;
+    jd.distance = -1.0f; /* capture initial 2.0m distance */
+    jd.stiffness = 0.25f;
+    rmj_phys_joint_h jh;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &jd, &jh)));
+
+    for (int i = 0; i < 180; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    }
+    rmj_phys_body_state bst;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, bob, &bst)));
+    rmj_f32 dist = rmj_v3_len(rmj_v3_sub(bst.position, rmj_v3(0.0f, 10.0f, 0.0f)));
+    ASSERT_TRUE(fabsf(dist - 2.0f) < 0.08f);
+    ASSERT_TRUE(bst.position.y < 10.0f);
+
+    /* Ball-socket joint auto-detach on body destroy */
+    rmj_phys_body_desc b2_d = bob_d;
+    b2_d.position = rmj_v3(0.0f, 7.0f, 0.0f);
+    rmj_phys_body_h b2;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &b2_d, &b2)));
+    rmj_phys_joint_desc bsd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+    bsd.type = RMJ_PHYS_JOINT_BALL_SOCKET;
+    bsd.body_a = bob;
+    bsd.body_b = b2;
+    bsd.local_anchor_a = rmj_v3(0.0f, -0.5f, 0.0f);
+    bsd.local_anchor_b = rmj_v3(0.0f, 0.5f, 0.0f);
+    rmj_phys_joint_h bsh;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &bsd, &bsh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, b2)));
+    ASSERT_TRUE(rmj_physics_joint_destroy(w, bsh) == RMJ_ERR_STALE_HANDLE);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_destroy(w, jh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, bob)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, anchor)));
+
+    /* 2. Static TriMesh BVH (512 triangles in 16x16 grid) raycast */
+    rmj_vec3 verts[17 * 17];
+    rmj_u32 indices[16 * 16 * 6];
+    for (rmj_u32 z = 0; z <= 16; ++z) {
+        for (rmj_u32 x = 0; x <= 16; ++x) {
+            verts[z * 17 + x] = rmj_v3((rmj_f32)x - 8.0f, 0.0f, (rmj_f32)z - 8.0f);
+        }
+    }
+    rmj_u32 ic = 0U;
+    for (rmj_u32 z = 0; z < 16; ++z) {
+        for (rmj_u32 x = 0; x < 16; ++x) {
+            rmj_u32 i0 = z * 17 + x, i1 = i0 + 1, i2 = i0 + 17, i3 = i2 + 1;
+            indices[ic++] = i0; indices[ic++] = i2; indices[ic++] = i1;
+            indices[ic++] = i1; indices[ic++] = i2; indices[ic++] = i3;
+        }
+    }
+    rmj_phys_body_desc tm_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+    tm_d.type = RMJ_PHYS_BODY_STATIC;
+    tm_d.shape.type = RMJ_PHYS_SHAPE_TRI_MESH;
+    tm_d.shape.leaf.data.trimesh.vertices = verts;
+    tm_d.shape.leaf.data.trimesh.vertex_count = 17 * 17;
+    tm_d.shape.leaf.data.trimesh.indices = indices;
+    tm_d.shape.leaf.data.trimesh.index_count = ic;
+    rmj_phys_body_h tm;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &tm_d, &tm)));
+
+    rmj_phys_ray_hit hit;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_raycast(
+        w, rmj_v3(2.25f, 5.0f, -1.5f), rmj_v3(0.0f, -1.0f, 0.0f), 20.0f, 0U, RMJ_PHYS_BODY_INVALID, &hit)));
+    ASSERT_TRUE(hit.hit && fabsf(hit.distance - 5.0f) < 0.01f && hit.normal.y > 0.99f);
+
+    /* 3. Split DBVT broadphase prunes distant dynamic bodies (0 narrowphase pairs!) */
+    for (int k = 0; k < 64; ++k) {
+        rmj_phys_body_desc sd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        sd.type = RMJ_PHYS_BODY_DYNAMIC;
+        sd.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+        sd.shape.leaf.data.sphere.radius = 0.5f;
+        sd.position = rmj_v3((rmj_f32)(k * 10 + 100), 10.0f, 0.0f);
+        rmj_phys_body_h sh;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &sd, &sh)));
+    }
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    rmj_physics_stats st;
+    rmj_physics_get_stats(w, &st);
+    ASSERT_TRUE(st.broadphase_pairs == 0U);
+
+    rmj_physics_destroy(w);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -586,6 +694,9 @@ int main(void) {
 
     ASSERT_TRUE(test_wave1c_solver_and_narrowphase() == 0);
     printf("[PASS] Wave 1C: 3-box SI stack, solved impulse events, GJK/EPA convex-trimesh, HF DDA, vehicle detach & NaN\n");
+
+    ASSERT_TRUE(test_wave2b_bvh_and_joints() == 0);
+    printf("[PASS] Wave 2B: split DBVT broadphase, 512-tri static BVH raycast & distance/ball-socket joints\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

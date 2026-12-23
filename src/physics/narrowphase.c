@@ -374,36 +374,72 @@ static bool sphere_vs_hf(rmj_vec3 ps, rmj_f32 rs, const rmj_phys_shape_owned* hf
     return true;
 }
 
+typedef struct sphere_tri_ctx {
+    const rmj_phys_shape_owned* tm;
+    rmj_vec3 tm_pos;
+    rmj_quat tm_rot;
+    rmj_vec3 ps;
+    rmj_f32 rs;
+    rmj_aabb sa;
+    rmj_f32 best_pen;
+    rmj_vec3 best_n;
+    rmj_vec3 best_pt;
+} sphere_tri_ctx;
+
+static void sphere_tri_visit(rmj_u32 tri_idx, void* vctx) {
+    sphere_tri_ctx* c = (sphere_tri_ctx*)vctx;
+    rmj_u32 i = tri_idx * 3U;
+    rmj_vec3 v0 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i]]));
+    rmj_vec3 v1 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i + 1U]]));
+    rmj_vec3 v2 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i + 2U]]));
+    rmj_aabb ta = { rmj_v3_min(rmj_v3_min(v0, v1), v2), rmj_v3_max(rmj_v3_max(v0, v1), v2) };
+    if (!rmj_aabb_intersects(c->sa, ta)) return;
+    rmj_vec3 cp = closest_point_on_triangle(c->ps, v0, v1, v2);
+    rmj_vec3 d = rmj_v3_sub(c->ps, cp);
+    rmj_f32 dsq = rmj_v3_len_sq(d);
+    if (dsq < c->rs * c->rs) {
+        rmj_f32 dist = sqrtf(dsq);
+        rmj_f32 p = c->rs - dist;
+        if (p > c->best_pen) {
+            rmj_vec3 tn = rmj_v3_norm_fallback(
+                rmj_v3_cross(rmj_v3_sub(v1, v0), rmj_v3_sub(v2, v0)), rmj_v3(0.0f, 1.0f, 0.0f));
+            c->best_pen = p;
+            c->best_n = (dist > 1e-6f) ? rmj_v3_scale(d, 1.0f / dist) : tn;
+            c->best_pt = cp;
+        }
+    }
+}
+
+static rmj_aabb world_aabb_to_local(rmj_aabb wb, rmj_vec3 tm_pos, rmj_quat tm_rot) {
+    rmj_quat inv_r = rmj_quat_conj(tm_rot);
+    rmj_vec3 corners[8];
+    int idx = 0;
+    for (int sx = 0; sx <= 1; ++sx)
+        for (int sy = 0; sy <= 1; ++sy)
+            for (int sz = 0; sz <= 1; ++sz) {
+                rmj_vec3 p = rmj_v3(sx ? wb.max.x : wb.min.x,
+                                    sy ? wb.max.y : wb.min.y,
+                                    sz ? wb.max.z : wb.min.z);
+                corners[idx++] = rmj_quat_rotate_v3(inv_r, rmj_v3_sub(p, tm_pos));
+            }
+    rmj_aabb lb = { corners[0], corners[0] };
+    for (int i = 1; i < 8; ++i) lb = rmj_aabb_expand_point(lb, corners[i]);
+    return lb;
+}
+
 static bool sphere_vs_trimesh(rmj_vec3 ps, rmj_f32 rs, const rmj_phys_shape_owned* tm,
                               rmj_vec3 tm_pos, rmj_quat tm_rot,
                               rmj_vec3* pt, rmj_vec3* n, rmj_f32* pen) {
     rmj_aabb sa = rmj_aabb_from_center_extents(ps, rmj_v3(rs, rs, rs));
-    rmj_f32 best_pen = 0.0f;
-    rmj_vec3 best_n = rmj_v3(0.0f, 1.0f, 0.0f);
-    rmj_vec3 best_pt = ps;
-    for (rmj_u32 i = 0U; i + 2U < tm->tri_index_count; i += 3U) {
-        rmj_vec3 v0 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i]]));
-        rmj_vec3 v1 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i + 1U]]));
-        rmj_vec3 v2 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i + 2U]]));
-        rmj_aabb ta = { rmj_v3_min(rmj_v3_min(v0, v1), v2), rmj_v3_max(rmj_v3_max(v0, v1), v2) };
-        if (!rmj_aabb_intersects(sa, ta)) continue;
-        rmj_vec3 cp = closest_point_on_triangle(ps, v0, v1, v2);
-        rmj_vec3 d = rmj_v3_sub(ps, cp);
-        rmj_f32 dsq = rmj_v3_len_sq(d);
-        if (dsq < rs * rs) {
-            rmj_f32 dist = sqrtf(dsq);
-            rmj_f32 p = rs - dist;
-            if (p > best_pen) {
-                rmj_vec3 tn = rmj_v3_norm_fallback(
-                    rmj_v3_cross(rmj_v3_sub(v1, v0), rmj_v3_sub(v2, v0)), rmj_v3(0.0f, 1.0f, 0.0f));
-                best_pen = p;
-                best_n = (dist > 1e-6f) ? rmj_v3_scale(d, 1.0f / dist) : tn;
-                best_pt = cp;
-            }
-        }
+    sphere_tri_ctx ctx = { tm, tm_pos, tm_rot, ps, rs, sa, 0.0f, rmj_v3(0.0f, 1.0f, 0.0f), ps };
+    if (tm->tri_bvh.node_count > 0U) {
+        rmj_aabb lb = world_aabb_to_local(sa, tm_pos, tm_rot);
+        rmj_tri_bvh_query_aabb(&tm->tri_bvh, lb, sphere_tri_visit, &ctx);
+    } else {
+        for (rmj_u32 i = 0U; i < tm->tri_index_count / 3U; ++i) sphere_tri_visit(i, &ctx);
     }
-    if (best_pen <= 0.0f) return false;
-    *pt = best_pt; *n = best_n; *pen = best_pen;
+    if (ctx.best_pen <= 0.0f) return false;
+    *pt = ctx.best_pt; *n = ctx.best_n; *pen = ctx.best_pen;
     return true;
 }
 
@@ -783,6 +819,33 @@ static bool tri_vs_obb_sat(rmj_vec3 pb, rmj_quat qb, rmj_vec3 he,
     return true;
 }
 
+typedef struct box_tri_ctx {
+    const rmj_phys_shape_owned* tm;
+    rmj_vec3 tm_pos;
+    rmj_quat tm_rot;
+    rmj_vec3 pa;
+    rmj_quat qa;
+    rmj_vec3 he;
+    rmj_aabb ba;
+    rmj_f32 best_pen;
+    rmj_vec3 best_n;
+    rmj_vec3 best_pt;
+} box_tri_ctx;
+
+static void box_tri_visit(rmj_u32 tri_idx, void* vctx) {
+    box_tri_ctx* c = (box_tri_ctx*)vctx;
+    rmj_u32 i = tri_idx * 3U;
+    rmj_vec3 v0 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i]]));
+    rmj_vec3 v1 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i + 1U]]));
+    rmj_vec3 v2 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i + 2U]]));
+    rmj_aabb ta = { rmj_v3_min(rmj_v3_min(v0, v1), v2), rmj_v3_max(rmj_v3_max(v0, v1), v2) };
+    if (!rmj_aabb_intersects(c->ba, ta)) return;
+    rmj_vec3 tp, tn; rmj_f32 tpen = 0.0f;
+    if (tri_vs_obb_sat(c->pa, c->qa, c->he, v0, v1, v2, &tp, &tn, &tpen) && tpen > c->best_pen) {
+        c->best_pen = tpen; c->best_pt = tp; c->best_n = tn;
+    }
+}
+
 static bool box_vs_trimesh(rmj_vec3 pa, rmj_quat qa, rmj_vec3 he,
                            const rmj_phys_shape_owned* tm, rmj_vec3 tm_pos, rmj_quat tm_rot,
                            rmj_vec3* pt, rmj_vec3* n, rmj_f32* pen) {
@@ -795,22 +858,15 @@ static bool box_vs_trimesh(rmj_vec3 pa, rmj_quat qa, rmj_vec3 he,
     );
     rmj_aabb ba = rmj_aabb_from_center_extents(pa, ext);
 
-    rmj_f32 best_pen = 0.0f;
-    rmj_vec3 best_n = rmj_v3(0.0f, 1.0f, 0.0f);
-    rmj_vec3 best_pt = pa;
-    for (rmj_u32 i = 0U; i + 2U < tm->tri_index_count; i += 3U) {
-        rmj_vec3 v0 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i]]));
-        rmj_vec3 v1 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i + 1U]]));
-        rmj_vec3 v2 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i + 2U]]));
-        rmj_aabb ta = { rmj_v3_min(rmj_v3_min(v0, v1), v2), rmj_v3_max(rmj_v3_max(v0, v1), v2) };
-        if (!rmj_aabb_intersects(ba, ta)) continue;
-        rmj_vec3 tp, tn; rmj_f32 tpen = 0.0f;
-        if (tri_vs_obb_sat(pa, qa, he, v0, v1, v2, &tp, &tn, &tpen) && tpen > best_pen) {
-            best_pen = tpen; best_pt = tp; best_n = tn;
-        }
+    box_tri_ctx ctx = { tm, tm_pos, tm_rot, pa, qa, he, ba, 0.0f, rmj_v3(0.0f, 1.0f, 0.0f), pa };
+    if (tm->tri_bvh.node_count > 0U) {
+        rmj_aabb lb = world_aabb_to_local(ba, tm_pos, tm_rot);
+        rmj_tri_bvh_query_aabb(&tm->tri_bvh, lb, box_tri_visit, &ctx);
+    } else {
+        for (rmj_u32 i = 0U; i < tm->tri_index_count / 3U; ++i) box_tri_visit(i, &ctx);
     }
-    if (best_pen <= 0.0f) return false;
-    *pt = best_pt; *n = best_n; *pen = best_pen;
+    if (ctx.best_pen <= 0.0f) return false;
+    *pt = ctx.best_pt; *n = ctx.best_n; *pen = ctx.best_pen;
     return true;
 }
 
@@ -960,6 +1016,44 @@ static void closest_pts_seg_tri(rmj_vec3 s0, rmj_vec3 s1, rmj_vec3 v0, rmj_vec3 
     *out_s = bs; *out_t = bt;
 }
 
+typedef struct cap_tri_ctx {
+    const rmj_phys_shape_owned* tm;
+    rmj_vec3 tm_pos;
+    rmj_quat tm_rot;
+    rmj_vec3 a0;
+    rmj_vec3 a1;
+    rmj_f32 rad;
+    rmj_aabb ca;
+    rmj_f32 best_pen;
+    rmj_vec3 best_n;
+    rmj_vec3 best_pt;
+} cap_tri_ctx;
+
+static void cap_tri_visit(rmj_u32 tri_idx, void* vctx) {
+    cap_tri_ctx* c = (cap_tri_ctx*)vctx;
+    rmj_u32 i = tri_idx * 3U;
+    rmj_vec3 v0 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i]]));
+    rmj_vec3 v1 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i + 1U]]));
+    rmj_vec3 v2 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i + 2U]]));
+    rmj_aabb ta = { rmj_v3_min(rmj_v3_min(v0, v1), v2), rmj_v3_max(rmj_v3_max(v0, v1), v2) };
+    if (!rmj_aabb_intersects(c->ca, ta)) return;
+    rmj_vec3 ps, tp;
+    closest_pts_seg_tri(c->a0, c->a1, v0, v1, v2, &ps, &tp);
+    rmj_vec3 d = rmj_v3_sub(ps, tp);
+    rmj_f32 dsq = rmj_v3_len_sq(d);
+    if (dsq < c->rad * c->rad) {
+        rmj_f32 dist = sqrtf(dsq);
+        rmj_f32 p = c->rad - dist;
+        if (p > c->best_pen) {
+            rmj_vec3 tn = rmj_v3_norm_fallback(
+                rmj_v3_cross(rmj_v3_sub(v1, v0), rmj_v3_sub(v2, v0)), rmj_v3(0.0f, 1.0f, 0.0f));
+            c->best_pen = p;
+            c->best_n = (dist > 1e-6f) ? rmj_v3_scale(d, 1.0f / dist) : tn;
+            c->best_pt = tp;
+        }
+    }
+}
+
 static bool capsule_vs_trimesh(rmj_vec3 cp, rmj_quat cq, rmj_f32 rad, rmj_f32 hh,
                                const rmj_phys_shape_owned* tm, rmj_vec3 tm_pos, rmj_quat tm_rot,
                                rmj_vec3* pt, rmj_vec3* n, rmj_f32* pen) {
@@ -968,33 +1062,15 @@ static bool capsule_vs_trimesh(rmj_vec3 cp, rmj_quat cq, rmj_f32 rad, rmj_f32 hh
     rmj_vec3 r = rmj_v3(rad, rad, rad);
     rmj_aabb ca = { rmj_v3_sub(rmj_v3_min(a0, a1), r), rmj_v3_add(rmj_v3_max(a0, a1), r) };
 
-    rmj_f32 best_pen = 0.0f;
-    rmj_vec3 best_n = rmj_v3(0.0f, 1.0f, 0.0f);
-    rmj_vec3 best_pt = cp;
-    for (rmj_u32 i = 0U; i + 2U < tm->tri_index_count; i += 3U) {
-        rmj_vec3 v0 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i]]));
-        rmj_vec3 v1 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i + 1U]]));
-        rmj_vec3 v2 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i + 2U]]));
-        rmj_aabb ta = { rmj_v3_min(rmj_v3_min(v0, v1), v2), rmj_v3_max(rmj_v3_max(v0, v1), v2) };
-        if (!rmj_aabb_intersects(ca, ta)) continue;
-        rmj_vec3 ps, tp;
-        closest_pts_seg_tri(a0, a1, v0, v1, v2, &ps, &tp);
-        rmj_vec3 d = rmj_v3_sub(ps, tp);
-        rmj_f32 dsq = rmj_v3_len_sq(d);
-        if (dsq < rad * rad) {
-            rmj_f32 dist = sqrtf(dsq);
-            rmj_f32 p = rad - dist;
-            if (p > best_pen) {
-                rmj_vec3 tn = rmj_v3_norm_fallback(
-                    rmj_v3_cross(rmj_v3_sub(v1, v0), rmj_v3_sub(v2, v0)), rmj_v3(0.0f, 1.0f, 0.0f));
-                best_pen = p;
-                best_n = (dist > 1e-6f) ? rmj_v3_scale(d, 1.0f / dist) : tn;
-                best_pt = tp;
-            }
-        }
+    cap_tri_ctx ctx = { tm, tm_pos, tm_rot, a0, a1, rad, ca, 0.0f, rmj_v3(0.0f, 1.0f, 0.0f), cp };
+    if (tm->tri_bvh.node_count > 0U) {
+        rmj_aabb lb = world_aabb_to_local(ca, tm_pos, tm_rot);
+        rmj_tri_bvh_query_aabb(&tm->tri_bvh, lb, cap_tri_visit, &ctx);
+    } else {
+        for (rmj_u32 i = 0U; i < tm->tri_index_count / 3U; ++i) cap_tri_visit(i, &ctx);
     }
-    if (best_pen <= 0.0f) return false;
-    *pt = best_pt; *n = best_n; *pen = best_pen;
+    if (ctx.best_pen <= 0.0f) return false;
+    *pt = ctx.best_pt; *n = ctx.best_n; *pen = ctx.best_pen;
     return true;
 }
 
@@ -1326,29 +1402,46 @@ static bool convex_vs_hf(const rmj_phys_shape_owned* cv, rmj_vec3 cpos, rmj_quat
     return true;
 }
 
+typedef struct convex_tri_ctx {
+    const rmj_phys_shape_owned* tm;
+    rmj_vec3 tm_pos;
+    rmj_quat tm_rot;
+    rmj_aabb ca;
+    gjk_shape sa;
+    rmj_f32 best_pen;
+    rmj_vec3 best_n;
+    rmj_vec3 best_pt;
+} convex_tri_ctx;
+
+static void convex_tri_visit(rmj_u32 tri_idx, void* vctx) {
+    convex_tri_ctx* c = (convex_tri_ctx*)vctx;
+    rmj_u32 i = tri_idx * 3U;
+    rmj_vec3 v0 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i]]));
+    rmj_vec3 v1 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i + 1U]]));
+    rmj_vec3 v2 = rmj_v3_add(c->tm_pos, rmj_quat_rotate_v3(c->tm_rot, c->tm->tri_verts[c->tm->tri_indices[i + 2U]]));
+    rmj_aabb ta = { rmj_v3_min(rmj_v3_min(v0, v1), v2), rmj_v3_max(rmj_v3_max(v0, v1), v2) };
+    if (!rmj_aabb_intersects(c->ca, ta)) return;
+    gjk_shape sb = { NULL, rmj_v3_scale(rmj_v3_add(rmj_v3_add(v0, v1), v2), 1.0f / 3.0f), rmj_quat_id(), { v0, v1, v2 } };
+    rmj_vec3 tp, tn; rmj_f32 tpen = 0.0f;
+    if (gjk_epa_collide(&c->sa, &sb, &tp, &tn, &tpen) && tpen > c->best_pen) {
+        c->best_pen = tpen; c->best_pt = tp; c->best_n = tn;
+    }
+}
+
 static bool convex_vs_trimesh(const rmj_phys_shape_owned* cv, rmj_vec3 cpos, rmj_quat crot,
                               const rmj_phys_shape_owned* tm, rmj_vec3 tm_pos, rmj_quat tm_rot,
                               rmj_vec3* pt, rmj_vec3* n, rmj_f32* pen) {
     rmj_aabb ca = rmj_aabb_transform(cv->local_bounds, rmj_mat4_from_trs(cpos, crot, rmj_v3(1, 1, 1)));
     gjk_shape sa = { cv, cpos, crot, { { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f } } };
-    rmj_f32 best_pen = 0.0f;
-    rmj_vec3 best_n = rmj_v3(0.0f, 1.0f, 0.0f);
-    rmj_vec3 best_pt = cpos;
-
-    for (rmj_u32 i = 0U; i + 2U < tm->tri_index_count; i += 3U) {
-        rmj_vec3 v0 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i]]));
-        rmj_vec3 v1 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i + 1U]]));
-        rmj_vec3 v2 = rmj_v3_add(tm_pos, rmj_quat_rotate_v3(tm_rot, tm->tri_verts[tm->tri_indices[i + 2U]]));
-        rmj_aabb ta = { rmj_v3_min(rmj_v3_min(v0, v1), v2), rmj_v3_max(rmj_v3_max(v0, v1), v2) };
-        if (!rmj_aabb_intersects(ca, ta)) continue;
-        gjk_shape sb = { NULL, rmj_v3_scale(rmj_v3_add(rmj_v3_add(v0, v1), v2), 1.0f / 3.0f), rmj_quat_id(), { v0, v1, v2 } };
-        rmj_vec3 tp, tn; rmj_f32 tpen = 0.0f;
-        if (gjk_epa_collide(&sa, &sb, &tp, &tn, &tpen) && tpen > best_pen) {
-            best_pen = tpen; best_pt = tp; best_n = tn;
-        }
+    convex_tri_ctx ctx = { tm, tm_pos, tm_rot, ca, sa, 0.0f, rmj_v3(0.0f, 1.0f, 0.0f), cpos };
+    if (tm->tri_bvh.node_count > 0U) {
+        rmj_aabb lb = world_aabb_to_local(ca, tm_pos, tm_rot);
+        rmj_tri_bvh_query_aabb(&tm->tri_bvh, lb, convex_tri_visit, &ctx);
+    } else {
+        for (rmj_u32 i = 0U; i < tm->tri_index_count / 3U; ++i) convex_tri_visit(i, &ctx);
     }
-    if (best_pen <= 0.0f) return false;
-    *pt = best_pt; *n = best_n; *pen = best_pen;
+    if (ctx.best_pen <= 0.0f) return false;
+    *pt = ctx.best_pt; *n = ctx.best_n; *pen = ctx.best_pen;
     return true;
 }
 
@@ -1689,6 +1782,30 @@ static bool raycast_hf_dda_local(const rmj_phys_shape_owned* hf, rmj_vec3 ro, rm
     return true;
 }
 
+typedef struct ray_tri_ctx {
+    const rmj_phys_shape_owned* leaf;
+    rmj_ray local_ray;
+    bool hit;
+    rmj_f32 best_t;
+    rmj_vec3 best_ln;
+} ray_tri_ctx;
+
+static void ray_tri_visit_fn(rmj_u32 tri_idx, void* vctx) {
+    ray_tri_ctx* c = (ray_tri_ctx*)vctx;
+    rmj_u32 i = tri_idx * 3U;
+    rmj_vec3 v0 = c->leaf->tri_verts[c->leaf->tri_indices[i]];
+    rmj_vec3 v1 = c->leaf->tri_verts[c->leaf->tri_indices[i + 1U]];
+    rmj_vec3 v2 = c->leaf->tri_verts[c->leaf->tri_indices[i + 2U]];
+    rmj_f32 t = 0.0f, u = 0.0f, v = 0.0f;
+    if (rmj_ray_intersect_triangle(c->local_ray, v0, v1, v2, c->best_t, &t, &u, &v)) {
+        c->hit = true;
+        c->best_t = t;
+        rmj_vec3 tn = rmj_v3_norm_fallback(
+            rmj_v3_cross(rmj_v3_sub(v1, v0), rmj_v3_sub(v2, v0)), rmj_v3(0.0f, 1.0f, 0.0f));
+        c->best_ln = (rmj_v3_dot(c->local_ray.dir, tn) <= 0.0f) ? tn : rmj_v3_neg(tn);
+    }
+}
+
 static bool raycast_leaf(const rmj_phys_body* b, const rmj_phys_shape_owned* leaf,
                          rmj_vec3 origin, rmj_vec3 dir, rmj_f32 max_dist,
                          rmj_f32* out_t, rmj_vec3* out_normal) {
@@ -1773,21 +1890,17 @@ static bool raycast_leaf(const rmj_phys_body* b, const rmj_phys_shape_owned* lea
             return true;
         }
         case RMJ_PHYS_SHAPE_TRI_MESH: {
-            bool hit = false; rmj_f32 best_t = max_dist; rmj_vec3 best_n = rmj_v3(0, 1, 0);
-            for (rmj_u32 i = 0U; i + 2U < leaf->tri_index_count; i += 3U) {
-                rmj_vec3 v0 = rmj_v3_add(wp, rmj_quat_rotate_v3(wr, leaf->tri_verts[leaf->tri_indices[i]]));
-                rmj_vec3 v1 = rmj_v3_add(wp, rmj_quat_rotate_v3(wr, leaf->tri_verts[leaf->tri_indices[i + 1U]]));
-                rmj_vec3 v2 = rmj_v3_add(wp, rmj_quat_rotate_v3(wr, leaf->tri_verts[leaf->tri_indices[i + 2U]]));
-                rmj_f32 t = 0.0f, u = 0.0f, v = 0.0f;
-                if (rmj_ray_intersect_triangle(r, v0, v1, v2, best_t, &t, &u, &v)) {
-                    hit = true; best_t = t;
-                    rmj_vec3 tn = rmj_v3_norm_fallback(
-                        rmj_v3_cross(rmj_v3_sub(v1, v0), rmj_v3_sub(v2, v0)), rmj_v3(0, 1, 0));
-                    best_n = (rmj_v3_dot(dir, tn) <= 0.0f) ? tn : rmj_v3_neg(tn);
-                }
+            rmj_vec3 lo = rmj_quat_rotate_v3(inv_r, rmj_v3_sub(origin, wp));
+            rmj_vec3 ld = rmj_quat_rotate_v3(inv_r, dir);
+            ray_tri_ctx ctx = { leaf, { lo, ld }, false, max_dist, rmj_v3(0.0f, 1.0f, 0.0f) };
+            if (leaf->tri_bvh.node_count > 0U) {
+                rmj_tri_bvh_query_ray(&leaf->tri_bvh, ctx.local_ray, max_dist, ray_tri_visit_fn, &ctx);
+            } else {
+                for (rmj_u32 i = 0U; i < leaf->tri_index_count / 3U; ++i) ray_tri_visit_fn(i, &ctx);
             }
-            if (!hit) return false;
-            *out_t = best_t; *out_normal = best_n;
+            if (!ctx.hit) return false;
+            *out_t = ctx.best_t;
+            *out_normal = rmj_quat_rotate_v3(wr, ctx.best_ln);
             return true;
         }
         case RMJ_PHYS_SHAPE_COMPOUND:

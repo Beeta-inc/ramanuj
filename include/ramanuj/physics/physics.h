@@ -31,9 +31,11 @@ extern "C" {
 typedef struct rmj_physics_world rmj_physics_world;
 typedef struct rmj_phys_body_h { rmj_handle handle; } rmj_phys_body_h;
 typedef struct rmj_phys_vehicle_h { rmj_handle handle; } rmj_phys_vehicle_h;
+typedef struct rmj_phys_joint_h { rmj_handle handle; } rmj_phys_joint_h;
 
 #define RMJ_PHYS_BODY_INVALID    ((rmj_phys_body_h){ RMJ_HANDLE_INVALID })
 #define RMJ_PHYS_VEHICLE_INVALID ((rmj_phys_vehicle_h){ RMJ_HANDLE_INVALID })
+#define RMJ_PHYS_JOINT_INVALID   ((rmj_phys_joint_h){ RMJ_HANDLE_INVALID })
 
 #define RMJ_PHYS_LAYER_ALL       0xFFFFFFFFU
 #define RMJ_PHYS_LAYER_DEFAULT   (1U << 0)
@@ -329,6 +331,29 @@ RMJ_API rmj_result rmj_ecs_register_physics_component(rmj_ecs_world* ecs, rmj_co
 RMJ_API rmj_comp_id rmj_ecs_physics_comp_id(const rmj_ecs_world* ecs);
 RMJ_API rmj_result rmj_physics_sync_static_from_ecs(rmj_physics_world* world, rmj_ecs_world* ecs);
 RMJ_API rmj_result rmj_physics_sync_to_ecs(const rmj_physics_world* world, rmj_ecs_world* ecs);
+
+/* Joints / Constraints (foundation for ragdolls, chains, doors, swinging props) */
+typedef enum rmj_phys_joint_type {
+    RMJ_PHYS_JOINT_DISTANCE = 0,
+    RMJ_PHYS_JOINT_BALL_SOCKET
+} rmj_phys_joint_type;
+
+typedef struct rmj_phys_joint_desc {
+    rmj_u32 struct_size;
+    rmj_u32 version;
+    rmj_phys_joint_type type;
+    rmj_phys_body_h body_a;
+    rmj_phys_body_h body_b;
+    rmj_vec3 local_anchor_a;
+    rmj_vec3 local_anchor_b;
+    rmj_f32 distance;     /* RMJ_PHYS_JOINT_DISTANCE: target length (<0 uses initial distance) */
+    rmj_f32 stiffness;    /* [0..1] Baumgarte position stabilization factor (0 defaults to 0.2) */
+    bool collide_connected;
+} rmj_phys_joint_desc;
+
+RMJ_API rmj_result rmj_physics_joint_create(rmj_physics_world* world, const rmj_phys_joint_desc* desc,
+                                            rmj_phys_joint_h* out_joint);
+RMJ_API rmj_result rmj_physics_joint_destroy(rmj_physics_world* world, rmj_phys_joint_h joint);
 
 /* Heightfield helper shared by terrain/collision/tests */
 RMJ_API bool rmj_phys_sample_heightfield(

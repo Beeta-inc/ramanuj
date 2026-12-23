@@ -176,6 +176,7 @@ set_target_properties(rmj_assets PROPERTIES
 
 # Physics Service & native deterministic C11 backend (ADR-005)
 add_library(rmj_physics ${RMJ_LIB_TYPE}
+    src/physics/bvh.c
     src/physics/narrowphase.c
     src/physics/physics.c
 )
