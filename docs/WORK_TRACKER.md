@@ -9,7 +9,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 | Track | Scope | Completed | Status |
 |---|---|---|---|
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
-| **Track 1** | Foundation Runtime (`v0.1`) | 4 / 11 | In Progress |
+| **Track 1** | Foundation Runtime (`v0.1`) | 6 / 11 | In Progress |
 | **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 0 / 7 | Pending |
 | **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | Pending |
 
@@ -44,12 +44,12 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 - [x] **T1.4 — Job System & Event Bus (`06`)**
   - Deliverables: `rmj_jobs` library target (`include/ramanuj/jobs/jobs.h`, `src/jobs/jobs.c`, `include/ramanuj/jobs/events.h`, `src/jobs/events.c`, `tests/test_jobs.c`) — configurable worker pool, generation-checked fences, DAG dependency edges, parallel-for dispatch, cancellation, caller-thread pumping, telemetry, and phase-delivered re-entrant event bus
   - Gate: CTest `jobs.unit` passes on `dev`, `clang`, `asan`, `tsan`, `release` with zero leaks, zero UB, zero data races
-- [ ] **T1.5 — Runtime Lifecycle & Fixed-Step Frame Scheduler (`07`)**
-  - Deliverables: Reverse-order unwind initialization/shutdown, bounded fixed-timestep accumulator, interpolation `alpha`, headless mode (`no window / no GPU`), frame telemetry
-  - Gate: Headless runtime runs deterministic tick loop cleanly with zero GPU initialization
-- [ ] **T1.6 — Sparse-Set ECS & Transform Hierarchy (`05`, `ADR-004`)**
-  - Deliverables: Generation-checked entity registry, sparse-set component pools, deferred structural command buffers, read/write query declarations, local/world transform propagation with dirty flags
-  - Gate: Structural mutation, stale entity ID, hierarchy, and parallel-read tests pass under ASan/TSan
+- [x] **T1.5 — Runtime Lifecycle & Fixed-Step Frame Scheduler (`07`)**
+  - Deliverables: `rmj_runtime` library target (`include/ramanuj/runtime/runtime.h`, `src/runtime/runtime.c`, `tests/test_runtime.c`) — reverse-order unwind init/teardown, bounded fixed-timestep accumulator, dropped/clamped time telemetry, interpolation `alpha`, priority-ordered phases, headless mode with zero GPU, frame arena reset
+  - Gate: CTest `runtime.unit` passes on `dev`, `clang`, `asan`, `tsan`, `release`
+- [x] **T1.6 — Sparse-Set ECS & Transform Hierarchy (`05`, `ADR-004`)**
+  - Deliverables: `rmj_ecs` library target (`include/ramanuj/ecs/ecs.h`, `src/ecs/ecs.c`, `include/ramanuj/ecs/transform.h`, `src/ecs/transform.c`, `tests/test_ecs.c`) — generation-checked entities, sparse-set component pools with lifecycle hooks & tag components, query read/write conflict validation, deferred command buffer with size checks, iterative depth-ordered transform propagation with cycle rejection & safe orphan detach
+  - Gate: CTest `ecs.unit` passes on `dev`, `clang`, `asan`, `tsan`, `release`
 - [ ] **T1.7 — Reflection, Project Format & Versioned Serialization (`10`)**
   - Deliverables: Minimal C type/field reflection registry, `.rmjproj` metadata format, versioned binary codec (magic, version, endianness, bounds checks, explicit migration/rejection errors)
   - Gate: Round-trip + malformed/truncated/oversized/old-version fuzz regression tests pass

@@ -106,6 +106,39 @@ set_target_properties(rmj_jobs PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Runtime model: rmj_ecs (sparse-set ECS & transform hierarchy)
+add_library(rmj_ecs ${RMJ_LIB_TYPE}
+    src/ecs/ecs.c
+    src/ecs/transform.c
+)
+add_library(ramanuj::ecs ALIAS rmj_ecs)
+
+target_link_libraries(rmj_ecs
+    PUBLIC
+        ramanuj::core
+)
+set_target_properties(rmj_ecs PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
+# Headless runtime lifecycle & fixed-step frame scheduler
+add_library(rmj_runtime ${RMJ_LIB_TYPE}
+    src/runtime/runtime.c
+)
+add_library(ramanuj::runtime ALIAS rmj_runtime)
+
+target_link_libraries(rmj_runtime
+    PUBLIC
+        ramanuj::core
+        ramanuj::jobs
+        ramanuj::ecs
+)
+set_target_properties(rmj_runtime PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(rmj_test_core tests/test_core.c)
@@ -125,4 +158,18 @@ if(BUILD_TESTING)
     add_executable(rmj_test_jobs tests/test_jobs.c)
     target_link_libraries(rmj_test_jobs PRIVATE ramanuj::jobs)
     add_test(NAME jobs.unit COMMAND rmj_test_jobs)
+
+    add_executable(rmj_test_ecs tests/test_ecs.c)
+    target_link_libraries(rmj_test_ecs PRIVATE ramanuj::ecs)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_ecs PRIVATE m)
+    endif()
+    add_test(NAME ecs.unit COMMAND rmj_test_ecs)
+
+    add_executable(rmj_test_runtime tests/test_runtime.c)
+    target_link_libraries(rmj_test_runtime PRIVATE ramanuj::runtime)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_runtime PRIVATE m)
+    endif()
+    add_test(NAME runtime.unit COMMAND rmj_test_runtime)
 endif()
