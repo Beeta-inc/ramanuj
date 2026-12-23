@@ -1,0 +1,435 @@
+#include "ramanuj/core/alloc.h"
+#include "ramanuj/core/log.h"
+#include "ramanuj/core/platform.h"
+
+#include <string.h>
+
+typedef struct rmj_mem_state {
+    rmj_mutex lock;
+    bool initialized;
+    rmj_mem_stats stats;
+} rmj_mem_state;
+
+static rmj_mem_state g_mem;
+
+static const char* const g_class_names[RMJ_ALLOC_CLASS_COUNT] = {
+    "system",
+    "persistent",
+    "arena",
+    "frame",
+    "scratch",
+    "pool",
+    "asset",
+    "streaming"
+};
+
+static const char* const g_tag_names[RMJ_MEM_TAG_COUNT] = {
+    "core",
+    "jobs",
+    "events",
+    "ecs",
+    "assets",
+    "serialization",
+    "world",
+    "physics",
+    "animation",
+    "ai",
+    "render",
+    "audio",
+    "vfx",
+    "ui",
+    "script",
+    "network",
+    "editor",
+    "test"
+};
+
+const char* rmj_alloc_class_name(rmj_alloc_class cls) {
+    if ((rmj_u32)cls >= (rmj_u32)RMJ_ALLOC_CLASS_COUNT) return "unknown";
+    return g_class_names[cls];
+}
+
+const char* rmj_mem_tag_name(rmj_mem_tag tag) {
+    if ((rmj_u32)tag >= (rmj_u32)RMJ_MEM_TAG_COUNT) return "unknown";
+    return g_tag_names[tag];
+}
+
+static bool rmj_valid_class_tag(rmj_alloc_class cls, rmj_mem_tag tag) {
+    return ((rmj_u32)cls < (rmj_u32)RMJ_ALLOC_CLASS_COUNT) &&
+           ((rmj_u32)tag < (rmj_u32)RMJ_MEM_TAG_COUNT);
+}
+
+static void* rmj_default_alloc_cb(
+    void* user_data,
+    rmj_usize size,
+    rmj_usize alignment,
+    rmj_alloc_class cls,
+    rmj_mem_tag tag
+) {
+    (void)user_data;
+    if (size == 0U || !RMJ_IS_POW2(alignment) || !rmj_valid_class_tag(cls, tag)) {
+        return NULL;
+    }
+
+    if (g_mem.initialized) {
+        rmj_mutex_lock(&g_mem.lock);
+        rmj_mem_bucket_stats* tb = &g_mem.stats.by_tag[tag];
+        if (tb->budget_bytes > 0U &&
+            ((rmj_u64)size > tb->budget_bytes || tb->live_bytes > tb->budget_bytes - (rmj_u64)size)) {
+            tb->budget_rejects++;
+            rmj_mutex_unlock(&g_mem.lock);
+            return NULL;
+        }
+        rmj_mutex_unlock(&g_mem.lock);
+    }
+
+    rmj_usize eff_align = alignment < sizeof(void*) ? sizeof(void*) : alignment;
+    void* ptr = rmj_platform_aligned_alloc(size, eff_align);
+    if (!ptr) return NULL;
+
+    if (g_mem.initialized) {
+        rmj_mutex_lock(&g_mem.lock);
+        g_mem.stats.total_live_bytes += (rmj_u64)size;
+        g_mem.stats.total_alloc_count++;
+        if (g_mem.stats.total_live_bytes > g_mem.stats.total_peak_bytes) {
+            g_mem.stats.total_peak_bytes = g_mem.stats.total_live_bytes;
+        }
+
+        rmj_mem_bucket_stats* cb = &g_mem.stats.by_class[cls];
+        cb->live_bytes += (rmj_u64)size;
+        cb->alloc_count++;
+        if (cb->live_bytes > cb->peak_bytes) cb->peak_bytes = cb->live_bytes;
+
+        rmj_mem_bucket_stats* tb = &g_mem.stats.by_tag[tag];
+        tb->live_bytes += (rmj_u64)size;
+        tb->alloc_count++;
+        if (tb->live_bytes > tb->peak_bytes) tb->peak_bytes = tb->live_bytes;
+        rmj_mutex_unlock(&g_mem.lock);
+    }
+    return ptr;
+}
+
+static void rmj_default_free_cb(
+    void* user_data,
+    void* ptr,
+    rmj_usize size,
+    rmj_alloc_class cls,
+    rmj_mem_tag tag
+) {
+    (void)user_data;
+    if (!ptr) return;
+
+    rmj_platform_aligned_free(ptr);
+
+    if (g_mem.initialized && rmj_valid_class_tag(cls, tag)) {
+        rmj_mutex_lock(&g_mem.lock);
+        if (g_mem.stats.total_live_bytes >= (rmj_u64)size) {
+            g_mem.stats.total_live_bytes -= (rmj_u64)size;
+        }
+        g_mem.stats.total_free_count++;
+
+        rmj_mem_bucket_stats* cb = &g_mem.stats.by_class[cls];
+        if (cb->live_bytes >= (rmj_u64)size) cb->live_bytes -= (rmj_u64)size;
+        cb->free_count++;
+
+        rmj_mem_bucket_stats* tb = &g_mem.stats.by_tag[tag];
+        if (tb->live_bytes >= (rmj_u64)size) tb->live_bytes -= (rmj_u64)size;
+        tb->free_count++;
+        rmj_mutex_unlock(&g_mem.lock);
+    }
+}
+
+static void* rmj_default_realloc_cb(
+    void* user_data,
+    void* ptr,
+    rmj_usize old_size,
+    rmj_usize new_size,
+    rmj_usize alignment,
+    rmj_alloc_class cls,
+    rmj_mem_tag tag
+) {
+    if (!ptr) {
+        return rmj_default_alloc_cb(user_data, new_size, alignment, cls, tag);
+    }
+    if (new_size == 0U) {
+        rmj_default_free_cb(user_data, ptr, old_size, cls, tag);
+        return NULL;
+    }
+    void* next = rmj_default_alloc_cb(user_data, new_size, alignment, cls, tag);
+    if (!next) return NULL;
+    rmj_usize copy_bytes = RMJ_MIN(old_size, new_size);
+    if (copy_bytes > 0U) {
+        memcpy(next, ptr, copy_bytes);
+    }
+    rmj_default_free_cb(user_data, ptr, old_size, cls, tag);
+    return next;
+}
+
+static const rmj_allocator g_default_allocator = {
+    .alloc = rmj_default_alloc_cb,
+    .realloc = rmj_default_realloc_cb,
+    .free = rmj_default_free_cb,
+    .user_data = NULL
+};
+
+rmj_result rmj_memory_init(void) {
+    if (g_mem.initialized) return RMJ_OK;
+    memset(&g_mem, 0, sizeof(g_mem));
+    rmj_result r = rmj_mutex_init(&g_mem.lock);
+    if (!rmj_result_is_ok(r)) return r;
+    g_mem.initialized = true;
+    return RMJ_OK;
+}
+
+void rmj_memory_shutdown(void) {
+    if (!g_mem.initialized) return;
+    (void)rmj_memory_check_leaks(true);
+    g_mem.initialized = false;
+    rmj_mutex_destroy(&g_mem.lock);
+}
+
+const rmj_allocator* rmj_memory_default_allocator(void) {
+    return &g_default_allocator;
+}
+
+rmj_result rmj_memory_set_tag_budget(rmj_mem_tag tag, rmj_u64 budget_bytes) {
+    if (!g_mem.initialized) return RMJ_ERR_INVALID_STATE;
+    if ((rmj_u32)tag >= (rmj_u32)RMJ_MEM_TAG_COUNT) return RMJ_ERR_INVALID_ARG;
+    rmj_mutex_lock(&g_mem.lock);
+    g_mem.stats.by_tag[tag].budget_bytes = budget_bytes;
+    rmj_mutex_unlock(&g_mem.lock);
+    return RMJ_OK;
+}
+
+void rmj_memory_get_stats(rmj_mem_stats* out_stats) {
+    if (!out_stats) return;
+    if (!g_mem.initialized) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        return;
+    }
+    rmj_mutex_lock(&g_mem.lock);
+    *out_stats = g_mem.stats;
+    rmj_mutex_unlock(&g_mem.lock);
+}
+
+rmj_u64 rmj_memory_check_leaks(bool log_leaks) {
+    if (!g_mem.initialized) return 0U;
+    rmj_u64 leaks = 0U;
+    rmj_mutex_lock(&g_mem.lock);
+    if (g_mem.stats.total_alloc_count > g_mem.stats.total_free_count) {
+        leaks = g_mem.stats.total_alloc_count - g_mem.stats.total_free_count;
+    }
+    rmj_mem_stats snap = g_mem.stats;
+    rmj_mutex_unlock(&g_mem.lock);
+
+    if (log_leaks && leaks > 0U) {
+        RMJ_LOGE("memory", "Detected %llu leaked allocations (%llu bytes live)",
+                 (unsigned long long)leaks, (unsigned long long)snap.total_live_bytes);
+        for (rmj_u32 i = 0U; i < (rmj_u32)RMJ_MEM_TAG_COUNT; ++i) {
+            const rmj_mem_bucket_stats* b = &snap.by_tag[i];
+            if (b->live_bytes > 0U || b->alloc_count != b->free_count) {
+                RMJ_LOGE("memory", "  tag[%s]: %llu live bytes (%llu allocs / %llu frees)",
+                         g_tag_names[i],
+                         (unsigned long long)b->live_bytes,
+                         (unsigned long long)b->alloc_count,
+                         (unsigned long long)b->free_count);
+            }
+        }
+    }
+    return leaks;
+}
+
+void* rmj_alloc_aligned(
+    const rmj_allocator* a,
+    rmj_usize size,
+    rmj_usize alignment,
+    rmj_alloc_class cls,
+    rmj_mem_tag tag
+) {
+    const rmj_allocator* eff = a ? a : &g_default_allocator;
+    if (!eff->alloc) return NULL;
+    return eff->alloc(eff->user_data, size, alignment, cls, tag);
+}
+
+void* rmj_realloc_aligned(
+    const rmj_allocator* a,
+    void* ptr,
+    rmj_usize old_size,
+    rmj_usize new_size,
+    rmj_usize alignment,
+    rmj_alloc_class cls,
+    rmj_mem_tag tag
+) {
+    const rmj_allocator* eff = a ? a : &g_default_allocator;
+    if (!eff->realloc) return NULL;
+    return eff->realloc(eff->user_data, ptr, old_size, new_size, alignment, cls, tag);
+}
+
+void rmj_free_aligned(
+    const rmj_allocator* a,
+    void* ptr,
+    rmj_usize size,
+    rmj_alloc_class cls,
+    rmj_mem_tag tag
+) {
+    if (!ptr) return;
+    const rmj_allocator* eff = a ? a : &g_default_allocator;
+    if (!eff->free) return;
+    eff->free(eff->user_data, ptr, size, cls, tag);
+}
+
+/* ============================================================================
+ * Linear Arena Allocator
+ * ============================================================================ */
+
+rmj_result rmj_arena_init(rmj_arena* arena, const rmj_arena_desc* desc) {
+    if (!arena || !desc || desc->struct_size < sizeof(rmj_arena_desc) || desc->capacity == 0U) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (!rmj_valid_class_tag(desc->cls, desc->tag)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    memset(arena, 0, sizeof(*arena));
+    const rmj_allocator* parent = desc->parent ? desc->parent : &g_default_allocator;
+    rmj_u8* base = (rmj_u8*)rmj_alloc_aligned(parent, desc->capacity, 64U, desc->cls, desc->tag);
+    if (!base) return RMJ_ERR_OUT_OF_MEMORY;
+
+    arena->parent = parent;
+    arena->base = base;
+    arena->capacity = desc->capacity;
+    arena->offset = 0U;
+    arena->peak = 0U;
+    arena->cls = desc->cls;
+    arena->tag = desc->tag;
+    return RMJ_OK;
+}
+
+void rmj_arena_destroy(rmj_arena* arena) {
+    if (!arena) return;
+    if (arena->base) {
+        rmj_free_aligned(arena->parent, arena->base, arena->capacity, arena->cls, arena->tag);
+    }
+    memset(arena, 0, sizeof(*arena));
+}
+
+void* rmj_arena_alloc(rmj_arena* arena, rmj_usize size, rmj_usize alignment) {
+    if (!arena || !arena->base || size == 0U || !RMJ_IS_POW2(alignment)) {
+        return NULL;
+    }
+    rmj_usize aligned = RMJ_ALIGN_UP(arena->offset, alignment);
+    if (aligned < arena->offset || aligned > arena->capacity || size > arena->capacity - aligned) {
+        return NULL;
+    }
+    void* ptr = arena->base + aligned;
+    arena->offset = aligned + size;
+    if (arena->offset > arena->peak) arena->peak = arena->offset;
+    return ptr;
+}
+
+void rmj_arena_reset(rmj_arena* arena) {
+    if (!arena) return;
+    arena->offset = 0U;
+}
+
+rmj_arena_mark rmj_arena_mark_get(const rmj_arena* arena) {
+    rmj_arena_mark m = { arena ? arena->offset : 0U };
+    return m;
+}
+
+void rmj_arena_rewind(rmj_arena* arena, rmj_arena_mark mark) {
+    if (!arena) return;
+    if (mark.offset <= arena->offset) {
+        arena->offset = mark.offset;
+    }
+}
+
+/* ============================================================================
+ * O(1) Fixed-Size Slot Pool Allocator
+ * ============================================================================ */
+
+rmj_result rmj_pool_init(rmj_pool* pool, const rmj_pool_desc* desc) {
+    if (!pool || !desc || desc->struct_size < sizeof(rmj_pool_desc) ||
+        desc->block_size == 0U || desc->capacity == 0U) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (!rmj_valid_class_tag(desc->cls, desc->tag)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    rmj_usize align = desc->block_align ? desc->block_align : 16U;
+    if (!RMJ_IS_POW2(align)) return RMJ_ERR_INVALID_ARG;
+    if (align < sizeof(void*)) align = sizeof(void*);
+
+    rmj_usize stride = RMJ_ALIGN_UP(desc->block_size, align);
+    if (stride == 0U || (rmj_usize)desc->capacity > SIZE_MAX / stride) {
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    rmj_usize data_bytes = stride * (rmj_usize)desc->capacity;
+    rmj_usize free_bytes = sizeof(rmj_u32) * (rmj_usize)desc->capacity;
+
+    memset(pool, 0, sizeof(*pool));
+    const rmj_allocator* parent = desc->parent ? desc->parent : &g_default_allocator;
+    rmj_u8* base = (rmj_u8*)rmj_alloc_aligned(parent, data_bytes, align, desc->cls, desc->tag);
+    if (!base) return RMJ_ERR_OUT_OF_MEMORY;
+    rmj_u32* fstack = (rmj_u32*)rmj_alloc_aligned(parent, free_bytes, _Alignof(rmj_u32), desc->cls, desc->tag);
+    if (!fstack) {
+        rmj_free_aligned(parent, base, data_bytes, desc->cls, desc->tag);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+
+    for (rmj_u32 i = 0U; i < desc->capacity; ++i) {
+        fstack[i] = desc->capacity - 1U - i;
+    }
+
+    pool->parent = parent;
+    pool->base = base;
+    pool->free_stack = fstack;
+    pool->block_size = stride;
+    pool->block_align = align;
+    pool->capacity = desc->capacity;
+    pool->free_top = desc->capacity;
+    pool->cls = desc->cls;
+    pool->tag = desc->tag;
+    return RMJ_OK;
+}
+
+void rmj_pool_destroy(rmj_pool* pool) {
+    if (!pool) return;
+    if (pool->base) {
+        rmj_free_aligned(pool->parent, pool->base, pool->block_size * (rmj_usize)pool->capacity, pool->cls, pool->tag);
+    }
+    if (pool->free_stack) {
+        rmj_free_aligned(pool->parent, pool->free_stack, sizeof(rmj_u32) * (rmj_usize)pool->capacity, pool->cls, pool->tag);
+    }
+    memset(pool, 0, sizeof(*pool));
+}
+
+void* rmj_pool_alloc(rmj_pool* pool) {
+    if (!pool || !pool->base || pool->free_top == 0U) return NULL;
+    rmj_u32 slot = pool->free_stack[--pool->free_top];
+    return pool->base + (rmj_usize)slot * pool->block_size;
+}
+
+rmj_result rmj_pool_free(rmj_pool* pool, void* ptr) {
+    if (!pool || !pool->base) return RMJ_ERR_INVALID_STATE;
+    if (!ptr) return RMJ_OK;
+    rmj_u8* p = (rmj_u8*)ptr;
+    rmj_usize total = pool->block_size * (rmj_usize)pool->capacity;
+    if (p < pool->base || p >= pool->base + total) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    rmj_usize offset = (rmj_usize)(p - pool->base);
+    if ((offset % pool->block_size) != 0U) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (pool->free_top >= pool->capacity) {
+        return RMJ_ERR_INVALID_STATE;
+    }
+    rmj_u32 slot = (rmj_u32)(offset / pool->block_size);
+    pool->free_stack[pool->free_top++] = slot;
+    return RMJ_OK;
+}
+
+rmj_u32 rmj_pool_live_count(const rmj_pool* pool) {
+    if (!pool) return 0U;
+    return pool->capacity - pool->free_top;
+}

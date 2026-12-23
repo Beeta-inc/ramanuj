@@ -1,0 +1,100 @@
+cmake_minimum_required(VERSION 3.22)
+
+project(ramanuj
+    VERSION 0.1.0
+    DESCRIPTION "Ramanuj C11 Real-Time Game Engine & Simulation Platform"
+    LANGUAGES C
+)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(RMJ_BUILD_SHARED "Build engine modules as shared libraries" OFF)
+option(RMJ_SANITIZE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(RMJ_SANITIZE_TSAN "Enable ThreadSanitizer" OFF)
+option(RMJ_WERROR "Treat compiler warnings as errors" ON)
+
+if(RMJ_SANITIZE_ASAN AND RMJ_SANITIZE_TSAN)
+    message(FATAL_ERROR "RMJ_SANITIZE_ASAN and RMJ_SANITIZE_TSAN are mutually exclusive")
+endif()
+
+# Shared warning & sanitizer interface target
+add_library(rmj_build_flags INTERFACE)
+target_compile_definitions(rmj_build_flags INTERFACE _POSIX_C_SOURCE=200809L)
+
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(rmj_build_flags INTERFACE
+        -Wall
+        -Wextra
+        -Wshadow
+        -Wpedantic
+        -Wstrict-prototypes
+        -Wmissing-prototypes
+        -Wcast-align
+        -Wformat=2
+    )
+    if(RMJ_WERROR)
+        target_compile_options(rmj_build_flags INTERFACE -Werror)
+    endif()
+    if(RMJ_SANITIZE_ASAN)
+        target_compile_options(rmj_build_flags INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(rmj_build_flags INTERFACE -fsanitize=address,undefined)
+    elseif(RMJ_SANITIZE_TSAN)
+        target_compile_options(rmj_build_flags INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(rmj_build_flags INTERFACE -fsanitize=thread)
+    endif()
+endif()
+
+# Platform library (OS headers strictly isolated inside src/platform/<os>/)
+find_package(Threads REQUIRED)
+if(UNIX AND NOT APPLE)
+    set(RMJ_PLATFORM_SRCS src/platform/linux/platform_linux.c)
+else()
+    message(FATAL_ERROR "Only Linux desktop platform is supported in baseline v0.1 (ADR-002)")
+endif()
+
+if(RMJ_BUILD_SHARED)
+    set(RMJ_LIB_TYPE SHARED)
+else()
+    set(RMJ_LIB_TYPE STATIC)
+endif()
+
+# Foundation module: rmj_core (depends on no engine subsystem)
+add_library(rmj_core ${RMJ_LIB_TYPE}
+    ${RMJ_PLATFORM_SRCS}
+    src/core/alloc.c
+    src/core/handle.c
+    src/core/log.c
+)
+add_library(ramanuj::core ALIAS rmj_core)
+
+target_include_directories(rmj_core
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+target_link_libraries(rmj_core
+    PUBLIC
+        rmj_build_flags
+    PRIVATE
+        Threads::Threads
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_core PRIVATE m)
+endif()
+set_target_properties(rmj_core PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(rmj_test_core tests/test_core.c)
+    target_link_libraries(rmj_test_core PRIVATE ramanuj::core)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_core PRIVATE m)
+    endif()
+    add_test(NAME core.unit COMMAND rmj_test_core)
+endif()

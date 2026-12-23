@@ -1,0 +1,103 @@
+# Ramanuj Engine — Pure Work Tracker
+
+Tracks concrete engineering deliverables and verification gates only (no time/hour estimates).
+
+**Status legend:** `[x]` Verified Done · `[~]` In Progress · `[ ]` Pending
+
+## Overall Summary
+
+| Track | Scope | Completed | Status |
+|---|---|---|---|
+| **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
+| **Track 1** | Foundation Runtime (`v0.1`) | 2 / 11 | In Progress |
+| **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 0 / 7 | Pending |
+| **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | Pending |
+
+---
+
+## Reset & Baseline
+
+- [x] Archive legacy state to branch `legacy-null` (`57f86d5`) and push to `origin`
+- [x] Clear legacy source/prototype files on `main` while preserving `architecture/` and `LICENSE`
+- [x] Author [`docs/ENGINEERING_PLAN.md`](ENGINEERING_PLAN.md), [`docs/WORK_TRACKER.md`](WORK_TRACKER.md), and [`README.md`](../README.md)
+- [x] Configure GitHub Actions CI (`.github/workflows/ci.yml`) for CMake + Ninja (GCC, Clang, ASan/UBSan, TSan)
+
+---
+
+## Track 1 — Foundation Runtime (`v0.1`)
+
+- [x] **T1.1 — Canonical CMake + Ninja Build Graph (`ADR-008`)**
+  - Deliverables: `CMakeLists.txt`, `CMakePresets.json` (`dev`, `release`, `clang`, `asan`, `tsan`), `CTest` integration, strict C11 warnings (`-Wall -Wextra -Werror -Wshadow -Wpedantic`)
+  - Gate: Configures and builds cleanly on GCC & Clang with `ninja -j6`
+- [x] **T1.2 — Core ABI, Platform Layer, Memory & Handles (`02`, `03`, `04`)**
+  - Deliverables:
+    - `include/ramanuj/core/types.h`, `result.h` (`rmj_result`, `struct_size` descriptor helper, ABI version)
+    - `include/ramanuj/core/platform.h`, `src/platform/linux/platform_linux.c` (aligned alloc, monotonic clock, CPU count, mutex, condvar, thread — OS headers isolated)
+    - `include/ramanuj/core/alloc.h`, `src/core/alloc.c` (callback `rmj_allocator`, allocator classes, per-tag budgets, high-water/leak diagnostics, `rmj_arena` with mark/rewind, `rmj_pool` O(1) fixed-size pool)
+    - `include/ramanuj/core/handle.h`, `src/core/handle.c` (generation-checked `{index, generation}` handle pool with safe wrap-around & stale handle rejection)
+    - `include/ramanuj/core/log.h`, `src/core/log.c` (thread-safe structured logger with callback sink)
+    - `tests/test_core.c`
+  - Gate: CTest passes on `dev`, `clang`, `asan`, `tsan`, `release` with zero leaks, zero UB, zero races
+- [ ] **T1.3 — Core Math Library**
+  - Deliverables: `rmj_math` (vec2/3/4, quat, mat4, transform, AABB, ray, dual3 autodiff, dual quaternions, Catmull-Rom splines, QEM) — audited from `legacy-null` + unit tests
+  - Gate: Numerical accuracy & edge-case tests pass on GCC/Clang/ASan
+- [ ] **T1.4 — Job System & Event Bus (`06`)**
+  - Deliverables: Single configurable worker pool (`rmj_jobs`), job groups/fences, explicit dependency edges, main-thread pumping, clean cancellation & shutdown; typed phase-delivered event queues (`rmj_events`)
+  - Gate: Concurrency stress tests pass cleanly under **TSan** and **ASan**
+- [ ] **T1.5 — Runtime Lifecycle & Fixed-Step Frame Scheduler (`07`)**
+  - Deliverables: Reverse-order unwind initialization/shutdown, bounded fixed-timestep accumulator, interpolation `alpha`, headless mode (`no window / no GPU`), frame telemetry
+  - Gate: Headless runtime runs deterministic tick loop cleanly with zero GPU initialization
+- [ ] **T1.6 — Sparse-Set ECS & Transform Hierarchy (`05`, `ADR-004`)**
+  - Deliverables: Generation-checked entity registry, sparse-set component pools, deferred structural command buffers, read/write query declarations, local/world transform propagation with dirty flags
+  - Gate: Structural mutation, stale entity ID, hierarchy, and parallel-read tests pass under ASan/TSan
+- [ ] **T1.7 — Reflection, Project Format & Versioned Serialization (`10`)**
+  - Deliverables: Minimal C type/field reflection registry, `.rmjproj` metadata format, versioned binary codec (magic, version, endianness, bounds checks, explicit migration/rejection errors)
+  - Gate: Round-trip + malformed/truncated/oversized/old-version fuzz regression tests pass
+- [ ] **T1.8 — Asset Manager & Real Import Pipeline (`10`)**
+  - Deliverables: Stable asset IDs, dependency graph, load/unload state machine, CPU payload ownership, stale handle rejection, real glTF 2.0 importer (`cgltf` evaluated & wrapped) -> cooked runtime mesh/material/skeleton payloads
+  - Gate: Import real `.glb`, unload/reload with stale handle rejection test passes
+- [ ] **T1.9 — Physics Service Contract & Backend Integration (`08`, `ADR-005`)**
+  - Deliverables: Fixed-step C API, explicit dynamic-body ownership boundary, static/dynamic sync commands, collision layers/masks, shapes (sphere/box/capsule/plane/convex/tri-mesh/heightfield), ray/shape queries; evaluate Jolt Physics C ABI wrapper vs ported solver
+  - Gate: Scenarios 1–4 of `architecture/12_testing_and_benchmarks.md` pass deterministically headless
+- [ ] **T1.10 — Vulkan-First Render Graph & Immutable Render Snapshots (`09`, `ADR-003`, `ADR-007`)**
+  - Deliverables: Capability/budget query (+ VMA evaluation), immutable snapshot extractor, declarative pass dependency graph, multi-frame-in-flight sync with fence/timeline deferred GPU retirement, PBR baseline + CSM shadows + tonemapping
+  - Gate: Vulkan validation layers clean (0 errors), snapshot race-free under TSan, hardware & software CI paths documented accurately
+- [ ] **T1.11 — Command-Driven Qt6 Editor Shell (`11`, `ADR-006`)**
+  - Deliverables: Public C tooling API (`rmj_editor_*`), Undo/Redo command transactions, Create/Open empty `.rmjproj`, Content Browser + live `.glb`/texture import, Hierarchy Outliner, Reflected Inspector, Viewport Gizmos, Play-In-Editor (PIE) snapshot rollback
+  - Gate: **Track 1 Exit Proof** — empty project -> import `.glb` -> edit w/ Undo/Redo -> Save/Reload -> PIE -> Rollback -> identical world runs in headless server binary
+
+---
+
+## Track 2 — Game Production Systems (`v0.3`–`v0.5`)
+
+- [ ] **T2.1 — World Partition & Sector Streaming** (independent CPU / Physics / AI / GPU readiness, safe unload)
+- [ ] **T2.2 — Production Physics v2** (CCD, suspension vehicles, character controller, ragdoll, destruction events)
+- [ ] **T2.3 — Animation Pipeline v1** (skeleton + clips, state machine, blendspaces, layer masking, IK, root motion)
+- [ ] **T2.4 — AI, Navigation & Crowd Simulation LOD** (perception, memory, BT/StateTree, NavMesh, avoidance, Full/Reduced/Macro/Dormant)
+- [ ] **T2.5 — GPU Compute VFX System** (asset-driven emitter stack: sprite, ribbon, mesh)
+- [ ] **T2.6 — Native Gameplay Module Hot-Reload** (`.so` plugin loader via Module Registry + reflected components)
+- [ ] **T2.7 — Spatial Audio System** (3D voices, mixer buses, asset streaming)
+
+---
+
+## Track 3 — Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`)
+
+- [ ] **T3.1 — Sequencer / Cutscene Editor** (camera rigs, animation, facial, audio, VFX, event tracks)
+- [ ] **T3.2 — Digital Human Pipeline** (DCC/MetaHuman-compatible rigged imports, FACS blendshapes, subsurface skin, hair strands/cards, secondary cloth/hair physics)
+- [ ] **T3.3 — GPU-Driven Rendering & Scalability** (meshlets, visibility buffer / virtualized geometry, scalable GI + optional HW ray tracing, volumetrics, water/atmosphere — benchmarked on high-end GPU hardware)
+
+---
+
+## Legacy Porting Ledger (`legacy-null` -> `arch-v1`)
+
+| Legacy Area | Disposition | Notes |
+|---|---|---|
+| Core math & autodiff (`math.c`, `math_ext.c`) | Audit & Port | Target: **T1.3** |
+| Allocator diagnostics (`alloc.c`) | Redesigned | Replaced by callback-based `rmj_allocator` + classes + budgets in **T1.2** |
+| `RamanujDSL` (`src/lang/`) | Defer | Re-evaluate as shader/procedural compute tool after **T1.10** |
+| Terrain / erosion / SDF (`src/world/terrain.c`, `terrain_erode.comp`) | Audit & Port | Target: **T2.1** (separate source heightfield, render mesh, collision) |
+| Mesh & texture processing (`mesh.c`, `texture.c`) | Audit & Port | Target: **T1.8** behind Asset Manager |
+| Physics solver (`physics.c`) | Re-evaluate | Target: **T1.9** (compare custom hardened vs Jolt C ABI wrapper) |
+| Monolithic `rmj_map` / `npc.c` / raw-pointer `engine.c` | Replaced | Replaced by ECS + World + Services + Snapshots (**T1.5–T1.10**) |
+| Low-level Vulkan helpers (`src/render/vulkan/`) | Audit & Port | Target: **T1.10** inside Render Graph + deferred retirement |
+| Qt6 Editor (`editor/`) | Replaced | Rebuilt strictly over public C tooling API & Undo/Redo commands (**T1.11**) |

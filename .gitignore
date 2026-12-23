@@ -1,7 +1,20 @@
+# Build outputs
 build/
+out/
+cmake-build-*/
 *.o
-*.d
 *.a
+*.so
+*.d
+
+# Test/runtime artifacts
 *.ppm
-*.rmjmap
+*.png.tmp
+Testing/
+
+# IDE & tooling
 .idea/
+.vscode/
+__pycache__/
+*.pyc
+compile_commands.json

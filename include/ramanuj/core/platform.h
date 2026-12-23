@@ -1,0 +1,71 @@
+#ifndef RAMANUJ_CORE_PLATFORM_H
+#define RAMANUJ_CORE_PLATFORM_H
+
+#include "result.h"
+#ifndef __cplusplus
+#  include <stdalign.h>
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Platform primitives with OS-specific headers confined strictly inside
+ * src/platform/<os>/.
+ */
+
+/* Opaque fixed-size aligned storage so mutex/condvar require no heap bootstrap. */
+typedef struct rmj_mutex {
+    alignas(16) rmj_u8 storage[64];
+} rmj_mutex;
+
+typedef struct rmj_cond {
+    alignas(16) rmj_u8 storage[64];
+} rmj_cond;
+
+typedef struct rmj_thread {
+    alignas(8) rmj_u8 storage[16];
+} rmj_thread;
+
+typedef void (*rmj_thread_fn)(void* user_data);
+
+/*
+ * Raw OS aligned allocation (used exclusively by rmj_core allocator backends).
+ * alignment must be a power of two >= sizeof(void*).
+ * Returns NULL on failure or zero size.
+ */
+RMJ_API void* rmj_platform_aligned_alloc(rmj_usize size, rmj_usize alignment);
+RMJ_API void  rmj_platform_aligned_free(void* ptr);
+
+/* Monotonic high-resolution clock in nanoseconds. Thread-safe. */
+RMJ_API rmj_u64 rmj_platform_time_ns(void);
+
+/* Logical CPU core count (>= 1). Thread-safe. */
+RMJ_API rmj_u32 rmj_platform_cpu_count(void);
+
+/* Sleep for at least ms milliseconds. */
+RMJ_API void rmj_platform_sleep_ms(rmj_u32 ms);
+
+/* Mutex lifecycle & locking. Caller owns rmj_mutex storage. */
+RMJ_API rmj_result rmj_mutex_init(rmj_mutex* m);
+RMJ_API void       rmj_mutex_destroy(rmj_mutex* m);
+RMJ_API void       rmj_mutex_lock(rmj_mutex* m);
+RMJ_API void       rmj_mutex_unlock(rmj_mutex* m);
+
+/* Condition variable lifecycle & synchronization. Caller owns rmj_cond storage. */
+RMJ_API rmj_result rmj_cond_init(rmj_cond* c);
+RMJ_API void       rmj_cond_destroy(rmj_cond* c);
+RMJ_API void       rmj_cond_wait(rmj_cond* c, rmj_mutex* m);
+RMJ_API void       rmj_cond_signal(rmj_cond* c);
+RMJ_API void       rmj_cond_broadcast(rmj_cond* c);
+
+/* Thread creation & join. Caller owns rmj_thread handle until joined. */
+RMJ_API rmj_result rmj_thread_create(rmj_thread* t, rmj_thread_fn fn, void* user_data);
+RMJ_API rmj_result rmj_thread_join(rmj_thread* t);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RAMANUJ_CORE_PLATFORM_H */
