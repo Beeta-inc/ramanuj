@@ -85,6 +85,12 @@ Cross-checked against `architecture/00_overview.md` through `architecture/14_arc
 
 ## Wave 2 — High-Impact AAA Architecture Upgrades
 
+> **Status: Core AAA Upgrades Landed & Verified (5/5 presets, strict `-Werror`, 8/8 tests each)**
+> - **Wave 2A (`43f01d8`)**: `rwlock`, monotonic timed condvar, `mmap` VM reserve/commit/decommit/release, `dlopen`/`dlsym`/`dlclose`, LWC `dvec3`, `obb`/`capsule`, deterministic `pcg32`, Slicing-by-8 IEEE CRC-32, lock-free per-worker **Chase-Lev work-stealing deques** w/ steal telemetry.
+> - **Wave 2B (`fec075a`)**: Split Dynamic/Static **DBVT** broadphase & queries (fat AABBs + velocity lead), static **Triangle BVH** (`O(log T)` collision & raycasts), **Distance & Ball-Socket Joints** w/ SI solver & auto-detach.
+> - **Wave 2C**: ECS ↔ Reflection `reflect_type_id` binding & introspection, `prev_local`/`prev_world` transform interpolation (`rmj_ecs_capture_prev_transforms` / `rmj_ecs_lerp_world_transform`), runtime `paused`/`time_scale`/`step_once` PIE controls.
+> - *Remaining Wave 2 items (folded into T1.10/T1.11/Track 2 as consumers land)*: `rmj_vertex` v2 (`u16 joints[4]`, `vec4 tangent`, `uv1`) & full glTF 2.0 scene graph, JSON/text Reflection parser, Jolt C ABI `rmj_physics_backend_vtbl`, async job-backed asset streaming & DDC disk cache, `inotify` watcher, SIMD math intrinsics.
+
 1. **Physics Spatial Acceleration & Backend VTable**:
    - Split static/dynamic DBVT broadphase, hash-map pair cache, static BVH for `TRI_MESH`, simulation islands, parallel solving via `rmj_jobs`.
    - Shared refcounted shape handles (`rmj_phys_shape_h`) and `rmj_physics_backend_vtbl` for seamless **Jolt Physics C ABI** integration.

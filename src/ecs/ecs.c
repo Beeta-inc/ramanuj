@@ -10,6 +10,7 @@ typedef struct rmj_comp_pool {
     rmj_usize elem_size;
     rmj_usize elem_align;
     rmj_usize stride;
+    rmj_u64 reflect_type_id;
     rmj_comp_destroy_fn on_destroy;
     void* user_data;
 
@@ -243,6 +244,7 @@ rmj_result rmj_ecs_register_component(rmj_ecs_world* w, const rmj_comp_desc* des
     p->elem_size = desc->size;
     p->elem_align = align;
     p->stride = (desc->size > 0U) ? (rmj_usize)RMJ_ALIGN_UP(desc->size, align) : 0U;
+    p->reflect_type_id = desc->reflect_type_id;
     p->on_destroy = desc->on_destroy;
     p->user_data = desc->user_data;
     *out_id = id;
@@ -255,6 +257,22 @@ rmj_comp_id rmj_ecs_find_component(const rmj_ecs_world* w, const char* name) {
         if (strcmp(w->pools[i].name, name) == 0) return i;
     }
     return RMJ_COMP_INVALID;
+}
+
+rmj_u32 rmj_ecs_component_count(const rmj_ecs_world* w) {
+    return w ? w->pool_count : 0U;
+}
+
+const char* rmj_ecs_component_name(const rmj_ecs_world* w, rmj_comp_id comp) {
+    return comp_valid(w, comp) ? w->pools[comp].name : NULL;
+}
+
+rmj_usize rmj_ecs_component_size(const rmj_ecs_world* w, rmj_comp_id comp) {
+    return comp_valid(w, comp) ? w->pools[comp].elem_size : 0U;
+}
+
+rmj_u64 rmj_ecs_component_reflect_type(const rmj_ecs_world* w, rmj_comp_id comp) {
+    return comp_valid(w, comp) ? w->pools[comp].reflect_type_id : 0ULL;
 }
 
 rmj_result rmj_ecs_entity_create(rmj_ecs_world* w, rmj_entity* out_entity) {

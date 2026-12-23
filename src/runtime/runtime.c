@@ -37,6 +37,8 @@ struct rmj_runtime {
 
     rmj_f32 fixed_dt;
     rmj_f32 max_frame_dt;
+    rmj_f32 time_scale;
+    bool paused;
     rmj_u32 max_ticks_per_frame;
     rmj_f64 accumulator;
     rmj_u64 last_time_ns;
@@ -96,6 +98,8 @@ rmj_result rmj_runtime_create(const rmj_runtime_desc* desc, rmj_runtime** out_rt
     rt->headless = desc->headless;
     rt->fixed_dt = fixed_dt;
     rt->max_frame_dt = max_frame_dt;
+    rt->time_scale = 1.0f;
+    rt->paused = false;
     rt->max_ticks_per_frame = desc->max_ticks_per_frame ? desc->max_ticks_per_frame : 5U;
     rt->max_systems = max_systems;
 
@@ -257,7 +261,9 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
         rt->stats.clamped_frames++;
         dt = (rmj_f64)rt->max_frame_dt;
     }
-    rt->accumulator += dt;
+    if (!rt->paused) {
+        rt->accumulator += dt * (rmj_f64)rt->time_scale;
+    }
 
     rmj_result first_err = RMJ_OK;
     rmj_result pr = run_phase_systems(rt, RMJ_SIM_PHASE_INPUT_COMMANDS, (rmj_f32)dt);
@@ -267,15 +273,19 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
     rmj_u64 sim_start_ns = rmj_platform_time_ns();
     rmj_u32 ticks = 0U;
     const rmj_f64 fdt = (rmj_f64)rt->fixed_dt;
-    while (rt->accumulator + 1e-9 >= fdt && ticks < rt->max_ticks_per_frame) {
-        static const rmj_sim_phase sim_phases[] = {
-            RMJ_SIM_PHASE_PRE_SIM,
-            RMJ_SIM_PHASE_AI_MOVEMENT,
-            RMJ_SIM_PHASE_ANIMATION,
-            RMJ_SIM_PHASE_PHYSICS,
-            RMJ_SIM_PHASE_POST_SIM,
-            RMJ_SIM_PHASE_TRANSFORM_SYNC
-        };
+    static const rmj_sim_phase sim_phases[] = {
+        RMJ_SIM_PHASE_PRE_SIM,
+        RMJ_SIM_PHASE_AI_MOVEMENT,
+        RMJ_SIM_PHASE_ANIMATION,
+        RMJ_SIM_PHASE_PHYSICS,
+        RMJ_SIM_PHASE_POST_SIM,
+        RMJ_SIM_PHASE_TRANSFORM_SYNC
+    };
+    while (!rt->paused && rt->accumulator + 1e-9 >= fdt && ticks < rt->max_ticks_per_frame) {
+        if (rt->ecs) {
+            pr = rmj_ecs_capture_prev_transforms(rt->ecs);
+            if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
+        }
         for (rmj_usize i = 0U; i < RMJ_ARRAY_COUNT(sim_phases); ++i) {
             pr = run_phase_systems(rt, sim_phases[i], rt->fixed_dt);
             if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
@@ -286,7 +296,7 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
         ticks++;
         rt->stats.tick_count++;
     }
-    if (rt->accumulator >= fdt) {
+    if (!rt->paused && rt->accumulator >= fdt) {
         /* Bounded catch-up hit max_ticks_per_frame: drop excess to avoid spiral of death */
         rmj_f64 excess = rt->accumulator - fdt * 0.5;
         if (excess > 0.0) {
@@ -314,6 +324,51 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
     rt->stats.last_frame_ns = (frame_end_ns >= frame_start_ns) ? (frame_end_ns - frame_start_ns) : 0U;
     rt->stats.last_sim_ns = (sim_end_ns >= sim_start_ns) ? (sim_end_ns - sim_start_ns) : 0U;
     return first_err;
+}
+
+rmj_result rmj_runtime_step_once(rmj_runtime* rt) {
+    if (!rt) return RMJ_ERR_INVALID_ARG;
+    static const rmj_sim_phase sim_phases[] = {
+        RMJ_SIM_PHASE_PRE_SIM,
+        RMJ_SIM_PHASE_AI_MOVEMENT,
+        RMJ_SIM_PHASE_ANIMATION,
+        RMJ_SIM_PHASE_PHYSICS,
+        RMJ_SIM_PHASE_POST_SIM,
+        RMJ_SIM_PHASE_TRANSFORM_SYNC
+    };
+    rmj_result first_err = RMJ_OK;
+    if (rt->ecs) {
+        rmj_result cr = rmj_ecs_capture_prev_transforms(rt->ecs);
+        if (!rmj_result_is_ok(cr) && rmj_result_is_ok(first_err)) first_err = cr;
+    }
+    for (rmj_usize i = 0U; i < RMJ_ARRAY_COUNT(sim_phases); ++i) {
+        rmj_result pr = run_phase_systems(rt, sim_phases[i], rt->fixed_dt);
+        if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
+    }
+    rt->stats.tick_count++;
+    rmj_result sr = run_phase_systems(rt, RMJ_SIM_PHASE_SNAPSHOT, 1.0f);
+    if (!rmj_result_is_ok(sr) && rmj_result_is_ok(first_err)) first_err = sr;
+    rt->stats.frame_arena_peak = rt->frame_arena.peak;
+    rmj_arena_reset(&rt->frame_arena);
+    return first_err;
+}
+
+void rmj_runtime_set_paused(rmj_runtime* rt, bool paused) {
+    if (rt) rt->paused = paused;
+}
+
+bool rmj_runtime_is_paused(const rmj_runtime* rt) {
+    return rt ? rt->paused : true;
+}
+
+rmj_result rmj_runtime_set_time_scale(rmj_runtime* rt, rmj_f32 scale) {
+    if (!rt || !isfinite(scale) || scale < 0.0f) return RMJ_ERR_INVALID_ARG;
+    rt->time_scale = scale;
+    return RMJ_OK;
+}
+
+rmj_f32 rmj_runtime_get_time_scale(const rmj_runtime* rt) {
+    return rt ? rt->time_scale : 0.0f;
 }
 
 void rmj_runtime_request_quit(rmj_runtime* rt) {

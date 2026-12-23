@@ -85,6 +85,15 @@ RMJ_API rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system
  */
 RMJ_API rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override);
 
+/* Advance one exact fixed simulation tick (works while paused for PIE debugging). */
+RMJ_API rmj_result rmj_runtime_step_once(rmj_runtime* rt);
+
+/* Pause & time-scale controls for PIE, cutscenes, and slow-motion gameplay. */
+RMJ_API void       rmj_runtime_set_paused(rmj_runtime* rt, bool paused);
+RMJ_API bool       rmj_runtime_is_paused(const rmj_runtime* rt);
+RMJ_API rmj_result rmj_runtime_set_time_scale(rmj_runtime* rt, rmj_f32 scale);
+RMJ_API rmj_f32    rmj_runtime_get_time_scale(const rmj_runtime* rt);
+
 /* Request clean shutdown exit for runner loops. */
 RMJ_API void rmj_runtime_request_quit(rmj_runtime* rt);
 RMJ_API bool rmj_runtime_should_quit(const rmj_runtime* rt);

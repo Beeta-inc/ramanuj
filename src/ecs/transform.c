@@ -197,9 +197,12 @@ rmj_result rmj_ecs_set_local_transform(rmj_ecs_world* w, rmj_entity entity, rmj_
 
     rmj_comp_transform* tr = (rmj_comp_transform*)rmj_ecs_get(w, entity, tid);
     if (!tr) {
+        rmj_mat4 wm = rmj_transform_to_mat4(local);
         rmj_comp_transform init_t = {
             .local = local,
-            .world = rmj_transform_to_mat4(local),
+            .prev_local = local,
+            .world = wm,
+            .prev_world = wm,
             .version = 1U,
             .dirty = true
         };
@@ -344,4 +347,35 @@ rmj_result rmj_ecs_propagate_transforms(rmj_ecs_world* w) {
         }
     }
     return RMJ_OK;
+}
+
+rmj_result rmj_ecs_capture_prev_transforms(rmj_ecs_world* w) {
+    rmj_comp_id tid = rmj_ecs_transform_comp_id(w);
+    if (tid == RMJ_COMP_INVALID) return RMJ_OK;
+    rmj_ecs_query_desc qd = RMJ_DESC_INIT(rmj_ecs_query_desc);
+    qd.write_comps = &tid;
+    qd.write_count = 1U;
+    rmj_ecs_query_iter it;
+    rmj_result qr = rmj_ecs_query_begin(w, &qd, &it);
+    if (!rmj_result_is_ok(qr)) return qr;
+    while (rmj_ecs_query_next(&it)) {
+        rmj_comp_transform* tr = (rmj_comp_transform*)rmj_ecs_get(w, it.current, tid);
+        if (tr) {
+            tr->prev_local = tr->local;
+            tr->prev_world = tr->world;
+        }
+    }
+    rmj_ecs_query_end(&it);
+    return RMJ_OK;
+}
+
+rmj_mat4 rmj_ecs_lerp_world_transform(const rmj_comp_transform* tr, rmj_f32 alpha) {
+    if (!tr) return rmj_mat4_id();
+    rmj_f32 t = RMJ_CLAMP(alpha, 0.0f, 1.0f);
+    rmj_f32 inv = 1.0f - t;
+    rmj_mat4 out;
+    for (int i = 0; i < 16; ++i) {
+        out.m[i] = tr->prev_world.m[i] * inv + tr->world.m[i] * t;
+    }
+    return out;
 }

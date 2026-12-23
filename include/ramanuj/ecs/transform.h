@@ -17,7 +17,9 @@ extern "C" {
 
 typedef struct rmj_comp_transform {
     rmj_transform local;
+    rmj_transform prev_local;
     rmj_mat4 world;
+    rmj_mat4 prev_world;
     rmj_u32 version;
     bool dirty;
 } rmj_comp_transform;
@@ -48,6 +50,10 @@ RMJ_API rmj_result rmj_ecs_set_parent(rmj_ecs_world* world, rmj_entity child, rm
 
 /* Propagate dirty local TRS transforms to cached world matrices in ascending depth order. */
 RMJ_API rmj_result rmj_ecs_propagate_transforms(rmj_ecs_world* world);
+
+/* Snapshot current transforms into prev_local/prev_world for smooth sub-frame interpolation. */
+RMJ_API rmj_result rmj_ecs_capture_prev_transforms(rmj_ecs_world* world);
+RMJ_API rmj_mat4   rmj_ecs_lerp_world_transform(const rmj_comp_transform* tr, rmj_f32 alpha);
 
 #ifdef __cplusplus
 }

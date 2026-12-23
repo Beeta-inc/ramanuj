@@ -55,6 +55,7 @@ typedef struct rmj_comp_desc {
     const char* name;
     rmj_usize size;                 /* May be 0 for tag components */
     rmj_usize alignment;            /* 0 defaults to min(max_align, pow2) */
+    rmj_u64 reflect_type_id;        /* Optional rmj_type_id binding (0 = unreflected) */
     rmj_comp_destroy_fn on_destroy; /* Optional cleanup hook on remove / entity destroy */
     void* user_data;
 } rmj_comp_desc;
@@ -82,9 +83,13 @@ typedef struct rmj_ecs_query_iter {
 RMJ_API rmj_result rmj_ecs_world_create(const rmj_ecs_world_desc* desc, rmj_ecs_world** out_world);
 RMJ_API void       rmj_ecs_world_destroy(rmj_ecs_world* world);
 
-/* Component registration */
+/* Component registration & introspection (ECS <-> Reflection binding) */
 RMJ_API rmj_result  rmj_ecs_register_component(rmj_ecs_world* world, const rmj_comp_desc* desc, rmj_comp_id* out_id);
 RMJ_API rmj_comp_id rmj_ecs_find_component(const rmj_ecs_world* world, const char* name);
+RMJ_API rmj_u32     rmj_ecs_component_count(const rmj_ecs_world* world);
+RMJ_API const char* rmj_ecs_component_name(const rmj_ecs_world* world, rmj_comp_id comp);
+RMJ_API rmj_usize   rmj_ecs_component_size(const rmj_ecs_world* world, rmj_comp_id comp);
+RMJ_API rmj_u64     rmj_ecs_component_reflect_type(const rmj_ecs_world* world, rmj_comp_id comp);
 
 /* Entity lifecycle (immediate; rejected during active query scope) */
 RMJ_API rmj_result rmj_ecs_entity_create(rmj_ecs_world* world, rmj_entity* out_entity);

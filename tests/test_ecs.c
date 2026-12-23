@@ -247,6 +247,31 @@ static int test_ecs_wave1b_regressions(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_add(w, root, pid, self_p)));
     ASSERT_TRUE(destroy_calls == 1U && rmj_approx_eqf(self_p->x, 4.0f, 1e-6f));
 
+    /* Wave 2C: reflect_type_id binding, introspection & prev_world interpolation */
+    rmj_comp_id rid = RMJ_COMP_INVALID;
+    rmj_comp_desc rd = RMJ_DESC_INIT(rmj_comp_desc);
+    rd.name = "refl_comp"; rd.size = sizeof(pos_comp); rd.reflect_type_id = 0xCAFEBABE1234ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_component(w, &rd, &rid)));
+    ASSERT_TRUE(rmj_ecs_component_reflect_type(w, rid) == 0xCAFEBABE1234ULL);
+    ASSERT_TRUE(rmj_ecs_component_size(w, rid) == sizeof(pos_comp));
+    ASSERT_TRUE(strcmp(rmj_ecs_component_name(w, rid), "refl_comp") == 0);
+    ASSERT_TRUE(rmj_ecs_component_count(w) >= 4U);
+
+    rmj_entity interp_e;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &interp_e)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, interp_e, (rmj_transform){
+        rmj_v3(0.0f, 0.0f, 0.0f), rmj_quat_id(), rmj_v3(1.0f, 1.0f, 1.0f)
+    })));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_capture_prev_transforms(w)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, interp_e, (rmj_transform){
+        rmj_v3(10.0f, 0.0f, 0.0f), rmj_quat_id(), rmj_v3(1.0f, 1.0f, 1.0f)
+    })));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+    const rmj_comp_transform* itr = (const rmj_comp_transform*)rmj_ecs_get_const(w, interp_e, tid);
+    rmj_mat4 mid = rmj_ecs_lerp_world_transform(itr, 0.5f);
+    ASSERT_TRUE(rmj_approx_eqf(mid.m[12], 5.0f, 1e-4f));
+
     rmj_ecs_world_destroy(w);
     return 0;
 }

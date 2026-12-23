@@ -170,6 +170,21 @@ int main(void) {
     }
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(big_rt, 1.0f / 60.0f)));
     ASSERT_TRUE(big_ctx.phys_ticks == 150U);
+
+    /* Wave 2C: pause, time_scale & step_once PIE controls */
+    rmj_runtime_set_paused(big_rt, true);
+    ASSERT_TRUE(rmj_runtime_is_paused(big_rt));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(big_rt, 1.0f / 60.0f)));
+    ASSERT_TRUE(big_ctx.phys_ticks == 150U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step_once(big_rt)));
+    ASSERT_TRUE(big_ctx.phys_ticks == 300U);
+    rmj_runtime_set_paused(big_rt, false);
+    ASSERT_TRUE(rmj_runtime_set_time_scale(big_rt, -1.0f) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_set_time_scale(big_rt, 0.5f)));
+    ASSERT_TRUE(rmj_approx_eqf(rmj_runtime_get_time_scale(big_rt), 0.5f, 1e-6f));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(big_rt, 2.0f / 60.0f)));
+    ASSERT_TRUE(big_ctx.phys_ticks == 450U);
+
     rmj_runtime_destroy(big_rt);
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
