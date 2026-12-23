@@ -18,6 +18,7 @@ struct rmj_vk_backend {
     const rmj_allocator* alloc;
     rmj_vk_caps caps;
     VkInstance instance;
+    VkDebugUtilsMessengerEXT debug_messenger;
     VkPhysicalDevice phys_device;
     VkDevice device;
     VkQueue graphics_queue;
@@ -26,31 +27,81 @@ struct rmj_vk_backend {
     rmj_u64 next_timeline_value;
     rmj_u32 frames_in_flight;
 
-    rmj_vk_retire_item retire_queue[RMJ_VK_MAX_RETIRE];
+    rmj_vk_retire_item* retire_queue;
+    rmj_u32 retire_cap;
 };
 
-static bool has_validation_layer(void) {
-    uint32_t count = 0U;
-    if (vkEnumerateInstanceLayerProperties(&count, NULL) != VK_SUCCESS || count == 0U) return false;
-    VkLayerProperties layers[64];
-    if (count > 64U) count = 64U;
-    if (vkEnumerateInstanceLayerProperties(&count, layers) != VK_SUCCESS) return false;
-    for (uint32_t i = 0U; i < count; ++i) {
-        if (strcmp(layers[i].layerName, "VK_LAYER_KHRONOS_validation") == 0) return true;
+static VKAPI_ATTR VkBool32 VKAPI_CALL vk_debug_callback(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+    VkDebugUtilsMessageTypeFlagsEXT types,
+    const VkDebugUtilsMessengerCallbackDataEXT* cb_data,
+    void* user_data
+) {
+    (void)types;
+    (void)user_data;
+    const char* msg = (cb_data && cb_data->pMessage) ? cb_data->pMessage : "(null)";
+    if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0U) {
+        RMJ_LOGE("vulkan", "%s", msg);
+    } else if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0U) {
+        RMJ_LOGW("vulkan", "%s", msg);
+    } else {
+        RMJ_LOGI("vulkan", "%s", msg);
     }
-    return false;
+    return VK_FALSE;
 }
 
-static bool dev_has_ext(VkPhysicalDevice pd, const char* ext_name) {
+static bool has_validation_layer(const rmj_allocator* alloc) {
+    uint32_t count = 0U;
+    if (vkEnumerateInstanceLayerProperties(&count, NULL) != VK_SUCCESS || count == 0U) return false;
+    rmj_usize bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)count, sizeof(VkLayerProperties), &bytes)) return false;
+    VkLayerProperties* layers = (VkLayerProperties*)rmj_alloc_aligned(
+        alloc, bytes, _Alignof(VkLayerProperties), RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    if (!layers) return false;
+    bool found = false;
+    if (vkEnumerateInstanceLayerProperties(&count, layers) == VK_SUCCESS) {
+        for (uint32_t i = 0U; i < count; ++i) {
+            if (strcmp(layers[i].layerName, "VK_LAYER_KHRONOS_validation") == 0) { found = true; break; }
+        }
+    }
+    rmj_free_aligned(alloc, layers, bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    return found;
+}
+
+static bool inst_has_ext(const rmj_allocator* alloc, const char* ext_name) {
+    uint32_t count = 0U;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &count, NULL) != VK_SUCCESS || count == 0U) return false;
+    rmj_usize bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)count, sizeof(VkExtensionProperties), &bytes)) return false;
+    VkExtensionProperties* exts = (VkExtensionProperties*)rmj_alloc_aligned(
+        alloc, bytes, _Alignof(VkExtensionProperties), RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    if (!exts) return false;
+    bool found = false;
+    if (vkEnumerateInstanceExtensionProperties(NULL, &count, exts) == VK_SUCCESS) {
+        for (uint32_t i = 0U; i < count; ++i) {
+            if (strcmp(exts[i].extensionName, ext_name) == 0) { found = true; break; }
+        }
+    }
+    rmj_free_aligned(alloc, exts, bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    return found;
+}
+
+static bool dev_has_ext(const rmj_allocator* alloc, VkPhysicalDevice pd, const char* ext_name) {
     uint32_t count = 0U;
     if (vkEnumerateDeviceExtensionProperties(pd, NULL, &count, NULL) != VK_SUCCESS || count == 0U) return false;
-    VkExtensionProperties exts[256];
-    if (count > 256U) count = 256U;
-    if (vkEnumerateDeviceExtensionProperties(pd, NULL, &count, exts) != VK_SUCCESS) return false;
-    for (uint32_t i = 0U; i < count; ++i) {
-        if (strcmp(exts[i].extensionName, ext_name) == 0) return true;
+    rmj_usize bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)count, sizeof(VkExtensionProperties), &bytes)) return false;
+    VkExtensionProperties* exts = (VkExtensionProperties*)rmj_alloc_aligned(
+        alloc, bytes, _Alignof(VkExtensionProperties), RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    if (!exts) return false;
+    bool found = false;
+    if (vkEnumerateDeviceExtensionProperties(pd, NULL, &count, exts) == VK_SUCCESS) {
+        for (uint32_t i = 0U; i < count; ++i) {
+            if (strcmp(exts[i].extensionName, ext_name) == 0) { found = true; break; }
+        }
     }
-    return false;
+    rmj_free_aligned(alloc, exts, bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    return found;
 }
 
 static rmj_vk_quality_tier score_quality_tier(const rmj_vk_caps* c) {
@@ -82,9 +133,20 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
     vk->alloc = a;
     vk->frames_in_flight = (desc->frames_in_flight >= 2U && desc->frames_in_flight <= 4U)
         ? desc->frames_in_flight : 2U;
+    vk->retire_cap = RMJ_VK_MAX_RETIRE;
+    vk->retire_queue = (rmj_vk_retire_item*)rmj_alloc_aligned(
+        a, sizeof(rmj_vk_retire_item) * (rmj_usize)vk->retire_cap,
+        _Alignof(rmj_vk_retire_item), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    if (!vk->retire_queue) {
+        rmj_free_aligned(a, vk, sizeof(*vk), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    memset(vk->retire_queue, 0, sizeof(rmj_vk_retire_item) * (rmj_usize)vk->retire_cap);
 
     const char* req_layers[1] = { "VK_LAYER_KHRONOS_validation" };
-    bool use_val = desc->enable_validation && has_validation_layer();
+    const char* req_exts[1]   = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME };
+    bool use_val = desc->enable_validation && has_validation_layer(a);
+    bool use_dbg_utils = use_val && inst_has_ext(a, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 
     VkApplicationInfo ai;
     memset(&ai, 0, sizeof(ai));
@@ -95,6 +157,16 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
     ai.engineVersion = VK_MAKE_VERSION(0, 1, 0);
     ai.apiVersion = VK_API_VERSION_1_2;
 
+    VkDebugUtilsMessengerCreateInfoEXT dbg_ci;
+    memset(&dbg_ci, 0, sizeof(dbg_ci));
+    dbg_ci.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    dbg_ci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
+                             VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    dbg_ci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                         VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                         VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    dbg_ci.pfnUserCallback = vk_debug_callback;
+
     VkInstanceCreateInfo ici;
     memset(&ici, 0, sizeof(ici));
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -103,6 +175,11 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
         ici.enabledLayerCount = 1U;
         ici.ppEnabledLayerNames = req_layers;
     }
+    if (use_dbg_utils) {
+        ici.enabledExtensionCount = 1U;
+        ici.ppEnabledExtensionNames = req_exts;
+        ici.pNext = &dbg_ci;
+    }
 
     VkResult vr = vkCreateInstance(&ici, NULL, &vk->instance);
     if (vr != VK_SUCCESS) {
@@ -110,6 +187,16 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
         return RMJ_ERR_NOT_FOUND;
     }
     vk->caps.validation_enabled = use_val;
+    if (use_dbg_utils) {
+        PFN_vkCreateDebugUtilsMessengerEXT fn_create =
+            (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
+                vk->instance, "vkCreateDebugUtilsMessengerEXT");
+        if (fn_create) {
+            if (fn_create(vk->instance, &dbg_ci, NULL, &vk->debug_messenger) != VK_SUCCESS) {
+                vk->debug_messenger = VK_NULL_HANDLE;
+            }
+        }
+    }
 
     uint32_t dev_count = 0U;
     vr = vkEnumeratePhysicalDevices(vk->instance, &dev_count, NULL);
@@ -192,10 +279,10 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
     rmj_usize dlen = strnlen(props.deviceName, sizeof(vk->caps.device_name) - 1U);
     memcpy(vk->caps.device_name, props.deviceName, dlen);
     vk->caps.device_name[dlen] = '\0';
-    vk->caps.has_dynamic_rendering = dev_has_ext(best_pd, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ||
+    vk->caps.has_dynamic_rendering = dev_has_ext(a, best_pd, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ||
                                      props.apiVersion >= VK_API_VERSION_1_3;
-    vk->caps.has_ray_tracing = dev_has_ext(best_pd, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
-    vk->caps.has_mesh_shaders = dev_has_ext(best_pd, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+    vk->caps.has_ray_tracing = dev_has_ext(a, best_pd, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+    vk->caps.has_mesh_shaders = dev_has_ext(a, best_pd, VK_EXT_MESH_SHADER_EXTENSION_NAME);
 
     VkPhysicalDeviceVulkan12Features feat12;
     memset(&feat12, 0, sizeof(feat12));
@@ -271,11 +358,22 @@ void rmj_vk_destroy(rmj_vk_backend* vk) {
     }
     /* Drain all remaining deferred retirements on shutdown after device idle */
     (void)rmj_vk_collect_retired(vk, UINT64_MAX);
+    if (vk->retire_queue && vk->retire_cap > 0U) {
+        rmj_free_aligned(vk->alloc, vk->retire_queue,
+                         sizeof(rmj_vk_retire_item) * (rmj_usize)vk->retire_cap,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    }
     if (vk->timeline_sem != VK_NULL_HANDLE) {
         vkDestroySemaphore(vk->device, vk->timeline_sem, NULL);
     }
     if (vk->device != VK_NULL_HANDLE) {
         vkDestroyDevice(vk->device, NULL);
+    }
+    if (vk->debug_messenger != VK_NULL_HANDLE && vk->instance != VK_NULL_HANDLE) {
+        PFN_vkDestroyDebugUtilsMessengerEXT fn_destroy =
+            (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
+                vk->instance, "vkDestroyDebugUtilsMessengerEXT");
+        if (fn_destroy) fn_destroy(vk->instance, vk->debug_messenger, NULL);
     }
     if (vk->instance != VK_NULL_HANDLE) {
         vkDestroyInstance(vk->instance, NULL);
@@ -303,7 +401,7 @@ rmj_u64 rmj_vk_completed_timeline_value(const rmj_vk_backend* vk) {
 rmj_result rmj_vk_defer_retire(rmj_vk_backend* vk, rmj_u64 retire_after_value,
                                rmj_vk_retire_fn fn, void* handle, void* user_data) {
     if (!vk || !fn) return RMJ_ERR_INVALID_ARG;
-    for (rmj_u32 i = 0U; i < RMJ_VK_MAX_RETIRE; ++i) {
+    for (rmj_u32 i = 0U; i < vk->retire_cap; ++i) {
         if (!vk->retire_queue[i].active) {
             vk->retire_queue[i] = (rmj_vk_retire_item){
                 .active = true,
@@ -315,13 +413,35 @@ rmj_result rmj_vk_defer_retire(rmj_vk_backend* vk, rmj_u64 retire_after_value,
             return RMJ_OK;
         }
     }
-    return RMJ_ERR_CAPACITY;
+    if (vk->retire_cap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
+    rmj_u32 new_cap = vk->retire_cap * 2U;
+    rmj_usize ob = 0U, nb = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)vk->retire_cap, sizeof(rmj_vk_retire_item), &ob) ||
+        !rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_vk_retire_item), &nb)) {
+        return RMJ_ERR_CAPACITY;
+    }
+    rmj_vk_retire_item* nq = (rmj_vk_retire_item*)rmj_realloc_aligned(
+        vk->alloc, vk->retire_queue, ob, nb, _Alignof(rmj_vk_retire_item),
+        RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    if (!nq) return RMJ_ERR_OUT_OF_MEMORY;
+    memset(nq + vk->retire_cap, 0, nb - ob);
+    rmj_u32 slot = vk->retire_cap;
+    vk->retire_queue = nq;
+    vk->retire_cap = new_cap;
+    vk->retire_queue[slot] = (rmj_vk_retire_item){
+        .active = true,
+        .after_value = retire_after_value,
+        .fn = fn,
+        .handle = handle,
+        .user_data = user_data
+    };
+    return RMJ_OK;
 }
 
 rmj_u32 rmj_vk_collect_retired(rmj_vk_backend* vk, rmj_u64 completed_value) {
-    if (!vk) return 0U;
+    if (!vk || !vk->retire_queue) return 0U;
     rmj_u32 retired = 0U;
-    for (rmj_u32 i = 0U; i < RMJ_VK_MAX_RETIRE; ++i) {
+    for (rmj_u32 i = 0U; i < vk->retire_cap; ++i) {
         if (vk->retire_queue[i].active && vk->retire_queue[i].after_value <= completed_value) {
             rmj_vk_retire_item item = vk->retire_queue[i];
             vk->retire_queue[i].active = false;

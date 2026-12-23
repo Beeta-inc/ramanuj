@@ -27,7 +27,7 @@ typedef struct rmj_asset_h  { rmj_handle handle; } rmj_asset_h;
 #define RMJ_ASSET_H_INVALID  ((rmj_asset_h){ RMJ_HANDLE_INVALID })
 #define RMJ_ASSET_NAME_CAP   128U
 #define RMJ_COOKED_MESH_MAGIC "RMJM"
-#define RMJ_COOKED_MESH_VERSION 1U
+#define RMJ_COOKED_MESH_VERSION 2U
 
 typedef enum rmj_asset_type {
     RMJ_ASSET_NONE = 0,
@@ -49,11 +49,13 @@ typedef enum rmj_asset_state {
 } rmj_asset_state;
 
 typedef struct rmj_vertex {
-    rmj_vec3 pos;
-    rmj_vec3 normal;
-    rmj_vec2 uv;
-    rmj_vec4 color;
-    rmj_u8   joints[4];
+    rmj_vec3 pos;       /* location 0 */
+    rmj_vec3 normal;    /* location 1 */
+    rmj_vec4 tangent;   /* location 2: xyz tangent, w handedness (+1 / -1) */
+    rmj_vec2 uv;        /* location 3: TEXCOORD_0 */
+    rmj_vec2 uv1;       /* location 4: TEXCOORD_1 */
+    rmj_vec4 color;     /* location 5 */
+    rmj_u16  joints[4]; /* supports >255 bones (up to 65535) */
     rmj_f32  weights[4];
 } rmj_vertex;
 
@@ -134,7 +136,7 @@ RMJ_API const void*     rmj_asset_get_payload(const rmj_asset_manager* mgr, rmj_
 RMJ_API rmj_u32         rmj_asset_get_ref_count(const rmj_asset_manager* mgr, rmj_asset_h handle);
 RMJ_API rmj_u32         rmj_asset_get_dep_count(const rmj_asset_manager* mgr, rmj_asset_h handle);
 
-/* Mesh payload lifecycle & cooked .rmjmesh v1 serialization */
+/* Mesh payload lifecycle & cooked .rmjmesh v2 serialization (auto-migrates v1 on load) */
 RMJ_API void       rmj_mesh_payload_destroy(rmj_mesh_payload* mesh, const rmj_allocator* alloc);
 RMJ_API void       rmj_mesh_payload_recompute_bounds(rmj_mesh_payload* mesh);
 RMJ_API rmj_result rmj_mesh_cook_binary(const rmj_mesh_payload* mesh, const rmj_allocator* alloc,

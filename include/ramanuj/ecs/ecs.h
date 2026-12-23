@@ -104,6 +104,7 @@ RMJ_API bool        rmj_ecs_has(const rmj_ecs_world* world, rmj_entity entity, r
 RMJ_API void*       rmj_ecs_get(rmj_ecs_world* world, rmj_entity entity, rmj_comp_id comp);
 RMJ_API const void* rmj_ecs_get_const(const rmj_ecs_world* world, rmj_entity entity, rmj_comp_id comp);
 RMJ_API rmj_u32     rmj_ecs_pool_count(const rmj_ecs_world* world, rmj_comp_id comp);
+RMJ_API rmj_entity  rmj_ecs_pool_entity_at(const rmj_ecs_world* world, rmj_comp_id comp, rmj_u32 dense_index);
 
 /* Query iteration with explicit read/write conflict checking */
 RMJ_API rmj_result rmj_ecs_query_begin(rmj_ecs_world* world, const rmj_ecs_query_desc* desc, rmj_ecs_query_iter* out_it);

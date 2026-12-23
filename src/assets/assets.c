@@ -8,8 +8,10 @@
 #define RMJ_ASSET_MAX_DEPS     16U
 #define RMJ_MAX_COOKED_VERTS   1048576U
 #define RMJ_MAX_COOKED_INDICES 3145728U
-/* Wire size per vertex: 3+3+2+4+4 f32 (64B) + 4 u8 joints (4B) = 68B */
-#define RMJ_COOKED_VERT_WIRE_BYTES 68U
+/* Wire size per vertex v1: 3+3+2+4+4 f32 (64B) + 4 u8 joints (4B) = 68B */
+#define RMJ_COOKED_VERT_WIRE_BYTES_V1 68U
+/* Wire size per vertex v2: 3+3+4+2+2+4+4 f32 (88B) + 4 u16 joints (8B) = 96B */
+#define RMJ_COOKED_VERT_WIRE_BYTES_V2 96U
 /* Wire header after vc/ic: u64 mat_id (8B) + 6 f32 bounds (24B) = 32B */
 #define RMJ_COOKED_HDR_TAIL_BYTES  32U
 
@@ -443,7 +445,7 @@ rmj_u32 rmj_asset_get_dep_count(const rmj_asset_manager* mgr, rmj_asset_h handle
     return mgr->slots[handle.handle.index].dep_count;
 }
 
-/* ---- Mesh Payload & Cooked .rmjmesh v1 Codec ---- */
+/* ---- Mesh Payload & Cooked .rmjmesh v2 Codec (auto-migrates v1) ---- */
 
 void rmj_mesh_payload_destroy(rmj_mesh_payload* mesh, const rmj_allocator* alloc) {
     if (!mesh) return;
@@ -479,7 +481,9 @@ void rmj_mesh_payload_recompute_bounds(rmj_mesh_payload* mesh) {
 static bool vertex_is_finite(const rmj_vertex* v) {
     return f32s_all_finite(&v->pos.x, 3U) &&
            f32s_all_finite(&v->normal.x, 3U) &&
+           f32s_all_finite(&v->tangent.x, 4U) &&
            f32s_all_finite(&v->uv.x, 2U) &&
+           f32s_all_finite(&v->uv1.x, 2U) &&
            f32s_all_finite(&v->color.x, 4U) &&
            f32s_all_finite(v->weights, 4U);
 }
@@ -533,13 +537,21 @@ rmj_result rmj_mesh_cook_binary(
         (void)rmj_bin_writer_write_f32(&w, v->normal.x);
         (void)rmj_bin_writer_write_f32(&w, v->normal.y);
         (void)rmj_bin_writer_write_f32(&w, v->normal.z);
+        (void)rmj_bin_writer_write_f32(&w, v->tangent.x);
+        (void)rmj_bin_writer_write_f32(&w, v->tangent.y);
+        (void)rmj_bin_writer_write_f32(&w, v->tangent.z);
+        (void)rmj_bin_writer_write_f32(&w, v->tangent.w);
         (void)rmj_bin_writer_write_f32(&w, v->uv.x);
         (void)rmj_bin_writer_write_f32(&w, v->uv.y);
+        (void)rmj_bin_writer_write_f32(&w, v->uv1.x);
+        (void)rmj_bin_writer_write_f32(&w, v->uv1.y);
         (void)rmj_bin_writer_write_f32(&w, v->color.x);
         (void)rmj_bin_writer_write_f32(&w, v->color.y);
         (void)rmj_bin_writer_write_f32(&w, v->color.z);
         (void)rmj_bin_writer_write_f32(&w, v->color.w);
-        (void)rmj_bin_writer_write_bytes(&w, v->joints, 4U);
+        for (rmj_u32 k = 0U; k < 4U; ++k) {
+            (void)rmj_bin_writer_write_u16(&w, v->joints[k]);
+        }
         (void)rmj_bin_writer_write_f32(&w, v->weights[0]);
         (void)rmj_bin_writer_write_f32(&w, v->weights[1]);
         (void)rmj_bin_writer_write_f32(&w, v->weights[2]);
@@ -574,7 +586,7 @@ rmj_result rmj_mesh_load_cooked_binary(
     rmj_bin_reader rd;
     rmj_result r = rmj_bin_open_container(
         buf, buf_size, RMJ_COOKED_MESH_MAGIC,
-        RMJ_COOKED_MESH_VERSION, RMJ_COOKED_MESH_VERSION, &hdr, &rd
+        1U, RMJ_COOKED_MESH_VERSION, &hdr, &rd
     );
     if (!rmj_result_is_ok(r)) return r;
 
@@ -588,9 +600,13 @@ rmj_result rmj_mesh_load_cooked_binary(
     }
 
     /* Validate EXACT payload byte size BEFORE allocating vertices/indices (blocks alloc DoS) */
+    rmj_usize vert_wire_bytes = (hdr.version == 1U) ? RMJ_COOKED_VERT_WIRE_BYTES_V1 : RMJ_COOKED_VERT_WIRE_BYTES_V2;
     rmj_usize vert_wire = 0U, idx_wire = 0U;
-    if (!rmj_mul_size_checked((rmj_usize)vc, RMJ_COOKED_VERT_WIRE_BYTES, &vert_wire) ||
+    rmj_usize vert_mem = 0U, idx_mem = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)vc, vert_wire_bytes, &vert_wire) ||
         !rmj_mul_size_checked((rmj_usize)ic, sizeof(rmj_u32), &idx_wire) ||
+        !rmj_mul_size_checked((rmj_usize)vc, sizeof(rmj_vertex), &vert_mem) ||
+        !rmj_mul_size_checked((rmj_usize)ic, sizeof(rmj_u32), &idx_mem) ||
         RMJ_COOKED_HDR_TAIL_BYTES > SIZE_MAX - vert_wire ||
         (RMJ_COOKED_HDR_TAIL_BYTES + vert_wire) > SIZE_MAX - idx_wire) {
         return RMJ_ERR_CORRUPT_DATA;
@@ -616,7 +632,7 @@ rmj_result rmj_mesh_load_cooked_binary(
 
     if (vc > 0U) {
         out_mesh->vertices = (rmj_vertex*)rmj_alloc_aligned(
-            a, sizeof(rmj_vertex) * (rmj_usize)vc, _Alignof(rmj_vertex),
+            a, vert_mem, _Alignof(rmj_vertex),
             RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS
         );
         if (!out_mesh->vertices) { memset(out_mesh, 0, sizeof(*out_mesh)); return RMJ_ERR_OUT_OF_MEMORY; }
@@ -624,7 +640,7 @@ rmj_result rmj_mesh_load_cooked_binary(
     }
     if (ic > 0U) {
         out_mesh->indices = (rmj_u32*)rmj_alloc_aligned(
-            a, sizeof(rmj_u32) * (rmj_usize)ic, _Alignof(rmj_u32),
+            a, idx_mem, _Alignof(rmj_u32),
             RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS
         );
         if (!out_mesh->indices) {
@@ -642,13 +658,36 @@ rmj_result rmj_mesh_load_cooked_binary(
         (void)rmj_bin_reader_read_f32(&rd, &v->normal.x);
         (void)rmj_bin_reader_read_f32(&rd, &v->normal.y);
         (void)rmj_bin_reader_read_f32(&rd, &v->normal.z);
-        (void)rmj_bin_reader_read_f32(&rd, &v->uv.x);
-        (void)rmj_bin_reader_read_f32(&rd, &v->uv.y);
-        (void)rmj_bin_reader_read_f32(&rd, &v->color.x);
-        (void)rmj_bin_reader_read_f32(&rd, &v->color.y);
-        (void)rmj_bin_reader_read_f32(&rd, &v->color.z);
-        (void)rmj_bin_reader_read_f32(&rd, &v->color.w);
-        (void)rmj_bin_reader_read_bytes(&rd, v->joints, 4U);
+        if (hdr.version >= 2U) {
+            (void)rmj_bin_reader_read_f32(&rd, &v->tangent.x);
+            (void)rmj_bin_reader_read_f32(&rd, &v->tangent.y);
+            (void)rmj_bin_reader_read_f32(&rd, &v->tangent.z);
+            (void)rmj_bin_reader_read_f32(&rd, &v->tangent.w);
+            (void)rmj_bin_reader_read_f32(&rd, &v->uv.x);
+            (void)rmj_bin_reader_read_f32(&rd, &v->uv.y);
+            (void)rmj_bin_reader_read_f32(&rd, &v->uv1.x);
+            (void)rmj_bin_reader_read_f32(&rd, &v->uv1.y);
+            (void)rmj_bin_reader_read_f32(&rd, &v->color.x);
+            (void)rmj_bin_reader_read_f32(&rd, &v->color.y);
+            (void)rmj_bin_reader_read_f32(&rd, &v->color.z);
+            (void)rmj_bin_reader_read_f32(&rd, &v->color.w);
+            for (rmj_u32 k = 0U; k < 4U; ++k) {
+                (void)rmj_bin_reader_read_u16(&rd, &v->joints[k]);
+            }
+        } else {
+            /* Auto-migrate .rmjmesh v1 -> v2 */
+            v->tangent = rmj_v4(1.0f, 0.0f, 0.0f, 1.0f);
+            (void)rmj_bin_reader_read_f32(&rd, &v->uv.x);
+            (void)rmj_bin_reader_read_f32(&rd, &v->uv.y);
+            v->uv1 = rmj_v2(0.0f, 0.0f);
+            (void)rmj_bin_reader_read_f32(&rd, &v->color.x);
+            (void)rmj_bin_reader_read_f32(&rd, &v->color.y);
+            (void)rmj_bin_reader_read_f32(&rd, &v->color.z);
+            (void)rmj_bin_reader_read_f32(&rd, &v->color.w);
+            rmj_u8 j8[4] = { 0U, 0U, 0U, 0U };
+            (void)rmj_bin_reader_read_bytes(&rd, j8, 4U);
+            for (rmj_u32 k = 0U; k < 4U; ++k) v->joints[k] = (rmj_u16)j8[k];
+        }
         (void)rmj_bin_reader_read_f32(&rd, &v->weights[0]);
         (void)rmj_bin_reader_read_f32(&rd, &v->weights[1]);
         (void)rmj_bin_reader_read_f32(&rd, &v->weights[2]);

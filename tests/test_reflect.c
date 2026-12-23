@@ -503,6 +503,169 @@ static int test_reflect_wave1b_regressions(void) {
     return 0;
 }
 
+typedef struct all_26_inner {
+    rmj_i32 code;
+} all_26_inner;
+
+typedef struct all_26_obj {
+    bool b;
+    rmj_i8 i8;
+    rmj_i16 i16;
+    rmj_i32 i32;
+    rmj_i64 i64;
+    rmj_u8 u8;
+    rmj_u16 u16;
+    rmj_u32 u32;
+    rmj_u64 u64;
+    rmj_f32 f32;
+    rmj_f64 f64;
+    rmj_vec2 v2;
+    rmj_vec3 v3;
+    rmj_vec4 v4;
+    rmj_quat q;
+    rmj_mat4 m4;
+    rmj_transform tr;
+    rmj_aabb box;
+    rmj_vec4 col;
+    char str[64];
+    rmj_u64 aid;
+    struct { rmj_u32 index; rmj_u32 generation; } ent;
+    rmj_type_id tid_f;
+    rmj_u32 en;
+    rmj_u32 bf;
+    all_26_inner inner;
+    rmj_u32 migrated_from;
+} all_26_obj;
+
+static rmj_result on_all26_migrate(rmj_u32 from_v, rmj_u32 to_v, void* inst) {
+    (void)to_v;
+    ((all_26_obj*)inst)->migrated_from = from_v;
+    return RMJ_OK;
+}
+
+static int test_reflect_text_all_26_types_and_guards(void) {
+    rmj_reflect_registry* reg = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_create(NULL, 8U, &reg)));
+
+    static const rmj_enum_entry en_entries[] = {
+        { "Idle", "Idle", NULL, "Rest", 0 },
+        { "Run",  "Run",  NULL, "Sprint", 2 }
+    };
+    rmj_enum_desc ed = RMJ_DESC_INIT(rmj_enum_desc);
+    ed.name = "EState"; ed.underlying_size = 4U; ed.entries = en_entries; ed.entry_count = 2U;
+    rmj_type_id en_tid = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register_enum(reg, &ed, &en_tid)));
+
+    static const rmj_enum_entry bf_entries[] = {
+        { "A", "A", NULL, NULL, 1 },
+        { "B", "B", NULL, NULL, 2 }
+    };
+    rmj_enum_desc bfd = RMJ_DESC_INIT(rmj_enum_desc);
+    bfd.name = "EBits"; bfd.is_bitflags = true; bfd.underlying_size = 4U;
+    bfd.entries = bf_entries; bfd.entry_count = 2U;
+    rmj_type_id bf_tid = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register_enum(reg, &bfd, &bf_tid)));
+
+    static const rmj_field_desc in_fields[] = {
+        { .name = "code", .type = RMJ_FIELD_I32, .offset = offsetof(all_26_inner, code), .size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE }
+    };
+    rmj_type_desc itd = RMJ_DESC_INIT(rmj_type_desc);
+    itd.name = "all_26_inner"; itd.version = 1U; itd.size = sizeof(all_26_inner);
+    itd.fields = in_fields; itd.field_count = 1U;
+    rmj_type_id in_tid = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(reg, &itd, &in_tid)));
+
+    rmj_field_desc f[] = {
+        { .name = "b",     .type = RMJ_FIELD_BOOL,       .offset = offsetof(all_26_obj, b),     .size = sizeof(bool),           .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "i8",    .type = RMJ_FIELD_I8,         .offset = offsetof(all_26_obj, i8),    .size = 1U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "i16",   .type = RMJ_FIELD_I16,        .offset = offsetof(all_26_obj, i16),   .size = 2U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "i32",   .type = RMJ_FIELD_I32,        .offset = offsetof(all_26_obj, i32),   .size = 4U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "i64",   .type = RMJ_FIELD_I64,        .offset = offsetof(all_26_obj, i64),   .size = 8U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "u8",    .type = RMJ_FIELD_U8,         .offset = offsetof(all_26_obj, u8),    .size = 1U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "u16",   .type = RMJ_FIELD_U16,        .offset = offsetof(all_26_obj, u16),   .size = 2U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "u32",   .type = RMJ_FIELD_U32,        .offset = offsetof(all_26_obj, u32),   .size = 4U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "u64",   .type = RMJ_FIELD_U64,        .offset = offsetof(all_26_obj, u64),   .size = 8U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "f32",   .type = RMJ_FIELD_F32,        .offset = offsetof(all_26_obj, f32),   .size = 4U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "f64",   .type = RMJ_FIELD_F64,        .offset = offsetof(all_26_obj, f64),   .size = 8U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "v2",    .type = RMJ_FIELD_VEC2,       .offset = offsetof(all_26_obj, v2),    .size = sizeof(rmj_vec2),       .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "v3",    .type = RMJ_FIELD_VEC3,       .offset = offsetof(all_26_obj, v3),    .size = sizeof(rmj_vec3),       .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "v4",    .type = RMJ_FIELD_VEC4,       .offset = offsetof(all_26_obj, v4),    .size = sizeof(rmj_vec4),       .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "q",     .type = RMJ_FIELD_QUAT,       .offset = offsetof(all_26_obj, q),     .size = sizeof(rmj_quat),       .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "m4",    .type = RMJ_FIELD_MAT4,       .offset = offsetof(all_26_obj, m4),    .size = sizeof(rmj_mat4),       .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "tr",    .type = RMJ_FIELD_TRANSFORM,  .offset = offsetof(all_26_obj, tr),    .size = sizeof(rmj_transform),  .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "box",   .type = RMJ_FIELD_AABB,       .offset = offsetof(all_26_obj, box),   .size = sizeof(rmj_aabb),       .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "col",   .type = RMJ_FIELD_COLOR_RGBA, .offset = offsetof(all_26_obj, col),   .size = sizeof(rmj_vec4),       .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "str",   .type = RMJ_FIELD_STRING,     .offset = offsetof(all_26_obj, str),   .size = 64U,                    .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "aid",   .type = RMJ_FIELD_ASSET_ID,   .offset = offsetof(all_26_obj, aid),   .size = 8U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "ent",   .type = RMJ_FIELD_ENTITY,     .offset = offsetof(all_26_obj, ent),   .size = 8U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "tid_f", .type = RMJ_FIELD_TYPE_ID,    .offset = offsetof(all_26_obj, tid_f), .size = 8U,                     .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "en",    .type = RMJ_FIELD_ENUM,       .sub_type_id = en_tid, .offset = offsetof(all_26_obj, en), .size = 4U, .elem_size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "bf",    .type = RMJ_FIELD_BITFLAGS,   .sub_type_id = bf_tid, .offset = offsetof(all_26_obj, bf), .size = 4U, .elem_size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "inner", .type = RMJ_FIELD_STRUCT,     .sub_type_id = in_tid, .offset = offsetof(all_26_obj, inner), .size = sizeof(all_26_inner), .flags = RMJ_FIELD_FLAG_SERIALIZE }
+    };
+    rmj_type_desc td = RMJ_DESC_INIT(rmj_type_desc);
+    td.name = "all_26_obj"; td.version = 2U; td.size = sizeof(all_26_obj);
+    td.fields = f; td.field_count = (rmj_u32)RMJ_ARRAY_COUNT(f);
+    td.on_migrate = on_all26_migrate;
+    rmj_type_id tid = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(reg, &td, &tid)));
+
+    all_26_obj src;
+    memset(&src, 0, sizeof(src));
+    src.b = true; src.i8 = -12; src.i16 = -3000; src.i32 = -123456; src.i64 = -9876543210LL;
+    src.u8 = 250U; src.u16 = 60000U; src.u32 = 4000000000U; src.u64 = 0xDEADBEEFCAFEBABEULL;
+    src.f32 = 3.5f; src.f64 = -123.4567890123;
+    src.v2 = rmj_v2(1.0f, -2.0f); src.v3 = rmj_v3(3.0f, 4.0f, -5.0f); src.v4 = rmj_v4(1.0f, 2.0f, 3.0f, 4.0f);
+    src.q = rmj_quat_id(); src.m4 = rmj_mat4_id(); src.m4.m[12] = 7.25f;
+    src.tr = (rmj_transform){ rmj_v3(1.0f, 2.0f, 3.0f), rmj_quat_id(), rmj_v3(2.0f, 2.0f, 2.0f) };
+    src.box = (rmj_aabb){ rmj_v3(-1.0f, -2.0f, -3.0f), rmj_v3(4.0f, 5.0f, 6.0f) };
+    src.col = rmj_v4(0.25f, 0.5f, 0.75f, 1.0f);
+    strcpy(src.str, "a\nb\rc\t\"\\\x07");
+    src.aid = 424242ULL; src.ent.index = 17U; src.ent.generation = 3U; src.tid_f = tid;
+    src.en = 2U; src.bf = 3U; src.inner.code = 777;
+
+    char txt[4096];
+    rmj_usize txt_len = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_dump_text(reg, tid, &src, txt, sizeof(txt), &txt_len)));
+
+    all_26_obj dst;
+    memset(&dst, 0, sizeof(dst));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_parse_text(reg, tid, &dst, txt, txt_len)));
+    ASSERT_TRUE(dst.b == src.b && dst.i8 == src.i8 && dst.i16 == src.i16 && dst.i32 == src.i32 && dst.i64 == src.i64);
+    ASSERT_TRUE(dst.u8 == src.u8 && dst.u16 == src.u16 && dst.u32 == src.u32 && dst.u64 == src.u64);
+    ASSERT_TRUE(rmj_approx_eqf(dst.f32, src.f32, 1e-5f) && fabs(dst.f64 - src.f64) < 1e-9);
+    ASSERT_TRUE(rmj_approx_eqf(dst.v2.y, -2.0f, 1e-5f) && rmj_approx_eqf(dst.v3.z, -5.0f, 1e-5f) && rmj_approx_eqf(dst.v4.w, 4.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(dst.q.w, 1.0f, 1e-5f) && rmj_approx_eqf(dst.m4.m[12], 7.25f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(dst.tr.scale.x, 2.0f, 1e-5f) && rmj_approx_eqf(dst.box.max.z, 6.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(dst.col.y, 0.5f, 1e-5f));
+    ASSERT_TRUE(strcmp(dst.str, src.str) == 0);
+    ASSERT_TRUE(dst.aid == src.aid && dst.ent.index == 17U && dst.ent.generation == 3U && dst.tid_f == tid);
+    ASSERT_TRUE(dst.en == 2U && dst.bf == 3U && dst.inner.code == 777);
+
+    /* Deprecated enum alias + on_migrate from v1 -> v2 */
+    const char* mig_txt = "all_26_obj (v1) { en = Sprint\n str = \"ok\\x41\"\n }\n";
+    memset(&dst, 0, sizeof(dst));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_parse_text(reg, tid, &dst, mig_txt, strlen(mig_txt))));
+    ASSERT_TRUE(dst.en == 2U && strcmp(dst.str, "okA") == 0 && dst.migrated_from == 1U);
+
+    /* Reject ERANGE overflows, mid-token signs, \x00 escape, and raw NUL byte */
+    const char* ovf_i = "all_26_obj (v2) { i64 = 99999999999999999999999999 }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(reg, tid, &dst, ovf_i, strlen(ovf_i)) == RMJ_ERR_CORRUPT_DATA);
+    const char* ovf_u = "all_26_obj (v2) { u64 = 99999999999999999999999999 }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(reg, tid, &dst, ovf_u, strlen(ovf_u)) == RMJ_ERR_CORRUPT_DATA);
+    const char* ovf_f = "all_26_obj (v2) { f64 = 1e999 }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(reg, tid, &dst, ovf_f, strlen(ovf_f)) == RMJ_ERR_CORRUPT_DATA);
+    const char* bad_sign = "all_26_obj (v2) { i32 = 12-34 }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(reg, tid, &dst, bad_sign, strlen(bad_sign)) == RMJ_ERR_CORRUPT_DATA);
+    const char* nul_esc = "all_26_obj (v2) { str = \"a\\x00b\" }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(reg, tid, &dst, nul_esc, strlen(nul_esc)) == RMJ_ERR_CORRUPT_DATA);
+    const char raw_nul[] = "all_26_obj (v2) { str = \"a\0b\" }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(reg, tid, &dst, raw_nul, sizeof(raw_nul) - 1U) == RMJ_ERR_CORRUPT_DATA);
+
+    rmj_reflect_destroy(reg);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -515,6 +678,9 @@ int main(void) {
 
     ASSERT_TRUE(test_reflect_wave1b_regressions() == 0);
     printf("[PASS] Reflection v2 Wave 1B: type/NaN guards, bitflags, DoS pre-resize, version/trailing checks, module deps\n");
+
+    ASSERT_TRUE(test_reflect_text_all_26_types_and_guards() == 0);
+    printf("[PASS] Reflection v2 text codec: all 26 types round-trip, deprecated alias, on_migrate, ERANGE & NUL rejection\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

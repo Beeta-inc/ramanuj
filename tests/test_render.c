@@ -88,6 +88,17 @@ static int test_snapshot_interpolation_culling_and_csm(void) {
     }
     ASSERT_TRUE(fabsf(snap.cascades[3].split_depth - 200.0f) < 0.01f);
 
+    /* CSM texel-grid snapping: tiny sub-texel camera shift preserves snapped light_vp */
+    rmj_render_camera cam_tiny = snap.camera;
+    cam_tiny.position = rmj_v3(0.001f, 0.0f, 0.0f);
+    rmj_render_camera_build(&cam_tiny);
+    rmj_render_csm_cascade csm_shifted[4];
+    rmj_render_compute_csm(&cam_tiny, rmj_v3(0.3f, -1.0f, -0.2f), 200.0f, 4U, 0.65f, csm_shifted);
+    /* Far cascade has large texel size (~0.2m), so a 1mm shift must snap to the exact same light_vp */
+    for (int k = 0; k < 16; ++k) {
+        ASSERT_TRUE(fabsf(csm_shifted[3].light_vp.m[k] - snap.cascades[3].light_vp.m[k]) < 1e-4f);
+    }
+
     rmj_render_snapshot_destroy(&snap, NULL);
     rmj_ecs_world_destroy(ecs);
     return 0;
@@ -140,6 +151,20 @@ static int test_render_graph_compiler(void) {
     rmj_rg_get_stats(g, &st);
     ASSERT_TRUE(st.executed_passes == 4U && st.culled_passes == 1U && st.barrier_count > 0U);
 
+    /* Verify cross-pass transition barrier records before_pass_order < after_pass_order */
+    const rmj_rg_barrier* barriers = NULL;
+    rmj_u32 bcnt = rmj_rg_get_barriers(g, &barriers);
+    bool saw_hdr_transition = false;
+    for (rmj_u32 i = 0U; i < bcnt; ++i) {
+        if (barriers[i].resource.index == hdr.index &&
+            barriers[i].before_usage == RMJ_RG_USAGE_COLOR_WRITE &&
+            barriers[i].after_usage == RMJ_RG_USAGE_SHADER_READ) {
+            ASSERT_TRUE(barriers[i].before_pass_order == 2U && barriers[i].after_pass_order == 3U);
+            saw_hdr_transition = true;
+        }
+    }
+    ASSERT_TRUE(saw_hdr_transition);
+
     rg_log log = { { 0 }, 0U };
     ASSERT_TRUE(rmj_result_is_ok(rmj_rg_execute(g, &log)));
     ASSERT_TRUE(log.count == 4U);
@@ -148,6 +173,30 @@ static int test_render_graph_compiler(void) {
     rmj_rg_lifetime lt_hdr, lt_dead;
     ASSERT_TRUE(rmj_rg_get_lifetime(g, hdr, &lt_hdr) && lt_hdr.is_transient && lt_hdr.first_order == 2U && lt_hdr.last_order == 3U);
     ASSERT_TRUE(!rmj_rg_get_lifetime(g, unused_tex, &lt_dead));
+
+    /* Multi-writer RAW / WAR / WAW hazard ordering: A(W) -> B(R) -> C(W) -> D(R, writes out) */
+    rmj_rg_reset(g);
+    rmj_rg_res_h rw_buf, rw_out;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_add_image(g, &(rmj_rg_image_desc){ "rw", 64, 64, 2, false, false }, &rw_buf)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_add_image(g, &(rmj_rg_image_desc){ "out", 64, 64, 3, true, false }, &rw_out)));
+    rmj_u32 tA = 10U, tB = 20U, tC = 30U, tD = 40U;
+    rmj_rg_pass_h pA, pB, pC, pD;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_add_pass(g, "A", rg_record_pass, &tA, &pA)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_add_pass(g, "B", rg_record_pass, &tB, &pB)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_add_pass(g, "C", rg_record_pass, &tC, &pC)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_add_pass(g, "D", rg_record_pass, &tD, &pD)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_pass_write(g, pA, rw_buf, RMJ_RG_USAGE_COLOR_WRITE)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_pass_read(g, pB, rw_buf, RMJ_RG_USAGE_SHADER_READ)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_pass_write(g, pC, rw_buf, RMJ_RG_USAGE_COLOR_WRITE)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_pass_read(g, pD, rw_buf, RMJ_RG_USAGE_SHADER_READ)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_pass_write(g, pD, rw_out, RMJ_RG_USAGE_PRESENT)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_mark_output(g, rw_out)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_compile(g)));
+    rg_log rw_log = { { 0 }, 0U };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_rg_execute(g, &rw_log)));
+    ASSERT_TRUE(rw_log.count == 4U &&
+                rw_log.order[0] == 10U && rw_log.order[1] == 20U &&
+                rw_log.order[2] == 30U && rw_log.order[3] == 40U);
 
     /* Self-cycle rejected */
     rmj_rg_reset(g);
@@ -189,9 +238,12 @@ static int test_vulkan_backend_and_retirement(void) {
     ASSERT_TRUE(rmj_vk_collect_retired(vk, 4ULL) == 0U && g_retired_hits == 0U);
     ASSERT_TRUE(rmj_vk_collect_retired(vk, 5ULL) == 1U && g_retired_hits == 1U);
 
-    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_defer_retire(vk, 99ULL, on_retire_cb, NULL, &g_retired_hits)));
+    /* Growable deferred retirement queue beyond initial 512 capacity */
+    for (rmj_u32 i = 0U; i < 600U; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_vk_defer_retire(vk, 100ULL + (rmj_u64)i, on_retire_cb, NULL, &g_retired_hits)));
+    }
     rmj_vk_destroy(vk);
-    ASSERT_TRUE(g_retired_hits == 2U); /* shutdown drains deferred queue after idle */
+    ASSERT_TRUE(g_retired_hits == 601U); /* shutdown drains all 600 deferred items after idle */
     printf("[INFO] Vulkan probed: %s (Vulkan %u.%u, %llu MiB VRAM, tier=%d, timeline=%d, val=%d)\n",
            caps.device_name, caps.api_version_major, caps.api_version_minor,
            (unsigned long long)(caps.device_local_bytes / (1024ULL * 1024ULL)),
@@ -204,13 +256,13 @@ int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
 
     ASSERT_TRUE(test_snapshot_interpolation_culling_and_csm() == 0);
-    printf("[PASS] immutable render snapshot, prev_world lerp, reverse-Z frustum cull & CSM splits\n");
+    printf("[PASS] immutable render snapshot, prev_world lerp, reverse-Z frustum cull & CSM texel snap\n");
 
     ASSERT_TRUE(test_render_graph_compiler() == 0);
-    printf("[PASS] render graph topo-sort, dead-pass culling, barriers, lifetimes & cycle rejection\n");
+    printf("[PASS] render graph topo-sort, multi-writer RAW/WAR/WAW, barriers, lifetimes & cycle rejection\n");
 
     ASSERT_TRUE(test_vulkan_backend_and_retirement() == 0);
-    printf("[PASS] Vulkan backend capability query & timeline-safe deferred GPU retirement\n");
+    printf("[PASS] Vulkan backend capability query & growable timeline-safe GPU retirement\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

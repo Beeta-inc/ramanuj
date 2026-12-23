@@ -1,5 +1,6 @@
 #include "reflect_internal.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -895,14 +896,15 @@ static bool tp_read_i64(text_parser* tp, rmj_i64* out) {
     rmj_usize i = 0U;
     while (tp->pos < tp->len && i + 1U < sizeof(buf)) {
         char c = tp->s[tp->pos];
-        if ((c >= '0' && c <= '9') || c == '-' || c == '+') { buf[i++] = c; tp->pos++; }
+        if ((c >= '0' && c <= '9') || (i == 0U && (c == '-' || c == '+'))) { buf[i++] = c; tp->pos++; }
         else break;
     }
     if (i == 0U) return false;
     buf[i] = '\0';
     char* end = NULL;
+    errno = 0;
     long long v = strtoll(buf, &end, 10);
-    if (end != buf + i) return false;
+    if (errno == ERANGE || end != buf + i) return false;
     *out = (rmj_i64)v;
     return true;
 }
@@ -920,8 +922,9 @@ static bool tp_read_u64(text_parser* tp, rmj_u64* out) {
     if (i == 0U) return false;
     buf[i] = '\0';
     char* end = NULL;
+    errno = 0;
     unsigned long long v = strtoull(buf, &end, 0);
-    if (end != buf + i) return false;
+    if (errno == ERANGE || end != buf + i) return false;
     *out = (rmj_u64)v;
     return true;
 }
@@ -939,8 +942,9 @@ static bool tp_read_f64(text_parser* tp, rmj_f64* out) {
     if (i == 0U) return false;
     buf[i] = '\0';
     char* end = NULL;
+    errno = 0;
     double v = strtod(buf, &end);
-    if (end != buf + i || !isfinite(v)) return false;
+    if (errno == ERANGE || end != buf + i || !isfinite(v)) return false;
     *out = v;
     return true;
 }
@@ -972,6 +976,7 @@ static bool tp_read_escaped_str(text_parser* tp, char* dst, rmj_usize cap) {
             dst[out_i] = '\0';
             return true;
         }
+        if (c == '\0') return false;
         if (c == '\\') {
             if (tp->pos >= tp->len) return false;
             char esc = tp->s[tp->pos++];
@@ -985,7 +990,9 @@ static bool tp_read_escaped_str(text_parser* tp, char* dst, rmj_usize cap) {
                 int h1 = tp_hex_val(tp->s[tp->pos++]);
                 int h2 = tp_hex_val(tp->s[tp->pos++]);
                 if (h1 < 0 || h2 < 0) return false;
-                c = (char)((h1 << 4) | h2);
+                int code = (h1 << 4) | h2;
+                if (code == 0) return false; /* reject embedded NUL escape */
+                c = (char)code;
             } else {
                 return false;
             }

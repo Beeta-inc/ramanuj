@@ -146,6 +146,22 @@ void rmj_render_compute_csm(const rmj_render_camera* cam, rmj_vec3 sun_dir,
             rmj_f32 d = rmj_v3_len(rmj_v3_sub(corners[i], center));
             if (d > radius) radius = d;
         }
+        /* Stabilize bounding-sphere radius against rotation float jitter */
+        radius = ceilf(radius * 16.0f) / 16.0f;
+        /* Texel-grid snapping eliminates shadow edge shimmering as camera moves */
+        const rmj_f32 shadow_res = 2048.0f;
+        rmj_f32 texel_size = (radius * 2.0f) / shadow_res;
+        if (texel_size > 1e-5f) {
+            rmj_vec3 l_origin = rmj_v3(0.0f, 0.0f, 0.0f);
+            rmj_mat4 snap_view = rmj_mat4_look_at_rh(rmj_v3_neg(ldir), l_origin, up_ref);
+            rmj_vec3 lc = rmj_mat4_transform_point(snap_view, center);
+            lc.x = floorf(lc.x / texel_size) * texel_size;
+            lc.y = floorf(lc.y / texel_size) * texel_size;
+            rmj_mat4 inv_sv;
+            if (rmj_mat4_inverse(snap_view, &inv_sv)) {
+                center = rmj_mat4_transform_point(inv_sv, lc);
+            }
+        }
         /* Light view + tight orthographic frustum covering bounding sphere */
         rmj_vec3 eye = rmj_v3_sub(center, rmj_v3_scale(ldir, radius * 2.0f));
         rmj_mat4 lview = rmj_mat4_look_at_rh(eye, center, up_ref);
@@ -174,19 +190,12 @@ rmj_result rmj_render_extract_snapshot(
     rmj_comp_id mid = rmj_ecs_mesh_renderer_comp_id(ecs);
     if (tid == RMJ_COMP_INVALID || mid == RMJ_COMP_INVALID) return RMJ_OK;
 
-    rmj_comp_id reads[2] = { tid, mid };
-    rmj_ecs_query_desc qd = RMJ_DESC_INIT(rmj_ecs_query_desc);
-    qd.read_comps = reads;
-    qd.read_count = 2U;
-
-    rmj_ecs_query_iter it;
-    /* ECS query API takes non-const world pointer even for read-only queries */
-    rmj_result qr = rmj_ecs_query_begin((rmj_ecs_world*)ecs, &qd, &it);
-    if (!rmj_result_is_ok(qr)) return qr;
-
-    while (rmj_ecs_query_next(&it)) {
-        const rmj_comp_transform* tr = (const rmj_comp_transform*)rmj_ecs_get_const(ecs, it.current, tid);
-        const rmj_comp_mesh_renderer* mr = (const rmj_comp_mesh_renderer*)rmj_ecs_get_const(ecs, it.current, mid);
+    /* Purely const-safe iteration (zero mutation of ecs->query_depth) */
+    rmj_u32 count = rmj_ecs_pool_count(ecs, mid);
+    for (rmj_u32 idx = 0U; idx < count; ++idx) {
+        rmj_entity e = rmj_ecs_pool_entity_at(ecs, mid, idx);
+        const rmj_comp_transform* tr = (const rmj_comp_transform*)rmj_ecs_get_const(ecs, e, tid);
+        const rmj_comp_mesh_renderer* mr = (const rmj_comp_mesh_renderer*)rmj_ecs_get_const(ecs, e, mid);
         if (!tr || !mr || !mr->visible || mr->mesh_id.value == 0ULL) continue;
 
         rmj_mat4 interp_w = rmj_ecs_lerp_world_transform(tr, out_snap->alpha);
@@ -196,11 +205,10 @@ rmj_result rmj_render_extract_snapshot(
             continue;
         }
         if (out_snap->draw_count >= out_snap->draw_cap) {
-            rmj_ecs_query_end(&it);
             return RMJ_ERR_CAPACITY;
         }
         rmj_render_draw_item* di = &out_snap->draws[out_snap->draw_count++];
-        di->entity = it.current;
+        di->entity = e;
         di->mesh_id = mr->mesh_id;
         di->material_id = mr->material_id;
         di->world = interp_w;
@@ -210,7 +218,6 @@ rmj_result rmj_render_extract_snapshot(
                        (rmj_u32)(mr->mesh_id.value & 0xFFFFU);
         di->casts_shadow = mr->casts_shadow;
     }
-    rmj_ecs_query_end(&it);
     return RMJ_OK;
 }
 

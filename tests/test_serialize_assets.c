@@ -159,7 +159,7 @@ static void write_f32_le(rmj_u8* dst, rmj_f32 v) {
 }
 
 static int test_asset_manager_cook_and_glb_import(void) {
-    /* Synthesize a spec-compliant GLB v2 triangle with POSITION, NORMAL, UV, U16 indices & PBR material */
+    /* Synthesize a spec-compliant GLB v2 triangle with POSITION, NORMAL, TANGENT, UV0, UV1, U16 JOINTS_0 (>255), U16 indices & PBR material */
     const char* json =
         "{"
         "\"asset\":{\"version\":\"2.0\"},"
@@ -167,20 +167,26 @@ static int test_asset_manager_cook_and_glb_import(void) {
         "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
         "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},"
         "{\"buffer\":0,\"byteOffset\":72,\"byteLength\":24},"
-        "{\"buffer\":0,\"byteOffset\":96,\"byteLength\":6}"
+        "{\"buffer\":0,\"byteOffset\":96,\"byteLength\":6},"
+        "{\"buffer\":0,\"byteOffset\":104,\"byteLength\":48},"
+        "{\"buffer\":0,\"byteOffset\":152,\"byteLength\":24},"
+        "{\"buffer\":0,\"byteOffset\":176,\"byteLength\":24}"
         "],"
         "\"accessors\":["
         "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
         "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
         "{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},"
-        "{\"bufferView\":3,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+        "{\"bufferView\":3,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},"
+        "{\"bufferView\":4,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},"
+        "{\"bufferView\":5,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},"
+        "{\"bufferView\":6,\"componentType\":5123,\"count\":3,\"type\":\"VEC4\"}"
         "],"
         "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.2,0.1,1.0],\"metallicFactor\":0.7,\"roughnessFactor\":0.3}}],"
-        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]}]"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"TANGENT\":4,\"TEXCOORD_1\":5,\"JOINTS_0\":6},\"indices\":3,\"material\":0}]}]"
         "}";
     rmj_usize jlen = strlen(json);
     rmj_usize jpad = RMJ_ALIGN_UP(jlen, 4U);
-    rmj_u8 bin[104];
+    rmj_u8 bin[200];
     memset(bin, 0, sizeof(bin));
     /* Positions (36B) */
     write_f32_le(bin + 0,  -1.0f); write_f32_le(bin + 4,  0.0f); write_f32_le(bin + 8,  0.0f);
@@ -200,6 +206,20 @@ static int test_asset_manager_cook_and_glb_import(void) {
     bin[96] = 0U; bin[97] = 0U;
     bin[98] = 1U; bin[99] = 0U;
     bin[100] = 2U; bin[101] = 0U;
+    /* Tangents (48B) */
+    for (int i = 0; i < 3; ++i) {
+        write_f32_le(bin + 104 + (rmj_usize)i * 16U, 0.0f);
+        write_f32_le(bin + 108 + (rmj_usize)i * 16U, 1.0f);
+        write_f32_le(bin + 112 + (rmj_usize)i * 16U, 0.0f);
+        write_f32_le(bin + 116 + (rmj_usize)i * 16U, -1.0f);
+    }
+    /* UV1 (24B) */
+    write_f32_le(bin + 152, 0.25f); write_f32_le(bin + 156, 0.75f);
+    write_f32_le(bin + 160, 0.50f); write_f32_le(bin + 164, 0.25f);
+    write_f32_le(bin + 168, 0.75f); write_f32_le(bin + 172, 0.50f);
+    /* U16 JOINTS_0 (24B): joint 1024 = 0x0400 tests >255 bone support */
+    bin[176] = 0x00U; bin[177] = 0x04U; /* v0.joints[0] = 1024 */
+    bin[178] = 0x07U; bin[179] = 0x00U; /* v0.joints[1] = 7 */
 
     rmj_usize total = 12U + 8U + jpad + 8U + sizeof(bin);
     rmj_u8 glb[2048];
@@ -222,6 +242,11 @@ static int test_asset_manager_cook_and_glb_import(void) {
     ASSERT_TRUE(imp.mesh.vertex_count == 3U && imp.mesh.index_count == 3U);
     ASSERT_TRUE(imp.has_material && rmj_approx_eqf(imp.material.metallic, 0.7f, 1e-5f));
     ASSERT_TRUE(rmj_approx_eqf(imp.mesh.vertices[2].pos.y, 2.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(imp.mesh.vertices[0].tangent.y, 1.0f, 1e-5f) &&
+                rmj_approx_eqf(imp.mesh.vertices[0].tangent.w, -1.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(imp.mesh.vertices[0].uv1.x, 0.25f, 1e-5f) &&
+                rmj_approx_eqf(imp.mesh.vertices[0].uv1.y, 0.75f, 1e-5f));
+    ASSERT_TRUE(imp.mesh.vertices[0].joints[0] == 1024U && imp.mesh.vertices[0].joints[1] == 7U);
     ASSERT_TRUE(rmj_approx_eqf(imp.mesh.bounds.max.y, 2.0f, 1e-5f));
 
     /* Reject truncated GLB safely */
@@ -237,7 +262,7 @@ static int test_asset_manager_cook_and_glb_import(void) {
     ASSERT_TRUE(rmj_mesh_cook_binary(&bad_mesh, NULL, &dummy_buf, &dummy_sz) == RMJ_ERR_INVALID_ARG);
     bad_mesh.indices[0] = saved_idx;
 
-    /* Cook imported mesh -> .rmjmesh v1 -> reload */
+    /* Cook imported mesh -> .rmjmesh v2 -> reload */
     rmj_u8* cooked = NULL;
     rmj_usize cooked_sz = 0U;
     ASSERT_TRUE(rmj_result_is_ok(rmj_mesh_cook_binary(&imp.mesh, NULL, &cooked, &cooked_sz)));
@@ -268,6 +293,42 @@ static int test_asset_manager_cook_and_glb_import(void) {
     rmj_free_aligned(NULL, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
     ASSERT_TRUE(loaded->vertex_count == 3U && loaded->index_count == 3U);
     ASSERT_TRUE(rmj_approx_eqf(loaded->vertices[2].pos.y, 2.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(loaded->vertices[0].tangent.y, 1.0f, 1e-5f) &&
+                rmj_approx_eqf(loaded->vertices[0].tangent.w, -1.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(loaded->vertices[0].uv1.x, 0.25f, 1e-5f));
+    ASSERT_TRUE(loaded->vertices[0].joints[0] == 1024U && loaded->vertices[0].joints[1] == 7U);
+
+    /* Craft legacy .rmjmesh v1 (68B/vertex, u8 joints) and verify automatic migration to v2 */
+    rmj_bin_writer v1w;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&v1w, NULL, 128U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&v1w, 1U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&v1w, 0U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u64(&v1w, 99ULL)));
+    for (int i = 0; i < 6; ++i) ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 0.0f)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 1.0f))); /* pos.x */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 2.0f))); /* pos.y */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 3.0f))); /* pos.z */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 0.0f))); /* n.x */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 1.0f))); /* n.y */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 0.0f))); /* n.z */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 0.4f))); /* uv.x */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 0.6f))); /* uv.y */
+    for (int i = 0; i < 4; ++i) ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 1.0f))); /* color */
+    rmj_u8 j8[4] = { 12U, 200U, 3U, 0U };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_bytes(&v1w, j8, 4U)));
+    for (int i = 0; i < 4; ++i) ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&v1w, 0.25f))); /* weights */
+    rmj_u8* v1_pkg = NULL; rmj_usize v1_sz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_pack_container(NULL, RMJ_COOKED_MESH_MAGIC, 1U, v1w.data, v1w.size, &v1_pkg, &v1_sz)));
+    rmj_bin_writer_destroy(&v1w);
+    rmj_mesh_payload v1_migrated;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_mesh_load_cooked_binary(v1_pkg, v1_sz, NULL, &v1_migrated)));
+    rmj_free_aligned(NULL, v1_pkg, v1_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    ASSERT_TRUE(v1_migrated.vertex_count == 1U && v1_migrated.material_id.value == 99ULL);
+    ASSERT_TRUE(rmj_approx_eqf(v1_migrated.vertices[0].tangent.x, 1.0f, 1e-5f) &&
+                rmj_approx_eqf(v1_migrated.vertices[0].tangent.w, 1.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(v1_migrated.vertices[0].uv1.x, 0.0f, 1e-5f));
+    ASSERT_TRUE(v1_migrated.vertices[0].joints[0] == 12U && v1_migrated.vertices[0].joints[1] == 200U);
+    rmj_mesh_payload_destroy(&v1_migrated, NULL);
 
     /* Asset manager register, dependency, refcount unload guard & stale handle validation */
     rmj_asset_manager* mgr = NULL;
@@ -335,7 +396,7 @@ int main(void) {
     printf("[PASS] .rmjproj metadata round-trip & malformed rejection\n");
 
     ASSERT_TRUE(test_asset_manager_cook_and_glb_import() == 0);
-    printf("[PASS] GLB import, cooked .rmjmesh v1, asset manager & stale handles\n");
+    printf("[PASS] GLB import, cooked .rmjmesh v2 (+ v1 migration), asset manager & stale handles\n");
 
     ASSERT_TRUE(rmj_crc32("123456789", 9U) == 0xCBF43926U);
     ASSERT_TRUE(rmj_crc32("", 0U) == 0x00000000U);

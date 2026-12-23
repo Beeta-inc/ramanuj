@@ -414,6 +414,13 @@ rmj_u32 rmj_ecs_pool_count(const rmj_ecs_world* w, rmj_comp_id comp) {
     return w->pools[comp].dense_count;
 }
 
+rmj_entity rmj_ecs_pool_entity_at(const rmj_ecs_world* w, rmj_comp_id comp, rmj_u32 dense_index) {
+    if (!w || !comp_valid(w, comp)) return RMJ_ENTITY_INVALID;
+    const rmj_comp_pool* p = &w->pools[comp];
+    if (dense_index >= p->dense_count) return RMJ_ENTITY_INVALID;
+    return p->dense_entities[dense_index];
+}
+
 /* ---- Query Iteration ---- */
 
 rmj_result rmj_ecs_query_begin(rmj_ecs_world* w, const rmj_ecs_query_desc* desc, rmj_ecs_query_iter* out_it) {

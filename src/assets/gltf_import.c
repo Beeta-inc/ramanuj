@@ -286,7 +286,9 @@ typedef struct gltf_accessor {
 typedef struct gltf_prim {
     rmj_i32 pos_acc;
     rmj_i32 norm_acc;
+    rmj_i32 tangent_acc;
     rmj_i32 uv_acc;
+    rmj_i32 uv1_acc;
     rmj_i32 col_acc;
     rmj_i32 joints_acc;
     rmj_i32 weights_acc;
@@ -497,7 +499,9 @@ static bool parse_first_mesh(json_cur* j, gltf_prim* out_prim) {
                                         if (!json_double_to_i32(dv, &ai)) return false;
                                         if (strcmp(ak, "POSITION") == 0) out_prim->pos_acc = ai;
                                         else if (strcmp(ak, "NORMAL") == 0) out_prim->norm_acc = ai;
+                                        else if (strcmp(ak, "TANGENT") == 0) out_prim->tangent_acc = ai;
                                         else if (strcmp(ak, "TEXCOORD_0") == 0) out_prim->uv_acc = ai;
+                                        else if (strcmp(ak, "TEXCOORD_1") == 0) out_prim->uv1_acc = ai;
                                         else if (strcmp(ak, "COLOR_0") == 0) out_prim->col_acc = ai;
                                         else if (strcmp(ak, "JOINTS_0") == 0) out_prim->joints_acc = ai;
                                         else if (strcmp(ak, "WEIGHTS_0") == 0) out_prim->weights_acc = ai;
@@ -652,7 +656,7 @@ rmj_result rmj_gltf_import_glb_memory(
     }
 
     rmj_u32 view_cnt = 0U, acc_cnt = 0U;
-    gltf_prim prim = { -1, -1, -1, -1, -1, -1, -1, -1, 4, false }; /* mode defaults to 4 (TRIANGLES) */
+    gltf_prim prim = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 4, false }; /* mode defaults to 4 (TRIANGLES) */
     json_cur jc = { json_ptr, json_len, 0U, 0 };
 
     rmj_result res = RMJ_ERR_CORRUPT_DATA;
@@ -690,10 +694,24 @@ rmj_result rmj_gltf_import_glb_memory(
                     attrs_valid = false;
                 }
             }
+            if (attrs_valid && prim.tangent_acc >= 0) {
+                if ((rmj_u32)prim.tangent_acc >= acc_cnt || accs[prim.tangent_acc].count != vc ||
+                    accs[prim.tangent_acc].is_sparse || accs[prim.tangent_acc].normalized ||
+                    accs[prim.tangent_acc].component_type != 5126U || strcmp(accs[prim.tangent_acc].type, "VEC4") != 0) {
+                    attrs_valid = false;
+                }
+            }
             if (attrs_valid && prim.uv_acc >= 0) {
                 if ((rmj_u32)prim.uv_acc >= acc_cnt || accs[prim.uv_acc].count != vc ||
                     accs[prim.uv_acc].is_sparse || accs[prim.uv_acc].normalized ||
                     accs[prim.uv_acc].component_type != 5126U || strcmp(accs[prim.uv_acc].type, "VEC2") != 0) {
+                    attrs_valid = false;
+                }
+            }
+            if (attrs_valid && prim.uv1_acc >= 0) {
+                if ((rmj_u32)prim.uv1_acc >= acc_cnt || accs[prim.uv1_acc].count != vc ||
+                    accs[prim.uv1_acc].is_sparse || accs[prim.uv1_acc].normalized ||
+                    accs[prim.uv1_acc].component_type != 5126U || strcmp(accs[prim.uv1_acc].type, "VEC2") != 0) {
                     attrs_valid = false;
                 }
             }
@@ -749,6 +767,7 @@ rmj_result rmj_gltf_import_glb_memory(
                         for (rmj_u32 i = 0U; i < vc; ++i) {
                             verts[i].color = rmj_v4(1.0f, 1.0f, 1.0f, 1.0f);
                             verts[i].normal = rmj_v3(0.0f, 1.0f, 0.0f);
+                            verts[i].tangent = rmj_v4(1.0f, 0.0f, 0.0f, 1.0f);
                             const rmj_u8* pp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, p_acc, i, NULL);
                             if (!pp) { data_ok = false; break; }
                             verts[i].pos = rmj_v3(read_f32_le(pp), read_f32_le(pp + 4), read_f32_le(pp + 8));
@@ -761,12 +780,26 @@ rmj_result rmj_gltf_import_glb_memory(
                                 verts[i].normal = rmj_v3(read_f32_le(np), read_f32_le(np + 4), read_f32_le(np + 8));
                                 if (!f32s_finite(&verts[i].normal.x, 3U)) { data_ok = false; break; }
                             }
+                            if (prim.tangent_acc >= 0) {
+                                const gltf_accessor* ta = &accs[prim.tangent_acc];
+                                const rmj_u8* tp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ta, i, NULL);
+                                if (!tp) { data_ok = false; break; }
+                                verts[i].tangent = rmj_v4(read_f32_le(tp), read_f32_le(tp + 4), read_f32_le(tp + 8), read_f32_le(tp + 12));
+                                if (!f32s_finite(&verts[i].tangent.x, 4U)) { data_ok = false; break; }
+                            }
                             if (prim.uv_acc >= 0) {
                                 const gltf_accessor* ua = &accs[prim.uv_acc];
                                 const rmj_u8* up = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ua, i, NULL);
                                 if (!up) { data_ok = false; break; }
                                 verts[i].uv = rmj_v2(read_f32_le(up), read_f32_le(up + 4));
                                 if (!f32s_finite(&verts[i].uv.x, 2U)) { data_ok = false; break; }
+                            }
+                            if (prim.uv1_acc >= 0) {
+                                const gltf_accessor* u1a = &accs[prim.uv1_acc];
+                                const rmj_u8* u1p = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, u1a, i, NULL);
+                                if (!u1p) { data_ok = false; break; }
+                                verts[i].uv1 = rmj_v2(read_f32_le(u1p), read_f32_le(u1p + 4));
+                                if (!f32s_finite(&verts[i].uv1.x, 2U)) { data_ok = false; break; }
                             }
                             if (prim.col_acc >= 0) {
                                 const gltf_accessor* ca = &accs[prim.col_acc];
@@ -784,14 +817,11 @@ rmj_result rmj_gltf_import_glb_memory(
                                 const rmj_u8* jp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ja, i, NULL);
                                 if (!jp) { data_ok = false; break; }
                                 if (ja->component_type == 5121U) {
-                                    memcpy(verts[i].joints, jp, 4U);
+                                    for (int k = 0; k < 4; ++k) verts[i].joints[k] = (rmj_u16)jp[k];
                                 } else {
                                     for (int k = 0; k < 4; ++k) {
-                                        rmj_u16 jv = read_u16_le(jp + (rmj_usize)k * 2U);
-                                        if (jv > 255U) { data_ok = false; break; }
-                                        verts[i].joints[k] = (rmj_u8)jv;
+                                        verts[i].joints[k] = read_u16_le(jp + (rmj_usize)k * 2U);
                                     }
-                                    if (!data_ok) break;
                                 }
                             }
                             if (prim.weights_acc >= 0) {
@@ -840,6 +870,14 @@ rmj_result rmj_gltf_import_glb_memory(
                                 }
                                 for (rmj_u32 i = 0U; i < vc; ++i) {
                                     verts[i].normal = rmj_v3_norm_fallback(verts[i].normal, rmj_v3(0.0f, 1.0f, 0.0f));
+                                }
+                            }
+                            if (prim.tangent_acc < 0) {
+                                for (rmj_u32 i = 0U; i < vc; ++i) {
+                                    rmj_vec3 n = verts[i].normal;
+                                    rmj_vec3 ref = (fabsf(n.x) > 0.9f) ? rmj_v3(0.0f, 1.0f, 0.0f) : rmj_v3(1.0f, 0.0f, 0.0f);
+                                    rmj_vec3 t = rmj_v3_norm_fallback(rmj_v3_cross(ref, n), rmj_v3(1.0f, 0.0f, 0.0f));
+                                    verts[i].tangent = rmj_v4(t.x, t.y, t.z, 1.0f);
                                 }
                             }
                             rmj_mesh_payload_recompute_bounds(&out_result->mesh);
