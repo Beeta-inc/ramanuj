@@ -1,4 +1,4 @@
-# Ramanuj Engine
+# Ramanuj Game Engine
 
 **Ramanuj** is a C11, Linux-first, Vulkan-first real-time game engine and developer toolkit built around strict modular architecture, data-driven pipelines, and hardware-scalable rendering.
 
