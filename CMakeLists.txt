@@ -324,9 +324,6 @@ if(RMJ_BUILD_EDITOR)
     enable_language(CXX)
     find_package(Qt6 COMPONENTS Widgets QUIET)
     if(Qt6_FOUND)
-        set(CMAKE_CXX_STANDARD 17)
-        set(CMAKE_CXX_STANDARD_REQUIRED ON)
-        set(CMAKE_CXX_EXTENSIONS OFF)
         add_executable(rmj_editor_app
             editor/main.cpp
             editor/MainWindow.hpp
@@ -334,7 +331,12 @@ if(RMJ_BUILD_EDITOR)
             editor/ViewportWidget.hpp
             editor/ViewportWidget.cpp
         )
-        set_target_properties(rmj_editor_app PROPERTIES AUTOMOC ON)
+        set_target_properties(rmj_editor_app PROPERTIES
+            AUTOMOC ON
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
         target_link_libraries(rmj_editor_app PRIVATE ramanuj::editor Qt6::Widgets)
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(rmj_editor_app PRIVATE -Wall -Wextra -Wshadow)

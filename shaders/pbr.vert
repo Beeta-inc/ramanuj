@@ -27,11 +27,16 @@ layout(location = 2) out vec4 out_tangent;
 layout(location = 3) out vec2 out_uv0;
 layout(location = 4) out vec4 out_color;
 
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-12) ? (v * inversesqrt(l2)) : fallback;
+}
+
 void main() {
     vec4 wp = pc.world * vec4(in_pos, 1.0);
     out_world_pos = wp.xyz;
-    out_normal = normalize(mat3(pc.normal_mat) * in_normal);
-    out_tangent = vec4(normalize(mat3(pc.normal_mat) * in_tangent.xyz), in_tangent.w);
+    out_normal = safe_normalize(mat3(pc.normal_mat) * in_normal, vec3(0.0, 1.0, 0.0));
+    out_tangent = vec4(safe_normalize(mat3(pc.world) * in_tangent.xyz, vec3(1.0, 0.0, 0.0)), in_tangent.w);
     out_uv0 = in_uv0;
     out_color = in_color;
     gl_Position = u_frame.view_proj * wp;

@@ -297,19 +297,60 @@ static const rmj_allocator g_default_allocator = {
 };
 
 rmj_result rmj_memory_init(void) {
-    if (mem_is_init()) return RMJ_OK;
-    memset(&g_mem.stats, 0, sizeof(g_mem.stats));
-    atomic_init(&g_mem.validation_errors, 0ULL);
-    rmj_result r = rmj_mutex_init(&g_mem.lock);
-    if (!rmj_result_is_ok(r)) return r;
-    atomic_store_explicit(&g_mem.initialized, true, memory_order_release);
-    return RMJ_OK;
+    static _Atomic int init_state = 0; /* 0=uninit, 1=initing, 2=ready */
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&init_state, &expected, 1,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+        memset(&g_mem.stats, 0, sizeof(g_mem.stats));
+        atomic_init(&g_mem.validation_errors, 0ULL);
+        rmj_result r = rmj_mutex_init(&g_mem.lock);
+        if (!rmj_result_is_ok(r)) {
+            atomic_store_explicit(&init_state, 0, memory_order_release);
+            return r;
+        }
+        atomic_store_explicit(&g_mem.initialized, true, memory_order_release);
+        atomic_store_explicit(&init_state, 2, memory_order_release);
+        return RMJ_OK;
+    }
+    if (expected == 2 && mem_is_init()) return RMJ_OK;
+    if (!mem_is_init()) {
+        /* Re-init after shutdown */
+        expected = 2;
+        if (atomic_compare_exchange_strong_explicit(&init_state, &expected, 1,
+                                                    memory_order_acq_rel, memory_order_acquire)) {
+            memset(&g_mem.stats, 0, sizeof(g_mem.stats));
+            atomic_init(&g_mem.validation_errors, 0ULL);
+            rmj_result r = rmj_mutex_init(&g_mem.lock);
+            if (!rmj_result_is_ok(r)) {
+                atomic_store_explicit(&init_state, 0, memory_order_release);
+                return r;
+            }
+            atomic_store_explicit(&g_mem.initialized, true, memory_order_release);
+            atomic_store_explicit(&init_state, 2, memory_order_release);
+            return RMJ_OK;
+        }
+    }
+    while (atomic_load_explicit(&init_state, memory_order_acquire) == 1) {
+        /* brief spin while first caller finishes mutex init */
+    }
+    return mem_is_init() ? RMJ_OK : RMJ_ERR_INTERNAL;
 }
 
 void rmj_memory_shutdown(void) {
-    if (!mem_is_init()) return;
-    (void)rmj_memory_check_leaks(true);
-    atomic_store_explicit(&g_mem.initialized, false, memory_order_release);
+    bool expected = true;
+    if (!atomic_compare_exchange_strong_explicit(&g_mem.initialized, &expected, false,
+                                                 memory_order_acq_rel, memory_order_acquire)) {
+        return;
+    }
+    rmj_mutex_lock(&g_mem.lock);
+    rmj_u64 leaked_bytes = g_mem.stats.total_live_bytes;
+    rmj_u64 leaked_allocs = (g_mem.stats.total_alloc_count >= g_mem.stats.total_free_count)
+        ? (g_mem.stats.total_alloc_count - g_mem.stats.total_free_count) : 0ULL;
+    rmj_mutex_unlock(&g_mem.lock);
+    if (leaked_allocs > 0U || leaked_bytes > 0U) {
+        RMJ_LOGE("memory", "Leak check failed: %llu live alloc(s), %llu byte(s)",
+                 (unsigned long long)leaked_allocs, (unsigned long long)leaked_bytes);
+    }
     rmj_mutex_destroy(&g_mem.lock);
 }
 

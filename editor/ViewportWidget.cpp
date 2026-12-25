@@ -91,50 +91,45 @@ void ViewportWidget::paintEvent(QPaintEvent* /*event*/) {
         if (!rmj_editor_entity_get_world_matrix(m_ed, uuid, &world)) continue;
         const bool isSel = (uuid == m_selected);
 
-        bool drewMesh = false;
+        rmj_u32 drewTris = 0U;
         if (rmj_editor_entity_has_component(m_ed, uuid, RMJ_EDITOR_COMP_MESH) && amgr) {
             rmj_variant vMesh = {}, vVis = {};
-            const bool vis = !rmj_result_is_ok(rmj_editor_entity_get_property(
-                m_ed, uuid, RMJ_EDITOR_COMP_MESH, "visible", &vVis)) || vVis.val.b;
+            const bool visOk = rmj_result_is_ok(rmj_editor_entity_get_property(
+                m_ed, uuid, RMJ_EDITOR_COMP_MESH, "visible", &vVis)) && vVis.type == RMJ_FIELD_BOOL;
+            const bool vis = !visOk || vVis.val.b;
             if (vis && rmj_result_is_ok(rmj_editor_entity_get_property(
-                    m_ed, uuid, RMJ_EDITOR_COMP_MESH, "mesh_id", &vMesh)) && vMesh.val.u64 != 0ULL) {
+                    m_ed, uuid, RMJ_EDITOR_COMP_MESH, "mesh_id", &vMesh)) &&
+                vMesh.type == RMJ_FIELD_ASSET_ID && vMesh.val.u64 != 0ULL) {
                 const rmj_asset_h ah = rmj_asset_find_by_id(amgr, rmj_asset_id{ vMesh.val.u64 });
-                const auto* mp = static_cast<const rmj_mesh_payload*>(rmj_asset_get_payload(amgr, ah));
-                if (mp && mp->vertices && mp->indices && mp->index_count >= 3U) {
-                    drewMesh = true;
-                    for (rmj_u32 t = 0U; t + 2U < mp->index_count; t += 3U) {
-                        const rmj_vec3 w0 = rmj_mat4_transform_point(world, mp->vertices[mp->indices[t]].pos);
-                        const rmj_vec3 w1 = rmj_mat4_transform_point(world, mp->vertices[mp->indices[t + 1U]].pos);
-                        const rmj_vec3 w2 = rmj_mat4_transform_point(world, mp->vertices[mp->indices[t + 2U]].pos);
-                        QPointF s0, s1, s2;
-                        float z0 = 0, z1 = 0, z2 = 0;
-                        if (project(w0, s0, z0) && project(w1, s1, z1) && project(w2, s2, z2)) {
-                            const rmj_vec3 fn = rmj_v3_norm_fallback(
-                                rmj_v3_cross(rmj_v3_sub(w1, w0), rmj_v3_sub(w2, w0)),
-                                rmj_v3(0, 1, 0));
-                            const float ndl = RMJ_CLAMP(std::fabs(rmj_v3_dot(fn, sun)), 0.2f, 1.0f);
-                            tris.push_back({ s0, s1, s2, (z0 + z1 + z2) / 3.0f, isSel, ndl });
+                if (rmj_handle_is_valid(ah.handle) &&
+                    rmj_asset_get_type(amgr, ah) == RMJ_ASSET_MESH &&
+                    rmj_asset_get_state(amgr, ah) == RMJ_ASSET_STATE_READY) {
+                    const auto* mp = static_cast<const rmj_mesh_payload*>(rmj_asset_get_payload(amgr, ah));
+                    if (mp && mp->vertices && mp->indices && mp->vertex_count > 0U && mp->index_count >= 3U) {
+                        for (rmj_u32 t = 0U; t + 2U < mp->index_count; t += 3U) {
+                            const rmj_u32 i0 = mp->indices[t];
+                            const rmj_u32 i1 = mp->indices[t + 1U];
+                            const rmj_u32 i2 = mp->indices[t + 2U];
+                            if (i0 >= mp->vertex_count || i1 >= mp->vertex_count || i2 >= mp->vertex_count) continue;
+                            const rmj_vec3 w0 = rmj_mat4_transform_point(world, mp->vertices[i0].pos);
+                            const rmj_vec3 w1 = rmj_mat4_transform_point(world, mp->vertices[i1].pos);
+                            const rmj_vec3 w2 = rmj_mat4_transform_point(world, mp->vertices[i2].pos);
+                            QPointF s0, s1, s2;
+                            float z0 = 0, z1 = 0, z2 = 0;
+                            if (project(w0, s0, z0) && project(w1, s1, z1) && project(w2, s2, z2)) {
+                                const rmj_vec3 fn = rmj_v3_norm_fallback(
+                                    rmj_v3_cross(rmj_v3_sub(w1, w0), rmj_v3_sub(w2, w0)),
+                                    rmj_v3(0, 1, 0));
+                                const float ndl = RMJ_CLAMP(std::fabs(rmj_v3_dot(fn, sun)), 0.2f, 1.0f);
+                                tris.push_back({ s0, s1, s2, (z0 + z1 + z2) / 3.0f, isSel, ndl });
+                                drewTris++;
+                            }
                         }
                     }
                 }
             }
         }
-
-        if (!drewMesh) {
-            const rmj_vec3 center = rmj_v3(world.m[12], world.m[13], world.m[14]);
-            QPointF sc;
-            float zc = 0.0f;
-            if (project(center, sc, zc)) {
-                p.setBrush(isSel ? QColor(242, 153, 74) : QColor(180, 190, 210));
-                p.setPen(QPen(Qt::black, 1.0));
-                p.drawEllipse(sc, isSel ? 6.0 : 4.5, isSel ? 6.0 : 4.5);
-                const char* nm = rmj_editor_entity_name(m_ed, uuid);
-                if (nm) {
-                    p.setPen(isSel ? QColor(255, 200, 120) : QColor(190, 198, 212));
-                    p.drawText(sc + QPointF(8.0, -6.0), QString::fromUtf8(nm));
-                }
-            }
-        }
+        (void)drewTris;
     }
 
     std::sort(tris.begin(), tris.end(), [](const Tri2D& a, const Tri2D& b) { return a.depth > b.depth; });
@@ -147,6 +142,27 @@ void ViewportWidget::paintEvent(QPaintEvent* /*event*/) {
         QPolygonF poly;
         poly << t.p0 << t.p1 << t.p2;
         p.drawPolygon(poly);
+    }
+
+    /* Draw entity markers/labels on top of geometry so selected pivots stay visible */
+    for (rmj_u32 i = 0U; i < ecount; ++i) {
+        const rmj_entity_uuid uuid = rmj_editor_entity_uuid_at(m_ed, i);
+        rmj_mat4 world = rmj_mat4_id();
+        if (!rmj_editor_entity_get_world_matrix(m_ed, uuid, &world)) continue;
+        const bool isSel = (uuid == m_selected);
+        const rmj_vec3 center = rmj_v3(world.m[12], world.m[13], world.m[14]);
+        QPointF sc;
+        float zc = 0.0f;
+        if (project(center, sc, zc)) {
+            p.setBrush(isSel ? QColor(242, 153, 74) : QColor(180, 190, 210));
+            p.setPen(QPen(Qt::black, 1.0));
+            p.drawEllipse(sc, isSel ? 5.5 : 3.5, isSel ? 5.5 : 3.5);
+            const char* nm = rmj_editor_entity_name(m_ed, uuid);
+            if (nm) {
+                p.setPen(isSel ? QColor(255, 200, 120) : QColor(190, 198, 212));
+                p.drawText(sc + QPointF(8.0, -6.0), QString::fromUtf8(nm));
+            }
+        }
     }
 
     /* HUD overlay */
@@ -163,13 +179,22 @@ void ViewportWidget::mousePressEvent(QMouseEvent* event) {
 void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
     const QPoint d = event->pos() - m_lastMouse;
     m_lastMouse = event->pos();
+    if (d.manhattanLength() > 200) return; /* ignore stale jump when drag enters widget */
     if (event->buttons() & Qt::LeftButton) {
         m_yaw -= static_cast<float>(d.x()) * 0.008f;
         m_pitch = RMJ_CLAMP(m_pitch + static_cast<float>(d.y()) * 0.008f, -1.45f, 1.45f);
         update();
     } else if (event->buttons() & Qt::RightButton) {
-        m_targetX -= static_cast<float>(d.x()) * 0.015f;
-        m_targetY += static_cast<float>(d.y()) * 0.015f;
+        const float cp = std::cos(m_pitch);
+        const rmj_vec3 fwd = rmj_v3_norm_fallback(
+            rmj_v3(-cp * std::sin(m_yaw), -std::sin(m_pitch), -cp * std::cos(m_yaw)),
+            rmj_v3(0.0f, 0.0f, -1.0f));
+        const rmj_vec3 right = rmj_v3_norm_fallback(rmj_v3_cross(fwd, rmj_v3(0.0f, 1.0f, 0.0f)), rmj_v3(1.0f, 0.0f, 0.0f));
+        const rmj_vec3 up = rmj_v3_cross(right, fwd);
+        const float panScale = m_distance * 0.0015f;
+        m_targetX += (-right.x * static_cast<float>(d.x()) + up.x * static_cast<float>(d.y())) * panScale;
+        m_targetY += (-right.y * static_cast<float>(d.x()) + up.y * static_cast<float>(d.y())) * panScale;
+        m_targetZ += (-right.z * static_cast<float>(d.x()) + up.z * static_cast<float>(d.y())) * panScale;
         update();
     }
 }

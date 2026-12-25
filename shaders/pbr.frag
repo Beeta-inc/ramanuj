@@ -51,11 +51,16 @@ vec3 aces_tonemap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-12) ? (v * inversesqrt(l2)) : fallback;
+}
+
 void main() {
-    vec3 N = normalize(in_normal);
-    vec3 V = normalize(u_frame.camera_pos.xyz - in_world_pos);
-    vec3 L = normalize(-u_frame.sun_dir_intensity.xyz);
-    vec3 H = normalize(V + L);
+    vec3 N = safe_normalize(in_normal, vec3(0.0, 1.0, 0.0));
+    vec3 V = safe_normalize(u_frame.camera_pos.xyz - in_world_pos, N);
+    vec3 L = safe_normalize(-u_frame.sun_dir_intensity.xyz, vec3(0.0, 1.0, 0.0));
+    vec3 H = safe_normalize(V + L, N);
 
     vec3 albedo = in_color.rgb * u_mat.base_color.rgb;
     float metallic = clamp(u_mat.metallic, 0.0, 1.0);

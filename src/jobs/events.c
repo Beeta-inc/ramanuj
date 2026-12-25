@@ -34,7 +34,16 @@ struct rmj_event_bus {
     rmj_u32 queue_count;
 };
 
-static _Thread_local rmj_event_bus* t_dispatch_bus = NULL;
+#define RMJ_EVENT_TLS_DEPTH 16U
+static _Thread_local rmj_event_bus* t_dispatch_stack[RMJ_EVENT_TLS_DEPTH];
+static _Thread_local rmj_u32 t_dispatch_depth = 0U;
+
+static bool is_current_thread_dispatching(const rmj_event_bus* bus) {
+    for (rmj_u32 i = 0U; i < t_dispatch_depth; ++i) {
+        if (t_dispatch_stack[i] == bus) return true;
+    }
+    return false;
+}
 
 rmj_result rmj_event_bus_create(const rmj_event_bus_desc* desc, rmj_event_bus** out_bus) {
     if (!desc || !out_bus || desc->struct_size < sizeof(rmj_event_bus_desc)) {
@@ -96,6 +105,13 @@ rmj_result rmj_event_bus_create(const rmj_event_bus_desc* desc, rmj_event_bus** 
 
 void rmj_event_bus_destroy(rmj_event_bus* bus) {
     if (!bus) return;
+    rmj_mutex_lock(&bus->lock);
+    if (!is_current_thread_dispatching(bus)) {
+        while (bus->active_dispatches > 0U) {
+            rmj_cond_wait(&bus->dispatch_idle, &bus->lock);
+        }
+    }
+    rmj_mutex_unlock(&bus->lock);
     const rmj_allocator* alloc = bus->alloc;
     if (bus->listeners) {
         rmj_free_aligned(alloc, bus->listeners, sizeof(rmj_listener_slot) * (rmj_usize)bus->max_listeners,
@@ -160,7 +176,7 @@ rmj_result rmj_event_unsubscribe(rmj_event_bus* bus, rmj_event_sub_h sub) {
     bus->listeners[sub.handle.index].handler = NULL;
     rmj_result r = rmj_handle_pool_free(&bus->sub_handles, sub.handle);
     /* Wait for in-flight cross-thread dispatches to finish so caller can safely free user_data */
-    if (t_dispatch_bus != bus) {
+    if (!is_current_thread_dispatching(bus)) {
         while (bus->active_dispatches > 0U) {
             rmj_cond_wait(&bus->dispatch_idle, &bus->lock);
         }
@@ -289,8 +305,11 @@ rmj_u32 rmj_event_dispatch_phase(rmj_event_bus* bus, rmj_u32 phase) {
     bus->active_dispatches++;
     rmj_mutex_unlock(&bus->lock);
 
-    rmj_event_bus* prev_tls = t_dispatch_bus;
-    t_dispatch_bus = bus;
+    bool pushed_tls = false;
+    if (t_dispatch_depth < RMJ_EVENT_TLS_DEPTH) {
+        t_dispatch_stack[t_dispatch_depth++] = bus;
+        pushed_tls = true;
+    }
     for (rmj_u32 i = 0U; i < disp_count; ++i) {
         const rmj_event_record* rec = &evs[i];
         for (rmj_u32 li = 0U; li < lcount; ++li) {
@@ -302,7 +321,7 @@ rmj_u32 rmj_event_dispatch_phase(rmj_event_bus* bus, rmj_u32 phase) {
             lcalls[li].handler(rec->event_type, rec->phase, rec->payload, rec->size, lcalls[li].user_data);
         }
     }
-    t_dispatch_bus = prev_tls;
+    if (pushed_tls && t_dispatch_depth > 0U) t_dispatch_depth--;
 
     rmj_mutex_lock(&bus->lock);
     if (bus->active_dispatches > 0U) bus->active_dispatches--;

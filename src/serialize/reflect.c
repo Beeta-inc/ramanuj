@@ -674,6 +674,33 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
                     destroy_type_owned(reg->alloc, t);
                     return RMJ_ERR_INVALID_ARG;
                 }
+            } else if (sf->container != RMJ_CONTAINER_DYNAMIC_ARRAY &&
+                       sf->type != RMJ_FIELD_STRING &&
+                       sf->type != RMJ_FIELD_STRUCT) {
+                rmj_usize expected_sz = 0U;
+                switch (sf->type) {
+                    case RMJ_FIELD_BOOL:      expected_sz = sizeof(bool); break;
+                    case RMJ_FIELD_I32:       expected_sz = sizeof(rmj_i32); break;
+                    case RMJ_FIELD_U32:       expected_sz = sizeof(rmj_u32); break;
+                    case RMJ_FIELD_I64:       expected_sz = sizeof(rmj_i64); break;
+                    case RMJ_FIELD_U64:       expected_sz = sizeof(rmj_u64); break;
+                    case RMJ_FIELD_F32:       expected_sz = sizeof(rmj_f32); break;
+                    case RMJ_FIELD_F64:       expected_sz = sizeof(rmj_f64); break;
+                    case RMJ_FIELD_VEC2:      expected_sz = sizeof(rmj_vec2); break;
+                    case RMJ_FIELD_VEC3:      expected_sz = sizeof(rmj_vec3); break;
+                    case RMJ_FIELD_VEC4:      expected_sz = sizeof(rmj_vec4); break;
+                    case RMJ_FIELD_COLOR_RGBA:expected_sz = sizeof(rmj_vec4); break;
+                    case RMJ_FIELD_QUAT:      expected_sz = sizeof(rmj_quat); break;
+                    case RMJ_FIELD_MAT4:      expected_sz = sizeof(rmj_mat4); break;
+                    case RMJ_FIELD_TRANSFORM: expected_sz = sizeof(rmj_transform); break;
+                    case RMJ_FIELD_AABB:      expected_sz = sizeof(rmj_aabb); break;
+                    case RMJ_FIELD_ASSET_ID:  expected_sz = sizeof(rmj_u64); break;
+                    default: break;
+                }
+                if (expected_sz > 0U && esz < expected_sz) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_INVALID_ARG;
+                }
             }
             if (sf->type == RMJ_FIELD_STRUCT && sf->sub_type_id == tid &&
                 sf->container != RMJ_CONTAINER_DYNAMIC_ARRAY) {
@@ -1268,17 +1295,25 @@ static rmj_i64 clamp_i64(const rmj_field_desc* f, rmj_i64 v, rmj_i64 tmin, rmj_i
     if ((f->flags & RMJ_FIELD_FLAG_CLAMPED) != 0U) {
         rmj_f64 cmin = f->meta.clamp_min;
         rmj_f64 cmax = f->meta.clamp_max;
-        if (cmin > (rmj_f64)tmin && cmin <= (rmj_f64)tmax) {
-            rmj_i64 lo = (rmj_i64)ceil(cmin);
-            if (v < lo) v = lo;
-        } else if (cmin > (rmj_f64)tmax) {
-            v = tmax;
+        if (cmin > (rmj_f64)tmin) {
+            if (tmax == INT64_MAX && cmin >= 9223372036854775808.0) {
+                v = tmax;
+            } else if (cmin <= (rmj_f64)tmax) {
+                rmj_i64 lo = (rmj_i64)ceil(cmin);
+                if (v < lo) v = lo;
+            } else {
+                v = tmax;
+            }
         }
-        if (cmax < (rmj_f64)tmax && cmax >= (rmj_f64)tmin) {
-            rmj_i64 hi = (rmj_i64)floor(cmax);
-            if (v > hi) v = hi;
-        } else if (cmax < (rmj_f64)tmin) {
+        if (cmax < (rmj_f64)tmin) {
             v = tmin;
+        } else if (cmax >= (rmj_f64)tmin) {
+            if (tmax == INT64_MAX && cmax >= 9223372036854775808.0) {
+                /* upper bound >= INT64_MAX: no clamp below tmax needed */
+            } else if (cmax < (rmj_f64)tmax) {
+                rmj_i64 hi = (rmj_i64)floor(cmax);
+                if (v > hi) v = hi;
+            }
         }
     }
     if (v < tmin) v = tmin;

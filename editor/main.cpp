@@ -37,6 +37,8 @@ int main(int argc, char** argv) {
     rmj_editor_desc d = {};
     d.struct_size = static_cast<rmj_u32>(sizeof(d));
     if (!rmj_result_is_ok(rmj_editor_create(&d, &ed))) {
+        rmj_memory_shutdown();
+        rmj_log_shutdown();
         return 1;
     }
 

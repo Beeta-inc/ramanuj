@@ -2,7 +2,6 @@
 #define RAMANUJ_EDITOR_EDITOR_H
 
 #include "../assets/assets.h"
-#include "../assets/gltf_import.h"
 #include "../core/alloc.h"
 #include "../core/math.h"
 #include "../ecs/ecs.h"
@@ -22,11 +21,15 @@ extern "C" {
  * Strict separation rules:
  *  - Pure C11 ABI; zero Qt/C++ and zero Vulkan headers leak here.
  *  - Works identically in headless (no GPU / no Vulkan) and graphical builds.
+ *  - Single-threaded authoring contract: call all rmj_editor_* APIs from one thread.
  *  - Every authoring edit executes as a validated command/transaction using
  *    stable 64-bit entity UUIDs and serialized reflection payloads (never raw
  *    pointers or stale runtime handles).
  *  - Play-In-Editor (PIE) runs against an isolated physics world & snapshot;
- *    stopping PIE rolls the ECS world back byte-for-byte to authoring state.
+ *    stopping PIE rolls back entity UUIDs, hierarchy, and reflected component data
+ *    to authoring state (note: internal ECS handle generations advance on restore).
+ *  - Borrowed strings returned by rmj_editor_entity_name() remain valid only until
+ *    the next mutating command, undo/redo, project load, PIE stop, or destroy.
  */
 
 typedef struct rmj_editor rmj_editor;

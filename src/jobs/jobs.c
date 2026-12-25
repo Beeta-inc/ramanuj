@@ -328,7 +328,7 @@ static rmj_u32 try_steal_any(rmj_job_system* js, rmj_u32 skip_deque_idx) {
         if (victim == skip_deque_idx) continue;
         rmj_u32 idx = ws_deque_steal(&js->deques[victim]);
         if (idx != RMJ_JOB_NONE) {
-            atomic_fetch_sub_explicit(&js->deque_queued, 1U, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&js->deque_queued, 1U, memory_order_acq_rel);
             atomic_fetch_add_explicit(&js->stolen_count, 1ULL, memory_order_relaxed);
             return idx;
         }
@@ -350,7 +350,7 @@ static void worker_thread_main(void* user_data) {
         /* 1. Lock-free LIFO pop from own Chase-Lev deque */
         rmj_u32 job = ws_deque_pop(&js->deques[didx]);
         if (job != RMJ_JOB_NONE) {
-            atomic_fetch_sub_explicit(&js->deque_queued, 1U, memory_order_relaxed);
+            atomic_fetch_sub_explicit(&js->deque_queued, 1U, memory_order_acq_rel);
             execute_claimed_job_unlocked(js, job, widx);
             continue;
         }
@@ -372,10 +372,12 @@ static void worker_thread_main(void* user_data) {
             for (rmj_u32 k = 0U; k < want; ++k) {
                 rmj_u32 extra = pop_runnable_locked(js);
                 if (extra == RMJ_JOB_NONE) break;
+                /* Publish deque_queued BEFORE extra becomes stealable so thieves never underflow to UINT32_MAX */
+                atomic_fetch_add_explicit(&js->deque_queued, 1U, memory_order_release);
                 if (ws_deque_push(&js->deques[didx], extra)) {
-                    atomic_fetch_add_explicit(&js->deque_queued, 1U, memory_order_relaxed);
                     pushed++;
                 } else {
+                    atomic_fetch_sub_explicit(&js->deque_queued, 1U, memory_order_relaxed);
                     push_runnable_locked(js, extra);
                     break;
                 }

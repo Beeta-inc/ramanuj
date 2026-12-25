@@ -1,4 +1,5 @@
 #include "ramanuj/assets/assets.h"
+#include "ramanuj/core/platform.h"
 #include "ramanuj/serialize/codec.h"
 #include "ramanuj/serialize/reflect.h"
 
@@ -37,6 +38,8 @@ typedef struct rmj_asset_slot {
 
 struct rmj_asset_manager {
     const rmj_allocator* alloc;
+    rmj_mutex lock;
+    bool lock_ready;
     rmj_handle_pool handles;
     rmj_asset_slot* slots;
     rmj_u32 max_assets;
@@ -163,12 +166,20 @@ rmj_result rmj_asset_manager_create(const rmj_asset_manager_desc* desc, rmj_asse
     mgr->max_assets = cap;
     mgr->id_map_cap = mcap;
 
+    rmj_result r = rmj_mutex_init(&mgr->lock);
+    if (!rmj_result_is_ok(r)) {
+        rmj_free_aligned(a, mgr, sizeof(*mgr), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS);
+        return r;
+    }
+    mgr->lock_ready = true;
+
     rmj_handle_pool_desc hpd = RMJ_DESC_INIT(rmj_handle_pool_desc);
     hpd.alloc = a;
     hpd.initial_capacity = cap;
     hpd.tag = RMJ_MEM_ASSETS;
-    rmj_result r = rmj_handle_pool_init(&mgr->handles, &hpd);
+    r = rmj_handle_pool_init(&mgr->handles, &hpd);
     if (!rmj_result_is_ok(r)) {
+        rmj_mutex_destroy(&mgr->lock);
         rmj_free_aligned(a, mgr, sizeof(*mgr), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS);
         return r;
     }
@@ -214,16 +225,25 @@ void rmj_asset_manager_destroy(rmj_asset_manager* mgr) {
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS);
     }
     rmj_handle_pool_destroy(&mgr->handles);
+    if (mgr->lock_ready) rmj_mutex_destroy(&mgr->lock);
     rmj_free_aligned(a, mgr, sizeof(*mgr), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS);
 }
 
-rmj_asset_h rmj_asset_find_by_id(const rmj_asset_manager* mgr, rmj_asset_id id) {
+static rmj_asset_h find_by_id_locked(const rmj_asset_manager* mgr, rmj_asset_id id) {
     if (!mgr || id.value == 0ULL) return RMJ_ASSET_H_INVALID;
     rmj_u32 idx = 0U;
     if (!amap_find(mgr->id_map, mgr->id_map_cap, id.value, &idx)) return RMJ_ASSET_H_INVALID;
     if (idx >= mgr->max_assets || !mgr->slots[idx].active) return RMJ_ASSET_H_INVALID;
     rmj_asset_h h = mgr->slots[idx].handle;
     return rmj_handle_pool_is_alive(&mgr->handles, h.handle) ? h : RMJ_ASSET_H_INVALID;
+}
+
+rmj_asset_h rmj_asset_find_by_id(const rmj_asset_manager* mgr, rmj_asset_id id) {
+    if (!mgr || id.value == 0ULL) return RMJ_ASSET_H_INVALID;
+    rmj_mutex_lock(&((rmj_asset_manager*)mgr)->lock);
+    rmj_asset_h h = find_by_id_locked(mgr, id);
+    rmj_mutex_unlock(&((rmj_asset_manager*)mgr)->lock);
+    return h;
 }
 
 rmj_result rmj_asset_register(
@@ -242,10 +262,13 @@ rmj_result rmj_asset_register(
         nlen = strlen(name);
         if (nlen >= RMJ_ASSET_NAME_CAP) return RMJ_ERR_INVALID_ARG;
     }
-    if (rmj_handle_is_valid(rmj_asset_find_by_id(mgr, id).handle)) {
+    rmj_mutex_lock(&mgr->lock);
+    if (rmj_handle_is_valid(find_by_id_locked(mgr, id).handle)) {
+        rmj_mutex_unlock(&mgr->lock);
         return RMJ_ERR_INVALID_ARG;
     }
     if (rmj_handle_pool_live_count(&mgr->handles) >= mgr->max_assets) {
+        rmj_mutex_unlock(&mgr->lock);
         return RMJ_ERR_CAPACITY;
     }
     if (mgr->tombstones > mgr->id_map_cap / 4U) {
@@ -254,10 +277,14 @@ rmj_result rmj_asset_register(
 
     rmj_handle h;
     rmj_result r = rmj_handle_pool_alloc(&mgr->handles, &h);
-    if (!rmj_result_is_ok(r)) return r;
+    if (!rmj_result_is_ok(r)) {
+        rmj_mutex_unlock(&mgr->lock);
+        return r;
+    }
 
     if (h.index >= mgr->max_assets) {
         (void)rmj_handle_pool_free(&mgr->handles, h);
+        rmj_mutex_unlock(&mgr->lock);
         return RMJ_ERR_CAPACITY;
     }
     rmj_asset_slot* s = &mgr->slots[h.index];
@@ -272,68 +299,74 @@ rmj_result rmj_asset_register(
     if (!amap_insert(mgr->id_map, mgr->id_map_cap, id.value, h.index, &mgr->tombstones)) {
         memset(s, 0, sizeof(*s));
         (void)rmj_handle_pool_free(&mgr->handles, h);
+        rmj_mutex_unlock(&mgr->lock);
         return RMJ_ERR_CAPACITY;
     }
     s->active = true;
     out_handle->handle = h;
+    rmj_mutex_unlock(&mgr->lock);
     return RMJ_OK;
 }
 
-static bool dep_would_cycle(const rmj_asset_manager* mgr, rmj_asset_id root_id, rmj_asset_id start_dep) {
-    if (root_id.value == start_dep.value) return true;
-    rmj_asset_id inline_stack[64];
-    rmj_asset_id* stack = inline_stack;
-    rmj_u32 cap = (rmj_u32)RMJ_ARRAY_COUNT(inline_stack);
-    bool heap = false;
-    rmj_u32 top = 0U;
-    stack[top++] = start_dep;
+static rmj_result dep_would_cycle_locked(const rmj_asset_manager* mgr, rmj_asset_id root_id,
+                                         rmj_asset_id start_dep, bool* out_cycle) {
+    *out_cycle = false;
+    if (root_id.value == start_dep.value) { *out_cycle = true; return RMJ_OK; }
 
-    rmj_u32 max_visits = mgr->max_assets + 1U;
-    rmj_u32 visited = 0U;
-    bool cycle = false;
-
-    while (top > 0U && visited < max_visits) {
-        rmj_asset_id cur = stack[--top];
-        visited++;
-        if (cur.value == root_id.value) { cycle = true; break; }
-        rmj_asset_h ch = rmj_asset_find_by_id(mgr, cur);
-        if (!rmj_handle_is_valid(ch.handle)) continue;
-        const rmj_asset_slot* cs = &mgr->slots[ch.handle.index];
-        for (rmj_u32 i = 0U; i < cs->dep_count; ++i) {
-            if (cs->deps[i].value == root_id.value) { cycle = true; break; }
-            if (top >= cap) {
-                rmj_u32 nc = cap * 2U;
-                rmj_asset_id* ns = (rmj_asset_id*)rmj_alloc_aligned(
-                    mgr->alloc, sizeof(rmj_asset_id) * (rmj_usize)nc,
-                    _Alignof(rmj_asset_id), RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS
-                );
-                if (!ns) { cycle = true; break; } /* conservative fail on OOM */
-                memcpy(ns, stack, sizeof(rmj_asset_id) * (rmj_usize)top);
-                if (heap) rmj_free_aligned(mgr->alloc, stack, sizeof(rmj_asset_id) * (rmj_usize)cap,
-                                           RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
-                stack = ns; cap = nc; heap = true;
-            }
-            stack[top++] = cs->deps[i];
-        }
-        if (cycle) break;
+    rmj_u8* visited = (rmj_u8*)rmj_alloc_aligned(
+        mgr->alloc, (rmj_usize)mgr->max_assets, 1U, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    rmj_u32* stack = (rmj_u32*)rmj_alloc_aligned(
+        mgr->alloc, sizeof(rmj_u32) * (rmj_usize)mgr->max_assets, _Alignof(rmj_u32),
+        RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    if (!visited || !stack) {
+        if (visited) rmj_free_aligned(mgr->alloc, visited, (rmj_usize)mgr->max_assets, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+        if (stack) rmj_free_aligned(mgr->alloc, stack, sizeof(rmj_u32) * (rmj_usize)mgr->max_assets, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+        return RMJ_ERR_OUT_OF_MEMORY;
     }
-    if (heap) rmj_free_aligned(mgr->alloc, stack, sizeof(rmj_asset_id) * (rmj_usize)cap,
-                               RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
-    return cycle;
+    memset(visited, 0, (rmj_usize)mgr->max_assets);
+
+    rmj_asset_h sh = find_by_id_locked(mgr, start_dep);
+    rmj_u32 top = 0U;
+    if (rmj_handle_is_valid(sh.handle)) {
+        visited[sh.handle.index] = 1U;
+        stack[top++] = sh.handle.index;
+    }
+    while (top > 0U && !*out_cycle) {
+        rmj_u32 ci = stack[--top];
+        const rmj_asset_slot* cs = &mgr->slots[ci];
+        for (rmj_u32 i = 0U; i < cs->dep_count; ++i) {
+            if (cs->deps[i].value == root_id.value) { *out_cycle = true; break; }
+            rmj_asset_h nh = find_by_id_locked(mgr, cs->deps[i]);
+            if (!rmj_handle_is_valid(nh.handle)) continue;
+            rmj_u32 ni = nh.handle.index;
+            if (!visited[ni]) {
+                visited[ni] = 1U;
+                stack[top++] = ni;
+            }
+        }
+    }
+    rmj_free_aligned(mgr->alloc, stack, sizeof(rmj_u32) * (rmj_usize)mgr->max_assets, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    rmj_free_aligned(mgr->alloc, visited, (rmj_usize)mgr->max_assets, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    return RMJ_OK;
 }
 
 rmj_result rmj_asset_add_dependency(rmj_asset_manager* mgr, rmj_asset_h asset, rmj_asset_id dep_id) {
     if (!mgr || dep_id.value == 0ULL) return RMJ_ERR_INVALID_ARG;
+    rmj_mutex_lock(&mgr->lock);
     rmj_result vr = rmj_handle_pool_validate(&mgr->handles, asset.handle);
-    if (!rmj_result_is_ok(vr)) return vr;
+    if (!rmj_result_is_ok(vr)) { rmj_mutex_unlock(&mgr->lock); return vr; }
     rmj_asset_slot* s = &mgr->slots[asset.handle.index];
-    if (s->id.value == dep_id.value) return RMJ_ERR_INVALID_ARG;
+    if (s->id.value == dep_id.value) { rmj_mutex_unlock(&mgr->lock); return RMJ_ERR_INVALID_ARG; }
     for (rmj_u32 i = 0U; i < s->dep_count; ++i) {
-        if (s->deps[i].value == dep_id.value) return RMJ_OK;
+        if (s->deps[i].value == dep_id.value) { rmj_mutex_unlock(&mgr->lock); return RMJ_OK; }
     }
-    if (s->dep_count >= RMJ_ASSET_MAX_DEPS) return RMJ_ERR_CAPACITY;
-    if (dep_would_cycle(mgr, s->id, dep_id)) return RMJ_ERR_INVALID_ARG;
+    if (s->dep_count >= RMJ_ASSET_MAX_DEPS) { rmj_mutex_unlock(&mgr->lock); return RMJ_ERR_CAPACITY; }
+    bool cycle = false;
+    rmj_result cr = dep_would_cycle_locked(mgr, s->id, dep_id, &cycle);
+    if (!rmj_result_is_ok(cr)) { rmj_mutex_unlock(&mgr->lock); return cr; }
+    if (cycle) { rmj_mutex_unlock(&mgr->lock); return RMJ_ERR_INVALID_ARG; }
     s->deps[s->dep_count++] = dep_id;
+    rmj_mutex_unlock(&mgr->lock);
     return RMJ_OK;
 }
 
@@ -344,105 +377,136 @@ rmj_result rmj_asset_set_payload(
     rmj_asset_payload_destroy_fn destroy_fn
 ) {
     if (!mgr) return RMJ_ERR_INVALID_ARG;
+    rmj_mutex_lock(&mgr->lock);
     rmj_result vr = rmj_handle_pool_validate(&mgr->handles, handle.handle);
-    if (!rmj_result_is_ok(vr)) return vr;
+    if (!rmj_result_is_ok(vr)) { rmj_mutex_unlock(&mgr->lock); return vr; }
     rmj_asset_slot* s = &mgr->slots[handle.handle.index];
-    if (s->ref_count > 0U) return RMJ_ERR_INVALID_STATE; /* prevent UAF on active readers */
-    free_slot_payload(mgr, s);
+    if (s->ref_count > 0U) { rmj_mutex_unlock(&mgr->lock); return RMJ_ERR_INVALID_STATE; }
+    void* old_payload = s->payload;
+    rmj_asset_payload_destroy_fn old_fn = s->destroy_fn;
     s->payload = payload;
     s->destroy_fn = destroy_fn;
     s->state = payload ? RMJ_ASSET_STATE_READY : RMJ_ASSET_STATE_FAILED;
+    rmj_mutex_unlock(&mgr->lock);
+    if (old_payload && old_fn) old_fn(old_payload, mgr->alloc);
     return RMJ_OK;
 }
 
 rmj_result rmj_asset_set_state(rmj_asset_manager* mgr, rmj_asset_h handle, rmj_asset_state state) {
     if (!mgr) return RMJ_ERR_INVALID_ARG;
+    rmj_mutex_lock(&mgr->lock);
     rmj_result vr = rmj_handle_pool_validate(&mgr->handles, handle.handle);
-    if (!rmj_result_is_ok(vr)) return vr;
+    if (!rmj_result_is_ok(vr)) { rmj_mutex_unlock(&mgr->lock); return vr; }
     mgr->slots[handle.handle.index].state = state;
+    rmj_mutex_unlock(&mgr->lock);
     return RMJ_OK;
 }
 
 rmj_result rmj_asset_acquire(rmj_asset_manager* mgr, rmj_asset_h handle) {
     if (!mgr) return RMJ_ERR_INVALID_ARG;
+    rmj_mutex_lock(&mgr->lock);
     rmj_result vr = rmj_handle_pool_validate(&mgr->handles, handle.handle);
-    if (!rmj_result_is_ok(vr)) return vr;
+    if (!rmj_result_is_ok(vr)) { rmj_mutex_unlock(&mgr->lock); return vr; }
     rmj_asset_slot* s = &mgr->slots[handle.handle.index];
-    if (s->ref_count == UINT32_MAX) return RMJ_ERR_CAPACITY;
+    if (s->ref_count == UINT32_MAX) { rmj_mutex_unlock(&mgr->lock); return RMJ_ERR_CAPACITY; }
     s->ref_count++;
+    rmj_mutex_unlock(&mgr->lock);
     return RMJ_OK;
 }
 
 rmj_result rmj_asset_release(rmj_asset_manager* mgr, rmj_asset_h handle) {
     if (!mgr) return RMJ_ERR_INVALID_ARG;
+    rmj_mutex_lock(&mgr->lock);
     rmj_result vr = rmj_handle_pool_validate(&mgr->handles, handle.handle);
-    if (!rmj_result_is_ok(vr)) return vr;
+    if (!rmj_result_is_ok(vr)) { rmj_mutex_unlock(&mgr->lock); return vr; }
     rmj_asset_slot* s = &mgr->slots[handle.handle.index];
-    if (s->ref_count == 0U) return RMJ_ERR_INVALID_STATE;
+    if (s->ref_count == 0U) { rmj_mutex_unlock(&mgr->lock); return RMJ_ERR_INVALID_STATE; }
     s->ref_count--;
+    rmj_mutex_unlock(&mgr->lock);
     return RMJ_OK;
 }
 
 rmj_result rmj_asset_unload(rmj_asset_manager* mgr, rmj_asset_h handle) {
     if (!mgr) return RMJ_ERR_INVALID_ARG;
+    rmj_mutex_lock(&mgr->lock);
     rmj_result vr = rmj_handle_pool_validate(&mgr->handles, handle.handle);
-    if (!rmj_result_is_ok(vr)) return vr;
+    if (!rmj_result_is_ok(vr)) { rmj_mutex_unlock(&mgr->lock); return vr; }
     rmj_asset_slot* s = &mgr->slots[handle.handle.index];
-    if (s->ref_count > 0U) return RMJ_ERR_INVALID_STATE;
+    if (s->ref_count > 0U) { rmj_mutex_unlock(&mgr->lock); return RMJ_ERR_INVALID_STATE; }
 
     /* Reverse-dependency guard: cannot unload while another active asset depends on it */
     for (rmj_u32 i = 0U; i < mgr->max_assets; ++i) {
         if (i == handle.handle.index || !mgr->slots[i].active) continue;
         const rmj_asset_slot* other = &mgr->slots[i];
         for (rmj_u32 d = 0U; d < other->dep_count; ++d) {
-            if (other->deps[d].value == s->id.value) return RMJ_ERR_INVALID_STATE;
+            if (other->deps[d].value == s->id.value) {
+                rmj_mutex_unlock(&mgr->lock);
+                return RMJ_ERR_INVALID_STATE;
+            }
         }
     }
 
     amap_remove(mgr->id_map, mgr->id_map_cap, s->id.value, &mgr->tombstones);
-    free_slot_payload(mgr, s);
+    void* old_payload = s->payload;
+    rmj_asset_payload_destroy_fn old_fn = s->destroy_fn;
     memset(s, 0, sizeof(*s));
-    return rmj_handle_pool_free(&mgr->handles, handle.handle);
+    rmj_result fr = rmj_handle_pool_free(&mgr->handles, handle.handle);
+    rmj_mutex_unlock(&mgr->lock);
+    if (old_payload && old_fn) old_fn(old_payload, mgr->alloc);
+    return fr;
 }
 
 rmj_result rmj_asset_validate(const rmj_asset_manager* mgr, rmj_asset_h handle) {
     if (!mgr) return RMJ_ERR_INVALID_ARG;
-    return rmj_handle_pool_validate(&mgr->handles, handle.handle);
+    rmj_mutex_lock(&((rmj_asset_manager*)mgr)->lock);
+    rmj_result r = rmj_handle_pool_validate(&mgr->handles, handle.handle);
+    rmj_mutex_unlock(&((rmj_asset_manager*)mgr)->lock);
+    return r;
 }
 
 rmj_asset_state rmj_asset_get_state(const rmj_asset_manager* mgr, rmj_asset_h handle) {
-    if (!mgr || !rmj_result_is_ok(rmj_handle_pool_validate(&mgr->handles, handle.handle))) {
-        return RMJ_ASSET_STATE_UNLOADED;
-    }
-    return mgr->slots[handle.handle.index].state;
+    if (!mgr) return RMJ_ASSET_STATE_UNLOADED;
+    rmj_mutex_lock(&((rmj_asset_manager*)mgr)->lock);
+    rmj_asset_state st = rmj_result_is_ok(rmj_handle_pool_validate(&mgr->handles, handle.handle))
+        ? mgr->slots[handle.handle.index].state : RMJ_ASSET_STATE_UNLOADED;
+    rmj_mutex_unlock(&((rmj_asset_manager*)mgr)->lock);
+    return st;
 }
 
 rmj_asset_type rmj_asset_get_type(const rmj_asset_manager* mgr, rmj_asset_h handle) {
-    if (!mgr || !rmj_result_is_ok(rmj_handle_pool_validate(&mgr->handles, handle.handle))) {
-        return RMJ_ASSET_NONE;
-    }
-    return mgr->slots[handle.handle.index].type;
+    if (!mgr) return RMJ_ASSET_NONE;
+    rmj_mutex_lock(&((rmj_asset_manager*)mgr)->lock);
+    rmj_asset_type ty = rmj_result_is_ok(rmj_handle_pool_validate(&mgr->handles, handle.handle))
+        ? mgr->slots[handle.handle.index].type : RMJ_ASSET_NONE;
+    rmj_mutex_unlock(&((rmj_asset_manager*)mgr)->lock);
+    return ty;
 }
 
 const void* rmj_asset_get_payload(const rmj_asset_manager* mgr, rmj_asset_h handle) {
-    if (!mgr || !rmj_result_is_ok(rmj_handle_pool_validate(&mgr->handles, handle.handle))) {
-        return NULL;
-    }
-    return mgr->slots[handle.handle.index].payload;
+    if (!mgr) return NULL;
+    rmj_mutex_lock(&((rmj_asset_manager*)mgr)->lock);
+    const void* p = rmj_result_is_ok(rmj_handle_pool_validate(&mgr->handles, handle.handle))
+        ? mgr->slots[handle.handle.index].payload : NULL;
+    rmj_mutex_unlock(&((rmj_asset_manager*)mgr)->lock);
+    return p;
 }
 
 rmj_u32 rmj_asset_get_ref_count(const rmj_asset_manager* mgr, rmj_asset_h handle) {
-    if (!mgr || !rmj_result_is_ok(rmj_handle_pool_validate(&mgr->handles, handle.handle))) {
-        return 0U;
-    }
-    return mgr->slots[handle.handle.index].ref_count;
+    if (!mgr) return 0U;
+    rmj_mutex_lock(&((rmj_asset_manager*)mgr)->lock);
+    rmj_u32 rc = rmj_result_is_ok(rmj_handle_pool_validate(&mgr->handles, handle.handle))
+        ? mgr->slots[handle.handle.index].ref_count : 0U;
+    rmj_mutex_unlock(&((rmj_asset_manager*)mgr)->lock);
+    return rc;
 }
 
 rmj_u32 rmj_asset_get_dep_count(const rmj_asset_manager* mgr, rmj_asset_h handle) {
-    if (!mgr || !rmj_result_is_ok(rmj_handle_pool_validate(&mgr->handles, handle.handle))) {
-        return 0U;
-    }
-    return mgr->slots[handle.handle.index].dep_count;
+    if (!mgr) return 0U;
+    rmj_mutex_lock(&((rmj_asset_manager*)mgr)->lock);
+    rmj_u32 dc = rmj_result_is_ok(rmj_handle_pool_validate(&mgr->handles, handle.handle))
+        ? mgr->slots[handle.handle.index].dep_count : 0U;
+    rmj_mutex_unlock(&((rmj_asset_manager*)mgr)->lock);
+    return dc;
 }
 
 /* ---- Mesh Payload & Cooked .rmjmesh v2 Codec (auto-migrates v1) ---- */

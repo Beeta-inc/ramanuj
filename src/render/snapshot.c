@@ -108,7 +108,7 @@ void rmj_render_camera_build(rmj_render_camera* cam) {
     rmj_f32 fov = (cam->fov_y_rad > 0.05f && cam->fov_y_rad < 3.0f) ? cam->fov_y_rad : 1.04719755f;
 
     cam->view = rmj_mat4_look_at_rh(cam->position, target, up);
-    if (cam->reverse_z || cam->far_z <= near_z) {
+    if (cam->reverse_z || !isfinite(cam->far_z) || cam->far_z <= near_z) {
         cam->reverse_z = true;
         cam->proj = rmj_mat4_perspective_vk_reverse_z_inf(fov, aspect, near_z);
     } else {
@@ -125,16 +125,19 @@ void rmj_render_compute_csm(const rmj_render_camera* cam, rmj_vec3 sun_dir,
     rmj_u32 cnt = cascade_count;
     if (cnt == 0U) cnt = 1U;
     if (cnt > RMJ_RENDER_MAX_CSM_CASCADES) cnt = RMJ_RENDER_MAX_CSM_CASCADES;
-    rmj_f32 n = cam->near_z > 1e-4f ? cam->near_z : 0.1f;
-    rmj_f32 f = max_shadow_dist > n + 1.0f ? max_shadow_dist : 150.0f;
+    rmj_f32 n = (isfinite(cam->near_z) && cam->near_z > 1e-4f) ? cam->near_z : 0.1f;
+    rmj_f32 f = (isfinite(max_shadow_dist) && max_shadow_dist > n + 1.0f) ? max_shadow_dist : 150.0f;
     rmj_f32 lam = RMJ_CLAMP(lambda, 0.0f, 1.0f);
+    rmj_f32 fov = (isfinite(cam->fov_y_rad) && cam->fov_y_rad > 0.05f && cam->fov_y_rad < 3.0f)
+        ? cam->fov_y_rad : 1.04719755f;
+    rmj_quat cq = rmj_quat_norm(cam->rotation);
     rmj_vec3 ldir = rmj_v3_norm_fallback(sun_dir, rmj_v3(0.3f, -1.0f, 0.2f));
     rmj_vec3 up_ref = (fabsf(ldir.y) < 0.95f) ? rmj_v3(0.0f, 1.0f, 0.0f) : rmj_v3(1.0f, 0.0f, 0.0f);
-    rmj_vec3 cam_fwd = rmj_quat_rotate_v3(cam->rotation, rmj_v3(0.0f, 0.0f, -1.0f));
-    rmj_vec3 cam_right = rmj_quat_rotate_v3(cam->rotation, rmj_v3(1.0f, 0.0f, 0.0f));
-    rmj_vec3 cam_up = rmj_quat_rotate_v3(cam->rotation, rmj_v3(0.0f, 1.0f, 0.0f));
-    rmj_f32 tan_half_fov = tanf(cam->fov_y_rad * 0.5f);
-    rmj_f32 aspect = cam->aspect > 0.01f ? cam->aspect : (16.0f / 9.0f);
+    rmj_vec3 cam_fwd = rmj_quat_rotate_v3(cq, rmj_v3(0.0f, 0.0f, -1.0f));
+    rmj_vec3 cam_right = rmj_quat_rotate_v3(cq, rmj_v3(1.0f, 0.0f, 0.0f));
+    rmj_vec3 cam_up = rmj_quat_rotate_v3(cq, rmj_v3(0.0f, 1.0f, 0.0f));
+    rmj_f32 tan_half_fov = tanf(fov * 0.5f);
+    rmj_f32 aspect = (isfinite(cam->aspect) && cam->aspect > 0.01f) ? cam->aspect : (16.0f / 9.0f);
 
     rmj_f32 prev_split = n;
     for (rmj_u32 c = 0U; c < cnt; ++c) {
@@ -184,10 +187,10 @@ void rmj_render_compute_csm(const rmj_render_camera* cam, rmj_vec3 sun_dir,
                 center = rmj_mat4_transform_point(inv_sv, lc);
             }
         }
-        /* Light view + tight orthographic frustum covering bounding sphere */
-        rmj_vec3 eye = rmj_v3_sub(center, rmj_v3_scale(ldir, radius * 2.0f));
+        /* Light view + generous orthographic pullback covering tall casters behind slice */
+        rmj_vec3 eye = rmj_v3_sub(center, rmj_v3_scale(ldir, radius * 4.0f));
         rmj_mat4 lview = rmj_mat4_look_at_rh(eye, center, up_ref);
-        rmj_mat4 lproj = rmj_mat4_ortho_vk(-radius, radius, -radius, radius, 0.1f, radius * 4.0f);
+        rmj_mat4 lproj = rmj_mat4_ortho_vk(-radius, radius, -radius, radius, 0.1f, radius * 6.0f);
         out_cascades[c].split_depth = cur_split;
         out_cascades[c].light_vp = rmj_mat4_mul(lproj, lview);
         prev_split = cur_split;
@@ -235,6 +238,12 @@ rmj_result rmj_render_extract_snapshot_pinned(
         const rmj_comp_transform* tr = (const rmj_comp_transform*)rmj_ecs_get_const(ecs, e, tid);
         const rmj_comp_mesh_renderer* mr = (const rmj_comp_mesh_renderer*)rmj_ecs_get_const(ecs, e, mid);
         if (!tr || !mr || !mr->visible || mr->mesh_id.value == 0ULL) continue;
+        if (mr->local_bounds.min.x > mr->local_bounds.max.x ||
+            mr->local_bounds.min.y > mr->local_bounds.max.y ||
+            mr->local_bounds.min.z > mr->local_bounds.max.z) {
+            out_snap->culled_count++;
+            continue;
+        }
 
         rmj_mat4 interp_w = rmj_ecs_lerp_world_transform(tr, out_snap->alpha);
         rmj_aabb wbounds = rmj_aabb_transform(mr->local_bounds, interp_w);

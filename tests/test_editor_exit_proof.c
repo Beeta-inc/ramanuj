@@ -184,11 +184,29 @@ static int test_track1_exit_proof(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_stop(ed2)));
     ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_saved);
 
+    /* 7. Regression checks: >1024 create/destroy slot reuse, duplicate component rejection, corrupt scene preservation, truncated digit EOF */
+    for (int i = 0; i < 1100; ++i) {
+        rmj_entity_uuid tmp = 0ULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_create_entity(ed2, "Temp", 0ULL, &tmp)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_destroy_entity(ed2, tmp)));
+    }
+    ASSERT_TRUE(rmj_editor_cmd_add_component(ed2, root, RMJ_EDITOR_COMP_BODY) == RMJ_ERR_INVALID_STATE);
+    char bad_scene[320];
+    snprintf(bad_scene, sizeof(bad_scene), "%s/scenes/bad.rmjscene", proj_dir);
+    const char trunc[] = "RMJSCENE 1\nENTITY 12345"; /* ends in digits with no NUL terminator on read */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_write_file_atomic(bad_scene, trunc, sizeof(trunc) - 1U)));
+    ASSERT_TRUE(rmj_editor_load_scene(ed2, bad_scene) == RMJ_ERR_CORRUPT_DATA);
+    ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_saved); /* active scene preserved! */
+
+    /* Null/validation checks */
+    ASSERT_TRUE(rmj_editor_pie_step(NULL, 1.0f / 60.0f) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_editor_pie_stop(NULL) == RMJ_ERR_INVALID_ARG);
+
     rmj_editor_destroy(ed2);
 
     /* Clean temp project directory */
     char cmd[384];
-    snprintf(cmd, sizeof(cmd), "rm -rf %s", proj_dir);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", proj_dir);
     ASSERT_TRUE(system(cmd) == 0);
     return 0;
 }
@@ -198,11 +216,13 @@ int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
 
     ASSERT_TRUE(test_track1_exit_proof() == 0);
-    printf("[PASS] Track 1 Exit Proof: empty .rmjproj -> .glb import/cook -> Undo/Redo -> Save/Reload -> PIE drop & exact rollback -> deterministic replay\n");
+    printf("[PASS] Track 1 Exit Proof + deep-scan regressions: .rmjproj -> .glb -> Undo/Redo -> Save/Reload -> PIE rollback -> deterministic replay -> slot reuse -> EOF/corrupt guards\n");
 
+    rmj_u64 val_errs = rmj_memory_validation_errors();
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();
     rmj_log_shutdown();
+    ASSERT_TRUE(val_errs == 0U);
     ASSERT_TRUE(leaks == 0U);
     return 0;
 }

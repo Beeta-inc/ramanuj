@@ -767,7 +767,6 @@ static bool tri_vs_obb_sat(rmj_vec3 pb, rmj_quat qb, rmj_vec3 he,
     rmj_vec3 t2 = rmj_quat_rotate_v3(inv_q, rmj_v3_sub(v2, pb));
     rmj_vec3 edges[3] = { rmj_v3_sub(t1, t0), rmj_v3_sub(t2, t1), rmj_v3_sub(t0, t2) };
     rmj_vec3 box_ax[3] = { rmj_v3(1.0f, 0.0f, 0.0f), rmj_v3(0.0f, 1.0f, 0.0f), rmj_v3(0.0f, 0.0f, 1.0f) };
-    rmj_vec3 tri_c = rmj_v3_scale(rmj_v3_add(rmj_v3_add(t0, t1), t2), 1.0f / 3.0f);
 
     rmj_f32 min_ov = FLT_MAX;
     rmj_vec3 best_ln = rmj_v3(0.0f, 1.0f, 0.0f);
@@ -801,8 +800,8 @@ static bool tri_vs_obb_sat(rmj_vec3 pb, rmj_quat qb, rmj_vec3 he,
         rmj_f32 ov = ov1 < ov2 ? ov1 : ov2;
         if (ov < min_ov) {
             min_ov = ov;
-            /* Ensure normal points from triangle toward box center (0,0,0) */
-            best_ln = (rmj_v3_dot(rmj_v3_neg(tri_c), ax) >= 0.0f) ? ax : rmj_v3_neg(ax);
+            /* ov1 pushes triangle along +ax (so normal from triangle toward box is -ax); ov2 pushes triangle along -ax (+ax toward box) */
+            best_ln = (ov1 <= ov2) ? rmj_v3_neg(ax) : ax;
         }
     }
 
@@ -1278,9 +1277,18 @@ static bool gjk_epa_collide(const gjk_shape* a, const gjk_shape* b,
             rmj_f32 d00 = rmj_v3_dot(e0, e0), d01 = rmj_v3_dot(e0, e1), d11 = rmj_v3_dot(e1, e1);
             rmj_f32 d20 = rmj_v3_dot(e2, e0), d21 = rmj_v3_dot(e2, e1);
             rmj_f32 den = d00 * d11 - d01 * d01;
-            rmj_f32 bv = (absf_safe(den) > 1e-12f) ? clampf((d11 * d20 - d01 * d21) / den, 0.0f, 1.0f) : 0.0f;
-            rmj_f32 bw = (absf_safe(den) > 1e-12f) ? clampf((d00 * d21 - d01 * d20) / den, 0.0f, 1.0f) : 0.0f;
-            rmj_f32 bu = clampf(1.0f - bv - bw, 0.0f, 1.0f);
+            rmj_f32 bv = (absf_safe(den) > 1e-12f) ? ((d11 * d20 - d01 * d21) / den) : 0.0f;
+            rmj_f32 bw = (absf_safe(den) > 1e-12f) ? ((d00 * d21 - d01 * d20) / den) : 0.0f;
+            rmj_f32 bu = 1.0f - bv - bw;
+            if (bu < 0.0f) bu = 0.0f;
+            if (bv < 0.0f) bv = 0.0f;
+            if (bw < 0.0f) bw = 0.0f;
+            rmj_f32 bsum = bu + bv + bw;
+            if (bsum > 1e-8f) {
+                bu /= bsum; bv /= bsum; bw /= bsum;
+            } else {
+                bu = 1.0f; bv = 0.0f; bw = 0.0f;
+            }
             rmj_vec3 wa = rmj_v3_add(rmj_v3_scale(verts[bf.i0].sa, bu),
                                      rmj_v3_add(rmj_v3_scale(verts[bf.i1].sa, bv), rmj_v3_scale(verts[bf.i2].sa, bw)));
             rmj_vec3 wb = rmj_v3_add(rmj_v3_scale(verts[bf.i0].sb, bu),
@@ -1314,7 +1322,8 @@ static bool gjk_epa_collide(const gjk_shape* a, const gjk_shape* b,
                             break;
                         }
                     }
-                    if (!cancelled && ecnt < 192) {
+                    if (!cancelled) {
+                        if (ecnt >= 192) return false;
                         edges[ecnt].a = fe[k][0]; edges[ecnt].b = fe[k][1]; ecnt++;
                     }
                 }
@@ -1323,7 +1332,8 @@ static bool gjk_epa_collide(const gjk_shape* a, const gjk_shape* b,
             }
         }
         fcnt = keep;
-        for (int ei = 0; ei < ecnt && fcnt < 128; ++ei) {
+        for (int ei = 0; ei < ecnt; ++ei) {
+            if (fcnt >= 128) return false;
             if (epa_make_face(verts, edges[ei].a, edges[ei].b, new_vi, &faces[fcnt])) fcnt++;
         }
         if (fcnt == 0) return false;
@@ -1590,9 +1600,9 @@ static bool collide_leaf_ordered_manifold(
         return true;
     }
 
-    if (la->type == RMJ_PHYS_SHAPE_TRI_MESH && lb->type == RMJ_PHYS_SHAPE_CONVEX_HULL) {
-        if (!convex_vs_trimesh(lb, pb, qb, la, pa, qa, &pt, &n, &pen)) return false;
-        manifold_set_single(out_m, pt, rmj_v3_neg(n), pen, 0U);
+    if (la->type == RMJ_PHYS_SHAPE_CONVEX_HULL && lb->type == RMJ_PHYS_SHAPE_TRI_MESH) {
+        if (!convex_vs_trimesh(la, pa, qa, lb, pb, qb, &pt, &n, &pen)) return false;
+        manifold_set_single(out_m, pt, n, pen, 0U);
         return true;
     }
 
@@ -1731,8 +1741,8 @@ static bool raycast_hf_dda_local(const rmj_phys_shape_owned* hf, rmj_vec3 ro, rm
     if (iz < 0) iz = 0;
     if ((rmj_u32)iz > max_iz) iz = (rmj_i32)max_iz;
 
-    rmj_i32 step_x = (rd.x > 0.0f) ? 1 : ((rd.x < 0.0f) ? -1 : 0);
-    rmj_i32 step_z = (rd.z > 0.0f) ? 1 : ((rd.z < 0.0f) ? -1 : 0);
+    rmj_i32 step_x = (rd.x > 1e-8f) ? 1 : ((rd.x < -1e-8f) ? -1 : 0);
+    rmj_i32 step_z = (rd.z > 1e-8f) ? 1 : ((rd.z < -1e-8f) ? -1 : 0);
     rmj_f32 t_delta_x = (step_x != 0) ? absf_safe(cx / rd.x) : FLT_MAX;
     rmj_f32 t_delta_z = (step_z != 0) ? absf_safe(cz / rd.z) : FLT_MAX;
     rmj_f32 t_max_x = (step_x > 0) ? (((rmj_f32)(ix + 1) * cx - ro.x) / rd.x)
@@ -1922,7 +1932,10 @@ bool rmj_phys_raycast_body(const rmj_phys_body* b, rmj_vec3 origin, rmj_vec3 dir
             hit = true; best_t = t; best_n = n;
         }
     }
-    if (hit) { *out_t = best_t; *out_normal = best_n; }
+    if (hit) {
+        if (out_t) *out_t = best_t;
+        if (out_normal) *out_normal = best_n;
+    }
     return hit;
 }
 

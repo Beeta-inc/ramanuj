@@ -1,4 +1,5 @@
 #include "ramanuj/editor/editor.h"
+#include "ramanuj/assets/gltf_import.h"
 #include "ramanuj/core/log.h"
 #include "ramanuj/core/platform.h"
 
@@ -8,11 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define RMJ_ED_MAX_ENTITIES   1024U
-#define RMJ_ED_MAX_ASSETS     512U
+#define RMJ_ED_MAX_ENTITIES    1024U
+#define RMJ_ED_MAX_ASSETS      512U
 #define RMJ_ED_SCENE_MAX_BYTES (16U * 1024U * 1024U)
 #define RMJ_ED_CAT_MAX_BYTES   (4U * 1024U * 1024U)
-#define RMJ_ED_TX_TEXT_INIT   512U
+#define RMJ_ED_COOKED_MAX_BYTES (128U * 1024U * 1024U)
+#define RMJ_ED_TX_TEXT_INIT    512U
 
 typedef struct rmj_ed_ent_rec {
     rmj_entity_uuid uuid;
@@ -81,12 +83,47 @@ static void copy_str(char* dst, rmj_usize cap, const char* src) {
     dst[n] = '\0';
 }
 
+static bool is_safe_rel_path(const char* rel) {
+    if (!rel || !rel[0] || rel[0] == '/' || rel[0] == '\\') return false;
+    const char* p = rel;
+    while (*p) {
+        if (*p == '\\') return false;
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '\0' || p[2] == '/')) return false;
+        while (*p && *p != '/') p++;
+        if (*p == '/') p++;
+    }
+    return true;
+}
+
 static bool join_path(char* dst, rmj_usize cap, const char* a, const char* b) {
-    if (!dst || cap == 0U || !a || !b) return false;
+    if (!dst || cap == 0U || !a || !b || !is_safe_rel_path(b)) return false;
     rmj_usize la = strlen(a);
     while (la > 1U && a[la - 1U] == '/') la--;
     int n = snprintf(dst, cap, "%.*s/%s", (int)la, a, b);
     return n > 0 && (rmj_usize)n < cap;
+}
+
+static bool parse_u64_range(const char** io_p, const char* end, rmj_u64* out_v) {
+    const char* p = *io_p;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p >= end || *p < '0' || *p > '9') return false;
+    rmj_u64 val = 0ULL;
+    while (p < end && *p >= '0' && *p <= '9') {
+        rmj_u64 d = (rmj_u64)(*p - '0');
+        if (val > (UINT64_MAX - d) / 10ULL) return false;
+        val = val * 10ULL + d;
+        p++;
+    }
+    *io_p = p;
+    *out_v = val;
+    return true;
+}
+
+static bool parse_u32_range(const char** io_p, const char* end, rmj_u32* out_v) {
+    rmj_u64 v = 0ULL;
+    if (!parse_u64_range(io_p, end, &v) || v > (rmj_u64)UINT32_MAX) return false;
+    *out_v = (rmj_u32)v;
+    return true;
 }
 
 static void dir_of_path(const char* filepath, char* out_dir, rmj_usize cap) {
@@ -536,6 +573,7 @@ static rmj_result load_scene_from_text(rmj_editor* ed, const char* text, rmj_usi
     rmj_usize mlen = strlen(magic);
     if (text_len < mlen || memcmp(p, magic, mlen) != 0) return RMJ_ERR_CORRUPT_DATA;
     p += mlen;
+    if (p < end && *p != '\r' && *p != '\n') return RMJ_ERR_CORRUPT_DATA;
     while (p < end && (*p == '\r' || *p == '\n')) p++;
 
     clear_scene_entities(ed);
@@ -548,23 +586,14 @@ static rmj_result load_scene_from_text(rmj_editor* ed, const char* text, rmj_usi
         if ((rmj_usize)(end - p) < 7U || memcmp(p, "ENTITY ", 7U) != 0) return RMJ_ERR_CORRUPT_DATA;
         p += 7U;
 
-        while (p < end && (*p == ' ' || *p == '\t')) p++;
-        if (p >= end || *p < '0' || *p > '9') return RMJ_ERR_CORRUPT_DATA;
-        errno = 0;
-        char* ep = NULL;
-        unsigned long long uuid = strtoull(p, &ep, 10);
-        if (errno == ERANGE || ep == p || uuid == 0ULL) return RMJ_ERR_CORRUPT_DATA;
-        p = ep;
-        while (p < end && (*p == ' ' || *p == '\t')) p++;
-        if (p >= end || *p < '0' || *p > '9') return RMJ_ERR_CORRUPT_DATA;
-        errno = 0;
-        unsigned long long puuid = strtoull(p, &ep, 10);
-        if (errno == ERANGE || ep == p) return RMJ_ERR_CORRUPT_DATA;
-        p = ep;
+        rmj_u64 uuid = 0ULL, puuid = 0ULL;
+        if (!parse_u64_range(&p, end, &uuid) || uuid == 0ULL) return RMJ_ERR_CORRUPT_DATA;
+        if (!parse_u64_range(&p, end, &puuid)) return RMJ_ERR_CORRUPT_DATA;
         char name[RMJ_EDITOR_NAME_CAP];
         if (!parse_escaped_token(&p, end, name, sizeof(name))) return RMJ_ERR_CORRUPT_DATA;
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
-        if (p < end && *p == '\n') p++;
+        if (p >= end || *p != '\n') return RMJ_ERR_CORRUPT_DATA;
+        p++;
 
         if (ed->ent_count >= ed->ent_cap || find_ent_rec(ed, (rmj_entity_uuid)uuid) != NULL) {
             return RMJ_ERR_CORRUPT_DATA;
@@ -573,7 +602,10 @@ static rmj_result load_scene_from_text(rmj_editor* ed, const char* text, rmj_usi
         rmj_result cr = rmj_ecs_entity_create(ecs, &e);
         if (!rmj_result_is_ok(cr)) return cr;
         cr = rmj_ecs_set_local_transform(ecs, e, rmj_transform_id());
-        if (!rmj_result_is_ok(cr)) return cr;
+        if (!rmj_result_is_ok(cr)) {
+            (void)rmj_ecs_entity_destroy(ecs, e);
+            return cr;
+        }
 
         rmj_ed_ent_rec* rec = &ed->entities[ed->ent_count++];
         memset(rec, 0, sizeof(*rec));
@@ -584,42 +616,51 @@ static rmj_result load_scene_from_text(rmj_editor* ed, const char* text, rmj_usi
         rec->active = true;
         if (rec->uuid > max_uuid) max_uuid = rec->uuid;
 
+        bool seen_tr = false, seen_mesh = false, seen_body = false;
         /* Read COMP blocks until END_ENTITY */
         for (;;) {
             while (p < end && (*p == '\r' || *p == '\n')) p++;
             if (p >= end) return RMJ_ERR_CORRUPT_DATA;
             if ((rmj_usize)(end - p) >= 10U && memcmp(p, "END_ENTITY", 10U) == 0) {
                 p += 10U;
-                while (p < end && (*p == '\r' || *p == '\n')) p++;
+                while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
+                if (p < end && *p != '\n') return RMJ_ERR_CORRUPT_DATA;
+                if (p < end) p++;
                 break;
             }
             if ((rmj_usize)(end - p) < 5U || memcmp(p, "COMP ", 5U) != 0) return RMJ_ERR_CORRUPT_DATA;
             p += 5U;
             char cname[64];
             rmj_usize ci = 0U;
-            while (p < end && *p != ' ' && *p != '\t' && ci + 1U < sizeof(cname)) cname[ci++] = *p++;
+            while (p < end && *p != ' ' && *p != '\t') {
+                if (ci + 1U >= sizeof(cname)) return RMJ_ERR_CORRUPT_DATA;
+                cname[ci++] = *p++;
+            }
             cname[ci] = '\0';
-            while (p < end && (*p == ' ' || *p == '\t')) p++;
-            if (p >= end || *p < '0' || *p > '9') return RMJ_ERR_CORRUPT_DATA;
-            errno = 0;
-            unsigned long long blen = strtoull(p, &ep, 10);
-            if (errno == ERANGE || ep == p) return RMJ_ERR_CORRUPT_DATA;
-            p = ep;
+            rmj_u64 blen = 0ULL;
+            if (!parse_u64_range(&p, end, &blen)) return RMJ_ERR_CORRUPT_DATA;
             while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
             if (p >= end || *p != '\n') return RMJ_ERR_CORRUPT_DATA;
             p++;
-            if (blen > (unsigned long long)(end - p)) return RMJ_ERR_CORRUPT_DATA;
+            if (blen > (rmj_u64)(end - p)) return RMJ_ERR_CORRUPT_DATA;
             const char* body = p;
             p += (rmj_usize)blen;
+            if ((blen == 0U || body[blen - 1U] != '\n') && p < end && *p != '\r' && *p != '\n') {
+                return RMJ_ERR_CORRUPT_DATA;
+            }
             while (p < end && (*p == '\r' || *p == '\n')) p++;
 
             if (strcmp(cname, RMJ_EDITOR_COMP_TRANSFORM) == 0) {
+                if (seen_tr) return RMJ_ERR_CORRUPT_DATA;
+                seen_tr = true;
                 rmj_editor_transform_data td = { rmj_transform_id() };
                 rmj_result pr = rmj_reflect_parse_text(ed->reflect, ed->tid_transform, &td, body, (rmj_usize)blen);
                 if (!rmj_result_is_ok(pr)) return pr;
                 pr = rmj_ecs_set_local_transform(ecs, e, td.local);
                 if (!rmj_result_is_ok(pr)) return pr;
             } else if (strcmp(cname, RMJ_EDITOR_COMP_MESH) == 0) {
+                if (seen_mesh) return RMJ_ERR_CORRUPT_DATA;
+                seen_mesh = true;
                 rmj_editor_mesh_comp mc;
                 rmj_result pr = rmj_reflect_construct_default(ed->reflect, ed->tid_mesh, &mc);
                 if (!rmj_result_is_ok(pr)) return pr;
@@ -628,6 +669,8 @@ static rmj_result load_scene_from_text(rmj_editor* ed, const char* text, rmj_usi
                 pr = rmj_ecs_add(ecs, e, ed->cid_mesh, &mc);
                 if (!rmj_result_is_ok(pr)) return pr;
             } else if (strcmp(cname, RMJ_EDITOR_COMP_BODY) == 0) {
+                if (seen_body) return RMJ_ERR_CORRUPT_DATA;
+                seen_body = true;
                 rmj_editor_body_comp bc;
                 rmj_result pr = rmj_reflect_construct_default(ed->reflect, ed->tid_body, &bc);
                 if (!rmj_result_is_ok(pr)) return pr;
@@ -635,19 +678,23 @@ static rmj_result load_scene_from_text(rmj_editor* ed, const char* text, rmj_usi
                 if (!rmj_result_is_ok(pr)) return pr;
                 pr = rmj_ecs_add(ecs, e, ed->cid_body, &bc);
                 if (!rmj_result_is_ok(pr)) return pr;
+            } else {
+                return RMJ_ERR_CORRUPT_DATA;
             }
         }
     }
 
+    if (max_uuid == UINT64_MAX) return RMJ_ERR_CAPACITY;
     if (max_uuid >= ed->next_uuid) ed->next_uuid = max_uuid + 1ULL;
 
-    /* Link hierarchy after all entities exist */
+    /* Link hierarchy after all entities exist; reject missing or cyclic parents */
     for (rmj_u32 i = 0U; i < ed->ent_count; ++i) {
         rmj_ed_ent_rec* r = &ed->entities[i];
         if (r->active && r->parent_uuid != RMJ_ENTITY_UUID_INVALID) {
             rmj_ed_ent_rec* pr = find_ent_rec(ed, r->parent_uuid);
-            if (pr) (void)rmj_ecs_set_parent(ecs, r->entity, pr->entity);
-            else r->parent_uuid = RMJ_ENTITY_UUID_INVALID;
+            if (!pr) return RMJ_ERR_CORRUPT_DATA;
+            rmj_result sr = rmj_ecs_set_parent(ecs, r->entity, pr->entity);
+            if (!rmj_result_is_ok(sr)) return RMJ_ERR_CORRUPT_DATA;
         }
     }
     return rmj_ecs_propagate_transforms(ecs);
@@ -676,6 +723,7 @@ static rmj_result push_tx(rmj_editor* ed, const char* label, char* before_buf, r
     rmj_usize after_len = 0U;
     rmj_result sr = serialize_scene_text(ed, &after_buf, &after_len);
     if (!rmj_result_is_ok(sr)) {
+        (void)load_scene_from_text(ed, before_buf, before_len);
         rmj_free_aligned(ed->alloc, before_buf, before_len + 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
         return sr;
     }
@@ -712,8 +760,12 @@ static rmj_result clear_assets(rmj_editor* ed) {
 }
 
 static rmj_result save_catalog(const rmj_editor* ed) {
+    char cat_rel[RMJ_EDITOR_PATH_CAP];
+    const char* adir = (ed->proj.asset_dir[0] && is_safe_rel_path(ed->proj.asset_dir))
+        ? ed->proj.asset_dir : "assets";
+    if (!join_path(cat_rel, sizeof(cat_rel), adir, "catalog.rmjcat")) return RMJ_ERR_CAPACITY;
     char path[RMJ_EDITOR_PATH_CAP];
-    if (!join_path(path, sizeof(path), ed->project_dir, "assets/catalog.rmjcat")) return RMJ_ERR_CAPACITY;
+    if (!join_path(path, sizeof(path), ed->project_dir, cat_rel)) return RMJ_ERR_CAPACITY;
     char* buf = NULL;
     rmj_usize len = 0U, cap = 0U;
     rmj_result err = RMJ_OK;
@@ -738,17 +790,24 @@ static rmj_result save_catalog(const rmj_editor* ed) {
 }
 
 static rmj_result load_catalog(rmj_editor* ed) {
+    char cat_rel[RMJ_EDITOR_PATH_CAP];
+    const char* adir = (ed->proj.asset_dir[0] && is_safe_rel_path(ed->proj.asset_dir))
+        ? ed->proj.asset_dir : "assets";
+    if (!join_path(cat_rel, sizeof(cat_rel), adir, "catalog.rmjcat")) return RMJ_ERR_CAPACITY;
     char cat_path[RMJ_EDITOR_PATH_CAP];
-    if (!join_path(cat_path, sizeof(cat_path), ed->project_dir, "assets/catalog.rmjcat")) return RMJ_ERR_CAPACITY;
+    if (!join_path(cat_path, sizeof(cat_path), ed->project_dir, cat_rel)) return RMJ_ERR_CAPACITY;
     rmj_u8* raw = NULL;
     rmj_usize raw_sz = 0U;
     rmj_result rr = rmj_platform_read_file_all(cat_path, RMJ_ED_CAT_MAX_BYTES, &raw, &raw_sz);
     if (rr == RMJ_ERR_NOT_FOUND) {
-        /* Empty project with no catalog yet is valid */
         return RMJ_OK;
     }
     if (!rmj_result_is_ok(rr)) return rr;
-    if (raw_sz == 0U || !raw) return RMJ_OK;
+    if (raw_sz == 0U || !raw) return RMJ_ERR_CORRUPT_DATA;
+    if (memchr(raw, '\0', raw_sz) != NULL) {
+        rmj_free_aligned(NULL, raw, raw_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        return RMJ_ERR_CORRUPT_DATA;
+    }
 
     const char* p = (const char*)raw;
     const char* end = p + raw_sz;
@@ -757,34 +816,40 @@ static rmj_result load_catalog(rmj_editor* ed) {
         res = RMJ_ERR_CORRUPT_DATA;
     } else {
         p += 8U;
+        if (p < end && *p != '\r' && *p != '\n') res = RMJ_ERR_CORRUPT_DATA;
         while (p < end && rmj_result_is_ok(res)) {
             while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
             if (p >= end) break;
             if ((rmj_usize)(end - p) < 6U || memcmp(p, "ASSET ", 6U) != 0) { res = RMJ_ERR_CORRUPT_DATA; break; }
             p += 6U;
-            while (p < end && (*p == ' ' || *p == '\t')) p++;
-            if (p >= end || *p < '0' || *p > '9') { res = RMJ_ERR_CORRUPT_DATA; break; }
-            errno = 0;
-            char* ep = NULL;
-            unsigned long long idv = strtoull(p, &ep, 10);
-            if (errno == ERANGE || ep == p || idv == 0ULL) { res = RMJ_ERR_CORRUPT_DATA; break; }
-            p = ep;
-            while (p < end && (*p == ' ' || *p == '\t')) p++;
-            if (p >= end || *p < '0' || *p > '9') { res = RMJ_ERR_CORRUPT_DATA; break; }
-            errno = 0;
-            unsigned long tv = strtoul(p, &ep, 10);
-            if (errno == ERANGE || ep == p) { res = RMJ_ERR_CORRUPT_DATA; break; }
-            p = ep;
-            rmj_editor_asset_info info;
-            memset(&info, 0, sizeof(info));
-            info.id.value = (rmj_u64)idv;
-            info.type = (rmj_asset_type)tv;
-            if (!parse_escaped_token(&p, end, info.logical_key, sizeof(info.logical_key)) ||
-                !parse_escaped_token(&p, end, info.cooked_rel_path, sizeof(info.cooked_rel_path))) {
+            rmj_u64 idv = 0ULL;
+            rmj_u32 tv = 0U;
+            if (!parse_u64_range(&p, end, &idv) || idv == 0ULL ||
+                !parse_u32_range(&p, end, &tv) || tv != (rmj_u32)RMJ_ASSET_MESH) {
                 res = RMJ_ERR_CORRUPT_DATA;
                 break;
             }
+            rmj_editor_asset_info info;
+            memset(&info, 0, sizeof(info));
+            info.id.value = idv;
+            info.type = (rmj_asset_type)tv;
+            if (!parse_escaped_token(&p, end, info.logical_key, sizeof(info.logical_key)) ||
+                !parse_escaped_token(&p, end, info.cooked_rel_path, sizeof(info.cooked_rel_path)) ||
+                !is_safe_rel_path(info.cooked_rel_path)) {
+                res = RMJ_ERR_CORRUPT_DATA;
+                break;
+            }
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
+            if (p < end && *p != '\n') { res = RMJ_ERR_CORRUPT_DATA; break; }
             if (ed->cat_count >= ed->cat_cap) { res = RMJ_ERR_CAPACITY; break; }
+            for (rmj_u32 ci = 0U; ci < ed->cat_count; ++ci) {
+                if (ed->catalog[ci].id.value == info.id.value ||
+                    strcmp(ed->catalog[ci].logical_key, info.logical_key) == 0) {
+                    res = RMJ_ERR_CORRUPT_DATA;
+                    break;
+                }
+            }
+            if (!rmj_result_is_ok(res)) break;
 
             char full_cooked[RMJ_EDITOR_PATH_CAP];
             if (!join_path(full_cooked, sizeof(full_cooked), ed->project_dir, info.cooked_rel_path)) {
@@ -793,7 +858,7 @@ static rmj_result load_catalog(rmj_editor* ed) {
             }
             rmj_u8* mbytes = NULL;
             rmj_usize msz = 0U;
-            rmj_result mr = rmj_platform_read_file_all(full_cooked, RMJ_ED_SCENE_MAX_BYTES, &mbytes, &msz);
+            rmj_result mr = rmj_platform_read_file_all(full_cooked, RMJ_ED_COOKED_MAX_BYTES, &mbytes, &msz);
             if (!rmj_result_is_ok(mr)) { res = mr; break; }
 
             rmj_mesh_payload* mesh = (rmj_mesh_payload*)rmj_alloc_aligned(
@@ -828,6 +893,9 @@ static rmj_result load_catalog(rmj_editor* ed) {
         }
     }
     rmj_free_aligned(NULL, raw, raw_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    if (!rmj_result_is_ok(res)) {
+        (void)clear_assets(ed);
+    }
     return res;
 }
 
@@ -1055,18 +1123,27 @@ rmj_result rmj_editor_load_scene(rmj_editor* ed, const char* scene_file) {
 
 rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, const char* logical_key,
                                  rmj_asset_id* out_asset_id) {
-    if (!ed || !ed->has_project || !glb_path || !glb_path[0] || !logical_key || !logical_key[0]) {
+    if (!ed || !glb_path || !glb_path[0] || !logical_key || !logical_key[0]) {
         return RMJ_ERR_INVALID_ARG;
     }
-    if (ed->pie_active) return RMJ_ERR_INVALID_STATE;
+    if (!ed->has_project || ed->pie_active) return RMJ_ERR_INVALID_STATE;
     if (strlen(logical_key) >= RMJ_ASSET_NAME_CAP) return RMJ_ERR_INVALID_ARG;
-    if (ed->cat_count >= ed->cat_cap) return RMJ_ERR_CAPACITY;
+
+    rmj_asset_id id = rmj_asset_id_from_key(logical_key);
+    if (id.value == 0ULL) return RMJ_ERR_INVALID_ARG;
+
+    rmj_asset_h existing = rmj_asset_find_by_id(ed->assets, id);
+    if (rmj_handle_is_valid(existing.handle)) {
+        if (rmj_asset_get_type(ed->assets, existing) != RMJ_ASSET_MESH) return RMJ_ERR_INVALID_STATE;
+        if (rmj_asset_get_ref_count(ed->assets, existing) > 0U) return RMJ_ERR_INVALID_STATE;
+    } else if (ed->cat_count >= ed->cat_cap) {
+        return RMJ_ERR_CAPACITY;
+    }
 
     rmj_gltf_import_result imp;
     rmj_result r = rmj_gltf_import_glb_file(glb_path, ed->alloc, &imp);
     if (!rmj_result_is_ok(r)) return r;
 
-    rmj_asset_id id = rmj_asset_id_from_key(logical_key);
     imp.mesh.material_id = RMJ_ASSET_ID_INVALID;
     rmj_u8* cooked = NULL;
     rmj_usize cooked_sz = 0U;
@@ -1074,21 +1151,20 @@ rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, const cha
     rmj_gltf_import_result_destroy(&imp, ed->alloc);
     if (!rmj_result_is_ok(r)) return r;
 
+    const char* cdir = (ed->proj.cooked_dir[0] && is_safe_rel_path(ed->proj.cooked_dir))
+        ? ed->proj.cooked_dir : "cooked";
+    char cooked_name[64];
+    int rn = snprintf(cooked_name, sizeof(cooked_name), "%016llx.rmjmesh", (unsigned long long)id.value);
     char rel_cooked[RMJ_EDITOR_PATH_CAP];
-    int rn = snprintf(rel_cooked, sizeof(rel_cooked), "cooked/%016llx.rmjmesh",
-                      (unsigned long long)id.value);
     char full_cooked[RMJ_EDITOR_PATH_CAP];
-    if (rn < 0 || (rmj_usize)rn >= sizeof(rel_cooked) ||
+    if (rn < 0 || (rmj_usize)rn >= sizeof(cooked_name) ||
+        !join_path(rel_cooked, sizeof(rel_cooked), cdir, cooked_name) ||
         !join_path(full_cooked, sizeof(full_cooked), ed->project_dir, rel_cooked)) {
         rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
         return RMJ_ERR_CAPACITY;
     }
-    r = rmj_platform_write_file_atomic(full_cooked, cooked, cooked_sz);
-    if (!rmj_result_is_ok(r)) {
-        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
-        return r;
-    }
 
+    /* Validate cooked payload round-trip in RAM before overwriting disk */
     rmj_mesh_payload* mesh = (rmj_mesh_payload*)rmj_alloc_aligned(
         ed->alloc, sizeof(rmj_mesh_payload), _Alignof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
     if (!mesh) {
@@ -1096,13 +1172,19 @@ rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, const cha
         return RMJ_ERR_OUT_OF_MEMORY;
     }
     r = rmj_mesh_load_cooked_binary(cooked, cooked_sz, ed->alloc, mesh);
-    rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
     if (!rmj_result_is_ok(r)) {
         rmj_free_aligned(ed->alloc, mesh, sizeof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
         return r;
     }
 
-    rmj_asset_h existing = rmj_asset_find_by_id(ed->assets, id);
+    r = rmj_platform_write_file_atomic(full_cooked, cooked, cooked_sz);
+    rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    if (!rmj_result_is_ok(r)) {
+        free_mesh_cb(mesh, ed->alloc);
+        return r;
+    }
+
     if (rmj_handle_is_valid(existing.handle)) {
         r = rmj_asset_set_payload(ed->assets, existing, mesh, free_mesh_cb);
         if (!rmj_result_is_ok(r)) { free_mesh_cb(mesh, ed->alloc); return r; }
@@ -1127,14 +1209,24 @@ rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, const cha
     return RMJ_OK;
 }
 
+static rmj_ed_ent_rec* alloc_ent_slot(rmj_editor* ed) {
+    for (rmj_u32 i = 0U; i < ed->ent_count; ++i) {
+        if (!ed->entities[i].active) return &ed->entities[i];
+    }
+    if (ed->ent_count < ed->ent_cap) return &ed->entities[ed->ent_count++];
+    return NULL;
+}
+
 rmj_result rmj_editor_cmd_create_entity(rmj_editor* ed, const char* name,
                                         rmj_entity_uuid parent_uuid,
                                         rmj_entity_uuid* out_uuid) {
     if (!ed || ed->pie_active) return ed ? RMJ_ERR_INVALID_STATE : RMJ_ERR_INVALID_ARG;
-    if (ed->ent_count >= ed->ent_cap) return RMJ_ERR_CAPACITY;
+    if (ed->next_uuid == 0ULL || ed->next_uuid == UINT64_MAX) return RMJ_ERR_CAPACITY;
     if (parent_uuid != RMJ_ENTITY_UUID_INVALID && !find_ent_rec(ed, parent_uuid)) {
         return RMJ_ERR_NOT_FOUND;
     }
+    rmj_ed_ent_rec* slot = alloc_ent_slot(ed);
+    if (!slot) return RMJ_ERR_CAPACITY;
 
     char* before = NULL;
     rmj_usize blen = 0U;
@@ -1157,15 +1249,15 @@ rmj_result rmj_editor_cmd_create_entity(rmj_editor* ed, const char* name,
     }
 
     rmj_entity_uuid uuid = ed->next_uuid++;
-    rmj_ed_ent_rec* rec = &ed->entities[ed->ent_count++];
-    memset(rec, 0, sizeof(*rec));
-    rec->uuid = uuid;
-    rec->entity = e;
-    rec->parent_uuid = parent_uuid;
-    copy_str(rec->name, sizeof(rec->name), (name && name[0]) ? name : "Entity");
-    rec->active = true;
-    if (out_uuid) *out_uuid = uuid;
-    return push_tx(ed, "Create Entity", before, blen);
+    memset(slot, 0, sizeof(*slot));
+    slot->uuid = uuid;
+    slot->entity = e;
+    slot->parent_uuid = parent_uuid;
+    copy_str(slot->name, sizeof(slot->name), (name && name[0]) ? name : "Entity");
+    slot->active = true;
+    r = push_tx(ed, "Create Entity", before, blen);
+    if (rmj_result_is_ok(r) && out_uuid) *out_uuid = uuid;
+    return r;
 }
 
 rmj_result rmj_editor_cmd_destroy_entity(rmj_editor* ed, rmj_entity_uuid uuid) {
@@ -1240,6 +1332,13 @@ rmj_result rmj_editor_cmd_add_component(rmj_editor* ed, rmj_entity_uuid uuid, co
     if (!rec) return RMJ_ERR_NOT_FOUND;
     rmj_ecs_world* ecs = rmj_runtime_ecs(ed->rt);
 
+    if (strcmp(comp_name, RMJ_EDITOR_COMP_MESH) == 0 && rmj_ecs_has(ecs, rec->entity, ed->cid_mesh)) {
+        return RMJ_ERR_INVALID_STATE;
+    }
+    if (strcmp(comp_name, RMJ_EDITOR_COMP_BODY) == 0 && rmj_ecs_has(ecs, rec->entity, ed->cid_body)) {
+        return RMJ_ERR_INVALID_STATE;
+    }
+
     char* before = NULL;
     rmj_usize blen = 0U;
     rmj_result r = serialize_scene_text(ed, &before, &blen);
@@ -1272,7 +1371,7 @@ rmj_result rmj_editor_cmd_remove_component(rmj_editor* ed, rmj_entity_uuid uuid,
     rmj_comp_id cid = RMJ_COMP_INVALID;
     if (strcmp(comp_name, RMJ_EDITOR_COMP_MESH) == 0) cid = ed->cid_mesh;
     else if (strcmp(comp_name, RMJ_EDITOR_COMP_BODY) == 0) cid = ed->cid_body;
-    else return RMJ_ERR_INVALID_ARG;
+    else return RMJ_ERR_NOT_FOUND;
     if (!rmj_ecs_has(ecs, rec->entity, cid)) return RMJ_ERR_NOT_FOUND;
 
     char* before = NULL;
@@ -1337,12 +1436,21 @@ rmj_result rmj_editor_cmd_assign_mesh(rmj_editor* ed, rmj_entity_uuid uuid,
     if (mesh_id.value != 0ULL) {
         rmj_asset_h ah = rmj_asset_find_by_id(ed->assets, mesh_id);
         if (!rmj_handle_is_valid(ah.handle)) return RMJ_ERR_NOT_FOUND;
+        if (rmj_asset_get_type(ed->assets, ah) != RMJ_ASSET_MESH ||
+            rmj_asset_get_state(ed->assets, ah) != RMJ_ASSET_STATE_READY) {
+            return RMJ_ERR_INVALID_ARG;
+        }
         const rmj_mesh_payload* mp = (const rmj_mesh_payload*)rmj_asset_get_payload(ed->assets, ah);
-        if (mp) bounds = mp->bounds;
+        if (!mp) return RMJ_ERR_INVALID_STATE;
+        bounds = mp->bounds;
     }
     if (material_id.value != 0ULL) {
         rmj_asset_h mh = rmj_asset_find_by_id(ed->assets, material_id);
         if (!rmj_handle_is_valid(mh.handle)) return RMJ_ERR_NOT_FOUND;
+        if (rmj_asset_get_type(ed->assets, mh) != RMJ_ASSET_MATERIAL ||
+            rmj_asset_get_state(ed->assets, mh) != RMJ_ASSET_STATE_READY) {
+            return RMJ_ERR_INVALID_ARG;
+        }
     }
 
     char* before = NULL;
@@ -1353,8 +1461,15 @@ rmj_result rmj_editor_cmd_assign_mesh(rmj_editor* ed, rmj_entity_uuid uuid,
     rmj_ecs_world* ecs = rmj_runtime_ecs(ed->rt);
     rmj_editor_mesh_comp mc;
     const rmj_editor_mesh_comp* existing = (const rmj_editor_mesh_comp*)rmj_ecs_get_const(ecs, rec->entity, ed->cid_mesh);
-    if (existing) mc = *existing;
-    else (void)rmj_reflect_construct_default(ed->reflect, ed->tid_mesh, &mc);
+    if (existing) {
+        mc = *existing;
+    } else {
+        r = rmj_reflect_construct_default(ed->reflect, ed->tid_mesh, &mc);
+        if (!rmj_result_is_ok(r)) {
+            rmj_free_aligned(ed->alloc, before, blen + 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
+            return r;
+        }
+    }
     mc.mesh_id = mesh_id;
     mc.material_id = material_id;
     mc.local_bounds = bounds;
@@ -1400,8 +1515,35 @@ rmj_result rmj_editor_redo(rmj_editor* ed) {
     return RMJ_OK;
 }
 
+static rmj_quat editor_quat_from_mat4(rmj_mat4 m) {
+    rmj_f32 sx = rmj_v3_len(rmj_v3(m.m[0], m.m[1], m.m[2]));
+    rmj_f32 sy = rmj_v3_len(rmj_v3(m.m[4], m.m[5], m.m[6]));
+    rmj_f32 sz = rmj_v3_len(rmj_v3(m.m[8], m.m[9], m.m[10]));
+    if (sx < 1e-6f || sy < 1e-6f || sz < 1e-6f) return rmj_quat_id();
+    rmj_f32 m00 = m.m[0] / sx, m10 = m.m[1] / sx, m20 = m.m[2] / sx;
+    rmj_f32 m01 = m.m[4] / sy, m11 = m.m[5] / sy, m21 = m.m[6] / sy;
+    rmj_f32 m02 = m.m[8] / sz, m12 = m.m[9] / sz, m22 = m.m[10] / sz;
+    rmj_f32 trace = m00 + m11 + m22;
+    rmj_quat q;
+    if (trace > 0.0f) {
+        rmj_f32 s = sqrtf(trace + 1.0f) * 2.0f;
+        q = (rmj_quat){ (m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25f * s };
+    } else if (m00 > m11 && m00 > m22) {
+        rmj_f32 s = sqrtf(1.0f + m00 - m11 - m22) * 2.0f;
+        q = (rmj_quat){ 0.25f * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s };
+    } else if (m11 > m22) {
+        rmj_f32 s = sqrtf(1.0f + m11 - m00 - m22) * 2.0f;
+        q = (rmj_quat){ (m01 + m10) / s, 0.25f * s, (m12 + m21) / s, (m02 - m20) / s };
+    } else {
+        rmj_f32 s = sqrtf(1.0f + m22 - m00 - m11) * 2.0f;
+        q = (rmj_quat){ (m02 + m20) / s, (m12 + m21) / s, 0.25f * s, (m10 - m01) / s };
+    }
+    return rmj_quat_norm(q);
+}
+
 rmj_result rmj_editor_pie_start(rmj_editor* ed) {
-    if (!ed || ed->pie_active) return ed ? RMJ_ERR_INVALID_STATE : RMJ_ERR_INVALID_ARG;
+    if (!ed) return RMJ_ERR_INVALID_ARG;
+    if (ed->pie_active) return RMJ_ERR_INVALID_STATE;
     char* snap = NULL;
     rmj_usize slen = 0U;
     rmj_result r = serialize_scene_text(ed, &snap, &slen);
@@ -1418,65 +1560,92 @@ rmj_result rmj_editor_pie_start(rmj_editor* ed) {
     }
 
     rmj_ecs_world* ecs = rmj_runtime_ecs(ed->rt);
-    (void)rmj_ecs_propagate_transforms(ecs);
-    for (rmj_u32 i = 0U; i < ed->ent_count; ++i) {
+    r = rmj_ecs_propagate_transforms(ecs);
+    for (rmj_u32 i = 0U; i < ed->ent_count && rmj_result_is_ok(r); ++i) {
         if (!ed->entities[i].active) continue;
         rmj_entity e = ed->entities[i].entity;
         const rmj_editor_body_comp* bc = (const rmj_editor_body_comp*)rmj_ecs_get_const(ecs, e, ed->cid_body);
         const rmj_comp_transform* tr = (const rmj_comp_transform*)rmj_ecs_get_const(ecs, e, ed->cid_transform);
         if (!bc || !tr) continue;
 
+        if (bc->body_type > (rmj_u32)RMJ_PHYS_BODY_DYNAMIC ||
+            bc->shape_type > (rmj_u32)RMJ_EDITOR_SHAPE_PLANE ||
+            !isfinite(bc->mass) || (bc->body_type == (rmj_u32)RMJ_PHYS_BODY_DYNAMIC && bc->mass <= 0.0f)) {
+            r = RMJ_ERR_INVALID_ARG;
+            break;
+        }
+
         rmj_phys_body_desc bd = RMJ_DESC_INIT(rmj_phys_body_desc);
         bd.entity = e;
         bd.type = (rmj_phys_body_type)bc->body_type;
         bd.position = rmj_v3(tr->world.m[12], tr->world.m[13], tr->world.m[14]);
-        bd.rotation = tr->local.rot;
-        bd.mass = bc->mass > 0.0f ? bc->mass : 1.0f;
+        bd.rotation = editor_quat_from_mat4(tr->world);
+        bd.mass = bc->mass;
         bd.friction = bc->friction;
         bd.restitution = bc->restitution;
         bd.is_trigger = bc->is_trigger;
         bd.shape.leaf.local_rot = rmj_quat_id();
         if (bc->shape_type == RMJ_EDITOR_SHAPE_SPHERE) {
+            if (!isfinite(bc->radius) || bc->radius <= 0.0f) { r = RMJ_ERR_INVALID_ARG; break; }
             bd.shape.type = RMJ_PHYS_SHAPE_SPHERE;
             bd.shape.leaf.type = RMJ_PHYS_SHAPE_SPHERE;
-            bd.shape.leaf.data.sphere.radius = bc->radius > 0.01f ? bc->radius : 0.5f;
+            bd.shape.leaf.data.sphere.radius = bc->radius;
         } else if (bc->shape_type == RMJ_EDITOR_SHAPE_PLANE) {
             bd.shape.type = RMJ_PHYS_SHAPE_PLANE;
             bd.shape.leaf.type = RMJ_PHYS_SHAPE_PLANE;
             bd.shape.leaf.data.plane.normal = rmj_v3(0.0f, 1.0f, 0.0f);
             bd.shape.leaf.data.plane.distance = bd.position.y;
         } else {
+            if (bc->half_extents.x <= 0.0f || bc->half_extents.y <= 0.0f || bc->half_extents.z <= 0.0f) {
+                r = RMJ_ERR_INVALID_ARG;
+                break;
+            }
             bd.shape.type = RMJ_PHYS_SHAPE_BOX;
             bd.shape.leaf.type = RMJ_PHYS_SHAPE_BOX;
             bd.shape.leaf.data.box.half_extents = bc->half_extents;
         }
         rmj_phys_body_h bh;
-        if (rmj_result_is_ok(rmj_physics_body_create(pw, &bd, &bh))) {
+        r = rmj_physics_body_create(pw, &bd, &bh);
+        if (rmj_result_is_ok(r)) {
             rmj_comp_physics_body bind = {
                 .body = bh,
                 .type = bd.type,
                 .sync_to_ecs = (bd.type == RMJ_PHYS_BODY_DYNAMIC)
             };
-            (void)rmj_ecs_add(ecs, e, ed->cid_phys_binding, &bind);
+            r = rmj_ecs_add(ecs, e, ed->cid_phys_binding, &bind);
+            if (!rmj_result_is_ok(r)) (void)rmj_physics_body_destroy(pw, bh);
         }
+    }
+
+    if (!rmj_result_is_ok(r)) {
+        for (rmj_u32 i = 0U; i < ed->ent_count; ++i) {
+            if (ed->entities[i].active && rmj_ecs_has(ecs, ed->entities[i].entity, ed->cid_phys_binding)) {
+                (void)rmj_ecs_remove(ecs, ed->entities[i].entity, ed->cid_phys_binding);
+            }
+        }
+        rmj_physics_destroy(pw);
+        rmj_free_aligned(ed->alloc, snap, slen + 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
+        return r;
     }
 
     ed->pie_snapshot = snap;
     ed->pie_snapshot_len = slen;
     ed->pie_physics = pw;
     ed->pie_active = true;
-    (void)rmj_runtime_reset_clock(ed->rt);
+    r = rmj_runtime_reset_clock(ed->rt);
     rmj_runtime_set_paused(ed->rt, false);
-    return RMJ_OK;
+    return r;
 }
 
 rmj_result rmj_editor_pie_step(rmj_editor* ed, rmj_f32 dt) {
-    if (!ed || !ed->pie_active) return RMJ_ERR_INVALID_STATE;
+    if (!ed) return RMJ_ERR_INVALID_ARG;
+    if (!ed->pie_active) return RMJ_ERR_INVALID_STATE;
     return rmj_runtime_step(ed->rt, dt);
 }
 
 rmj_result rmj_editor_pie_step_once(rmj_editor* ed) {
-    if (!ed || !ed->pie_active) return RMJ_ERR_INVALID_STATE;
+    if (!ed) return RMJ_ERR_INVALID_ARG;
+    if (!ed->pie_active) return RMJ_ERR_INVALID_STATE;
     return rmj_runtime_step_once(ed->rt);
 }
 
@@ -1485,26 +1654,36 @@ void rmj_editor_pie_set_paused(rmj_editor* ed, bool paused) {
 }
 
 rmj_result rmj_editor_pie_set_time_scale(rmj_editor* ed, rmj_f32 scale) {
-    if (!ed || !ed->pie_active) return RMJ_ERR_INVALID_STATE;
+    if (!ed) return RMJ_ERR_INVALID_ARG;
+    if (!ed->pie_active) return RMJ_ERR_INVALID_STATE;
     return rmj_runtime_set_time_scale(ed->rt, scale);
 }
 
 rmj_result rmj_editor_pie_stop(rmj_editor* ed) {
-    if (!ed || !ed->pie_active) return RMJ_ERR_INVALID_STATE;
-    ed->pie_active = false;
+    if (!ed) return RMJ_ERR_INVALID_ARG;
+    if (!ed->pie_active) return RMJ_ERR_INVALID_STATE;
+    rmj_ecs_world* ecs = rmj_runtime_ecs(ed->rt);
+    for (rmj_u32 i = 0U; i < ed->ent_count; ++i) {
+        if (ed->entities[i].active && rmj_ecs_has(ecs, ed->entities[i].entity, ed->cid_phys_binding)) {
+            (void)rmj_ecs_remove(ecs, ed->entities[i].entity, ed->cid_phys_binding);
+        }
+    }
     if (ed->pie_physics) {
         rmj_physics_destroy(ed->pie_physics);
         ed->pie_physics = NULL;
     }
+    ed->pie_active = false;
     rmj_runtime_set_paused(ed->rt, false);
     (void)rmj_runtime_set_time_scale(ed->rt, 1.0f);
     rmj_result r = RMJ_OK;
     if (ed->pie_snapshot) {
         r = load_scene_from_text(ed, ed->pie_snapshot, ed->pie_snapshot_len);
-        rmj_free_aligned(ed->alloc, ed->pie_snapshot, ed->pie_snapshot_len + 1U,
-                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
-        ed->pie_snapshot = NULL;
-        ed->pie_snapshot_len = 0U;
+        if (rmj_result_is_ok(r)) {
+            rmj_free_aligned(ed->alloc, ed->pie_snapshot, ed->pie_snapshot_len + 1U,
+                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
+            ed->pie_snapshot = NULL;
+            ed->pie_snapshot_len = 0U;
+        }
     }
     return r;
 }

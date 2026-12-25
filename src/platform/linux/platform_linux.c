@@ -145,14 +145,24 @@ bool rmj_cond_wait_timeout_ns(rmj_cond* c, rmj_mutex* m, rmj_u64 timeout_ns) {
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return false;
     rmj_u64 add_sec = timeout_ns / 1000000000ULL;
     rmj_u64 add_nsec = timeout_ns % 1000000000ULL;
-    ts.tv_sec += (time_t)add_sec;
-    ts.tv_nsec += (long)add_nsec;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += 1;
-        ts.tv_nsec -= 1000000000L;
+    time_t max_sec = (time_t)((~(rmj_u64)0) >> 1);
+    if (add_sec > (rmj_u64)(max_sec - ts.tv_sec)) {
+        ts.tv_sec = max_sec;
+        ts.tv_nsec = 999999999L;
+    } else {
+        ts.tv_sec += (time_t)add_sec;
+        ts.tv_nsec += (long)add_nsec;
+        if (ts.tv_nsec >= 1000000000L) {
+            if (ts.tv_sec < max_sec) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            } else {
+                ts.tv_nsec = 999999999L;
+            }
+        }
     }
     int rc = pthread_cond_timedwait(pc, pm, &ts);
-    return (rc != ETIMEDOUT);
+    return (rc == 0);
 }
 
 void rmj_cond_signal(rmj_cond* c) {
@@ -275,8 +285,30 @@ rmj_result rmj_thread_join(rmj_thread* t) {
     rmj_linux_thread_impl* impl = (rmj_linux_thread_impl*)(void*)t->storage;
     if (!impl->active) return RMJ_ERR_INVALID_STATE;
     int rc = pthread_join(impl->handle, NULL);
+    if (rc != 0) return RMJ_ERR_INTERNAL;
     impl->active = false;
-    return (rc == 0) ? RMJ_OK : RMJ_ERR_INTERNAL;
+    return RMJ_OK;
+}
+
+static void fsync_parent_dir(const char* filepath) {
+    rmj_usize len = strlen(filepath);
+    if (len >= 1024U) return;
+    char dir[1024];
+    memcpy(dir, filepath, len + 1U);
+    char* slash = strrchr(dir, '/');
+    if (!slash) {
+        dir[0] = '.';
+        dir[1] = '\0';
+    } else if (slash == dir) {
+        dir[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        while (fsync(dfd) != 0 && errno == EINTR) {}
+        (void)close(dfd);
+    }
 }
 
 rmj_result rmj_platform_write_file_atomic(const char* filepath, const void* data, rmj_usize size) {
@@ -309,12 +341,21 @@ rmj_result rmj_platform_write_file_atomic(const char* filepath, const void* data
     }
 
     rmj_result res = RMJ_OK;
+    struct stat orig_st;
+    if (stat(filepath, &orig_st) == 0 && S_ISREG(orig_st.st_mode)) {
+        (void)fchmod(fd, orig_st.st_mode & 07777);
+    }
+
     const rmj_u8* ptr = (const rmj_u8*)data;
     rmj_usize remaining = size;
     while (remaining > 0U) {
         ssize_t wrote = write(fd, ptr, remaining);
         if (wrote < 0) {
             if (errno == EINTR) continue;
+            res = RMJ_ERR_IO;
+            break;
+        }
+        if (wrote == 0) {
             res = RMJ_ERR_IO;
             break;
         }
@@ -326,7 +367,7 @@ rmj_result rmj_platform_write_file_atomic(const char* filepath, const void* data
         while (fsync(fd) != 0) {
             if (errno == EINTR) continue;
             /* Some pseudo-filesystems return EINVAL/EROFS on fsync; treat real I/O errors as failure */
-            if (errno != EINVAL) {
+            if (errno != EINVAL && errno != EROFS) {
                 res = RMJ_ERR_IO;
             }
             break;
@@ -340,6 +381,8 @@ rmj_result rmj_platform_write_file_atomic(const char* filepath, const void* data
     if (rmj_result_is_ok(res)) {
         if (rename(tmp_path, filepath) != 0) {
             res = RMJ_ERR_IO;
+        } else {
+            fsync_parent_dir(filepath);
         }
     }
 
@@ -354,7 +397,7 @@ rmj_result rmj_platform_write_file_atomic(const char* filepath, const void* data
 rmj_result rmj_platform_mkdir_p(const char* dirpath) {
     if (!dirpath || !dirpath[0]) return RMJ_ERR_INVALID_ARG;
     rmj_usize len = strlen(dirpath);
-    if (len >= 1024U) return RMJ_ERR_INVALID_ARG;
+    if (len >= 1024U) return RMJ_ERR_CAPACITY;
     char buf[1024];
     memcpy(buf, dirpath, len + 1U);
     while (len > 1U && buf[len - 1U] == '/') buf[--len] = '\0';
@@ -392,9 +435,15 @@ rmj_result rmj_platform_read_file_all(
 
     FILE* f = fopen(filepath, "rb");
     if (!f) return (errno == ENOENT) ? RMJ_ERR_NOT_FOUND : RMJ_ERR_IO;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(f);
+        return RMJ_ERR_IO;
+    }
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return RMJ_ERR_IO; }
     long sz = ftell(f);
-    if (sz < 0 || (rmj_usize)sz > max_bytes) { fclose(f); return RMJ_ERR_CORRUPT_DATA; }
+    if (sz < 0) { fclose(f); return RMJ_ERR_IO; }
+    if ((rmj_usize)sz > max_bytes) { fclose(f); return RMJ_ERR_CAPACITY; }
     if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return RMJ_ERR_IO; }
 
     rmj_usize usz = (rmj_usize)sz;
@@ -405,8 +454,9 @@ rmj_result rmj_platform_read_file_all(
     rmj_u8* buf = (rmj_u8*)rmj_alloc_aligned(NULL, usz, 8U, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
     if (!buf) { fclose(f); return RMJ_ERR_OUT_OF_MEMORY; }
     rmj_usize nread = fread(buf, 1U, usz, f);
+    int ferr = ferror(f);
     fclose(f);
-    if (nread != usz) {
+    if (ferr != 0 || nread != usz) {
         rmj_free_aligned(NULL, buf, usz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
         return RMJ_ERR_IO;
     }

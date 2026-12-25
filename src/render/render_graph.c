@@ -52,8 +52,9 @@ struct rmj_rg_graph {
     rmj_u32 exec_order[RMJ_RG_MAX_PASSES];
     rmj_u32 exec_count;
 
-    rmj_rg_barrier barriers[RMJ_RG_MAX_PASSES * 8U];
+    rmj_rg_barrier* barriers;
     rmj_u32 barrier_count;
+    rmj_u32 barrier_cap;
 
     bool compiled;
     rmj_rg_stats stats;
@@ -82,6 +83,10 @@ rmj_result rmj_rg_create(const rmj_allocator* alloc, rmj_rg_graph** out_graph) {
 
 void rmj_rg_destroy(rmj_rg_graph* g) {
     if (!g) return;
+    if (g->barriers && g->barrier_cap > 0U) {
+        rmj_free_aligned(g->alloc, g->barriers, sizeof(rmj_rg_barrier) * (rmj_usize)g->barrier_cap,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    }
     rmj_free_aligned(g->alloc, g, sizeof(*g), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
 }
 
@@ -230,11 +235,13 @@ rmj_result rmj_rg_compile(rmj_rg_graph* g) {
 
     /* 1b. Wire exact producer-consumer dependencies:
      *  - Single-writer resources: order-independent (all readers wait on the unique writer).
-     *  - Multi-writer resources: declaration-order RAW, WAR, and WAW hazard edges.
+     *  - Multi-writer resources: declaration-order RAW, WAR, and WAW hazard edges (no 8-reader drop cap).
      */
-    rmj_u32 last_readers[RMJ_RG_MAX_RES][8];
-    rmj_u32 last_reader_cnt[RMJ_RG_MAX_RES];
-    memset(last_reader_cnt, 0, sizeof(last_reader_cnt));
+    rmj_usize lr_bytes = (rmj_usize)RMJ_RG_MAX_RES * (rmj_usize)RMJ_RG_MAX_PASSES;
+    rmj_u8* reader_flags = (rmj_u8*)rmj_alloc_aligned(
+        g->alloc, lr_bytes, 1U, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    if (!reader_flags) return RMJ_ERR_OUT_OF_MEMORY;
+    memset(reader_flags, 0, lr_bytes);
 
     for (rmj_u32 p = 0U; p < g->pass_count; ++p) {
         rmj_rg_pass* pass = &g->passes[p];
@@ -243,6 +250,7 @@ rmj_result rmj_rg_compile(rmj_rg_graph* g) {
             if (!pass->accesses[a].is_write) continue;
             for (rmj_u32 b = 0U; b < pass->access_count; ++b) {
                 if (!pass->accesses[b].is_write && pass->accesses[b].res_idx == pass->accesses[a].res_idx) {
+                    rmj_free_aligned(g->alloc, reader_flags, lr_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
                     return RMJ_ERR_INVALID_ARG;
                 }
             }
@@ -251,32 +259,32 @@ rmj_result rmj_rg_compile(rmj_rg_graph* g) {
             rmj_rg_access ac = pass->accesses[a];
             rmj_u32 ri = ac.res_idx;
             rmj_rg_resource* res = &g->resources[ri];
-            if (writer_counts[ri] == 1U) {
+            if (writer_counts[ri] == 1U && !res->is_imported) {
                 if (!ac.is_write && single_writer[ri] != p) {
                     add_dep_unique(pass, single_writer[ri]);
                 }
                 continue;
             }
-            /* Multi-writer logical order: RAW / WAW / WAR */
+            /* Multi-writer (or imported) logical order: RAW / WAW / WAR */
+            rmj_u8* rrow = reader_flags + (rmj_usize)ri * (rmj_usize)RMJ_RG_MAX_PASSES;
             if (!ac.is_write) {
                 if (res->writer_pass != RMJ_RG_INVALID_INDEX && res->writer_pass != p) {
                     add_dep_unique(pass, res->writer_pass);
                 }
-                if (last_reader_cnt[ri] < 8U) {
-                    last_readers[ri][last_reader_cnt[ri]++] = p;
-                }
+                rrow[p] = 1U;
             } else {
                 if (res->writer_pass != RMJ_RG_INVALID_INDEX && res->writer_pass != p) {
                     add_dep_unique(pass, res->writer_pass);
                 }
-                for (rmj_u32 lr = 0U; lr < last_reader_cnt[ri]; ++lr) {
-                    if (last_readers[ri][lr] != p) add_dep_unique(pass, last_readers[ri][lr]);
+                for (rmj_u32 rp = 0U; rp < p; ++rp) {
+                    if (rrow[rp]) add_dep_unique(pass, rp);
                 }
-                last_reader_cnt[ri] = 0U;
+                memset(rrow, 0, (rmj_usize)g->pass_count);
                 res->writer_pass = p;
             }
         }
     }
+    rmj_free_aligned(g->alloc, reader_flags, lr_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
 
     /* 2. Backward liveness propagation for dead-pass culling */
     bool changed = true;
@@ -325,30 +333,54 @@ rmj_result rmj_rg_compile(rmj_rg_graph* g) {
         }
     }
     if (g->exec_count != live_total) {
+        g->exec_count = 0U;
+        g->barrier_count = 0U;
+        g->compiled = false;
+        memset(&g->stats, 0, sizeof(g->stats));
         return RMJ_ERR_INVALID_ARG; /* Cycle detected in render graph */
     }
 
-    /* 4. Emit automatic resource transition barriers & compute transient lifetimes */
+    /* 4. Emit automatic resource transition & WAW barriers (growable, zero silent drops) */
+    rmj_u32 max_needed_barriers = 0U;
+    for (rmj_u32 order = 0U; order < g->exec_count; ++order) {
+        max_needed_barriers += g->passes[g->exec_order[order]].access_count;
+    }
+    if (max_needed_barriers > g->barrier_cap) {
+        rmj_u32 ncap = max_needed_barriers;
+        rmj_usize ob = (rmj_usize)g->barrier_cap * sizeof(rmj_rg_barrier);
+        rmj_usize nb = (rmj_usize)ncap * sizeof(rmj_rg_barrier);
+        rmj_rg_barrier* nb_ptr = (rmj_rg_barrier*)rmj_realloc_aligned(
+            g->alloc, g->barriers, ob, nb, _Alignof(rmj_rg_barrier),
+            RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        if (!nb_ptr) {
+            g->exec_count = 0U;
+            g->barrier_count = 0U;
+            g->compiled = false;
+            return RMJ_ERR_OUT_OF_MEMORY;
+        }
+        g->barriers = nb_ptr;
+        g->barrier_cap = ncap;
+    }
+
     for (rmj_u32 order = 0U; order < g->exec_count; ++order) {
         const rmj_rg_pass* pass = &g->passes[g->exec_order[order]];
         for (rmj_u32 a = 0U; a < pass->access_count; ++a) {
             rmj_rg_access ac = pass->accesses[a];
             rmj_rg_resource* res = &g->resources[ac.res_idx];
             rmj_u32 prev_order = res->alive ? res->last_order : order;
+            bool need_barrier = (res->last_usage != ac.usage) || (res->alive && ac.is_write);
             if (!res->alive) {
                 res->alive = true;
                 res->first_order = order;
             }
-            if (res->last_usage != ac.usage) {
-                if (g->barrier_count < RMJ_RG_MAX_PASSES * 8U) {
-                    g->barriers[g->barrier_count++] = (rmj_rg_barrier){
-                        .resource = { ac.res_idx },
-                        .before_usage = res->last_usage,
-                        .after_usage = ac.usage,
-                        .before_pass_order = (res->last_usage == RMJ_RG_USAGE_NONE) ? order : prev_order,
-                        .after_pass_order = order
-                    };
-                }
+            if (need_barrier) {
+                g->barriers[g->barrier_count++] = (rmj_rg_barrier){
+                    .resource = { ac.res_idx },
+                    .before_usage = res->last_usage,
+                    .after_usage = ac.usage,
+                    .before_pass_order = (res->last_usage == RMJ_RG_USAGE_NONE) ? order : prev_order,
+                    .after_pass_order = order
+                };
                 res->last_usage = ac.usage;
             }
             res->last_order = order;
@@ -378,8 +410,10 @@ rmj_result rmj_rg_execute(const rmj_rg_graph* g, void* cmd_ctx) {
 
 rmj_u32 rmj_rg_get_order(const rmj_rg_graph* g, rmj_rg_pass_h* out_passes, rmj_u32 max_out) {
     if (!g || !g->compiled) return 0U;
-    rmj_u32 take = g->exec_count < max_out ? g->exec_count : max_out;
-    for (rmj_u32 i = 0U; i < take; ++i) out_passes[i].index = g->exec_order[i];
+    if (out_passes && max_out > 0U) {
+        rmj_u32 take = g->exec_count < max_out ? g->exec_count : max_out;
+        for (rmj_u32 i = 0U; i < take; ++i) out_passes[i].index = g->exec_order[i];
+    }
     return g->exec_count;
 }
 

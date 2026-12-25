@@ -1288,24 +1288,25 @@ static rmj_result parse_object_impl(const rmj_reflect_registry* reg, rmj_type_id
                 }
             }
         } else if (f->container == RMJ_CONTAINER_DYNAMIC_ARRAY) {
+            if (!f->array_ops || !f->array_ops->resize || !f->array_ops->get_elem) return RMJ_ERR_INVALID_STATE;
             if (!tp_eat_char(tp, '[')) return RMJ_ERR_CORRUPT_DATA;
-            f->array_ops->clear(fp);
+            if (f->array_ops->clear) f->array_ops->clear(fp);
             rmj_u32 idx = 0U;
             tp_skip_ws(tp);
             if (tp->pos < tp->len && tp->s[tp->pos] == ']') { tp->pos++; }
             else {
                 for (;;) {
-                    if (idx >= RMJ_REFLECT_MAX_ARRAY_ELEMS) { f->array_ops->clear(fp); return RMJ_ERR_CORRUPT_DATA; }
+                    if (idx >= RMJ_REFLECT_MAX_ARRAY_ELEMS) { if (f->array_ops->clear) f->array_ops->clear(fp); return RMJ_ERR_CORRUPT_DATA; }
                     rmj_result rr = f->array_ops->resize(fp, idx + 1U);
-                    if (!rmj_result_is_ok(rr)) { f->array_ops->clear(fp); return rr; }
+                    if (!rmj_result_is_ok(rr)) { if (f->array_ops->clear) f->array_ops->clear(fp); return rr; }
                     void* ep = f->array_ops->get_elem(fp, idx);
-                    if (!ep) { f->array_ops->clear(fp); return RMJ_ERR_INTERNAL; }
+                    if (!ep) { if (f->array_ops->clear) f->array_ops->clear(fp); return RMJ_ERR_INTERNAL; }
                     rmj_result r = parse_scalar_text(reg, f, ep, tp, depth);
-                    if (!rmj_result_is_ok(r)) { f->array_ops->clear(fp); return r; }
+                    if (!rmj_result_is_ok(r)) { if (f->array_ops->clear) f->array_ops->clear(fp); return r; }
                     idx++;
                     if (tp_eat_char(tp, ',')) continue;
                     if (tp_eat_char(tp, ']')) break;
-                    f->array_ops->clear(fp);
+                    if (f->array_ops->clear) f->array_ops->clear(fp);
                     return RMJ_ERR_CORRUPT_DATA;
                 }
             }

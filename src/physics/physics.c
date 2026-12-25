@@ -545,11 +545,12 @@ rmj_result rmj_physics_body_create(rmj_physics_world* w, const rmj_phys_body_des
 
     rmj_handle h;
     res = rmj_handle_pool_alloc(&w->body_handles, &h);
-    if (!rmj_result_is_ok(res)) {
+    if (!rmj_result_is_ok(res) || h.index >= w->max_bodies) {
+        if (rmj_result_is_ok(res)) (void)rmj_handle_pool_free(&w->body_handles, h);
         for (rmj_u32 i = 0U; i < leaf_count; ++i) free_leaf_owned(w->alloc, &leaves[i]);
         rmj_free_aligned(w->alloc, leaves, sizeof(rmj_phys_shape_owned) * (rmj_usize)leaf_count,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
-        return res;
+        return rmj_result_is_ok(res) ? RMJ_ERR_CAPACITY : res;
     }
 
     rmj_phys_body* b = &w->bodies[h.index];
@@ -590,6 +591,14 @@ rmj_result rmj_physics_body_create(rmj_physics_world* w, const rmj_phys_body_des
     if (!b->unbounded) {
         rmj_dbvt* tree = (b->type == RMJ_PHYS_BODY_DYNAMIC) ? &w->dynamic_bvh : &w->static_bvh;
         b->bvh_proxy = rmj_dbvt_insert(tree, b->world_aabb, h.index);
+        if (b->bvh_proxy == RMJ_PHYS_DBVT_NULL) {
+            for (rmj_u32 i = 0U; i < leaf_count; ++i) free_leaf_owned(w->alloc, &leaves[i]);
+            rmj_free_aligned(w->alloc, leaves, sizeof(rmj_phys_shape_owned) * (rmj_usize)leaf_count,
+                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
+            memset(b, 0, sizeof(*b));
+            (void)rmj_handle_pool_free(&w->body_handles, h);
+            return RMJ_ERR_OUT_OF_MEMORY;
+        }
     }
 
     out_body->handle = h;
@@ -766,6 +775,10 @@ rmj_result rmj_physics_vehicle_create(rmj_physics_world* w, const rmj_phys_vehic
     rmj_handle h;
     rmj_result r = rmj_handle_pool_alloc(&w->vehicle_handles, &h);
     if (!rmj_result_is_ok(r)) return r;
+    if (h.index >= w->max_vehicles) {
+        (void)rmj_handle_pool_free(&w->vehicle_handles, h);
+        return RMJ_ERR_CAPACITY;
+    }
     rmj_phys_vehicle* v = &w->vehicles[h.index];
     memset(v, 0, sizeof(*v));
     v->active = true;
@@ -1171,12 +1184,25 @@ static void stage_broad_and_narrowphase(rmj_physics_world* w) {
 
     for (rmj_u32 p = 0U; p < w->prev_pair_count; ++p) w->prev_pairs[p].seen = false;
 
-    /* Gather unbounded (infinite plane) bodies once */
-    rmj_u32 unb_ids[64];
+    /* Gather unbounded (infinite plane) bodies dynamically (no 64-plane drop cap) */
+    rmj_u32 unb_stack[64];
+    rmj_u32* unb_ids = unb_stack;
     rmj_u32 unb_cnt = 0U;
+    bool unb_heap = false;
     for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
-        if (w->bodies[i].active && w->bodies[i].unbounded && unb_cnt < 64U) {
-            unb_ids[unb_cnt++] = i;
+        if (w->bodies[i].active && w->bodies[i].unbounded) unb_cnt++;
+    }
+    if (unb_cnt > 64U) {
+        unb_ids = (rmj_u32*)rmj_alloc_aligned(
+            w->alloc, sizeof(rmj_u32) * (rmj_usize)unb_cnt, _Alignof(rmj_u32),
+            RMJ_ALLOC_SCRATCH, RMJ_MEM_PHYSICS);
+        if (unb_ids) { unb_heap = true; }
+        else { unb_ids = unb_stack; unb_cnt = 64U; }
+    }
+    rmj_u32 unb_fill = 0U;
+    for (rmj_u32 i = 0U; i < w->max_bodies && unb_fill < unb_cnt; ++i) {
+        if (w->bodies[i].active && w->bodies[i].unbounded) {
+            unb_ids[unb_fill++] = i;
         }
     }
 
@@ -1187,9 +1213,13 @@ static void stage_broad_and_narrowphase(rmj_physics_world* w) {
         ctx.i = i;
         rmj_dbvt_query_aabb(&w->dynamic_bvh, a->world_aabb, bp_dbvt_visit, &ctx);
         rmj_dbvt_query_aabb(&w->static_bvh, a->world_aabb, bp_dbvt_visit, &ctx);
-        for (rmj_u32 u = 0U; u < unb_cnt; ++u) {
+        for (rmj_u32 u = 0U; u < unb_fill; ++u) {
             bp_test_pair(&ctx, unb_ids[u]);
         }
+    }
+    if (unb_heap) {
+        rmj_free_aligned(w->alloc, unb_ids, sizeof(rmj_u32) * (rmj_usize)unb_cnt,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_PHYSICS);
     }
     rmj_u32 next_pair_count = ctx.next_pair_count;
     rmj_u32 bp_pairs = ctx.bp_pairs;
@@ -1355,10 +1385,10 @@ static void stage_solve_contacts(rmj_physics_world* w, rmj_f32 dt) {
                 rmj_f32 err = dist - j->distance;
                 rmj_f32 k = effective_mass_along(a, b, ra, rb, axis);
                 if (k <= 0.0f) continue;
-                rmj_f32 bias = (j->stiffness / dt) * err;
+                rmj_f32 bias = clampf((j->stiffness / dt) * err, -10.0f, 10.0f);
                 rmj_f32 jv = rmj_v3_dot(rv, axis);
                 rmj_f32 dj = -(jv + bias) * k;
-                j->lambda_dist += dj;
+                j->lambda_dist = dj;
                 apply_pair_impulse(a, b, ra, rb, rmj_v3_scale(axis, dj));
             } else if (j->type == RMJ_PHYS_JOINT_BALL_SOCKET) {
                 static const rmj_vec3 axes[3] = {
@@ -1372,9 +1402,9 @@ static void stage_solve_contacts(rmj_physics_world* w, rmj_f32 dt) {
                     va = rmj_v3_add(a->linear_vel, rmj_v3_cross(a->angular_vel, ra));
                     vb = rmj_v3_add(b->linear_vel, rmj_v3_cross(b->angular_vel, rb));
                     rmj_f32 jv = rmj_v3_dot(rmj_v3_sub(va, vb), axis);
-                    rmj_f32 bias = (j->stiffness / dt) * err;
+                    rmj_f32 bias = clampf((j->stiffness / dt) * err, -10.0f, 10.0f);
                     rmj_f32 dj = -(jv + bias) * k;
-                    (&j->lambda_ball.x)[ax] += dj;
+                    (&j->lambda_ball.x)[ax] = dj;
                     apply_pair_impulse(a, b, ra, rb, rmj_v3_scale(axis, dj));
                 }
             }
@@ -1622,6 +1652,10 @@ rmj_result rmj_physics_joint_create(rmj_physics_world* w, const rmj_phys_joint_d
     rmj_handle h;
     rmj_result r = rmj_handle_pool_alloc(&w->joint_handles, &h);
     if (!rmj_result_is_ok(r)) return r;
+    if (h.index >= w->max_joints) {
+        (void)rmj_handle_pool_free(&w->joint_handles, h);
+        return RMJ_ERR_CAPACITY;
+    }
     rmj_phys_joint* j = &w->joints[h.index];
     memset(j, 0, sizeof(*j));
     j->active = true;
@@ -1869,6 +1903,9 @@ rmj_result rmj_physics_sync_static_from_ecs(rmj_physics_world* w, rmj_ecs_world*
     rmj_ecs_query_desc qd = RMJ_DESC_INIT(rmj_ecs_query_desc);
     qd.read_comps = reads;
     qd.read_count = 2U;
+    rmj_result pr = rmj_ecs_propagate_transforms(ecs);
+    if (!rmj_result_is_ok(pr)) return pr;
+
     rmj_ecs_query_iter it;
     rmj_result r = rmj_ecs_query_begin(ecs, &qd, &it);
     if (!rmj_result_is_ok(r)) return r;
@@ -1879,9 +1916,9 @@ rmj_result rmj_physics_sync_static_from_ecs(rmj_physics_world* w, rmj_ecs_world*
         const rmj_phys_body* existing = get_body_const(w, pb->body);
         if (!existing) continue;
 
-        /* Use propagated world transform (supports parented static/kinematic bodies) */
-        rmj_vec3 wpos = tr->dirty ? tr->local.pos : rmj_v3(tr->world.m[12], tr->world.m[13], tr->world.m[14]);
-        rmj_quat wrot = tr->dirty ? tr->local.rot : quat_from_mat4_basis(tr->world);
+        /* Always read propagated world transform (correct for parented static/kinematic bodies) */
+        rmj_vec3 wpos = rmj_v3(tr->world.m[12], tr->world.m[13], tr->world.m[14]);
+        rmj_quat wrot = quat_from_mat4_basis(tr->world);
         rmj_f32 dpos_sq = rmj_v3_len_sq(rmj_v3_sub(wpos, existing->position));
         rmj_f32 qdot = fabsf(wrot.x * existing->rotation.x + wrot.y * existing->rotation.y +
                              wrot.z * existing->rotation.z + wrot.w * existing->rotation.w);
@@ -1897,13 +1934,14 @@ rmj_result rmj_physics_sync_to_ecs(const rmj_physics_world* w, rmj_ecs_world* ec
     if (!w || !ecs) return RMJ_ERR_INVALID_ARG;
     rmj_comp_id pid = rmj_ecs_physics_comp_id(ecs);
     rmj_comp_id tid = rmj_ecs_transform_comp_id(ecs);
+    rmj_comp_id hid = rmj_ecs_hierarchy_comp_id(ecs);
     if (pid == RMJ_COMP_INVALID || tid == RMJ_COMP_INVALID) return RMJ_OK;
 
-    rmj_comp_id reads[1] = { pid };
+    rmj_comp_id reads[2] = { pid, hid };
     rmj_comp_id writes[1] = { tid };
     rmj_ecs_query_desc qd = RMJ_DESC_INIT(rmj_ecs_query_desc);
     qd.read_comps = reads;
-    qd.read_count = 1U;
+    qd.read_count = (hid != RMJ_COMP_INVALID) ? 2U : 1U;
     qd.write_comps = writes;
     qd.write_count = 1U;
     rmj_ecs_query_iter it;
@@ -1915,12 +1953,29 @@ rmj_result rmj_physics_sync_to_ecs(const rmj_physics_world* w, rmj_ecs_world* ec
         if (!pb || !tr || !pb->sync_to_ecs) continue;
         rmj_phys_body_state st;
         if (rmj_result_is_ok(rmj_physics_body_get_state(w, pb->body, &st))) {
-            rmj_f32 dpos_sq = rmj_v3_len_sq(rmj_v3_sub(st.position, tr->local.pos));
-            rmj_f32 qdot = fabsf(st.rotation.x * tr->local.rot.x + st.rotation.y * tr->local.rot.y +
-                                 st.rotation.z * tr->local.rot.z + st.rotation.w * tr->local.rot.w);
+            rmj_vec3 local_pos = st.position;
+            rmj_quat local_rot = st.rotation;
+            if (hid != RMJ_COMP_INVALID) {
+                const rmj_comp_hierarchy* hi = (const rmj_comp_hierarchy*)rmj_ecs_get_const(ecs, it.current, hid);
+                if (hi && rmj_handle_is_valid(hi->parent.handle)) {
+                    const rmj_comp_transform* ptr = (const rmj_comp_transform*)rmj_ecs_get_const(ecs, hi->parent, tid);
+                    if (ptr) {
+                        rmj_mat4 p_inv;
+                        if (rmj_mat4_inverse(ptr->world, &p_inv)) {
+                            local_pos = rmj_mat4_transform_point(p_inv, st.position);
+                            rmj_mat4 bworld = rmj_mat4_from_trs(st.position, st.rotation, rmj_v3(1.0f, 1.0f, 1.0f));
+                            rmj_mat4 blocal = rmj_mat4_mul(p_inv, bworld);
+                            local_rot = quat_from_mat4_basis(blocal);
+                        }
+                    }
+                }
+            }
+            rmj_f32 dpos_sq = rmj_v3_len_sq(rmj_v3_sub(local_pos, tr->local.pos));
+            rmj_f32 qdot = fabsf(local_rot.x * tr->local.rot.x + local_rot.y * tr->local.rot.y +
+                                 local_rot.z * tr->local.rot.z + local_rot.w * tr->local.rot.w);
             if (dpos_sq > 1e-10f || qdot < 0.999999f) {
-                tr->local.pos = st.position;
-                tr->local.rot = st.rotation;
+                tr->local.pos = local_pos;
+                tr->local.rot = local_rot;
                 (void)rmj_ecs_mark_transform_dirty(ecs, it.current);
             }
         }
