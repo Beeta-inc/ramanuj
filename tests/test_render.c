@@ -99,6 +99,23 @@ static int test_snapshot_interpolation_culling_and_csm(void) {
         ASSERT_TRUE(fabsf(csm_shifted[3].light_vp.m[k] - snap.cascades[3].light_vp.m[k]) < 1e-4f);
     }
 
+    rmj_asset_manager* amgr = NULL;
+    rmj_asset_manager_desc amd = RMJ_DESC_INIT(rmj_asset_manager_desc);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_asset_manager_create(&amd, &amgr)));
+    rmj_asset_h h_mesh, h_mat;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_asset_register(amgr, (rmj_asset_id){ 42ULL }, RMJ_ASSET_MESH, "m42", &h_mesh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_asset_register(amgr, (rmj_asset_id){ 7ULL }, RMJ_ASSET_MATERIAL, "mat7", &h_mat)));
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_render_extract_snapshot_pinned(ecs, amgr, &cam, 10ULL, 0.5f, &snap)));
+    ASSERT_TRUE(rmj_asset_get_ref_count(amgr, h_mesh) == 1U);
+    ASSERT_TRUE(rmj_asset_get_ref_count(amgr, h_mat) == 1U);
+    ASSERT_TRUE(rmj_asset_unload(amgr, h_mesh) == RMJ_ERR_INVALID_STATE); /* pinned by live snapshot */
+    rmj_render_snapshot_reset(&snap);
+    ASSERT_TRUE(rmj_asset_get_ref_count(amgr, h_mesh) == 0U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_asset_unload(amgr, h_mesh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_asset_unload(amgr, h_mat)));
+    rmj_asset_manager_destroy(amgr);
+
     rmj_render_snapshot_destroy(&snap, NULL);
     rmj_ecs_world_destroy(ecs);
     return 0;

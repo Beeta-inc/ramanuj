@@ -82,6 +82,7 @@ typedef struct rmj_ecs_query_iter {
 
 RMJ_API rmj_result rmj_ecs_world_create(const rmj_ecs_world_desc* desc, rmj_ecs_world** out_world);
 RMJ_API void       rmj_ecs_world_destroy(rmj_ecs_world* world);
+RMJ_API const rmj_allocator* rmj_ecs_world_allocator(const rmj_ecs_world* world);
 
 /* Component registration & introspection (ECS <-> Reflection binding) */
 RMJ_API rmj_result  rmj_ecs_register_component(rmj_ecs_world* world, const rmj_comp_desc* desc, rmj_comp_id* out_id);

@@ -2,6 +2,18 @@
   "version": 3,
   "configurePresets": [
     {
+      "name": "headless",
+      "displayName": "GCC Headless (No Vulkan)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/headless",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "gcc",
+        "RMJ_BUILD_RENDERER": "OFF",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
       "name": "dev",
       "displayName": "GCC Debug",
       "generator": "Ninja",
@@ -60,6 +72,7 @@
     }
   ],
   "buildPresets": [
+    { "name": "headless", "configurePreset": "headless" },
     { "name": "dev", "configurePreset": "dev" },
     { "name": "release", "configurePreset": "release" },
     { "name": "clang", "configurePreset": "clang" },
@@ -67,6 +80,7 @@
     { "name": "tsan", "configurePreset": "tsan" }
   ],
   "testPresets": [
+    { "name": "headless", "configurePreset": "headless", "output": { "outputOnFailure": true } },
     { "name": "dev", "configurePreset": "dev", "output": { "outputOnFailure": true } },
     { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
     { "name": "clang", "configurePreset": "clang", "output": { "outputOnFailure": true } },

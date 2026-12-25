@@ -5,13 +5,30 @@
 #include <stdatomic.h>
 #include <string.h>
 
+#ifndef NDEBUG
+#  define RMJ_ALLOC_MAGIC_LIVE  0x524D4A414C4C4F43ULL /* "RMJALLOC" */
+#  define RMJ_ALLOC_MAGIC_FREED 0x44454144414C4C4FULL /* "DEADALLO" */
+
+typedef struct rmj_alloc_hdr {
+    rmj_u64 magic;
+    void* raw_ptr;
+    const void* owner;
+    rmj_usize user_size;
+    rmj_usize alignment;
+    rmj_alloc_class cls;
+    rmj_mem_tag tag;
+} rmj_alloc_hdr;
+#endif
+
 typedef struct rmj_mem_state {
     rmj_mutex lock;
     _Atomic bool initialized;
+    _Atomic rmj_u64 validation_errors;
     rmj_mem_stats stats;
 } rmj_mem_state;
 
 static rmj_mem_state g_mem;
+static const rmj_allocator g_default_allocator;
 
 static const char* const g_class_names[RMJ_ALLOC_CLASS_COUNT] = {
     "system",
@@ -64,6 +81,10 @@ static bool mem_is_init(void) {
     return atomic_load_explicit(&g_mem.initialized, memory_order_acquire);
 }
 
+static void record_validation_error(void) {
+    atomic_fetch_add_explicit(&g_mem.validation_errors, 1ULL, memory_order_relaxed);
+}
+
 static void* rmj_default_alloc_with_delta(
     rmj_usize size,
     rmj_usize budget_check_bytes,
@@ -71,7 +92,8 @@ static void* rmj_default_alloc_with_delta(
     rmj_alloc_class cls,
     rmj_mem_tag tag
 ) {
-    if (size == 0U || !RMJ_IS_POW2(alignment) || !rmj_valid_class_tag(cls, tag)) {
+    if (size == 0U || !RMJ_IS_POW2(alignment) || alignment > RMJ_MAX_ALLOC_ALIGN ||
+        !rmj_valid_class_tag(cls, tag)) {
         return NULL;
     }
 
@@ -90,8 +112,28 @@ static void* rmj_default_alloc_with_delta(
     }
 
     rmj_usize eff_align = alignment < sizeof(void*) ? sizeof(void*) : alignment;
-    void* ptr = rmj_platform_aligned_alloc(size, eff_align);
-    if (!ptr) return NULL;
+#ifndef NDEBUG
+    rmj_usize hdr_pad = (rmj_usize)RMJ_ALIGN_UP(sizeof(rmj_alloc_hdr), eff_align);
+    if (hdr_pad < sizeof(rmj_alloc_hdr) || size > SIZE_MAX - hdr_pad) {
+        return NULL;
+    }
+    void* raw = rmj_platform_aligned_alloc(hdr_pad + size, eff_align);
+    if (!raw) return NULL;
+    rmj_u8* user_bytes = (rmj_u8*)raw + hdr_pad;
+    rmj_alloc_hdr* hdr = (rmj_alloc_hdr*)(void*)(user_bytes - sizeof(rmj_alloc_hdr));
+    hdr->magic = RMJ_ALLOC_MAGIC_LIVE;
+    hdr->raw_ptr = raw;
+    hdr->owner = &g_default_allocator;
+    hdr->user_size = size;
+    hdr->alignment = eff_align;
+    hdr->cls = cls;
+    hdr->tag = tag;
+    void* ptr = user_bytes;
+#else
+    void* raw = rmj_platform_aligned_alloc(size, eff_align);
+    if (!raw) return NULL;
+    void* ptr = raw;
+#endif
 
     if (init) {
         rmj_mutex_lock(&g_mem.lock);
@@ -102,7 +144,10 @@ static void* rmj_default_alloc_with_delta(
              tb->live_bytes > tb->budget_bytes - (rmj_u64)budget_check_bytes)) {
             tb->budget_rejects++;
             rmj_mutex_unlock(&g_mem.lock);
-            rmj_platform_aligned_free(ptr);
+#ifndef NDEBUG
+            hdr->magic = RMJ_ALLOC_MAGIC_FREED;
+#endif
+            rmj_platform_aligned_free(raw);
             return NULL;
         }
         g_mem.stats.total_live_bytes += (rmj_u64)size;
@@ -145,21 +190,52 @@ static void rmj_default_free_cb(
     (void)user_data;
     if (!ptr) return;
 
-    rmj_platform_aligned_free(ptr);
+    rmj_usize eff_size = size;
+    rmj_alloc_class eff_cls = cls;
+    rmj_mem_tag eff_tag = tag;
+    void* raw = ptr;
 
-    if (mem_is_init() && rmj_valid_class_tag(cls, tag)) {
+#ifndef NDEBUG
+    rmj_alloc_hdr* hdr = (rmj_alloc_hdr*)(void*)((rmj_u8*)ptr - sizeof(rmj_alloc_hdr));
+    if (hdr->magic == RMJ_ALLOC_MAGIC_FREED) {
+        record_validation_error();
+        RMJ_LOGE("memory", "Double-free detected on ptr=%p", ptr);
+        return;
+    }
+    if (hdr->magic != RMJ_ALLOC_MAGIC_LIVE || hdr->owner != &g_default_allocator) {
+        record_validation_error();
+        RMJ_LOGE("memory", "Invalid/foreign allocator free detected on ptr=%p", ptr);
+        return;
+    }
+    if (hdr->user_size != size || hdr->cls != cls || hdr->tag != tag) {
+        record_validation_error();
+        RMJ_LOGE("memory",
+                 "Allocation free mismatch on ptr=%p: got (size=%zu, cls=%s, tag=%s), expected (size=%zu, cls=%s, tag=%s)",
+                 ptr, size, rmj_alloc_class_name(cls), rmj_mem_tag_name(tag),
+                 hdr->user_size, rmj_alloc_class_name(hdr->cls), rmj_mem_tag_name(hdr->tag));
+        eff_size = hdr->user_size;
+        eff_cls = hdr->cls;
+        eff_tag = hdr->tag;
+    }
+    raw = hdr->raw_ptr;
+    hdr->magic = RMJ_ALLOC_MAGIC_FREED;
+#endif
+
+    rmj_platform_aligned_free(raw);
+
+    if (mem_is_init() && rmj_valid_class_tag(eff_cls, eff_tag)) {
         rmj_mutex_lock(&g_mem.lock);
-        if (g_mem.stats.total_live_bytes >= (rmj_u64)size) {
-            g_mem.stats.total_live_bytes -= (rmj_u64)size;
+        if (g_mem.stats.total_live_bytes >= (rmj_u64)eff_size) {
+            g_mem.stats.total_live_bytes -= (rmj_u64)eff_size;
         }
         g_mem.stats.total_free_count++;
 
-        rmj_mem_bucket_stats* cb = &g_mem.stats.by_class[cls];
-        if (cb->live_bytes >= (rmj_u64)size) cb->live_bytes -= (rmj_u64)size;
+        rmj_mem_bucket_stats* cb = &g_mem.stats.by_class[eff_cls];
+        if (cb->live_bytes >= (rmj_u64)eff_size) cb->live_bytes -= (rmj_u64)eff_size;
         cb->free_count++;
 
-        rmj_mem_bucket_stats* tb = &g_mem.stats.by_tag[tag];
-        if (tb->live_bytes >= (rmj_u64)size) tb->live_bytes -= (rmj_u64)size;
+        rmj_mem_bucket_stats* tb = &g_mem.stats.by_tag[eff_tag];
+        if (tb->live_bytes >= (rmj_u64)eff_size) tb->live_bytes -= (rmj_u64)eff_size;
         tb->free_count++;
         rmj_mutex_unlock(&g_mem.lock);
     }
@@ -177,13 +253,31 @@ static void* rmj_default_realloc_cb(
     if (!ptr) {
         return rmj_default_alloc_cb(user_data, new_size, alignment, cls, tag);
     }
-    if (!RMJ_IS_POW2(alignment) || !rmj_valid_class_tag(cls, tag)) {
+    if (!RMJ_IS_POW2(alignment) || alignment > RMJ_MAX_ALLOC_ALIGN || !rmj_valid_class_tag(cls, tag)) {
         return NULL;
     }
     if (new_size == 0U) {
         rmj_default_free_cb(user_data, ptr, old_size, cls, tag);
         return NULL;
     }
+#ifndef NDEBUG
+    const rmj_alloc_hdr* hdr = (const rmj_alloc_hdr*)(const void*)((const rmj_u8*)ptr - sizeof(rmj_alloc_hdr));
+    if (hdr->magic != RMJ_ALLOC_MAGIC_LIVE || hdr->owner != &g_default_allocator) {
+        record_validation_error();
+        RMJ_LOGE("memory", "Invalid/foreign allocator realloc detected on ptr=%p", ptr);
+        return NULL;
+    }
+    if (hdr->user_size != old_size || hdr->cls != cls || hdr->tag != tag) {
+        record_validation_error();
+        RMJ_LOGE("memory",
+                 "Allocation realloc mismatch on ptr=%p: got (size=%zu, cls=%s, tag=%s), expected (size=%zu, cls=%s, tag=%s)",
+                 ptr, old_size, rmj_alloc_class_name(cls), rmj_mem_tag_name(tag),
+                 hdr->user_size, rmj_alloc_class_name(hdr->cls), rmj_mem_tag_name(hdr->tag));
+        old_size = hdr->user_size;
+        cls = hdr->cls;
+        tag = hdr->tag;
+    }
+#endif
     rmj_usize delta = (new_size > old_size) ? (new_size - old_size) : 0U;
     void* next = rmj_default_alloc_with_delta(new_size, delta, alignment, cls, tag);
     if (!next) return NULL;
@@ -205,6 +299,7 @@ static const rmj_allocator g_default_allocator = {
 rmj_result rmj_memory_init(void) {
     if (mem_is_init()) return RMJ_OK;
     memset(&g_mem.stats, 0, sizeof(g_mem.stats));
+    atomic_init(&g_mem.validation_errors, 0ULL);
     rmj_result r = rmj_mutex_init(&g_mem.lock);
     if (!rmj_result_is_ok(r)) return r;
     atomic_store_explicit(&g_mem.initialized, true, memory_order_release);
@@ -242,6 +337,10 @@ void rmj_memory_get_stats(rmj_mem_stats* out_stats) {
     rmj_mutex_unlock(&g_mem.lock);
 }
 
+rmj_u64 rmj_memory_validation_errors(void) {
+    return atomic_load_explicit(&g_mem.validation_errors, memory_order_relaxed);
+}
+
 rmj_u64 rmj_memory_check_leaks(bool log_leaks) {
     if (!mem_is_init()) return 0U;
     rmj_u64 leaks = 0U;
@@ -265,6 +364,10 @@ rmj_u64 rmj_memory_check_leaks(bool log_leaks) {
                          (unsigned long long)b->free_count);
             }
         }
+    }
+    rmj_u64 verr = rmj_memory_validation_errors();
+    if (log_leaks && verr > 0U) {
+        RMJ_LOGE("memory", "Detected %llu dev-mode memory validation error(s)", (unsigned long long)verr);
     }
     return leaks;
 }
@@ -343,7 +446,8 @@ void rmj_arena_destroy(rmj_arena* arena) {
 }
 
 void* rmj_arena_alloc(rmj_arena* arena, rmj_usize size, rmj_usize alignment) {
-    if (!arena || !arena->base || size == 0U || !RMJ_IS_POW2(alignment)) {
+    if (!arena || !arena->base || size == 0U || !RMJ_IS_POW2(alignment) ||
+        alignment > RMJ_MAX_ALLOC_ALIGN) {
         return NULL;
     }
     uintptr_t cur = (uintptr_t)(arena->base + arena->offset);
@@ -361,6 +465,11 @@ void* rmj_arena_alloc(rmj_arena* arena, rmj_usize size, rmj_usize alignment) {
 
 void rmj_arena_reset(rmj_arena* arena) {
     if (!arena) return;
+#ifndef NDEBUG
+    if (arena->base && arena->offset > 0U) {
+        memset(arena->base, 0xCD, arena->offset);
+    }
+#endif
     arena->offset = 0U;
 }
 
@@ -371,9 +480,18 @@ rmj_arena_mark rmj_arena_mark_get(const rmj_arena* arena) {
 
 void rmj_arena_rewind(rmj_arena* arena, rmj_arena_mark mark) {
     if (!arena || !arena->base) return;
-    if (mark.offset <= arena->offset) {
-        arena->offset = mark.offset;
+    if (mark.offset > arena->offset) {
+        record_validation_error();
+        RMJ_LOGE("memory", "Invalid out-of-order arena rewind (mark=%zu > offset=%zu)",
+                 mark.offset, arena->offset);
+        return;
     }
+#ifndef NDEBUG
+    if (arena->offset > mark.offset) {
+        memset(arena->base + mark.offset, 0xCD, arena->offset - mark.offset);
+    }
+#endif
+    arena->offset = mark.offset;
 }
 
 /* ============================================================================
@@ -389,7 +507,7 @@ rmj_result rmj_pool_init(rmj_pool* pool, const rmj_pool_desc* desc) {
         return RMJ_ERR_INVALID_ARG;
     }
     rmj_usize align = desc->block_align ? desc->block_align : 16U;
-    if (!RMJ_IS_POW2(align)) return RMJ_ERR_INVALID_ARG;
+    if (!RMJ_IS_POW2(align) || align > RMJ_MAX_ALLOC_ALIGN) return RMJ_ERR_INVALID_ARG;
     if (align < sizeof(void*)) align = sizeof(void*);
 
     if (desc->block_size > SIZE_MAX - (align - 1U)) return RMJ_ERR_INVALID_ARG;

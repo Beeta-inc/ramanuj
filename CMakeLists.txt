@@ -12,20 +12,22 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(RMJ_BUILD_SHARED "Build engine modules as shared libraries" OFF)
+option(RMJ_BUILD_RENDERER "Build renderer module and shaders (requires Vulkan)" ON)
 option(RMJ_SANITIZE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(RMJ_SANITIZE_TSAN "Enable ThreadSanitizer" OFF)
-option(RMJ_WERROR "Treat compiler warnings as errors" ON)
+option(RMJ_WERROR "Treat compiler warnings as errors (internal targets only)" ON)
 
 if(RMJ_SANITIZE_ASAN AND RMJ_SANITIZE_TSAN)
     message(FATAL_ERROR "RMJ_SANITIZE_ASAN and RMJ_SANITIZE_TSAN are mutually exclusive")
 endif()
 
-# Shared warning & sanitizer interface target
-add_library(rmj_build_flags INTERFACE)
-target_compile_definitions(rmj_build_flags INTERFACE _POSIX_C_SOURCE=200809L)
+# Internal-only warnings, POSIX definitions, and sanitizer flags.
+# Linked PRIVATE via $<BUILD_INTERFACE:...> so downstream consumers never inherit -Werror or sanitizers.
+add_library(rmj_internal_flags INTERFACE)
+target_compile_definitions(rmj_internal_flags INTERFACE _POSIX_C_SOURCE=200809L)
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(rmj_build_flags INTERFACE
+    target_compile_options(rmj_internal_flags INTERFACE
         -Wall
         -Wextra
         -Wshadow
@@ -36,14 +38,14 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         -Wformat=2
     )
     if(RMJ_WERROR)
-        target_compile_options(rmj_build_flags INTERFACE -Werror)
+        target_compile_options(rmj_internal_flags INTERFACE -Werror)
     endif()
     if(RMJ_SANITIZE_ASAN)
-        target_compile_options(rmj_build_flags INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
-        target_link_options(rmj_build_flags INTERFACE -fsanitize=address,undefined)
+        target_compile_options(rmj_internal_flags INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(rmj_internal_flags INTERFACE -fsanitize=address,undefined)
     elseif(RMJ_SANITIZE_TSAN)
-        target_compile_options(rmj_build_flags INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
-        target_link_options(rmj_build_flags INTERFACE -fsanitize=thread)
+        target_compile_options(rmj_internal_flags INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(rmj_internal_flags INTERFACE -fsanitize=thread)
     endif()
 endif()
 
@@ -61,6 +63,8 @@ else()
     set(RMJ_LIB_TYPE STATIC)
 endif()
 
+set(RMJ_EXPORT_TARGETS "")
+
 # Foundation module: rmj_core (depends on no engine subsystem)
 add_library(rmj_core ${RMJ_LIB_TYPE}
     ${RMJ_PLATFORM_SRCS}
@@ -70,6 +74,7 @@ add_library(rmj_core ${RMJ_LIB_TYPE}
     src/core/math.c
 )
 add_library(ramanuj::core ALIAS rmj_core)
+list(APPEND RMJ_EXPORT_TARGETS rmj_core)
 
 target_include_directories(rmj_core
     PUBLIC
@@ -77,15 +82,15 @@ target_include_directories(rmj_core
         $<INSTALL_INTERFACE:include>
 )
 target_link_libraries(rmj_core
-    PUBLIC
-        rmj_build_flags
     PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
         Threads::Threads
 )
 if(UNIX AND NOT APPLE)
     target_link_libraries(rmj_core PRIVATE m ${CMAKE_DL_LIBS})
 endif()
 set_target_properties(rmj_core PROPERTIES
+    EXPORT_NAME core
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden
 )
@@ -96,12 +101,16 @@ add_library(rmj_jobs ${RMJ_LIB_TYPE}
     src/jobs/events.c
 )
 add_library(ramanuj::jobs ALIAS rmj_jobs)
+list(APPEND RMJ_EXPORT_TARGETS rmj_jobs)
 
 target_link_libraries(rmj_jobs
     PUBLIC
         ramanuj::core
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
 )
 set_target_properties(rmj_jobs PROPERTIES
+    EXPORT_NAME jobs
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden
 )
@@ -112,12 +121,16 @@ add_library(rmj_ecs ${RMJ_LIB_TYPE}
     src/ecs/transform.c
 )
 add_library(ramanuj::ecs ALIAS rmj_ecs)
+list(APPEND RMJ_EXPORT_TARGETS rmj_ecs)
 
 target_link_libraries(rmj_ecs
     PUBLIC
         ramanuj::core
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
 )
 set_target_properties(rmj_ecs PROPERTIES
+    EXPORT_NAME ecs
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden
 )
@@ -127,14 +140,18 @@ add_library(rmj_runtime ${RMJ_LIB_TYPE}
     src/runtime/runtime.c
 )
 add_library(ramanuj::runtime ALIAS rmj_runtime)
+list(APPEND RMJ_EXPORT_TARGETS rmj_runtime)
 
 target_link_libraries(rmj_runtime
     PUBLIC
         ramanuj::core
         ramanuj::jobs
         ramanuj::ecs
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
 )
 set_target_properties(rmj_runtime PROPERTIES
+    EXPORT_NAME runtime
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden
 )
@@ -147,12 +164,16 @@ add_library(rmj_serialize ${RMJ_LIB_TYPE}
     src/serialize/project.c
 )
 add_library(ramanuj::serialize ALIAS rmj_serialize)
+list(APPEND RMJ_EXPORT_TARGETS rmj_serialize)
 
 target_link_libraries(rmj_serialize
     PUBLIC
         ramanuj::core
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
 )
 set_target_properties(rmj_serialize PROPERTIES
+    EXPORT_NAME serialize
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden
 )
@@ -163,13 +184,17 @@ add_library(rmj_assets ${RMJ_LIB_TYPE}
     src/assets/gltf_import.c
 )
 add_library(ramanuj::assets ALIAS rmj_assets)
+list(APPEND RMJ_EXPORT_TARGETS rmj_assets)
 
 target_link_libraries(rmj_assets
     PUBLIC
         ramanuj::core
         ramanuj::serialize
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
 )
 set_target_properties(rmj_assets PROPERTIES
+    EXPORT_NAME assets
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden
 )
@@ -181,140 +206,185 @@ add_library(rmj_physics ${RMJ_LIB_TYPE}
     src/physics/physics.c
 )
 add_library(ramanuj::physics ALIAS rmj_physics)
+list(APPEND RMJ_EXPORT_TARGETS rmj_physics)
 
 target_link_libraries(rmj_physics
     PUBLIC
         ramanuj::core
         ramanuj::ecs
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
 )
 if(UNIX AND NOT APPLE)
     target_link_libraries(rmj_physics PRIVATE m)
 endif()
 set_target_properties(rmj_physics PROPERTIES
+    EXPORT_NAME physics
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden
 )
 
-# Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
-find_package(Vulkan REQUIRED)
-add_library(rmj_render ${RMJ_LIB_TYPE}
-    src/render/snapshot.c
-    src/render/render_graph.c
-    src/render/vulkan/vk_backend.c
-)
-add_library(ramanuj::render ALIAS rmj_render)
+# Optional Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
+if(RMJ_BUILD_RENDERER)
+    find_package(Vulkan REQUIRED)
+    add_library(rmj_render ${RMJ_LIB_TYPE}
+        src/render/snapshot.c
+        src/render/render_graph.c
+        src/render/vulkan/vk_backend.c
+    )
+    add_library(ramanuj::render ALIAS rmj_render)
+    list(APPEND RMJ_EXPORT_TARGETS rmj_render)
 
-target_link_libraries(rmj_render
-    PUBLIC
-        ramanuj::core
-        ramanuj::ecs
-        ramanuj::assets
-    PRIVATE
-        Vulkan::Vulkan
-)
-if(UNIX AND NOT APPLE)
-    target_link_libraries(rmj_render PRIVATE m)
-endif()
-set_target_properties(rmj_render PROPERTIES
-    POSITION_INDEPENDENT_CODE ON
-    C_VISIBILITY_PRESET hidden
-)
+    target_link_libraries(rmj_render
+        PUBLIC
+            ramanuj::core
+            ramanuj::ecs
+            ramanuj::assets
+        PRIVATE
+            $<BUILD_INTERFACE:rmj_internal_flags>
+            Vulkan::Vulkan
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_render PRIVATE m)
+    endif()
+    set_target_properties(rmj_render PROPERTIES
+        EXPORT_NAME render
+        POSITION_INDEPENDENT_CODE ON
+        C_VISIBILITY_PRESET hidden
+    )
 
-# Optional SPIR-V shader compilation & validation
-find_program(RMJ_GLSLANG glslangValidator)
-find_program(RMJ_SPIRV_VAL spirv-val)
-if(RMJ_GLSLANG)
-    set(RMJ_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
-    set(RMJ_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-    file(MAKE_DIRECTORY "${RMJ_SPV_DIR}")
-    set(RMJ_SPV_OUTPUTS "")
-    foreach(SH pbr.vert pbr.frag)
-        set(OUT_SPV "${RMJ_SPV_DIR}/${SH}.spv")
-        if(RMJ_SPIRV_VAL)
-            add_custom_command(
-                OUTPUT "${OUT_SPV}"
-                COMMAND "${RMJ_GLSLANG}" -V "${RMJ_SHADER_DIR}/${SH}" -o "${OUT_SPV}"
-                COMMAND "${RMJ_SPIRV_VAL}" "${OUT_SPV}"
-                DEPENDS "${RMJ_SHADER_DIR}/${SH}"
-                COMMENT "Compiling & validating SPIR-V shader ${SH}"
-            )
-        else()
-            add_custom_command(
-                OUTPUT "${OUT_SPV}"
-                COMMAND "${RMJ_GLSLANG}" -V "${RMJ_SHADER_DIR}/${SH}" -o "${OUT_SPV}"
-                DEPENDS "${RMJ_SHADER_DIR}/${SH}"
-                COMMENT "Compiling SPIR-V shader ${SH}"
-            )
-        endif()
-        list(APPEND RMJ_SPV_OUTPUTS "${OUT_SPV}")
-    endforeach()
-    add_custom_target(rmj_shaders ALL DEPENDS ${RMJ_SPV_OUTPUTS})
+    # Optional SPIR-V shader compilation & validation
+    find_program(RMJ_GLSLANG glslangValidator)
+    find_program(RMJ_SPIRV_VAL spirv-val)
+    if(RMJ_GLSLANG)
+        set(RMJ_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+        set(RMJ_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+        file(MAKE_DIRECTORY "${RMJ_SPV_DIR}")
+        set(RMJ_SPV_OUTPUTS "")
+        foreach(SH pbr.vert pbr.frag)
+            set(OUT_SPV "${RMJ_SPV_DIR}/${SH}.spv")
+            if(RMJ_SPIRV_VAL)
+                add_custom_command(
+                    OUTPUT "${OUT_SPV}"
+                    COMMAND "${RMJ_GLSLANG}" -V "${RMJ_SHADER_DIR}/${SH}" -o "${OUT_SPV}"
+                    COMMAND "${RMJ_SPIRV_VAL}" "${OUT_SPV}"
+                    DEPENDS "${RMJ_SHADER_DIR}/${SH}"
+                    COMMENT "Compiling & validating SPIR-V shader ${SH}"
+                )
+            else()
+                add_custom_command(
+                    OUTPUT "${OUT_SPV}"
+                    COMMAND "${RMJ_GLSLANG}" -V "${RMJ_SHADER_DIR}/${SH}" -o "${OUT_SPV}"
+                    DEPENDS "${RMJ_SHADER_DIR}/${SH}"
+                    COMMENT "Compiling SPIR-V shader ${SH}"
+                )
+            endif()
+            list(APPEND RMJ_SPV_OUTPUTS "${OUT_SPV}")
+        endforeach()
+        add_custom_target(rmj_shaders ALL DEPENDS ${RMJ_SPV_OUTPUTS})
+    endif()
 endif()
+
+# Install & CMake Package Config export (enables external C11 consumer find_package(Ramanuj))
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS ${RMJ_EXPORT_TARGETS}
+    EXPORT RamanujTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+install(EXPORT RamanujTargets
+    FILE RamanujTargets.cmake
+    NAMESPACE ramanuj::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Ramanuj
+)
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RamanujConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/RamanujConfig.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Ramanuj
+)
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/RamanujConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/RamanujConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/RamanujConfigVersion.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Ramanuj
+)
 
 include(CTest)
 if(BUILD_TESTING)
     add_executable(rmj_test_core tests/test_core.c)
-    target_link_libraries(rmj_test_core PRIVATE ramanuj::core)
+    target_link_libraries(rmj_test_core PRIVATE ramanuj::core rmj_internal_flags)
     if(UNIX AND NOT APPLE)
         target_link_libraries(rmj_test_core PRIVATE m)
     endif()
     add_test(NAME core.unit COMMAND rmj_test_core)
 
     add_executable(rmj_test_math tests/test_math.c)
-    target_link_libraries(rmj_test_math PRIVATE ramanuj::core)
+    target_link_libraries(rmj_test_math PRIVATE ramanuj::core rmj_internal_flags)
     if(UNIX AND NOT APPLE)
         target_link_libraries(rmj_test_math PRIVATE m)
     endif()
     add_test(NAME math.unit COMMAND rmj_test_math)
 
     add_executable(rmj_test_jobs tests/test_jobs.c)
-    target_link_libraries(rmj_test_jobs PRIVATE ramanuj::jobs)
+    target_link_libraries(rmj_test_jobs PRIVATE ramanuj::jobs rmj_internal_flags)
     add_test(NAME jobs.unit COMMAND rmj_test_jobs)
 
     add_executable(rmj_test_ecs tests/test_ecs.c)
-    target_link_libraries(rmj_test_ecs PRIVATE ramanuj::ecs)
+    target_link_libraries(rmj_test_ecs PRIVATE ramanuj::ecs rmj_internal_flags)
     if(UNIX AND NOT APPLE)
         target_link_libraries(rmj_test_ecs PRIVATE m)
     endif()
     add_test(NAME ecs.unit COMMAND rmj_test_ecs)
 
     add_executable(rmj_test_runtime tests/test_runtime.c)
-    target_link_libraries(rmj_test_runtime PRIVATE ramanuj::runtime)
+    target_link_libraries(rmj_test_runtime PRIVATE ramanuj::runtime rmj_internal_flags)
     if(UNIX AND NOT APPLE)
         target_link_libraries(rmj_test_runtime PRIVATE m)
     endif()
     add_test(NAME runtime.unit COMMAND rmj_test_runtime)
 
     add_executable(rmj_test_serialize_assets tests/test_serialize_assets.c)
-    target_link_libraries(rmj_test_serialize_assets PRIVATE ramanuj::assets)
+    target_link_libraries(rmj_test_serialize_assets PRIVATE ramanuj::assets rmj_internal_flags)
     if(UNIX AND NOT APPLE)
         target_link_libraries(rmj_test_serialize_assets PRIVATE m)
     endif()
     add_test(NAME serialize_assets.unit COMMAND rmj_test_serialize_assets)
 
     add_executable(rmj_test_physics tests/test_physics.c)
-    target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime)
+    target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime rmj_internal_flags)
     if(UNIX AND NOT APPLE)
         target_link_libraries(rmj_test_physics PRIVATE m)
     endif()
     add_test(NAME physics.unit COMMAND rmj_test_physics)
 
     add_executable(rmj_test_reflect tests/test_reflect.c)
-    target_link_libraries(rmj_test_reflect PRIVATE ramanuj::serialize)
+    target_link_libraries(rmj_test_reflect PRIVATE ramanuj::serialize rmj_internal_flags)
     if(UNIX AND NOT APPLE)
         target_link_libraries(rmj_test_reflect PRIVATE m)
     endif()
     add_test(NAME reflect.unit COMMAND rmj_test_reflect)
 
-    add_executable(rmj_test_render tests/test_render.c)
-    target_link_libraries(rmj_test_render PRIVATE ramanuj::render)
-    if(UNIX AND NOT APPLE)
-        target_link_libraries(rmj_test_render PRIVATE m)
-    endif()
-    add_test(NAME render.unit COMMAND rmj_test_render)
-    if(RMJ_SANITIZE_ASAN)
-        set_tests_properties(render.unit PROPERTIES
-            ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"
-        )
+    if(RMJ_BUILD_RENDERER)
+        add_executable(rmj_test_render tests/test_render.c)
+        target_link_libraries(rmj_test_render PRIVATE ramanuj::render rmj_internal_flags)
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(rmj_test_render PRIVATE m)
+        endif()
+        add_test(NAME render.unit COMMAND rmj_test_render)
+        if(RMJ_SANITIZE_ASAN)
+            set_tests_properties(render.unit PROPERTIES
+                ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"
+            )
+        endif()
     endif()
 endif()

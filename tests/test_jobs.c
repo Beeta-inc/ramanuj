@@ -231,6 +231,99 @@ static int test_event_bus_phases(void) {
     return 0;
 }
 
+typedef struct unsub_ctx {
+    rmj_event_bus* bus;
+    rmj_event_sub_h peer;
+    rmj_u32 a_calls;
+    rmj_u32 b_calls;
+    bool republished;
+} unsub_ctx;
+
+static void on_unsub_a(rmj_u32 type, rmj_u32 phase, const void* payload, rmj_usize size, void* ud) {
+    (void)type; (void)payload; (void)size;
+    unsub_ctx* c = (unsub_ctx*)ud;
+    c->a_calls++;
+    if (rmj_handle_is_valid(c->peer.handle)) {
+        (void)rmj_event_unsubscribe(c->bus, c->peer);
+        c->peer = RMJ_EVENT_SUB_INVALID;
+    }
+    if (!c->republished) {
+        c->republished = true;
+        rmj_u32 v = 99U;
+        (void)rmj_event_publish(c->bus, 7U, phase, &v, sizeof(v));
+    }
+}
+
+static void on_unsub_b(rmj_u32 type, rmj_u32 phase, const void* payload, rmj_usize size, void* ud) {
+    (void)type; (void)phase; (void)payload; (void)size;
+    ((unsub_ctx*)ud)->b_calls++;
+}
+
+static int test_multihop_cycles_and_event_reentrancy(void) {
+    rmj_job_system* js = NULL;
+    rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
+    jd.worker_count = 1U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_system_create(&jd, &js)));
+
+    rmj_job_fence f0, fa, fb, fc;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &f0)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &fa)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &fb)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &fc)));
+
+    rmj_u32 dummy = 0U, ran = 0U;
+    rmj_job_desc j0 = RMJ_DESC_INIT(rmj_job_desc);
+    j0.fn = slow_parent_fn; j0.user_data = &dummy; j0.signal_fence = f0; j0.cancellable = false;
+    rmj_job_desc ja = RMJ_DESC_INIT(rmj_job_desc);
+    ja.fn = cancelled_child_fn; ja.user_data = &ran; ja.wait_for = f0; ja.signal_fence = fa; ja.cancellable = true;
+    rmj_job_desc jb = RMJ_DESC_INIT(rmj_job_desc);
+    jb.fn = cancelled_child_fn; jb.user_data = &ran; jb.wait_for = fa; jb.signal_fence = fb; jb.cancellable = true;
+    rmj_job_desc jc = RMJ_DESC_INIT(rmj_job_desc);
+    jc.fn = cancelled_child_fn; jc.user_data = &ran; jc.wait_for = fb; jc.signal_fence = fc; jc.cancellable = true;
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &j0)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &ja)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jb)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jc)));
+
+    /* 2-hop cycle (fb -> fa) and 3-hop cycle (fc -> fa) must be rejected */
+    rmj_job_desc cyc2 = RMJ_DESC_INIT(rmj_job_desc);
+    cyc2.fn = cancelled_child_fn; cyc2.user_data = &ran; cyc2.wait_for = fb; cyc2.signal_fence = fa;
+    ASSERT_TRUE(rmj_job_submit(js, &cyc2) == RMJ_ERR_INVALID_ARG);
+    rmj_job_desc cyc3 = RMJ_DESC_INIT(rmj_job_desc);
+    cyc3.fn = cancelled_child_fn; cyc3.user_data = &ran; cyc3.wait_for = fc; cyc3.signal_fence = fa;
+    ASSERT_TRUE(rmj_job_submit(js, &cyc3) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_job_dispatch_range(js, 8U, 4U, fill_range_fn, NULL, fc, fa, true) == RMJ_ERR_INVALID_ARG);
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_wait(js, fc)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, fc)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, fb)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, fa)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, f0)));
+    rmj_job_system_destroy(js);
+
+    /* Peer unsubscribe mid-dispatch suppresses B immediately, and same-phase publish defers */
+    rmj_event_bus* bus = NULL;
+    rmj_event_bus_desc bd = RMJ_DESC_INIT(rmj_event_bus_desc);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_event_bus_create(&bd, &bus)));
+    unsub_ctx uctx;
+    memset(&uctx, 0, sizeof(uctx));
+    uctx.bus = bus;
+    rmj_event_sub_h sa, sb;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_event_subscribe(bus, 7U, 3U, on_unsub_a, &uctx, &sa)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_event_subscribe(bus, 7U, 3U, on_unsub_b, &uctx, &sb)));
+    uctx.peer = sb;
+
+    rmj_u32 payload = 1U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_event_publish(bus, 7U, 3U, &payload, sizeof(payload))));
+    ASSERT_TRUE(rmj_event_dispatch_phase(bus, 3U) == 1U); /* republished event stays queued */
+    ASSERT_TRUE(uctx.a_calls == 1U && uctx.b_calls == 0U);
+    ASSERT_TRUE(rmj_event_dispatch_phase(bus, 3U) == 1U); /* deferred event arrives on next batch */
+    ASSERT_TRUE(uctx.a_calls == 2U && uctx.b_calls == 0U);
+    rmj_event_bus_destroy(bus);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -243,6 +336,9 @@ int main(void) {
 
     ASSERT_TRUE(test_event_bus_phases() == 0);
     printf("[PASS] phase-delivered event bus, recursive dispatch & stale handles\n");
+
+    ASSERT_TRUE(test_multihop_cycles_and_event_reentrancy() == 0);
+    printf("[PASS] multi-hop job DAG cycle rejection, peer unsubscribe suppression & deferred publish\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

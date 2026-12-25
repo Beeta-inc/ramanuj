@@ -34,26 +34,42 @@ rmj_result rmj_render_snapshot_init(rmj_render_snapshot* snap, const rmj_allocat
     const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
     rmj_u32 dcap = draw_cap ? draw_cap : 1024U;
     rmj_u32 lcap = light_cap ? light_cap : 64U;
-    rmj_usize db = 0U, lb = 0U;
+    rmj_u32 pcap = dcap > UINT32_MAX / 2U ? dcap : dcap * 2U;
+    rmj_usize db = 0U, lb = 0U, pb = 0U;
     if (!rmj_mul_size_checked((rmj_usize)dcap, sizeof(rmj_render_draw_item), &db) ||
-        !rmj_mul_size_checked((rmj_usize)lcap, sizeof(rmj_render_light), &lb)) {
+        !rmj_mul_size_checked((rmj_usize)lcap, sizeof(rmj_render_light), &lb) ||
+        !rmj_mul_size_checked((rmj_usize)pcap, sizeof(rmj_asset_h), &pb)) {
         return RMJ_ERR_CAPACITY;
     }
     snap->draws = (rmj_render_draw_item*)rmj_alloc_aligned(a, db, _Alignof(rmj_render_draw_item),
                                                            RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
     snap->lights = (rmj_render_light*)rmj_alloc_aligned(a, lb, _Alignof(rmj_render_light),
                                                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
-    if (!snap->draws || !snap->lights) {
+    snap->pinned_assets = (rmj_asset_h*)rmj_alloc_aligned(a, pb, _Alignof(rmj_asset_h),
+                                                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    if (!snap->draws || !snap->lights || !snap->pinned_assets) {
         rmj_render_snapshot_destroy(snap, a);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
     snap->draw_cap = dcap;
     snap->light_cap = lcap;
+    snap->pinned_cap = pcap;
     return RMJ_OK;
+}
+
+static void release_snapshot_pins(rmj_render_snapshot* snap) {
+    if (snap->pinned_mgr && snap->pinned_assets) {
+        for (rmj_u32 i = 0U; i < snap->pinned_count; ++i) {
+            (void)rmj_asset_release(snap->pinned_mgr, snap->pinned_assets[i]);
+        }
+    }
+    snap->pinned_count = 0U;
+    snap->pinned_mgr = NULL;
 }
 
 void rmj_render_snapshot_destroy(rmj_render_snapshot* snap, const rmj_allocator* alloc) {
     if (!snap) return;
+    release_snapshot_pins(snap);
     const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
     if (snap->draws && snap->draw_cap > 0U) {
         rmj_free_aligned(a, snap->draws, sizeof(rmj_render_draw_item) * (rmj_usize)snap->draw_cap,
@@ -63,11 +79,16 @@ void rmj_render_snapshot_destroy(rmj_render_snapshot* snap, const rmj_allocator*
         rmj_free_aligned(a, snap->lights, sizeof(rmj_render_light) * (rmj_usize)snap->light_cap,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
     }
+    if (snap->pinned_assets && snap->pinned_cap > 0U) {
+        rmj_free_aligned(a, snap->pinned_assets, sizeof(rmj_asset_h) * (rmj_usize)snap->pinned_cap,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    }
     memset(snap, 0, sizeof(*snap));
 }
 
 void rmj_render_snapshot_reset(rmj_render_snapshot* snap) {
     if (!snap) return;
+    release_snapshot_pins(snap);
     snap->draw_count = 0U;
     snap->culled_count = 0U;
     snap->light_count = 0U;
@@ -172,8 +193,23 @@ void rmj_render_compute_csm(const rmj_render_camera* cam, rmj_vec3 sun_dir,
     }
 }
 
-rmj_result rmj_render_extract_snapshot(
+static rmj_result pin_asset_if_present(rmj_render_snapshot* snap, rmj_asset_id id) {
+    if (!snap->pinned_mgr || id.value == 0ULL) return RMJ_OK;
+    rmj_asset_h h = rmj_asset_find_by_id(snap->pinned_mgr, id);
+    if (!rmj_handle_is_valid(h.handle)) return RMJ_OK;
+    for (rmj_u32 i = 0U; i < snap->pinned_count; ++i) {
+        if (rmj_handle_eq(snap->pinned_assets[i].handle, h.handle)) return RMJ_OK;
+    }
+    if (snap->pinned_count >= snap->pinned_cap) return RMJ_ERR_CAPACITY;
+    rmj_result ar = rmj_asset_acquire(snap->pinned_mgr, h);
+    if (!rmj_result_is_ok(ar)) return ar;
+    snap->pinned_assets[snap->pinned_count++] = h;
+    return RMJ_OK;
+}
+
+rmj_result rmj_render_extract_snapshot_pinned(
     const rmj_ecs_world* ecs,
+    rmj_asset_manager* assets,
     const rmj_render_camera* camera,
     rmj_u64 frame_index,
     rmj_f32 alpha,
@@ -181,6 +217,7 @@ rmj_result rmj_render_extract_snapshot(
 ) {
     if (!ecs || !camera || !out_snap || !out_snap->draws) return RMJ_ERR_INVALID_ARG;
     rmj_render_snapshot_reset(out_snap);
+    out_snap->pinned_mgr = assets;
     out_snap->frame_index = frame_index;
     out_snap->alpha = RMJ_CLAMP(alpha, 0.0f, 1.0f);
     out_snap->camera = *camera;
@@ -205,7 +242,18 @@ rmj_result rmj_render_extract_snapshot(
             continue;
         }
         if (out_snap->draw_count >= out_snap->draw_cap) {
+            release_snapshot_pins(out_snap);
             return RMJ_ERR_CAPACITY;
+        }
+        rmj_result pr = pin_asset_if_present(out_snap, mr->mesh_id);
+        if (!rmj_result_is_ok(pr)) {
+            release_snapshot_pins(out_snap);
+            return pr;
+        }
+        pr = pin_asset_if_present(out_snap, mr->material_id);
+        if (!rmj_result_is_ok(pr)) {
+            release_snapshot_pins(out_snap);
+            return pr;
         }
         rmj_render_draw_item* di = &out_snap->draws[out_snap->draw_count++];
         di->entity = e;
@@ -219,6 +267,16 @@ rmj_result rmj_render_extract_snapshot(
         di->casts_shadow = mr->casts_shadow;
     }
     return RMJ_OK;
+}
+
+rmj_result rmj_render_extract_snapshot(
+    const rmj_ecs_world* ecs,
+    const rmj_render_camera* camera,
+    rmj_u64 frame_index,
+    rmj_f32 alpha,
+    rmj_render_snapshot* out_snap
+) {
+    return rmj_render_extract_snapshot_pinned(ecs, NULL, camera, frame_index, alpha, out_snap);
 }
 
 rmj_result rmj_render_snapshot_add_light(rmj_render_snapshot* snap, const rmj_render_light* light) {

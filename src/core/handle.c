@@ -60,6 +60,7 @@ rmj_result rmj_handle_pool_init(rmj_handle_pool* pool, const rmj_handle_pool_des
     memset(pool, 0, sizeof(*pool));
     pool->alloc = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
     pool->tag = desc->tag;
+    pool->max_generation = desc->max_generation ? desc->max_generation : UINT32_MAX;
 
     rmj_result r = rmj_handle_pool_grow(pool, desc->initial_capacity);
     if (!rmj_result_is_ok(r)) {
@@ -122,13 +123,16 @@ rmj_result rmj_handle_pool_free(rmj_handle_pool* pool, rmj_handle handle) {
 
     rmj_u32 idx = handle.index;
     pool->alive[idx] = 0U;
-    /* Advance generation; skip 0 so zero-init handle stays permanently invalid */
-    rmj_u32 next_gen = pool->generations[idx] + 1U;
-    if (next_gen == 0U) next_gen = 1U;
-    pool->generations[idx] = next_gen;
-
-    pool->free_list[pool->free_count++] = idx;
     pool->live_count--;
+    rmj_u32 max_gen = pool->max_generation ? pool->max_generation : UINT32_MAX;
+    if (pool->generations[idx] >= max_gen) {
+        /* Retire slot permanently rather than wrapping back to 1U and reviving old handles. */
+        pool->generations[idx] = 0U;
+        pool->retired_count++;
+    } else {
+        pool->generations[idx]++;
+        pool->free_list[pool->free_count++] = idx;
+    }
     return RMJ_OK;
 }
 
@@ -138,6 +142,10 @@ bool rmj_handle_pool_is_alive(const rmj_handle_pool* pool, rmj_handle handle) {
 
 rmj_u32 rmj_handle_pool_live_count(const rmj_handle_pool* pool) {
     return pool ? pool->live_count : 0U;
+}
+
+rmj_u32 rmj_handle_pool_retired_count(const rmj_handle_pool* pool) {
+    return pool ? pool->retired_count : 0U;
 }
 
 rmj_u32 rmj_handle_pool_capacity(const rmj_handle_pool* pool) {

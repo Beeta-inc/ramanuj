@@ -13,13 +13,19 @@ typedef struct rmj_system_entry {
     rmj_i32 priority;
     rmj_u32 reg_order;
     rmj_system_fn fn;
+    rmj_system_ex_fn fn_ex;
     void* user_data;
+    rmj_comp_id read_comps[RMJ_ECS_MAX_QUERY_COMPS];
+    rmj_u32 read_count;
+    rmj_comp_id write_comps[RMJ_ECS_MAX_QUERY_COMPS];
+    rmj_u32 write_count;
 } rmj_system_entry;
 
 struct rmj_runtime {
     const rmj_allocator* alloc;
     bool headless;
     bool should_quit;
+    bool in_step;
 
     rmj_job_system* jobs;
     rmj_event_bus* events;
@@ -47,19 +53,28 @@ struct rmj_runtime {
 };
 
 static rmj_result run_phase_systems(rmj_runtime* rt, rmj_sim_phase phase, rmj_f32 dt) {
-    rmj_result evr = rmj_event_dispatch_phase(rt->events, (rmj_u32)phase);
+    /* rmj_event_dispatch_phase returns event count, NOT rmj_result */
+    (void)rmj_event_dispatch_phase(rt->events, (rmj_u32)phase);
+
+    rmj_result first_err = RMJ_OK;
     const rmj_u32* order = rt->phase_order[phase];
     rmj_u32 count = rt->phase_counts[phase];
     for (rmj_u32 i = 0U; i < count; ++i) {
+        if (rt->should_quit) break;
         const rmj_system_entry* s = &rt->systems[order[i]];
-        if (s->fn) s->fn(rt, dt, s->user_data);
+        if (s->fn_ex) {
+            rmj_result sr = s->fn_ex(rt, dt, s->user_data);
+            if (!rmj_result_is_ok(sr) && rmj_result_is_ok(first_err)) first_err = sr;
+        } else if (s->fn) {
+            s->fn(rt, dt, s->user_data);
+        }
     }
 
-    if (phase == RMJ_SIM_PHASE_TRANSFORM_SYNC && rt->ecs) {
+    if (phase == RMJ_SIM_PHASE_TRANSFORM_SYNC && rt->ecs && !rt->should_quit) {
         rmj_result tr = rmj_ecs_propagate_transforms(rt->ecs);
-        if (!rmj_result_is_ok(tr)) return tr;
+        if (!rmj_result_is_ok(tr) && rmj_result_is_ok(first_err)) first_err = tr;
     }
-    return evr;
+    return first_err;
 }
 
 rmj_result rmj_runtime_create(const rmj_runtime_desc* desc, rmj_runtime** out_rt) {
@@ -88,7 +103,7 @@ rmj_result rmj_runtime_create(const rmj_runtime_desc* desc, rmj_runtime** out_rt
         return mr;
     }
 
-    const rmj_allocator* alloc = rmj_memory_default_allocator();
+    const rmj_allocator* alloc = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
     rmj_runtime* rt = (rmj_runtime*)rmj_alloc_aligned(
         alloc, sizeof(rmj_runtime), _Alignof(rmj_runtime), RMJ_ALLOC_PERSISTENT, RMJ_MEM_CORE
     );
@@ -199,13 +214,38 @@ void rmj_runtime_destroy(rmj_runtime* rt) {
     rmj_free_aligned(alloc, rt, sizeof(*rt), RMJ_ALLOC_PERSISTENT, RMJ_MEM_CORE);
 }
 
+static bool comps_has(const rmj_comp_id* arr, rmj_u32 count, rmj_comp_id cid) {
+    for (rmj_u32 i = 0U; i < count; ++i) {
+        if (arr[i] == cid) return true;
+    }
+    return false;
+}
+
 rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system_desc* desc) {
     if (!rt || !desc || desc->struct_size < sizeof(rmj_system_desc) ||
-        !desc->fn || (rmj_u32)desc->phase >= (rmj_u32)RMJ_SIM_PHASE_COUNT) {
+        (!desc->fn && !desc->fn_ex) || (rmj_u32)desc->phase >= (rmj_u32)RMJ_SIM_PHASE_COUNT) {
         return RMJ_ERR_INVALID_ARG;
     }
+    if (rt->in_step) return RMJ_ERR_INVALID_STATE;
     if (desc->name) {
         if (strlen(desc->name) >= RMJ_SYS_NAME_CAP) return RMJ_ERR_INVALID_ARG;
+    }
+    if (desc->read_count > RMJ_ECS_MAX_QUERY_COMPS || desc->write_count > RMJ_ECS_MAX_QUERY_COMPS) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if ((desc->read_count > 0U && !desc->read_comps) ||
+        (desc->write_count > 0U && !desc->write_comps)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    for (rmj_u32 i = 0U; i < desc->read_count; ++i) {
+        if (comps_has(desc->write_comps, desc->write_count, desc->read_comps[i])) {
+            return RMJ_ERR_INVALID_ARG; /* self read+write conflict */
+        }
+    }
+    for (rmj_u32 i = 0U; i < desc->write_count; ++i) {
+        if (comps_has(desc->write_comps + i + 1U, desc->write_count - (i + 1U), desc->write_comps[i])) {
+            return RMJ_ERR_INVALID_ARG; /* duplicate write */
+        }
     }
     if (rt->system_count >= rt->max_systems) return RMJ_ERR_CAPACITY;
 
@@ -220,7 +260,16 @@ rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system_desc* d
     e->priority = desc->priority;
     e->reg_order = idx;
     e->fn = desc->fn;
+    e->fn_ex = desc->fn_ex;
     e->user_data = desc->user_data;
+    e->read_count = desc->read_count;
+    e->write_count = desc->write_count;
+    if (desc->read_count > 0U) {
+        memcpy(e->read_comps, desc->read_comps, sizeof(rmj_comp_id) * (rmj_usize)desc->read_count);
+    }
+    if (desc->write_count > 0U) {
+        memcpy(e->write_comps, desc->write_comps, sizeof(rmj_comp_id) * (rmj_usize)desc->write_count);
+    }
     rt->system_count++;
 
     /* Insert stably into pre-sorted phase array by (priority, reg_order) */
@@ -239,8 +288,32 @@ rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system_desc* d
     return RMJ_OK;
 }
 
+rmj_u32 rmj_runtime_system_count(const rmj_runtime* rt) {
+    return rt ? rt->system_count : 0U;
+}
+
+bool rmj_runtime_systems_conflict(const rmj_runtime* rt, rmj_u32 idx_a, rmj_u32 idx_b) {
+    if (!rt || idx_a >= rt->system_count || idx_b >= rt->system_count) return false;
+    const rmj_system_entry* a = &rt->systems[idx_a];
+    const rmj_system_entry* b = &rt->systems[idx_b];
+    for (rmj_u32 i = 0U; i < a->write_count; ++i) {
+        rmj_comp_id w = a->write_comps[i];
+        if (comps_has(b->write_comps, b->write_count, w) ||
+            comps_has(b->read_comps, b->read_count, w)) {
+            return true;
+        }
+    }
+    for (rmj_u32 i = 0U; i < b->write_count; ++i) {
+        if (comps_has(a->read_comps, a->read_count, b->write_comps[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
     if (!rt) return RMJ_ERR_INVALID_ARG;
+    if (rt->in_step) return RMJ_ERR_INVALID_STATE;
     if (!isfinite(dt_override) || dt_override < 0.0f) return RMJ_ERR_INVALID_ARG;
 
     rmj_u64 frame_start_ns = rmj_platform_time_ns();
@@ -265,6 +338,7 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
         rt->accumulator += dt * (rmj_f64)rt->time_scale;
     }
 
+    rt->in_step = true;
     rmj_result first_err = RMJ_OK;
     rmj_result pr = run_phase_systems(rt, RMJ_SIM_PHASE_INPUT_COMMANDS, (rmj_f32)dt);
     if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
@@ -281,12 +355,12 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
         RMJ_SIM_PHASE_POST_SIM,
         RMJ_SIM_PHASE_TRANSFORM_SYNC
     };
-    while (!rt->paused && rt->accumulator + 1e-9 >= fdt && ticks < rt->max_ticks_per_frame) {
+    while (!rt->should_quit && !rt->paused && rt->accumulator + 1e-9 >= fdt && ticks < rt->max_ticks_per_frame) {
         if (rt->ecs) {
             pr = rmj_ecs_capture_prev_transforms(rt->ecs);
             if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
         }
-        for (rmj_usize i = 0U; i < RMJ_ARRAY_COUNT(sim_phases); ++i) {
+        for (rmj_usize i = 0U; i < RMJ_ARRAY_COUNT(sim_phases) && !rt->should_quit; ++i) {
             pr = run_phase_systems(rt, sim_phases[i], rt->fixed_dt);
             if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
         }
@@ -296,7 +370,7 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
         ticks++;
         rt->stats.tick_count++;
     }
-    if (!rt->paused && rt->accumulator >= fdt) {
+    if (!rt->should_quit && !rt->paused && rt->accumulator >= fdt) {
         /* Bounded catch-up hit max_ticks_per_frame: drop excess to avoid spiral of death */
         rmj_f64 excess = rt->accumulator - fdt * 0.5;
         if (excess > 0.0) {
@@ -312,12 +386,15 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
     rt->stats.last_alpha = alpha;
     rt->stats.last_ticks_run = ticks;
     rt->stats.accumulator_sec = rt->accumulator;
-    pr = run_phase_systems(rt, RMJ_SIM_PHASE_SNAPSHOT, alpha);
-    if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
+    if (!rt->should_quit) {
+        pr = run_phase_systems(rt, RMJ_SIM_PHASE_SNAPSHOT, alpha);
+        if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
+    }
 
     /* Reset frame arena strictly after all frame consumers finish */
     rt->stats.frame_arena_peak = rt->frame_arena.peak;
     rmj_arena_reset(&rt->frame_arena);
+    rt->in_step = false;
 
     rmj_u64 frame_end_ns = rmj_platform_time_ns();
     rt->stats.frame_count++;
@@ -328,6 +405,7 @@ rmj_result rmj_runtime_step(rmj_runtime* rt, rmj_f32 dt_override) {
 
 rmj_result rmj_runtime_step_once(rmj_runtime* rt) {
     if (!rt) return RMJ_ERR_INVALID_ARG;
+    if (rt->in_step) return RMJ_ERR_INVALID_STATE;
     static const rmj_sim_phase sim_phases[] = {
         RMJ_SIM_PHASE_PRE_SIM,
         RMJ_SIM_PHASE_AI_MOVEMENT,
@@ -336,20 +414,24 @@ rmj_result rmj_runtime_step_once(rmj_runtime* rt) {
         RMJ_SIM_PHASE_POST_SIM,
         RMJ_SIM_PHASE_TRANSFORM_SYNC
     };
+    rt->in_step = true;
     rmj_result first_err = RMJ_OK;
     if (rt->ecs) {
         rmj_result cr = rmj_ecs_capture_prev_transforms(rt->ecs);
         if (!rmj_result_is_ok(cr) && rmj_result_is_ok(first_err)) first_err = cr;
     }
-    for (rmj_usize i = 0U; i < RMJ_ARRAY_COUNT(sim_phases); ++i) {
+    for (rmj_usize i = 0U; i < RMJ_ARRAY_COUNT(sim_phases) && !rt->should_quit; ++i) {
         rmj_result pr = run_phase_systems(rt, sim_phases[i], rt->fixed_dt);
         if (!rmj_result_is_ok(pr) && rmj_result_is_ok(first_err)) first_err = pr;
     }
     rt->stats.tick_count++;
-    rmj_result sr = run_phase_systems(rt, RMJ_SIM_PHASE_SNAPSHOT, 1.0f);
-    if (!rmj_result_is_ok(sr) && rmj_result_is_ok(first_err)) first_err = sr;
+    if (!rt->should_quit) {
+        rmj_result sr = run_phase_systems(rt, RMJ_SIM_PHASE_SNAPSHOT, 1.0f);
+        if (!rmj_result_is_ok(sr) && rmj_result_is_ok(first_err)) first_err = sr;
+    }
     rt->stats.frame_arena_peak = rt->frame_arena.peak;
     rmj_arena_reset(&rt->frame_arena);
+    rt->in_step = false;
     return first_err;
 }
 

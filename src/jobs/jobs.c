@@ -622,6 +622,83 @@ bool rmj_job_fence_is_done(rmj_job_system* js, rmj_job_fence fence) {
     return done;
 }
 
+/* Iterative DFS over waiting jobs: returns true if start_fence transitively reaches target_fence. */
+static bool fence_reaches_locked(const rmj_job_system* js, rmj_job_fence start_fence, rmj_job_fence target_fence) {
+    if (!rmj_handle_is_valid(start_fence.handle) || !rmj_handle_is_valid(target_fence.handle)) {
+        return false;
+    }
+    rmj_u32 start_idx = start_fence.handle.index;
+    rmj_u32 target_idx = target_fence.handle.index;
+    if (start_idx == target_idx) return true;
+    if (js->max_fences == 0U || start_idx >= js->max_fences || target_idx >= js->max_fences) {
+        return false;
+    }
+
+    rmj_u8 inline_vis[1024];
+    rmj_u32 inline_stk[256];
+    rmj_u8* visited = inline_vis;
+    rmj_u32* stack = inline_stk;
+    bool vis_heap = false;
+    bool stk_heap = false;
+    if (js->max_fences > sizeof(inline_vis)) {
+        visited = (rmj_u8*)rmj_alloc_aligned(js->alloc, (rmj_usize)js->max_fences, 16U,
+                                             RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+        if (!visited) return true; /* conservative reject on OOM */
+        vis_heap = true;
+    }
+    if (js->max_fences > (rmj_u32)RMJ_ARRAY_COUNT(inline_stk)) {
+        rmj_usize sb = 0U;
+        if (!rmj_mul_size_checked((rmj_usize)js->max_fences, sizeof(rmj_u32), &sb)) {
+            if (vis_heap) rmj_free_aligned(js->alloc, visited, (rmj_usize)js->max_fences, RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+            return true;
+        }
+        stack = (rmj_u32*)rmj_alloc_aligned(js->alloc, sb, _Alignof(rmj_u32),
+                                            RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+        if (!stack) {
+            if (vis_heap) rmj_free_aligned(js->alloc, visited, (rmj_usize)js->max_fences, RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+            return true;
+        }
+        stk_heap = true;
+    }
+
+    memset(visited, 0, (rmj_usize)js->max_fences);
+    rmj_u32 top = 0U;
+    visited[start_idx] = 1U;
+    stack[top++] = start_idx;
+    bool found = false;
+
+    while (top > 0U && !found) {
+        rmj_u32 fi = stack[--top];
+        rmj_u32 j = js->fences[fi].waiters_head;
+        while (j != RMJ_JOB_NONE) {
+            const rmj_job_slot* slot = &js->jobs[j];
+            if (rmj_handle_is_valid(slot->signal_fence.handle) &&
+                rmj_handle_pool_is_alive(&js->fence_handles, slot->signal_fence.handle)) {
+                rmj_u32 nxt = slot->signal_fence.handle.index;
+                if (nxt == target_idx) {
+                    found = true;
+                    break;
+                }
+                if (!visited[nxt]) {
+                    visited[nxt] = 1U;
+                    stack[top++] = nxt;
+                }
+            }
+            j = slot->next;
+        }
+    }
+
+    if (stk_heap) {
+        rmj_free_aligned(js->alloc, stack, sizeof(rmj_u32) * (rmj_usize)js->max_fences,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+    }
+    if (vis_heap) {
+        rmj_free_aligned(js->alloc, visited, (rmj_usize)js->max_fences,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+    }
+    return found;
+}
+
 static rmj_result submit_internal_locked(
     rmj_job_system* js,
     rmj_job_fn fn,
@@ -632,10 +709,6 @@ static rmj_result submit_internal_locked(
     bool cancellable
 ) {
     if (js->shutting_down) return RMJ_ERR_INVALID_STATE;
-    if (rmj_handle_is_valid(signal_fence.handle) && rmj_handle_is_valid(wait_for.handle) &&
-        rmj_handle_eq(signal_fence.handle, wait_for.handle)) {
-        return RMJ_ERR_INVALID_ARG; /* Self-dependency deadlock rejected */
-    }
     if (rmj_handle_is_valid(signal_fence.handle)) {
         rmj_result sr = rmj_handle_pool_validate(&js->fence_handles, signal_fence.handle);
         if (!rmj_result_is_ok(sr)) return sr;
@@ -645,6 +718,10 @@ static rmj_result submit_internal_locked(
     if (rmj_handle_is_valid(wait_for.handle)) {
         rmj_result wr = rmj_handle_pool_validate(&js->fence_handles, wait_for.handle);
         if (!rmj_result_is_ok(wr)) return wr;
+        if (rmj_handle_is_valid(signal_fence.handle) &&
+            fence_reaches_locked(js, signal_fence, wait_for)) {
+            return RMJ_ERR_INVALID_ARG; /* Direct or transitive DAG cycle rejected */
+        }
         has_wait = (js->fences[wait_for.handle.index].remaining > 0U);
     }
 
@@ -658,7 +735,7 @@ static rmj_result submit_internal_locked(
     js->jobs[slot].signal_fence = signal_fence;
     js->jobs[slot].submit_ns = rmj_platform_time_ns();
     js->jobs[slot].cancellable = cancellable;
-    js->jobs[slot].cancelled = false;
+    atomic_store_explicit(&js->jobs[slot].cancelled, false, memory_order_relaxed);
 
     if (rmj_handle_is_valid(signal_fence.handle)) {
         js->fences[signal_fence.handle.index].remaining++;
@@ -741,7 +818,7 @@ rmj_result rmj_job_dispatch_range(
     }
 
     rmj_mutex_lock(&js->lock);
-    /* Verify capacity & state upfront so we never partially enqueue */
+    /* Verify capacity, state & DAG acyclicity upfront so we never partially enqueue */
     rmj_result check = RMJ_OK;
     if (js->shutting_down) {
         check = RMJ_ERR_INVALID_STATE;
@@ -755,6 +832,11 @@ rmj_result rmj_job_dispatch_range(
         }
         if (rmj_result_is_ok(check) && rmj_handle_is_valid(wait_for.handle)) {
             check = rmj_handle_pool_validate(&js->fence_handles, wait_for.handle);
+        }
+        if (rmj_result_is_ok(check) &&
+            rmj_handle_is_valid(signal_fence.handle) && rmj_handle_is_valid(wait_for.handle) &&
+            fence_reaches_locked(js, signal_fence, wait_for)) {
+            check = RMJ_ERR_INVALID_ARG;
         }
         if (rmj_result_is_ok(check)) {
             rmj_u32 avail = 0U;

@@ -91,6 +91,10 @@ typedef struct rmj_render_snapshot {
     rmj_u32                 light_cap;
     rmj_render_csm_cascade  cascades[RMJ_RENDER_MAX_CSM_CASCADES];
     rmj_u32                 cascade_count;
+    rmj_asset_manager*      pinned_mgr;
+    rmj_asset_h*            pinned_assets;
+    rmj_u32                 pinned_count;
+    rmj_u32                 pinned_cap;
 } rmj_render_snapshot;
 
 RMJ_API rmj_result  rmj_ecs_register_render_components(rmj_ecs_world* ecs, rmj_comp_id* out_mesh_id);
@@ -112,6 +116,16 @@ RMJ_API void rmj_render_compute_csm(const rmj_render_camera* cam, rmj_vec3 sun_d
 /* Extract an immutable snapshot from ECS using interpolated prev_world->world transforms & frustum culling. */
 RMJ_API rmj_result rmj_render_extract_snapshot(
     const rmj_ecs_world* ecs,
+    const rmj_render_camera* camera,
+    rmj_u64 frame_index,
+    rmj_f32 alpha,
+    rmj_render_snapshot* out_snap
+);
+
+/* Extract snapshot while acquiring refcount pins on referenced assets (released on reset/destroy). */
+RMJ_API rmj_result rmj_render_extract_snapshot_pinned(
+    const rmj_ecs_world* ecs,
+    rmj_asset_manager* assets,
     const rmj_render_camera* camera,
     rmj_u64 frame_index,
     rmj_f32 alpha,

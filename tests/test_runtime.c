@@ -66,6 +66,22 @@ static void sys_snapshot(rmj_runtime* rt, rmj_f32 alpha, void* ud) {
     record(c, 5U);
 }
 
+static rmj_result sys_fail_ex(rmj_runtime* rt, rmj_f32 dt, void* ud) {
+    (void)rt; (void)dt; (void)ud;
+    return RMJ_ERR_INTERNAL;
+}
+
+static void sys_request_quit_cb(rmj_runtime* rt, rmj_f32 dt, void* ud) {
+    (void)dt;
+    (*(rmj_u32*)ud)++;
+    rmj_runtime_request_quit(rt);
+}
+
+static void noop_ev_cb(rmj_u32 type, rmj_u32 phase, const void* payload, rmj_usize size, void* ud) {
+    (void)type; (void)phase; (void)payload; (void)size;
+    (*(rmj_u32*)ud)++;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -104,8 +120,15 @@ int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_register_system(rt, &s3)));
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_register_system(rt, &s4)));
 
+    /* Regression: dispatching events inside a phase MUST return RMJ_OK, not event count */
+    rmj_u32 ev_hits = 0U;
+    rmj_event_sub_h esub;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_event_subscribe(rmj_runtime_events(rt), 11U, RMJ_SIM_PHASE_INPUT_COMMANDS, noop_ev_cb, &ev_hits, &esub)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_event_publish(rmj_runtime_events(rt), 11U, RMJ_SIM_PHASE_INPUT_COMMANDS, NULL, 0U)));
+
     /* Step with 1.5 fixed ticks (0.025s): runs exactly 1 tick, alpha ~ 0.5 */
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(rt, 0.025f)));
+    ASSERT_TRUE(ev_hits == 1U);
     ASSERT_TRUE(ctx.phys_ticks == 1U);
     ASSERT_TRUE(rmj_approx_eqf(ctx.last_alpha, 0.5f, 0.02f));
     /* Order check: input(1) -> pre_early(2) -> pre_late(3) -> physics(4) -> snapshot(5) */
@@ -148,6 +171,26 @@ int main(void) {
     bad_sys.fn = sys_input;
     ASSERT_TRUE(rmj_runtime_register_system(rt, &bad_sys) == RMJ_ERR_INVALID_ARG);
 
+    /* Read/write metadata conflict detection & self-conflict rejection */
+    rmj_comp_id rw_comps[1] = { tid };
+    rmj_system_desc rw_bad = RMJ_DESC_INIT(rmj_system_desc);
+    rw_bad.name = "rw_bad"; rw_bad.phase = RMJ_SIM_PHASE_PRE_SIM; rw_bad.fn = sys_input;
+    rw_bad.read_comps = rw_comps; rw_bad.read_count = 1U;
+    rw_bad.write_comps = rw_comps; rw_bad.write_count = 1U;
+    ASSERT_TRUE(rmj_runtime_register_system(rt, &rw_bad) == RMJ_ERR_INVALID_ARG);
+    rmj_system_desc rw_w = RMJ_DESC_INIT(rmj_system_desc);
+    rw_w.name = "writer"; rw_w.phase = RMJ_SIM_PHASE_PRE_SIM; rw_w.fn = sys_input;
+    rw_w.write_comps = rw_comps; rw_w.write_count = 1U;
+    rmj_system_desc rw_r = RMJ_DESC_INIT(rmj_system_desc);
+    rw_r.name = "reader"; rw_r.phase = RMJ_SIM_PHASE_PRE_SIM; rw_r.fn = sys_input;
+    rw_r.read_comps = rw_comps; rw_r.read_count = 1U;
+    rmj_u32 iw = rmj_runtime_system_count(rt);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_register_system(rt, &rw_w)));
+    rmj_u32 ir = rmj_runtime_system_count(rt);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_register_system(rt, &rw_r)));
+    ASSERT_TRUE(rmj_runtime_systems_conflict(rt, iw, ir));
+    ASSERT_TRUE(!rmj_runtime_systems_conflict(rt, 0U, ir));
+
     rmj_runtime_destroy(rt);
 
     /* >128 pre-sorted systems all execute in order without silent drop or heap alloc per frame */
@@ -171,7 +214,7 @@ int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(big_rt, 1.0f / 60.0f)));
     ASSERT_TRUE(big_ctx.phys_ticks == 150U);
 
-    /* Wave 2C: pause, time_scale & step_once PIE controls */
+    /* Wave 2C + review edge cases: pause preserves accumulator, scale=0, tiny/huge scale, step_once */
     rmj_runtime_set_paused(big_rt, true);
     ASSERT_TRUE(rmj_runtime_is_paused(big_rt));
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(big_rt, 1.0f / 60.0f)));
@@ -180,18 +223,41 @@ int main(void) {
     ASSERT_TRUE(big_ctx.phys_ticks == 300U);
     rmj_runtime_set_paused(big_rt, false);
     ASSERT_TRUE(rmj_runtime_set_time_scale(big_rt, -1.0f) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_set_time_scale(big_rt, 0.0f)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(big_rt, 2.0f / 60.0f)));
+    ASSERT_TRUE(big_ctx.phys_ticks == 300U); /* scale=0 halts sim time */
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_set_time_scale(big_rt, 0.5f)));
     ASSERT_TRUE(rmj_approx_eqf(rmj_runtime_get_time_scale(big_rt), 0.5f, 1e-6f));
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(big_rt, 2.0f / 60.0f)));
     ASSERT_TRUE(big_ctx.phys_ticks == 450U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_set_time_scale(big_rt, 10.0f)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(big_rt, 0.1f)));
+    rmj_runtime_get_stats(big_rt, &st);
+    ASSERT_TRUE(st.last_ticks_run <= 5U); /* huge scale still bounded by max_ticks_per_frame */
 
     rmj_runtime_destroy(big_rt);
+
+    /* Fallible fn_ex error propagation & request_quit stopping subsequent ticks */
+    rmj_runtime_desc qrd = RMJ_DESC_INIT(rmj_runtime_desc);
+    qrd.headless = true; qrd.worker_count = 1U; qrd.fixed_dt = 1.0f / 60.0f;
+    rmj_runtime* qrt = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_create(&qrd, &qrt)));
+    rmj_u32 quit_ticks = 0U;
+    rmj_system_desc fq = RMJ_DESC_INIT(rmj_system_desc);
+    fq.name = "quit"; fq.phase = RMJ_SIM_PHASE_PHYSICS; fq.fn = sys_request_quit_cb; fq.user_data = &quit_ticks;
+    rmj_system_desc fe = RMJ_DESC_INIT(rmj_system_desc);
+    fe.name = "fail"; fe.phase = RMJ_SIM_PHASE_INPUT_COMMANDS; fe.fn_ex = sys_fail_ex;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_register_system(qrt, &fe)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_register_system(qrt, &fq)));
+    ASSERT_TRUE(rmj_runtime_step(qrt, 0.05f) == RMJ_ERR_INTERNAL);
+    ASSERT_TRUE(rmj_runtime_should_quit(qrt) && quit_ticks == 1U); /* stopped after first tick */
+    rmj_runtime_destroy(qrt);
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();
     rmj_log_shutdown();
     ASSERT_TRUE(leaks == 0U);
-    printf("[PASS] headless runtime lifecycle, fixed-step catch-up, priority order, transform sync & >128 systems\n");
+    printf("[PASS] headless runtime lifecycle, event RMJ_OK fix, fn_ex, conflicts, pause/scale/quit edges\n");
     printf("All runtime tests passed!\n");
     return 0;
 }

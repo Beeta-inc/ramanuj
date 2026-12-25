@@ -325,6 +325,67 @@ static int test_wave2a_primitives(void) {
     return 0;
 }
 
+static int test_review_hardening_core(void) {
+    const rmj_allocator* a = rmj_memory_default_allocator();
+
+    /* Oversized alignment rejected cleanly */
+    ASSERT_TRUE(rmj_alloc_aligned(a, 64U, RMJ_MAX_ALLOC_ALIGN * 2U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_TEST) == NULL);
+
+    /* Invalid out-of-order arena rewind rejected & tracked */
+    rmj_arena arena;
+    rmj_arena_desc ad = RMJ_DESC_INIT(rmj_arena_desc);
+    ad.capacity = 256U; ad.cls = RMJ_ALLOC_SCRATCH; ad.tag = RMJ_MEM_TEST;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_arena_init(&arena, &ad)));
+    rmj_u8* p1 = (rmj_u8*)rmj_arena_alloc(&arena, 32U, 16U);
+    ASSERT_TRUE(p1 != NULL);
+    p1[0] = 0x5AU;
+    rmj_arena_mark bad_mark = { 128U };
+    rmj_u64 errs0 = rmj_memory_validation_errors();
+    rmj_arena_rewind(&arena, bad_mark);
+    ASSERT_TRUE(rmj_memory_validation_errors() == errs0 + 1ULL);
+    ASSERT_TRUE(arena.offset == 32U);
+    rmj_arena_reset(&arena);
+#ifndef NDEBUG
+    ASSERT_TRUE(p1[0] == 0xCDU); /* poisoned on reset in dev builds */
+#endif
+    rmj_arena_destroy(&arena);
+
+#ifndef NDEBUG
+    /* Dev-mode header detects wrong tag/size free without corrupting live stats */
+    rmj_u64 v0 = rmj_memory_validation_errors();
+    void* p = rmj_alloc_aligned(a, 64U, 16U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_TEST);
+    ASSERT_TRUE(p != NULL);
+    rmj_free_aligned(a, p, 32U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_CORE); /* wrong size & tag */
+    ASSERT_TRUE(rmj_memory_validation_errors() == v0 + 1ULL);
+    rmj_mem_stats st;
+    rmj_memory_get_stats(&st);
+    ASSERT_TRUE(st.by_tag[RMJ_MEM_TEST].live_bytes == 0U);
+#endif
+
+    /* Handle pool generation exhaustion retires slot permanently (never wraps back to 1) */
+    rmj_handle_pool hp;
+    rmj_handle_pool_desc hd = RMJ_DESC_INIT(rmj_handle_pool_desc);
+    hd.initial_capacity = 1U;
+    hd.tag = RMJ_MEM_TEST;
+    hd.max_generation = 3U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_handle_pool_init(&hp, &hd)));
+
+    rmj_handle h1, h2, h3, h4;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_handle_pool_alloc(&hp, &h1)) && h1.index == 0U && h1.generation == 1U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_handle_pool_free(&hp, h1)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_handle_pool_alloc(&hp, &h2)) && h2.index == 0U && h2.generation == 2U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_handle_pool_free(&hp, h2)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_handle_pool_alloc(&hp, &h3)) && h3.index == 0U && h3.generation == 3U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_handle_pool_free(&hp, h3)));
+    ASSERT_TRUE(rmj_handle_pool_retired_count(&hp) == 1U);
+    /* Next alloc must grow to index 1 instead of wrapping index 0 back to generation 1 */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_handle_pool_alloc(&hp, &h4)) && h4.index == 1U && h4.generation == 1U);
+    ASSERT_TRUE(rmj_handle_pool_validate(&hp, h1) == RMJ_ERR_STALE_HANDLE);
+    ASSERT_TRUE(rmj_handle_pool_validate(&hp, h3) == RMJ_ERR_STALE_HANDLE);
+    rmj_handle_pool_destroy(&hp);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -346,6 +407,9 @@ int main(void) {
 
     ASSERT_TRUE(test_wave2a_primitives() == 0);
     printf("[PASS] Wave 2A: rwlock, timed cond, mmap VM, LWC dvec3 & PCG32\n");
+
+    ASSERT_TRUE(test_review_hardening_core() == 0);
+    printf("[PASS] max-align guard, dev alloc validation, arena poison/rewind & handle retirement\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

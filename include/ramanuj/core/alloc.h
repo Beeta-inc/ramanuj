@@ -93,8 +93,13 @@ RMJ_API rmj_result rmj_memory_set_tag_budget(rmj_mem_tag tag, rmj_u64 budget_byt
 /* Copy a thread-safe snapshot of allocation diagnostics. */
 RMJ_API void rmj_memory_get_stats(rmj_mem_stats* out_stats);
 
+#define RMJ_MAX_ALLOC_ALIGN ((rmj_usize)1U << 22) /* 4 MiB ceiling prevents overflow/absurd alignments */
+
 /* Returns number of live allocations remaining across all tags. Logs leaks if log_leaks is true. */
 RMJ_API rmj_u64 rmj_memory_check_leaks(bool log_leaks);
+
+/* Returns count of dev-mode ownership/size/class/tag mismatches, double-frees, or invalid arena rewinds. */
+RMJ_API rmj_u64 rmj_memory_validation_errors(void);
 
 /* Human-readable names for diagnostics. */
 RMJ_API const char* rmj_mem_tag_name(rmj_mem_tag tag);

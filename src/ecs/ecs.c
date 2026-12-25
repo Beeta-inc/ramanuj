@@ -219,6 +219,10 @@ void rmj_ecs_world_destroy(rmj_ecs_world* w) {
     rmj_free_aligned(alloc, w, sizeof(*w), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
 }
 
+const rmj_allocator* rmj_ecs_world_allocator(const rmj_ecs_world* w) {
+    return (w && w->alloc) ? w->alloc : rmj_memory_default_allocator();
+}
+
 rmj_result rmj_ecs_register_component(rmj_ecs_world* w, const rmj_comp_desc* desc, rmj_comp_id* out_id) {
     if (!w || !desc || !out_id || desc->struct_size < sizeof(rmj_comp_desc) || !desc->name || !desc->name[0]) {
         return RMJ_ERR_INVALID_ARG;

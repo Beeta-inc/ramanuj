@@ -7,8 +7,63 @@ on:
     branches: [ main ]
 
 jobs:
-  build-and-test:
-    name: ${{ matrix.preset }}
+  headless-and-sdk:
+    name: headless (no Vulkan) + install consumer
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install headless dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc g++
+
+      - name: Configure (headless)
+        run: cmake --preset headless
+
+      - name: Build (headless)
+        run: cmake --build --preset headless -j6
+
+      - name: Test (headless)
+        run: ctest --preset headless --output-on-failure
+
+      - name: Install SDK and test external C11 consumer
+        run: |
+          cmake --install build/headless --prefix /tmp/rmj-sdk
+          mkdir -p /tmp/rmj-consumer
+          cat << 'EOF' > /tmp/rmj-consumer/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.22)
+          project(rmj_consumer LANGUAGES C)
+          set(CMAKE_C_STANDARD 11)
+          set(CMAKE_C_STANDARD_REQUIRED ON)
+          find_package(Ramanuj REQUIRED)
+          add_executable(consumer main.c)
+          target_link_libraries(consumer PRIVATE ramanuj::runtime ramanuj::physics ramanuj::assets)
+          EOF
+          cat << 'EOF' > /tmp/rmj-consumer/main.c
+          #include "ramanuj/core/alloc.h"
+          #include "ramanuj/runtime/runtime.h"
+          int main(void) {
+              int unused_var = 42; /* Must compile cleanly without inheriting internal -Werror */
+              rmj_runtime* rt = NULL;
+              rmj_runtime_desc rd = RMJ_DESC_INIT(rmj_runtime_desc);
+              rd.headless = true;
+              if (!rmj_result_is_ok(rmj_runtime_create(&rd, &rt))) return 1;
+              if (!rmj_result_is_ok(rmj_runtime_step(rt, 1.0f / 60.0f))) return 2;
+              rmj_runtime_destroy(rt);
+              if (rmj_memory_check_leaks(true) != 0U) return 3;
+              rmj_memory_shutdown();
+              return 0;
+          }
+          EOF
+          cmake -S /tmp/rmj-consumer -B /tmp/rmj-consumer/build -G Ninja -DCMAKE_PREFIX_PATH=/tmp/rmj-sdk
+          cmake --build /tmp/rmj-consumer/build
+          /tmp/rmj-consumer/build/consumer
+
+  build-and-test-vulkan:
+    name: ${{ matrix.preset }} (Vulkan)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -19,10 +74,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install dependencies (with Vulkan & SPIR-V tools)
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build gcc g++ clang
+          sudo apt-get install -y cmake ninja-build gcc g++ clang libvulkan-dev glslang-tools spirv-tools
 
       - name: Configure (${{ matrix.preset }})
         run: cmake --preset ${{ matrix.preset }}

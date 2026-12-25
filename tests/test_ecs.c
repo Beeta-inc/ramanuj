@@ -2,6 +2,7 @@
 #include "ramanuj/ecs/ecs.h"
 #include "ramanuj/ecs/transform.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -276,6 +277,92 @@ static int test_ecs_wave1b_regressions(void) {
     return 0;
 }
 
+static rmj_u32 g_custom_alloc_calls = 0U;
+static void* counting_alloc(void* ud, rmj_usize sz, rmj_usize al, rmj_alloc_class cls, rmj_mem_tag tag) {
+    (void)ud;
+    g_custom_alloc_calls++;
+    return rmj_alloc_aligned(rmj_memory_default_allocator(), sz, al, cls, tag);
+}
+static void* counting_realloc(void* ud, void* p, rmj_usize os, rmj_usize ns, rmj_usize al, rmj_alloc_class cls, rmj_mem_tag tag) {
+    (void)ud;
+    return rmj_realloc_aligned(rmj_memory_default_allocator(), p, os, ns, al, cls, tag);
+}
+static void counting_free(void* ud, void* p, rmj_usize sz, rmj_alloc_class cls, rmj_mem_tag tag) {
+    (void)ud;
+    rmj_free_aligned(rmj_memory_default_allocator(), p, sz, cls, tag);
+}
+
+static int test_transform_shear_slerp_and_allocator(void) {
+    rmj_allocator ca = { counting_alloc, counting_realloc, counting_free, NULL };
+    g_custom_alloc_calls = 0U;
+    rmj_ecs_world* w = NULL;
+    rmj_ecs_world_desc wd = RMJ_DESC_INIT(rmj_ecs_world_desc);
+    wd.alloc = &ca;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_world_create(&wd, &w)));
+    ASSERT_TRUE(rmj_ecs_world_allocator(w) == &ca);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_transform_components(w, NULL, NULL)));
+    rmj_comp_id tid = rmj_ecs_transform_comp_id(w);
+
+    /* Non-uniform scaled parent + rotated child preserves exact shear in world matrix */
+    rmj_entity p, ch;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &p)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &ch)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, p, (rmj_transform){
+        rmj_v3(0.0f, 0.0f, 0.0f), rmj_quat_id(), rmj_v3(2.0f, 1.0f, 1.0f)
+    })));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, ch, (rmj_transform){
+        rmj_v3(0.0f, 0.0f, 0.0f),
+        rmj_quat_from_axis_angle(rmj_v3(0.0f, 0.0f, 1.0f), RMJ_PI * 0.25f),
+        rmj_v3(1.0f, 1.0f, 1.0f)
+    })));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(w, ch, p)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+    const rmj_comp_transform* chtr = (const rmj_comp_transform*)rmj_ecs_get_const(w, ch, tid);
+    rmj_vec3 c0 = rmj_v3(chtr->world.m[0], chtr->world.m[1], chtr->world.m[2]);
+    rmj_vec3 c1 = rmj_v3(chtr->world.m[4], chtr->world.m[5], chtr->world.m[6]);
+    ASSERT_TRUE(fabsf(rmj_v3_dot(c0, c1)) > 0.1f); /* shear preserved */
+
+    /* Slerp interpolation preserves unit basis length for 180-deg rotation */
+    rmj_entity rot_e;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &rot_e)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, rot_e, rmj_transform_id())));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_capture_prev_transforms(w)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, rot_e, (rmj_transform){
+        rmj_v3(0.0f, 0.0f, 0.0f),
+        rmj_quat_from_axis_angle(rmj_v3(0.0f, 1.0f, 0.0f), RMJ_PI * 0.9f),
+        rmj_v3(1.0f, 1.0f, 1.0f)
+    })));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+    const rmj_comp_transform* rtr = (const rmj_comp_transform*)rmj_ecs_get_const(w, rot_e, tid);
+    rmj_mat4 half = rmj_ecs_lerp_world_transform(rtr, 0.5f);
+    rmj_f32 len_x = rmj_v3_len(rmj_v3(half.m[0], half.m[1], half.m[2]));
+    ASSERT_TRUE(rmj_approx_eqf(len_x, 1.0f, 1e-4f)); /* zero shrinkage vs naive 16-float lerp */
+
+    /* Singular zero-scale fallback produces finite matrix without NaN */
+    rmj_comp_transform sing = *rtr;
+    sing.prev_world = rmj_mat4_scale(rmj_v3(0.0f, 0.0f, 0.0f));
+    rmj_mat4 sm = rmj_ecs_lerp_world_transform(&sing, 0.5f);
+    ASSERT_TRUE(isfinite(sm.m[0]) && isfinite(sm.m[5]) && isfinite(sm.m[10]));
+
+    /* Fan-out (>64 direct children) exercises custom world allocator inside mark_subtree_dirty_and_depth */
+    rmj_entity root = RMJ_ENTITY_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &root)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, root, rmj_transform_id())));
+    for (int i = 0; i < 80; ++i) {
+        rmj_entity e;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &e)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, e, rmj_transform_id())));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(w, e, root)));
+    }
+    rmj_u32 before_dirty = g_custom_alloc_calls;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_mark_transform_dirty(w, root)));
+    ASSERT_TRUE(g_custom_alloc_calls > before_dirty);
+
+    rmj_ecs_world_destroy(w);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -288,6 +375,9 @@ int main(void) {
 
     ASSERT_TRUE(test_ecs_wave1b_regressions() == 0);
     printf("[PASS] Wave 1B ECS/transform regressions (aliasing, >128 chain, cmd_flush errors, overwrite)\n");
+
+    ASSERT_TRUE(test_transform_shear_slerp_and_allocator() == 0);
+    printf("[PASS] transform shear preservation, TRS/slerp unit basis, singular fallback & world allocator\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

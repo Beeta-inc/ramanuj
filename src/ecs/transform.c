@@ -1,5 +1,6 @@
 #include "ramanuj/ecs/transform.h"
 
+#include <math.h>
 #include <string.h>
 
 #define RMJ_COMP_NAME_TRANSFORM "rmj_transform"
@@ -17,7 +18,7 @@ static void mark_subtree_dirty_and_depth(rmj_ecs_world* w, rmj_entity root, rmj_
     rmj_u32* stack_d = inline_d;
     rmj_u32 cap = (rmj_u32)RMJ_ARRAY_COUNT(inline_e);
     bool heap = false;
-    const rmj_allocator* alloc = rmj_memory_default_allocator();
+    const rmj_allocator* alloc = rmj_ecs_world_allocator(w);
 
     rmj_u32 top = 0U;
     stack_e[top] = root;
@@ -369,9 +370,52 @@ rmj_result rmj_ecs_capture_prev_transforms(rmj_ecs_world* w) {
     return RMJ_OK;
 }
 
+static bool decompose_trs_ortho(rmj_mat4 m, rmj_vec3* out_t, rmj_quat* out_r, rmj_vec3* out_s) {
+    rmj_vec3 c0 = rmj_v3(m.m[0], m.m[1], m.m[2]);
+    rmj_vec3 c1 = rmj_v3(m.m[4], m.m[5], m.m[6]);
+    rmj_vec3 c2 = rmj_v3(m.m[8], m.m[9], m.m[10]);
+    rmj_f32 sx = rmj_v3_len(c0);
+    rmj_f32 sy = rmj_v3_len(c1);
+    rmj_f32 sz = rmj_v3_len(c2);
+    if (sx < 1e-5f || sy < 1e-5f || sz < 1e-5f) return false; /* singular */
+
+    rmj_vec3 u0 = rmj_v3_scale(c0, 1.0f / sx);
+    rmj_vec3 u1 = rmj_v3_scale(c1, 1.0f / sy);
+    rmj_vec3 u2 = rmj_v3_scale(c2, 1.0f / sz);
+    /* Detect shear or reflection: require right-handed orthonormal basis */
+    if (fabsf(rmj_v3_dot(u0, u1)) > 1e-3f ||
+        fabsf(rmj_v3_dot(u1, u2)) > 1e-3f ||
+        fabsf(rmj_v3_dot(u0, u2)) > 1e-3f ||
+        rmj_v3_dot(rmj_v3_cross(u0, u1), u2) < 0.0f) {
+        return false;
+    }
+    rmj_mat4 rot_m = rmj_mat4_id();
+    rot_m.m[0] = u0.x; rot_m.m[1] = u0.y; rot_m.m[2]  = u0.z;
+    rot_m.m[4] = u1.x; rot_m.m[5] = u1.y; rot_m.m[6]  = u1.z;
+    rot_m.m[8] = u2.x; rot_m.m[9] = u2.y; rot_m.m[10] = u2.z;
+    *out_t = rmj_v3(m.m[12], m.m[13], m.m[14]);
+    *out_r = rmj_quat_norm(rmj_mat4_to_quat(rot_m));
+    *out_s = rmj_v3(sx, sy, sz);
+    return true;
+}
+
 rmj_mat4 rmj_ecs_lerp_world_transform(const rmj_comp_transform* tr, rmj_f32 alpha) {
     if (!tr) return rmj_mat4_id();
     rmj_f32 t = RMJ_CLAMP(alpha, 0.0f, 1.0f);
+    if (t <= 0.0f) return tr->prev_world;
+    if (t >= 1.0f) return tr->world;
+
+    rmj_vec3 t0, t1, s0, s1;
+    rmj_quat r0, r1;
+    if (decompose_trs_ortho(tr->prev_world, &t0, &r0, &s0) &&
+        decompose_trs_ortho(tr->world, &t1, &r1, &s1)) {
+        rmj_vec3 pos = rmj_v3_lerp(t0, t1, t);
+        rmj_quat rot = rmj_quat_slerp(r0, r1, t);
+        rmj_vec3 scl = rmj_v3_lerp(s0, s1, t);
+        return rmj_mat4_from_trs(pos, rot, scl);
+    }
+
+    /* Fallback for sheared, reflected, or singular transforms: preserves exact matrix entries */
     rmj_f32 inv = 1.0f - t;
     rmj_mat4 out;
     for (int i = 0; i < 16; ++i) {

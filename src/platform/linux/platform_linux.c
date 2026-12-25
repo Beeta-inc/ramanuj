@@ -2,6 +2,7 @@
 #  define _GNU_SOURCE
 #endif
 #include "ramanuj/core/platform.h"
+#include "ramanuj/core/alloc.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -41,7 +42,7 @@ static void* rmj_linux_thread_entry(void* arg) {
 }
 
 void* rmj_platform_aligned_alloc(rmj_usize size, rmj_usize alignment) {
-    if (size == 0U || !RMJ_IS_POW2(alignment)) {
+    if (size == 0U || !RMJ_IS_POW2(alignment) || alignment > RMJ_MAX_ALLOC_ALIGN) {
         return NULL;
     }
     rmj_usize eff_align = alignment < sizeof(void*) ? sizeof(void*) : alignment;

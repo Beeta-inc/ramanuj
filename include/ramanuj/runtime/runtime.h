@@ -35,7 +35,8 @@ typedef enum rmj_sim_phase {
     RMJ_SIM_PHASE_COUNT
 } rmj_sim_phase;
 
-typedef void (*rmj_system_fn)(rmj_runtime* rt, rmj_f32 dt, void* user_data);
+typedef void       (*rmj_system_fn)(rmj_runtime* rt, rmj_f32 dt, void* user_data);
+typedef rmj_result (*rmj_system_ex_fn)(rmj_runtime* rt, rmj_f32 dt, void* user_data);
 
 typedef struct rmj_system_desc {
     rmj_u32 struct_size;
@@ -45,6 +46,11 @@ typedef struct rmj_system_desc {
     rmj_i32 priority; /* Lower executes earlier within same phase */
     rmj_system_fn fn;
     void* user_data;
+    rmj_system_ex_fn fn_ex;         /* Optional fallible callback (preferred over fn when non-NULL) */
+    const rmj_comp_id* read_comps;  /* Optional declared ECS read dependencies */
+    rmj_u32 read_count;
+    const rmj_comp_id* write_comps; /* Optional declared ECS write dependencies */
+    rmj_u32 write_count;
 } rmj_system_desc;
 
 typedef struct rmj_runtime_desc {
@@ -57,6 +63,7 @@ typedef struct rmj_runtime_desc {
     rmj_f32 max_frame_dt;        /* 0 = default (0.25s) */
     rmj_u32 max_ticks_per_frame; /* 0 = default (5) */
     rmj_u32 max_systems;         /* 0 = default (128) */
+    const rmj_allocator* alloc;  /* NULL uses default allocator */
 } rmj_runtime_desc;
 
 typedef struct rmj_runtime_stats {
@@ -77,6 +84,9 @@ RMJ_API void       rmj_runtime_destroy(rmj_runtime* rt);
 
 /* Register a deterministic system into a declared simulation phase. */
 RMJ_API rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system_desc* desc);
+RMJ_API rmj_u32    rmj_runtime_system_count(const rmj_runtime* rt);
+/* Returns true if two registered systems share a write-read or write-write ECS component hazard. */
+RMJ_API bool       rmj_runtime_systems_conflict(const rmj_runtime* rt, rmj_u32 idx_a, rmj_u32 idx_b);
 
 /*
  * Advance one frame.
