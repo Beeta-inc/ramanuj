@@ -2,6 +2,9 @@
 
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
+if(@RMJ_HAVE_LIBPNG@)
+    find_dependency(PNG)
+endif()
 if(@RMJ_BUILD_RENDERER@)
     find_dependency(Vulkan)
 endif()

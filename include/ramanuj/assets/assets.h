@@ -28,6 +28,8 @@ typedef struct rmj_asset_h  { rmj_handle handle; } rmj_asset_h;
 #define RMJ_ASSET_NAME_CAP   128U
 #define RMJ_COOKED_MESH_MAGIC "RMJM"
 #define RMJ_COOKED_MESH_VERSION 2U
+#define RMJ_COOKED_TEX_MAGIC  "RMJT"
+#define RMJ_COOKED_TEX_VERSION 1U
 
 typedef enum rmj_asset_type {
     RMJ_ASSET_NONE = 0,
@@ -68,14 +70,23 @@ typedef struct rmj_mesh_payload {
     rmj_asset_id material_id;
 } rmj_mesh_payload;
 
+typedef struct rmj_texture_payload {
+    rmj_u8* pixels; /* tightly packed RGBA8 (width * height * 4 bytes) */
+    rmj_u32 width;
+    rmj_u32 height;
+    bool    is_srgb;
+} rmj_texture_payload;
+
 typedef struct rmj_material_payload {
-    rmj_vec4 base_color;
-    rmj_f32 metallic;
-    rmj_f32 roughness;
-    rmj_vec3 emissive;
+    rmj_vec4     base_color;
+    rmj_f32      metallic;
+    rmj_f32      roughness;
+    rmj_f32      normal_scale;
+    rmj_vec3     emissive;
     rmj_asset_id albedo_tex;
     rmj_asset_id normal_tex;
     rmj_asset_id mr_tex;
+    rmj_asset_id emissive_tex;
 } rmj_material_payload;
 
 typedef void (*rmj_asset_payload_destroy_fn)(void* payload, const rmj_allocator* alloc);
@@ -144,6 +155,14 @@ RMJ_API rmj_result rmj_mesh_cook_binary(const rmj_mesh_payload* mesh, const rmj_
 RMJ_API rmj_result rmj_mesh_load_cooked_binary(const rmj_u8* buf, rmj_usize buf_size,
                                                const rmj_allocator* alloc,
                                                rmj_mesh_payload* out_mesh);
+
+/* Texture payload lifecycle & cooked .rmjtex v1 serialization (tightly packed RGBA8) */
+RMJ_API void       rmj_texture_payload_destroy(rmj_texture_payload* tex, const rmj_allocator* alloc);
+RMJ_API rmj_result rmj_texture_cook_binary(const rmj_texture_payload* tex, const rmj_allocator* alloc,
+                                           rmj_u8** out_buf, rmj_usize* out_size);
+RMJ_API rmj_result rmj_texture_load_cooked_binary(const rmj_u8* buf, rmj_usize buf_size,
+                                                  const rmj_allocator* alloc,
+                                                  rmj_texture_payload* out_tex);
 
 #ifdef __cplusplus
 }

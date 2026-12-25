@@ -25,7 +25,12 @@ typedef struct rmj_vk_mesh_h {
     rmj_handle handle;
 } rmj_vk_mesh_h;
 
+typedef struct rmj_vk_tex_h {
+    rmj_handle handle;
+} rmj_vk_tex_h;
+
 #define RMJ_VK_MESH_H_INVALID ((rmj_vk_mesh_h){ RMJ_HANDLE_INVALID })
+#define RMJ_VK_TEX_H_INVALID  ((rmj_vk_tex_h){ RMJ_HANDLE_INVALID })
 
 typedef enum rmj_vk_quality_tier {
     RMJ_VK_QUALITY_NONE = 0,
@@ -72,8 +77,15 @@ typedef struct rmj_vk_material_ubo {
     rmj_f32  metallic;
     rmj_f32  roughness;
     rmj_f32  ao;
-    rmj_f32  _pad;
+    rmj_f32  normal_scale;
 } rmj_vk_material_ubo;
+
+typedef struct rmj_vk_material_textures {
+    rmj_vk_tex_h albedo;
+    rmj_vk_tex_h normal;
+    rmj_vk_tex_h mr;
+    rmj_vk_tex_h emissive;
+} rmj_vk_material_textures;
 
 typedef struct rmj_vk_object_pc {
     rmj_mat4 world;
@@ -91,8 +103,9 @@ typedef struct rmj_vk_pipeline_desc {
     rmj_usize    shadow_vert_spv_size;
     rmj_u32      width;             /* offscreen target width (0 defaults to 1280) */
     rmj_u32      height;            /* offscreen target height (0 defaults to 720) */
-    rmj_u32      shadow_resolution; /* CSM per-cascade res (0 defaults to 1024; power of 2 clamped [256..4096]) */
+    rmj_u32      shadow_resolution; /* CSM per-cascade res (0 defaults to 1024; clamped [256..4096]) */
     rmj_u32      max_gpu_meshes;    /* 0 defaults to 1024 */
+    rmj_u32      max_gpu_textures;  /* 0 defaults to 1024 */
 } rmj_vk_pipeline_desc;
 
 typedef void (*rmj_vk_retire_fn)(void* handle, void* user_data);
@@ -122,12 +135,32 @@ RMJ_API rmj_result rmj_vk_pipeline_resize(rmj_vk_backend* vk, rmj_u32 width, rmj
 RMJ_API rmj_result rmj_vk_upload_mesh(rmj_vk_backend* vk, const rmj_mesh_payload* mesh, rmj_vk_mesh_h* out_handle);
 RMJ_API rmj_result rmj_vk_destroy_mesh(rmj_vk_backend* vk, rmj_vk_mesh_h handle);
 
+/* Upload a CPU RGBA8 texture into DEVICE_LOCAL VRAM with GPU mipmap generation (vkCmdBlitImage). */
+RMJ_API rmj_result rmj_vk_upload_texture(rmj_vk_backend* vk, const rmj_texture_payload* tex, rmj_vk_tex_h* out_handle);
+RMJ_API rmj_result rmj_vk_destroy_texture(rmj_vk_backend* vk, rmj_vk_tex_h handle);
+
 /*
  * Record & submit a full GPU frame: CSM shadow pass (snap->cascade_count cascades;
  * 0 disables shadows) -> reverse-Z opaque PBR pass -> optional RGBA8 readback into
  * out_rgba8 (must be >= width * height * 4 bytes).
+ * draw_textures may be NULL (binds default 1x1 fallback textures for all draws).
  * Signals the backend timeline semaphore and collects safely completed deferred retirements.
  */
+RMJ_API rmj_result rmj_vk_render_offscreen_textured(
+    rmj_vk_backend* vk,
+    const rmj_render_snapshot* snap,
+    const rmj_vk_mesh_h* draw_meshes,
+    const rmj_vk_material_ubo* draw_materials,
+    const rmj_vk_material_textures* draw_textures,
+    rmj_u32 draw_count,
+    rmj_vec3 sun_dir,
+    rmj_f32 sun_intensity,
+    rmj_vec3 sun_color,
+    rmj_f32 exposure,
+    rmj_u8* out_rgba8,
+    rmj_usize out_rgba_bytes
+);
+
 RMJ_API rmj_result rmj_vk_render_offscreen(
     rmj_vk_backend* vk,
     const rmj_render_snapshot* snap,

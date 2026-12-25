@@ -789,6 +789,84 @@ static rmj_result save_catalog(const rmj_editor* ed) {
     return err;
 }
 
+static void free_tex_cb(void* payload, const rmj_allocator* alloc) {
+    rmj_texture_payload* t = (rmj_texture_payload*)payload;
+    if (!t) return;
+    rmj_texture_payload_destroy(t, alloc);
+    rmj_free_aligned(alloc, t, sizeof(rmj_texture_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+}
+
+static void free_mat_cb(void* payload, const rmj_allocator* alloc) {
+    rmj_material_payload* m = (rmj_material_payload*)payload;
+    if (!m) return;
+    rmj_free_aligned(alloc, m, sizeof(rmj_material_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+}
+
+#define RMJ_ED_MAT_MAGIC "RMAT"
+#define RMJ_ED_MAT_VER   1U
+#define RMJ_ED_MAT_WIRE_BYTES 72U /* 10 floats (40B) + 4 u64 tex IDs (32B) */
+
+static rmj_result cook_mat_binary(const rmj_material_payload* mat, const rmj_allocator* alloc,
+                                  rmj_u8** out_buf, rmj_usize* out_sz) {
+    rmj_bin_writer w;
+    rmj_result r = rmj_bin_writer_init(&w, alloc, RMJ_ED_MAT_WIRE_BYTES);
+    if (!rmj_result_is_ok(r)) return r;
+    (void)rmj_bin_writer_write_f32(&w, mat->base_color.x);
+    (void)rmj_bin_writer_write_f32(&w, mat->base_color.y);
+    (void)rmj_bin_writer_write_f32(&w, mat->base_color.z);
+    (void)rmj_bin_writer_write_f32(&w, mat->base_color.w);
+    (void)rmj_bin_writer_write_f32(&w, mat->metallic);
+    (void)rmj_bin_writer_write_f32(&w, mat->roughness);
+    (void)rmj_bin_writer_write_f32(&w, mat->normal_scale);
+    (void)rmj_bin_writer_write_f32(&w, mat->emissive.x);
+    (void)rmj_bin_writer_write_f32(&w, mat->emissive.y);
+    (void)rmj_bin_writer_write_f32(&w, mat->emissive.z);
+    (void)rmj_bin_writer_write_u64(&w, mat->albedo_tex.value);
+    (void)rmj_bin_writer_write_u64(&w, mat->normal_tex.value);
+    (void)rmj_bin_writer_write_u64(&w, mat->mr_tex.value);
+    (void)rmj_bin_writer_write_u64(&w, mat->emissive_tex.value);
+    if (!rmj_result_is_ok(w.error)) {
+        rmj_result err = w.error;
+        rmj_bin_writer_destroy(&w);
+        return err;
+    }
+    r = rmj_bin_pack_container(alloc, RMJ_ED_MAT_MAGIC, RMJ_ED_MAT_VER, w.data, w.size, out_buf, out_sz);
+    rmj_bin_writer_destroy(&w);
+    return r;
+}
+
+static rmj_result load_mat_binary(const rmj_u8* buf, rmj_usize sz, rmj_material_payload* out_mat) {
+    memset(out_mat, 0, sizeof(*out_mat));
+    rmj_bin_header hdr;
+    rmj_bin_reader rd;
+    rmj_result r = rmj_bin_open_container(buf, sz, RMJ_ED_MAT_MAGIC, 1U, RMJ_ED_MAT_VER, &hdr, &rd);
+    if (!rmj_result_is_ok(r)) return r;
+    if ((rd.size - rd.cursor) != 72U) return RMJ_ERR_CORRUPT_DATA;
+    (void)rmj_bin_reader_read_f32(&rd, &out_mat->base_color.x);
+    (void)rmj_bin_reader_read_f32(&rd, &out_mat->base_color.y);
+    (void)rmj_bin_reader_read_f32(&rd, &out_mat->base_color.z);
+    (void)rmj_bin_reader_read_f32(&rd, &out_mat->base_color.w);
+    (void)rmj_bin_reader_read_f32(&rd, &out_mat->metallic);
+    (void)rmj_bin_reader_read_f32(&rd, &out_mat->roughness);
+    (void)rmj_bin_reader_read_f32(&rd, &out_mat->normal_scale);
+    (void)rmj_bin_reader_read_f32(&rd, &out_mat->emissive.x);
+    (void)rmj_bin_reader_read_f32(&rd, &out_mat->emissive.y);
+    (void)rmj_bin_reader_read_f32(&rd, &out_mat->emissive.z);
+    (void)rmj_bin_reader_read_u64(&rd, &out_mat->albedo_tex.value);
+    (void)rmj_bin_reader_read_u64(&rd, &out_mat->normal_tex.value);
+    (void)rmj_bin_reader_read_u64(&rd, &out_mat->mr_tex.value);
+    (void)rmj_bin_reader_read_u64(&rd, &out_mat->emissive_tex.value);
+    if (!rmj_result_is_ok(rd.error) || rd.cursor != rd.size) return RMJ_ERR_CORRUPT_DATA;
+    if (!isfinite(out_mat->base_color.x) || !isfinite(out_mat->base_color.y) ||
+        !isfinite(out_mat->base_color.z) || !isfinite(out_mat->base_color.w) ||
+        !isfinite(out_mat->metallic) || !isfinite(out_mat->roughness) ||
+        !isfinite(out_mat->normal_scale) || !isfinite(out_mat->emissive.x) ||
+        !isfinite(out_mat->emissive.y) || !isfinite(out_mat->emissive.z)) {
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+    return RMJ_OK;
+}
+
 static rmj_result load_catalog(rmj_editor* ed) {
     char cat_rel[RMJ_EDITOR_PATH_CAP];
     const char* adir = (ed->proj.asset_dir[0] && is_safe_rel_path(ed->proj.asset_dir))
@@ -825,7 +903,10 @@ static rmj_result load_catalog(rmj_editor* ed) {
             rmj_u64 idv = 0ULL;
             rmj_u32 tv = 0U;
             if (!parse_u64_range(&p, end, &idv) || idv == 0ULL ||
-                !parse_u32_range(&p, end, &tv) || tv != (rmj_u32)RMJ_ASSET_MESH) {
+                !parse_u32_range(&p, end, &tv) ||
+                (tv != (rmj_u32)RMJ_ASSET_MESH &&
+                 tv != (rmj_u32)RMJ_ASSET_TEXTURE &&
+                 tv != (rmj_u32)RMJ_ASSET_MATERIAL)) {
                 res = RMJ_ERR_CORRUPT_DATA;
                 break;
             }
@@ -856,36 +937,78 @@ static rmj_result load_catalog(rmj_editor* ed) {
                 res = RMJ_ERR_CAPACITY;
                 break;
             }
-            rmj_u8* mbytes = NULL;
-            rmj_usize msz = 0U;
-            rmj_result mr = rmj_platform_read_file_all(full_cooked, RMJ_ED_COOKED_MAX_BYTES, &mbytes, &msz);
+            rmj_u8* fbytes = NULL;
+            rmj_usize fsz = 0U;
+            rmj_result mr = rmj_platform_read_file_all(full_cooked, RMJ_ED_COOKED_MAX_BYTES, &fbytes, &fsz);
             if (!rmj_result_is_ok(mr)) { res = mr; break; }
 
-            rmj_mesh_payload* mesh = (rmj_mesh_payload*)rmj_alloc_aligned(
-                ed->alloc, sizeof(rmj_mesh_payload), _Alignof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-            if (!mesh) {
-                rmj_free_aligned(NULL, mbytes, msz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
-                res = RMJ_ERR_OUT_OF_MEMORY;
-                break;
+            void* payload = NULL;
+            rmj_asset_payload_destroy_fn dfn = NULL;
+            if (info.type == RMJ_ASSET_MESH) {
+                rmj_mesh_payload* mesh = (rmj_mesh_payload*)rmj_alloc_aligned(
+                    ed->alloc, sizeof(rmj_mesh_payload), _Alignof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                if (!mesh) {
+                    rmj_free_aligned(NULL, fbytes, fsz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+                    res = RMJ_ERR_OUT_OF_MEMORY;
+                    break;
+                }
+                mr = rmj_mesh_load_cooked_binary(fbytes, fsz, ed->alloc, mesh);
+                if (!rmj_result_is_ok(mr)) {
+                    rmj_free_aligned(ed->alloc, mesh, sizeof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    rmj_free_aligned(NULL, fbytes, fsz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+                    res = mr;
+                    break;
+                }
+                payload = mesh;
+                dfn = free_mesh_cb;
+            } else if (info.type == RMJ_ASSET_TEXTURE) {
+                rmj_texture_payload* tex = (rmj_texture_payload*)rmj_alloc_aligned(
+                    ed->alloc, sizeof(rmj_texture_payload), _Alignof(rmj_texture_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                if (!tex) {
+                    rmj_free_aligned(NULL, fbytes, fsz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+                    res = RMJ_ERR_OUT_OF_MEMORY;
+                    break;
+                }
+                mr = rmj_texture_load_cooked_binary(fbytes, fsz, ed->alloc, tex);
+                if (!rmj_result_is_ok(mr)) {
+                    rmj_free_aligned(ed->alloc, tex, sizeof(rmj_texture_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    rmj_free_aligned(NULL, fbytes, fsz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+                    res = mr;
+                    break;
+                }
+                payload = tex;
+                dfn = free_tex_cb;
+            } else {
+                rmj_material_payload* mat = (rmj_material_payload*)rmj_alloc_aligned(
+                    ed->alloc, sizeof(rmj_material_payload), _Alignof(rmj_material_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                if (!mat) {
+                    rmj_free_aligned(NULL, fbytes, fsz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+                    res = RMJ_ERR_OUT_OF_MEMORY;
+                    break;
+                }
+                mr = load_mat_binary(fbytes, fsz, mat);
+                if (!rmj_result_is_ok(mr)) {
+                    rmj_free_aligned(ed->alloc, mat, sizeof(rmj_material_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    rmj_free_aligned(NULL, fbytes, fsz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+                    res = mr;
+                    break;
+                }
+                payload = mat;
+                dfn = free_mat_cb;
             }
-            mr = rmj_mesh_load_cooked_binary(mbytes, msz, ed->alloc, mesh);
-            rmj_free_aligned(NULL, mbytes, msz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
-            if (!rmj_result_is_ok(mr)) {
-                rmj_free_aligned(ed->alloc, mesh, sizeof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-                res = mr;
-                break;
-            }
+            rmj_free_aligned(NULL, fbytes, fsz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+
             rmj_asset_h ah;
             mr = rmj_asset_register(ed->assets, info.id, info.type, info.logical_key, &ah);
             if (!rmj_result_is_ok(mr)) {
-                free_mesh_cb(mesh, ed->alloc);
+                dfn(payload, ed->alloc);
                 res = mr;
                 break;
             }
-            mr = rmj_asset_set_payload(ed->assets, ah, mesh, free_mesh_cb);
+            mr = rmj_asset_set_payload(ed->assets, ah, payload, dfn);
             if (!rmj_result_is_ok(mr)) {
                 (void)rmj_asset_unload(ed->assets, ah);
-                free_mesh_cb(mesh, ed->alloc);
+                dfn(payload, ed->alloc);
                 res = mr;
                 break;
             }
@@ -1121,6 +1244,157 @@ rmj_result rmj_editor_load_scene(rmj_editor* ed, const char* scene_file) {
     return r;
 }
 
+static rmj_result register_or_replace_tex(rmj_editor* ed, const char* base_key, const char* suffix,
+                                          const rmj_texture_payload* src, rmj_asset_id* out_id) {
+    *out_id = RMJ_ASSET_ID_INVALID;
+    char key[RMJ_ASSET_NAME_CAP];
+    int kn = snprintf(key, sizeof(key), "%s%s", base_key, suffix);
+    if (kn < 0 || (rmj_usize)kn >= sizeof(key)) return RMJ_ERR_CAPACITY;
+    rmj_asset_id tid = rmj_asset_id_from_key(key);
+    if (tid.value == 0ULL) return RMJ_ERR_INVALID_ARG;
+
+    rmj_asset_h existing = rmj_asset_find_by_id(ed->assets, tid);
+    if (rmj_handle_is_valid(existing.handle)) {
+        if (rmj_asset_get_type(ed->assets, existing) != RMJ_ASSET_TEXTURE ||
+            rmj_asset_get_ref_count(ed->assets, existing) > 0U) {
+            return RMJ_ERR_INVALID_STATE;
+        }
+    } else if (ed->cat_count >= ed->cat_cap) {
+        return RMJ_ERR_CAPACITY;
+    }
+
+    rmj_u8* cooked = NULL;
+    rmj_usize cooked_sz = 0U;
+    rmj_result r = rmj_texture_cook_binary(src, ed->alloc, &cooked, &cooked_sz);
+    if (!rmj_result_is_ok(r)) return r;
+
+    const char* cdir = (ed->proj.cooked_dir[0] && is_safe_rel_path(ed->proj.cooked_dir))
+        ? ed->proj.cooked_dir : "cooked";
+    char fname[64];
+    int rn = snprintf(fname, sizeof(fname), "%016llx.rmjtex", (unsigned long long)tid.value);
+    char rel_cooked[RMJ_EDITOR_PATH_CAP];
+    char full_cooked[RMJ_EDITOR_PATH_CAP];
+    if (rn < 0 || (rmj_usize)rn >= sizeof(fname) ||
+        !join_path(rel_cooked, sizeof(rel_cooked), cdir, fname) ||
+        !join_path(full_cooked, sizeof(full_cooked), ed->project_dir, rel_cooked)) {
+        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        return RMJ_ERR_CAPACITY;
+    }
+
+    rmj_texture_payload* tex = (rmj_texture_payload*)rmj_alloc_aligned(
+        ed->alloc, sizeof(rmj_texture_payload), _Alignof(rmj_texture_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    if (!tex) {
+        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    r = rmj_texture_load_cooked_binary(cooked, cooked_sz, ed->alloc, tex);
+    if (!rmj_result_is_ok(r)) {
+        rmj_free_aligned(ed->alloc, tex, sizeof(rmj_texture_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        return r;
+    }
+
+    r = rmj_platform_write_file_atomic(full_cooked, cooked, cooked_sz);
+    rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    if (!rmj_result_is_ok(r)) { free_tex_cb(tex, ed->alloc); return r; }
+
+    if (rmj_handle_is_valid(existing.handle)) {
+        r = rmj_asset_set_payload(ed->assets, existing, tex, free_tex_cb);
+        if (!rmj_result_is_ok(r)) { free_tex_cb(tex, ed->alloc); return r; }
+    } else {
+        rmj_asset_h ah;
+        r = rmj_asset_register(ed->assets, tid, RMJ_ASSET_TEXTURE, key, &ah);
+        if (!rmj_result_is_ok(r)) { free_tex_cb(tex, ed->alloc); return r; }
+        r = rmj_asset_set_payload(ed->assets, ah, tex, free_tex_cb);
+        if (!rmj_result_is_ok(r)) {
+            (void)rmj_asset_unload(ed->assets, ah);
+            free_tex_cb(tex, ed->alloc);
+            return r;
+        }
+        rmj_editor_asset_info* ci = &ed->catalog[ed->cat_count++];
+        memset(ci, 0, sizeof(*ci));
+        ci->id = tid;
+        ci->type = RMJ_ASSET_TEXTURE;
+        copy_str(ci->logical_key, sizeof(ci->logical_key), key);
+        copy_str(ci->cooked_rel_path, sizeof(ci->cooked_rel_path), rel_cooked);
+    }
+    *out_id = tid;
+    return RMJ_OK;
+}
+
+static rmj_result register_or_replace_mat(rmj_editor* ed, const char* base_key,
+                                          const rmj_material_payload* src, rmj_asset_id* out_id) {
+    *out_id = RMJ_ASSET_ID_INVALID;
+    char key[RMJ_ASSET_NAME_CAP];
+    int kn = snprintf(key, sizeof(key), "%s#mat", base_key);
+    if (kn < 0 || (rmj_usize)kn >= sizeof(key)) return RMJ_ERR_CAPACITY;
+    rmj_asset_id mid = rmj_asset_id_from_key(key);
+    if (mid.value == 0ULL) return RMJ_ERR_INVALID_ARG;
+
+    rmj_asset_h existing = rmj_asset_find_by_id(ed->assets, mid);
+    if (rmj_handle_is_valid(existing.handle)) {
+        if (rmj_asset_get_type(ed->assets, existing) != RMJ_ASSET_MATERIAL ||
+            rmj_asset_get_ref_count(ed->assets, existing) > 0U) {
+            return RMJ_ERR_INVALID_STATE;
+        }
+    } else if (ed->cat_count >= ed->cat_cap) {
+        return RMJ_ERR_CAPACITY;
+    }
+
+    rmj_u8* cooked = NULL;
+    rmj_usize cooked_sz = 0U;
+    rmj_result r = cook_mat_binary(src, ed->alloc, &cooked, &cooked_sz);
+    if (!rmj_result_is_ok(r)) return r;
+
+    const char* cdir = (ed->proj.cooked_dir[0] && is_safe_rel_path(ed->proj.cooked_dir))
+        ? ed->proj.cooked_dir : "cooked";
+    char fname[64];
+    int rn = snprintf(fname, sizeof(fname), "%016llx.rmjmat", (unsigned long long)mid.value);
+    char rel_cooked[RMJ_EDITOR_PATH_CAP];
+    char full_cooked[RMJ_EDITOR_PATH_CAP];
+    if (rn < 0 || (rmj_usize)rn >= sizeof(fname) ||
+        !join_path(rel_cooked, sizeof(rel_cooked), cdir, fname) ||
+        !join_path(full_cooked, sizeof(full_cooked), ed->project_dir, rel_cooked)) {
+        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        return RMJ_ERR_CAPACITY;
+    }
+
+    rmj_material_payload* mat = (rmj_material_payload*)rmj_alloc_aligned(
+        ed->alloc, sizeof(rmj_material_payload), _Alignof(rmj_material_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    if (!mat) {
+        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    *mat = *src;
+
+    r = rmj_platform_write_file_atomic(full_cooked, cooked, cooked_sz);
+    rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    if (!rmj_result_is_ok(r)) { free_mat_cb(mat, ed->alloc); return r; }
+
+    if (rmj_handle_is_valid(existing.handle)) {
+        r = rmj_asset_set_payload(ed->assets, existing, mat, free_mat_cb);
+        if (!rmj_result_is_ok(r)) { free_mat_cb(mat, ed->alloc); return r; }
+    } else {
+        rmj_asset_h ah;
+        r = rmj_asset_register(ed->assets, mid, RMJ_ASSET_MATERIAL, key, &ah);
+        if (!rmj_result_is_ok(r)) { free_mat_cb(mat, ed->alloc); return r; }
+        r = rmj_asset_set_payload(ed->assets, ah, mat, free_mat_cb);
+        if (!rmj_result_is_ok(r)) {
+            (void)rmj_asset_unload(ed->assets, ah);
+            free_mat_cb(mat, ed->alloc);
+            return r;
+        }
+        rmj_editor_asset_info* ci = &ed->catalog[ed->cat_count++];
+        memset(ci, 0, sizeof(*ci));
+        ci->id = mid;
+        ci->type = RMJ_ASSET_MATERIAL;
+        copy_str(ci->logical_key, sizeof(ci->logical_key), key);
+        copy_str(ci->cooked_rel_path, sizeof(ci->cooked_rel_path), rel_cooked);
+    }
+    *out_id = mid;
+    return RMJ_OK;
+}
+
 rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, const char* logical_key,
                                  rmj_asset_id* out_asset_id) {
     if (!ed || !glb_path || !glb_path[0] || !logical_key || !logical_key[0]) {
@@ -1145,6 +1419,31 @@ rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, const cha
     if (!rmj_result_is_ok(r)) return r;
 
     imp.mesh.material_id = RMJ_ASSET_ID_INVALID;
+    if (imp.has_material) {
+        rmj_material_payload mat = imp.material;
+        rmj_asset_id tid = RMJ_ASSET_ID_INVALID;
+        if (imp.has_albedo_tex &&
+            rmj_result_is_ok(register_or_replace_tex(ed, logical_key, "#albedo", &imp.albedo_tex, &tid))) {
+            mat.albedo_tex = tid;
+        }
+        if (imp.has_normal_tex &&
+            rmj_result_is_ok(register_or_replace_tex(ed, logical_key, "#normal", &imp.normal_tex, &tid))) {
+            mat.normal_tex = tid;
+        }
+        if (imp.has_mr_tex &&
+            rmj_result_is_ok(register_or_replace_tex(ed, logical_key, "#mr", &imp.mr_tex, &tid))) {
+            mat.mr_tex = tid;
+        }
+        if (imp.has_emissive_tex &&
+            rmj_result_is_ok(register_or_replace_tex(ed, logical_key, "#emissive", &imp.emissive_tex, &tid))) {
+            mat.emissive_tex = tid;
+        }
+        rmj_asset_id mid = RMJ_ASSET_ID_INVALID;
+        if (rmj_result_is_ok(register_or_replace_mat(ed, logical_key, &mat, &mid))) {
+            imp.mesh.material_id = mid;
+        }
+    }
+
     rmj_u8* cooked = NULL;
     rmj_usize cooked_sz = 0U;
     r = rmj_mesh_cook_binary(&imp.mesh, ed->alloc, &cooked, &cooked_sz);

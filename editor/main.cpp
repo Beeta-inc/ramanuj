@@ -42,25 +42,28 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    MainWindow win(ed);
-    g_win = &win;
-    rmj_log_set_sink(editor_log_sink, nullptr);
-    win.show();
+    int rc = 0;
+    {
+        MainWindow win(ed);
+        g_win = &win;
+        rmj_log_set_sink(editor_log_sink, nullptr);
+        win.show();
 
-    int smokeRc = 0;
-    if (smoke) {
-        rmj_entity_uuid uid = 0ULL;
-        if (!rmj_result_is_ok(rmj_editor_cmd_create_entity(ed, "SmokeEntity", 0ULL, &uid))) {
-            smokeRc = 2;
-        } else {
-            win.refreshAll();
-            QTimer::singleShot(150, &app, &QApplication::quit);
+        int smokeRc = 0;
+        if (smoke) {
+            rmj_entity_uuid uid = 0ULL;
+            if (!rmj_result_is_ok(rmj_editor_cmd_create_entity(ed, "SmokeEntity", 0ULL, &uid))) {
+                smokeRc = 2;
+            } else {
+                win.refreshAll();
+                QTimer::singleShot(150, &app, &QApplication::quit);
+            }
         }
-    }
 
-    const int rc = (smokeRc == 0) ? app.exec() : smokeRc;
-    rmj_log_set_sink(nullptr, nullptr);
-    g_win = nullptr;
+        rc = (smokeRc == 0) ? app.exec() : smokeRc;
+        rmj_log_set_sink(nullptr, nullptr);
+        g_win = nullptr;
+    }
     rmj_editor_destroy(ed);
     const rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

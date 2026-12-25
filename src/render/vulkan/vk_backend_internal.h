@@ -26,6 +26,18 @@ typedef struct rmj_vk_gpu_mesh {
     bool           active;
 } rmj_vk_gpu_mesh;
 
+typedef struct rmj_vk_gpu_tex {
+    VkImage        img;
+    VkDeviceMemory mem;
+    VkImageView    view;
+    VkSampler      sampler;
+    rmj_u32        width;
+    rmj_u32        height;
+    rmj_u32        mip_levels;
+    bool           is_srgb;
+    bool           active;
+} rmj_vk_gpu_tex;
+
 typedef struct rmj_vk_pipeline_state {
     bool ready;
     rmj_u32 width;
@@ -40,11 +52,17 @@ typedef struct rmj_vk_pipeline_state {
 
     VkDescriptorSetLayout set0_layout; /* FrameUBO + CSM shadow sampler */
     VkDescriptorSetLayout set1_layout; /* MaterialUBO dynamic */
+    VkDescriptorSetLayout set2_layout; /* 4 PBR material samplers */
     VkPipelineLayout      pbr_layout;
     VkPipelineLayout      shadow_layout;
     VkDescriptorPool      desc_pool;
     VkDescriptorSet       set0;
     VkDescriptorSet       set1;
+    VkDescriptorSet       set2_default;
+
+    VkDescriptorPool      tex_desc_pool;
+    VkDescriptorSet*      tex_desc_sets;
+    rmj_u32               tex_desc_cap;
 
     VkRenderPass  shadow_rp;
     VkRenderPass  main_rp;
@@ -83,10 +101,17 @@ typedef struct rmj_vk_pipeline_state {
     void*          readback_mapped;
     VkDeviceSize   readback_bytes;
 
-    /* GPU mesh handle pool */
+    /* GPU mesh & texture handle pools + 1x1 fallback textures */
     rmj_handle_pool  mesh_handles;
     rmj_vk_gpu_mesh* meshes;
     rmj_u32          max_meshes;
+
+    rmj_handle_pool  tex_handles;
+    rmj_vk_gpu_tex*  textures;
+    rmj_u32          max_textures;
+    rmj_vk_tex_h     default_white_srgb;
+    rmj_vk_tex_h     default_white_unorm;
+    rmj_vk_tex_h     default_normal_unorm;
 } rmj_vk_pipeline_state;
 
 struct rmj_vk_backend {

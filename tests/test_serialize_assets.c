@@ -385,6 +385,105 @@ static int test_asset_manager_cook_and_glb_import(void) {
     return 0;
 }
 
+static int test_texture_cook_and_gltf_png_import(void) {
+    /* 1. .rmjtex v1 cook/load round-trip + invalid/trailing rejection */
+    rmj_u8 px[16] = {
+        255U, 0U,   0U,   255U,   0U, 255U, 0U,   255U,
+        0U,   0U,   255U, 255U, 255U, 255U, 255U, 255U
+    };
+    rmj_texture_payload src = { px, 2U, 2U, true };
+    rmj_u8* cooked = NULL;
+    rmj_usize cooked_sz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_texture_cook_binary(&src, NULL, &cooked, &cooked_sz)));
+
+    rmj_texture_payload dst;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_texture_load_cooked_binary(cooked, cooked_sz, NULL, &dst)));
+    ASSERT_TRUE(dst.width == 2U && dst.height == 2U && dst.is_srgb && memcmp(dst.pixels, px, sizeof(px)) == 0);
+    rmj_texture_payload_destroy(&dst, NULL);
+
+    /* Reject trailing byte inside valid CRC container */
+    rmj_usize pl_sz = cooked_sz - RMJ_BIN_HEADER_SIZE;
+    rmj_u8* pad = (rmj_u8*)rmj_alloc_aligned(NULL, pl_sz + 1U, 16U, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    ASSERT_TRUE(pad != NULL);
+    memcpy(pad, cooked + RMJ_BIN_HEADER_SIZE, pl_sz);
+    pad[pl_sz] = 0x5AU;
+    rmj_u8* bad_pkg = NULL;
+    rmj_usize bad_sz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_pack_container(NULL, RMJ_COOKED_TEX_MAGIC, RMJ_COOKED_TEX_VERSION,
+                                                        pad, pl_sz + 1U, &bad_pkg, &bad_sz)));
+    ASSERT_TRUE(rmj_texture_load_cooked_binary(bad_pkg, bad_sz, NULL, &dst) == RMJ_ERR_CORRUPT_DATA);
+    rmj_free_aligned(NULL, bad_pkg, bad_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    rmj_free_aligned(NULL, pad, pl_sz + 1U, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    rmj_free_aligned(NULL, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+
+    rmj_texture_payload zero_t = { px, 0U, 2U, false };
+    ASSERT_TRUE(rmj_texture_cook_binary(&zero_t, NULL, &cooked, &cooked_sz) == RMJ_ERR_INVALID_ARG);
+
+    /* 2. Real embedded 2x2 RGBA PNG inside a glTF 2.0 GLB */
+    static const rmj_u8 png2x2[75] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00,
+        0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+        0x1f, 0x0c, 0x81, 0x34, 0x18, 0x00, 0x00, 0x49, 0xc8, 0x09, 0xf7, 0xf9,
+        0xab, 0xb6, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+        0x42, 0x60, 0x82
+    };
+    const rmj_f32 pos[9] = { 0, 0, 0,  1, 0, 0,  0, 1, 0 };
+    const rmj_u16 idx[3] = { 0U, 1U, 2U };
+    rmj_u8 bin[120];
+    memset(bin, 0, sizeof(bin));
+    memcpy(bin + 0U, pos, sizeof(pos));
+    memcpy(bin + 36U, idx, sizeof(idx));
+    memcpy(bin + 44U, png2x2, sizeof(png2x2));
+
+    const char* json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"buffers\":[{\"byteLength\":120}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6},"
+        "{\"buffer\":0,\"byteOffset\":44,\"byteLength\":75}],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+        "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}],"
+        "\"images\":[{\"bufferView\":2,\"mimeType\":\"image/png\"}],"
+        "\"textures\":[{\"source\":0}],"
+        "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicRoughnessTexture\":{\"index\":0}},\"normalTexture\":{\"index\":0,\"scale\":0.75},\"emissiveTexture\":{\"index\":0}}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0}]}]}";
+
+    rmj_usize jlen = strlen(json);
+    rmj_usize jpad = (jlen + 3U) & ~3U;
+    rmj_usize total = 12U + 8U + jpad + 8U + sizeof(bin);
+    rmj_u8 glb[1024];
+    ASSERT_TRUE(total <= sizeof(glb));
+    memset(glb, 0, total);
+    write_u32_le(glb + 0, 0x46546C67U);
+    write_u32_le(glb + 4, 2U);
+    write_u32_le(glb + 8, (rmj_u32)total);
+    write_u32_le(glb + 12, (rmj_u32)jpad);
+    write_u32_le(glb + 16, 0x4E4F534AU);
+    memcpy(glb + 20, json, jlen);
+    for (rmj_usize i = jlen; i < jpad; ++i) glb[20 + i] = ' ';
+    rmj_usize boff = 20U + jpad;
+    write_u32_le(glb + boff, (rmj_u32)sizeof(bin));
+    write_u32_le(glb + boff + 4, 0x004E4942U);
+    memcpy(glb + boff + 8, bin, sizeof(bin));
+
+    rmj_gltf_import_result imp;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_gltf_import_glb_memory(glb, total, NULL, &imp)));
+    ASSERT_TRUE(imp.has_material && rmj_approx_eqf(imp.material.normal_scale, 0.75f, 1e-5f));
+#ifdef RMJ_HAVE_LIBPNG
+    ASSERT_TRUE(imp.has_albedo_tex && imp.albedo_tex.width == 2U && imp.albedo_tex.height == 2U && imp.albedo_tex.is_srgb);
+    ASSERT_TRUE(memcmp(imp.albedo_tex.pixels, px, sizeof(px)) == 0);
+    ASSERT_TRUE(imp.has_normal_tex && !imp.normal_tex.is_srgb);
+    ASSERT_TRUE(imp.has_mr_tex && !imp.mr_tex.is_srgb);
+    ASSERT_TRUE(imp.has_emissive_tex && imp.emissive_tex.is_srgb);
+#endif
+    rmj_gltf_import_result_destroy(&imp, NULL);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -397,6 +496,9 @@ int main(void) {
 
     ASSERT_TRUE(test_asset_manager_cook_and_glb_import() == 0);
     printf("[PASS] GLB import, cooked .rmjmesh v2 (+ v1 migration), asset manager & stale handles\n");
+
+    ASSERT_TRUE(test_texture_cook_and_gltf_png_import() == 0);
+    printf("[PASS] .rmjtex v1 cook/load & embedded glTF PNG PBR texture decoding\n");
 
     ASSERT_TRUE(rmj_crc32("123456789", 9U) == 0xCBF43926U);
     ASSERT_TRUE(rmj_crc32("", 0U) == 0x00000000U);

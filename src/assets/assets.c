@@ -777,3 +777,100 @@ rmj_result rmj_mesh_load_cooked_binary(
     }
     return RMJ_OK;
 }
+
+#define RMJ_MAX_COOKED_TEX_DIM 8192U
+#define RMJ_COOKED_TEX_HDR_BYTES 12U /* u32 width, u32 height, u32 flags */
+
+void rmj_texture_payload_destroy(rmj_texture_payload* tex, const rmj_allocator* alloc) {
+    if (!tex) return;
+    const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
+    rmj_usize bytes = 0U;
+    if (tex->pixels &&
+        rmj_mul_size_checked((rmj_usize)tex->width, (rmj_usize)tex->height, &bytes) &&
+        rmj_mul_size_checked(bytes, 4U, &bytes) && bytes > 0U) {
+        rmj_free_aligned(a, tex->pixels, bytes, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    }
+    memset(tex, 0, sizeof(*tex));
+}
+
+rmj_result rmj_texture_cook_binary(const rmj_texture_payload* tex, const rmj_allocator* alloc,
+                                   rmj_u8** out_buf, rmj_usize* out_size) {
+    if (!tex || !out_buf || !out_size || !tex->pixels ||
+        tex->width == 0U || tex->height == 0U ||
+        tex->width > RMJ_MAX_COOKED_TEX_DIM || tex->height > RMJ_MAX_COOKED_TEX_DIM) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    *out_buf = NULL;
+    *out_size = 0U;
+    rmj_usize px_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)tex->width, (rmj_usize)tex->height, &px_bytes) ||
+        !rmj_mul_size_checked(px_bytes, 4U, &px_bytes) ||
+        px_bytes > SIZE_MAX - RMJ_COOKED_TEX_HDR_BYTES) {
+        return RMJ_ERR_CAPACITY;
+    }
+
+    const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
+    rmj_bin_writer w;
+    rmj_result r = rmj_bin_writer_init(&w, a, RMJ_COOKED_TEX_HDR_BYTES + px_bytes);
+    if (!rmj_result_is_ok(r)) return r;
+
+    (void)rmj_bin_writer_write_u32(&w, tex->width);
+    (void)rmj_bin_writer_write_u32(&w, tex->height);
+    (void)rmj_bin_writer_write_u32(&w, tex->is_srgb ? 1U : 0U);
+    (void)rmj_bin_writer_write_bytes(&w, tex->pixels, px_bytes);
+    if (!rmj_result_is_ok(w.error)) {
+        rmj_result err = w.error;
+        rmj_bin_writer_destroy(&w);
+        return err;
+    }
+    r = rmj_bin_pack_container(a, RMJ_COOKED_TEX_MAGIC, RMJ_COOKED_TEX_VERSION,
+                               w.data, w.size, out_buf, out_size);
+    rmj_bin_writer_destroy(&w);
+    return r;
+}
+
+rmj_result rmj_texture_load_cooked_binary(const rmj_u8* buf, rmj_usize buf_size,
+                                          const rmj_allocator* alloc,
+                                          rmj_texture_payload* out_tex) {
+    if (!buf || !out_tex) return RMJ_ERR_INVALID_ARG;
+    memset(out_tex, 0, sizeof(*out_tex));
+
+    rmj_bin_header hdr;
+    rmj_bin_reader rd;
+    rmj_result r = rmj_bin_open_container(
+        buf, buf_size, RMJ_COOKED_TEX_MAGIC,
+        1U, RMJ_COOKED_TEX_VERSION, &hdr, &rd
+    );
+    if (!rmj_result_is_ok(r)) return r;
+
+    rmj_u32 w = 0U, h = 0U, flags = 0U;
+    (void)rmj_bin_reader_read_u32(&rd, &w);
+    (void)rmj_bin_reader_read_u32(&rd, &h);
+    (void)rmj_bin_reader_read_u32(&rd, &flags);
+    if (!rmj_result_is_ok(rd.error)) return rd.error;
+    if (w == 0U || h == 0U || w > RMJ_MAX_COOKED_TEX_DIM || h > RMJ_MAX_COOKED_TEX_DIM ||
+        (flags & ~1U) != 0U) {
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+
+    rmj_usize px_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)w, (rmj_usize)h, &px_bytes) ||
+        !rmj_mul_size_checked(px_bytes, 4U, &px_bytes) ||
+        (rd.size - rd.cursor) != px_bytes) {
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+
+    const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
+    rmj_u8* pixels = (rmj_u8*)rmj_alloc_aligned(a, px_bytes, 16U, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    if (!pixels) return RMJ_ERR_OUT_OF_MEMORY;
+    (void)rmj_bin_reader_read_bytes(&rd, pixels, px_bytes);
+    if (!rmj_result_is_ok(rd.error) || rd.cursor != rd.size) {
+        rmj_free_aligned(a, pixels, px_bytes, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+    out_tex->pixels = pixels;
+    out_tex->width = w;
+    out_tex->height = h;
+    out_tex->is_srgb = (flags & 1U) != 0U;
+    return RMJ_OK;
+}

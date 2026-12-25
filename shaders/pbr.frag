@@ -26,8 +26,13 @@ layout(set = 1, binding = 0) uniform MaterialUBO {
     float metallic;
     float roughness;
     float ao;
-    float _pad;
+    float normal_scale;
 } u_mat;
+
+layout(set = 2, binding = 0) uniform sampler2D u_albedo_map;
+layout(set = 2, binding = 1) uniform sampler2D u_normal_map;
+layout(set = 2, binding = 2) uniform sampler2D u_mr_map;
+layout(set = 2, binding = 3) uniform sampler2D u_emissive_map;
 
 layout(location = 0) out vec4 out_color;
 
@@ -100,14 +105,29 @@ float sample_csm_shadow(vec3 world_pos, vec3 N, vec3 L, float view_depth) {
 }
 
 void main() {
-    vec3 N = safe_normalize(in_normal, vec3(0.0, 1.0, 0.0));
+    vec3 Ng = safe_normalize(in_normal, vec3(0.0, 1.0, 0.0));
+    vec3 N = Ng;
+    vec3 t_orth = in_tangent.xyz - Ng * dot(Ng, in_tangent.xyz);
+    if (dot(t_orth, t_orth) > 1e-10 && u_mat.normal_scale > 0.0) {
+        vec3 T = safe_normalize(t_orth, vec3(1.0, 0.0, 0.0));
+        float handed = (in_tangent.w < 0.0) ? -1.0 : 1.0;
+        vec3 B = cross(Ng, T) * handed;
+        vec3 n_ts = texture(u_normal_map, in_uv0).xyz * 2.0 - 1.0;
+        n_ts.xy *= u_mat.normal_scale;
+        N = safe_normalize(T * n_ts.x + B * n_ts.y + Ng * n_ts.z, Ng);
+    }
+
     vec3 V = safe_normalize(u_frame.camera_pos.xyz - in_world_pos, N);
     vec3 L = safe_normalize(-u_frame.sun_dir_intensity.xyz, vec3(0.0, 1.0, 0.0));
     vec3 H = safe_normalize(V + L, N);
 
-    vec3 albedo = in_color.rgb * u_mat.base_color.rgb;
-    float metallic = clamp(u_mat.metallic, 0.0, 1.0);
-    float roughness = clamp(u_mat.roughness, 0.04, 1.0);
+    vec4 tex_albedo = texture(u_albedo_map, in_uv0);
+    vec4 tex_mr = texture(u_mr_map, in_uv0);
+    vec3 tex_emis = texture(u_emissive_map, in_uv0).rgb;
+
+    vec3 albedo = in_color.rgb * u_mat.base_color.rgb * tex_albedo.rgb;
+    float metallic = clamp(u_mat.metallic * tex_mr.b, 0.0, 1.0);
+    float roughness = clamp(u_mat.roughness * tex_mr.g, 0.04, 1.0);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
 
     float NdotL = max(dot(N, L), 0.0);
@@ -119,10 +139,11 @@ void main() {
     vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-5);
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
     vec3 radiance = u_frame.sun_color_exposure.rgb * u_frame.sun_dir_intensity.w;
-    float shadow = (NdotL > 0.0) ? sample_csm_shadow(in_world_pos, N, L, in_view_depth) : 0.0;
+    float shadow = (max(dot(Ng, L), 0.0) > 0.0) ? sample_csm_shadow(in_world_pos, Ng, L, in_view_depth) : 0.0;
     vec3 Lo = (kD * albedo / PI + spec) * radiance * NdotL * shadow;
     vec3 ambient = vec3(0.04) * albedo * clamp(u_mat.ao, 0.0, 1.0);
+    vec3 emissive = u_mat.emissive_pad.rgb * tex_emis;
     float exposure = max(u_frame.sun_color_exposure.w, 0.01);
-    vec3 color = linear_to_srgb(aces_tonemap((ambient + Lo + u_mat.emissive_pad.rgb) * exposure));
-    out_color = vec4(color, in_color.a * u_mat.base_color.a);
+    vec3 color = linear_to_srgb(aces_tonemap((ambient + Lo + emissive) * exposure));
+    out_color = vec4(color, in_color.a * u_mat.base_color.a * tex_albedo.a);
 }

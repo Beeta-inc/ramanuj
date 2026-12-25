@@ -179,6 +179,13 @@ set_target_properties(rmj_serialize PROPERTIES
 )
 
 # Asset Manager & glTF 2.0 Importer
+find_package(PNG QUIET)
+if(PNG_FOUND)
+    set(RMJ_HAVE_LIBPNG ON)
+else()
+    set(RMJ_HAVE_LIBPNG OFF)
+endif()
+
 add_library(rmj_assets ${RMJ_LIB_TYPE}
     src/assets/assets.c
     src/assets/gltf_import.c
@@ -193,6 +200,10 @@ target_link_libraries(rmj_assets
     PRIVATE
         $<BUILD_INTERFACE:rmj_internal_flags>
 )
+if(RMJ_HAVE_LIBPNG)
+    target_compile_definitions(rmj_assets PRIVATE RMJ_HAVE_LIBPNG=1)
+    target_link_libraries(rmj_assets PRIVATE PNG::PNG)
+endif()
 set_target_properties(rmj_assets PROPERTIES
     EXPORT_NAME assets
     POSITION_INDEPENDENT_CODE ON
@@ -339,6 +350,14 @@ if(RMJ_BUILD_EDITOR)
             CXX_EXTENSIONS OFF
         )
         target_link_libraries(rmj_editor_app PRIVATE ramanuj::editor Qt6::Widgets)
+        if(RMJ_BUILD_RENDERER)
+            target_link_libraries(rmj_editor_app PRIVATE ramanuj::render)
+            target_compile_definitions(rmj_editor_app PRIVATE RMJ_EDITOR_HAS_VULKAN=1)
+            if(RMJ_GLSLANG)
+                target_compile_definitions(rmj_editor_app PRIVATE RMJ_SHADER_SPV_DIR="${RMJ_SPV_DIR}")
+                add_dependencies(rmj_editor_app rmj_shaders)
+            endif()
+        endif()
         if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             target_compile_options(rmj_editor_app PRIVATE -Wall -Wextra -Wshadow)
             if(RMJ_WERROR)
@@ -370,6 +389,11 @@ install(TARGETS ${RMJ_EXPORT_TARGETS}
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
+if(RMJ_BUILD_RENDERER AND RMJ_GLSLANG)
+    install(FILES ${RMJ_SPV_OUTPUTS}
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/ramanuj/shaders"
+    )
+endif()
 install(EXPORT RamanujTargets
     FILE RamanujTargets.cmake
     NAMESPACE ramanuj::
@@ -427,6 +451,9 @@ if(BUILD_TESTING)
 
     add_executable(rmj_test_serialize_assets tests/test_serialize_assets.c)
     target_link_libraries(rmj_test_serialize_assets PRIVATE ramanuj::assets rmj_internal_flags)
+    if(RMJ_HAVE_LIBPNG)
+        target_compile_definitions(rmj_test_serialize_assets PRIVATE RMJ_HAVE_LIBPNG=1)
+    endif()
     if(UNIX AND NOT APPLE)
         target_link_libraries(rmj_test_serialize_assets PRIVATE m)
     endif()

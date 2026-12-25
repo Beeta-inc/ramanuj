@@ -461,13 +461,100 @@ static int test_vulkan_offscreen_pbr_and_csm(void) {
     ASSERT_TRUE(luma_sh < luma_lit * 0.55f);
     ASSERT_TRUE(luma_no > luma_sh * 1.8f);
 
-    /* Resize & verify clean re-render + stale mesh handle rejection */
+    /* Resize & verify clean re-render + textured PBR (albedo/normal/MR/emissive + mipmaps) */
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_pipeline_resize(vk, 128U, 128U)));
     snap.cascade_count = 4U;
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen(
         vk, &snap, draw_meshes, draw_mats, 2U,
         sun_dir, 4.0f, rmj_v3(1.0f, 0.96f, 0.90f), 1.0f,
         img_shad, 128U * 128U * 4U)));
+
+    /* Upload 64x64 cyan sRGB albedo, 16x16 tilted normal (+X), 16x16 MR (matte dielectric), 16x16 red emissive */
+    rmj_u8 alb_px[64U * 64U * 4U];
+    for (rmj_u32 y = 0U; y < 64U; ++y) {
+        for (rmj_u32 x = 0U; x < 64U; ++x) {
+            rmj_u8* q = alb_px + ((rmj_usize)y * 64U + x) * 4U;
+            q[0] = 0U; q[1] = 220U; q[2] = 255U; q[3] = 255U;
+        }
+    }
+    rmj_u8 nrm_px[16U * 16U * 4U];
+    for (rmj_u32 i = 0U; i < 16U * 16U; ++i) {
+        /* Tangent-space normal tilted strongly toward +X (away from sun on -X/+Y/+Z!) */
+        nrm_px[i * 4U + 0U] = 248U;
+        nrm_px[i * 4U + 1U] = 128U;
+        nrm_px[i * 4U + 2U] = 160U;
+        nrm_px[i * 4U + 3U] = 255U;
+    }
+    rmj_u8 mr_px[16U * 16U * 4U];
+    for (rmj_u32 i = 0U; i < 16U * 16U; ++i) {
+        mr_px[i * 4U + 0U] = 255U;
+        mr_px[i * 4U + 1U] = 230U; /* high roughness */
+        mr_px[i * 4U + 2U] = 0U;   /* dielectric */
+        mr_px[i * 4U + 3U] = 255U;
+    }
+    rmj_u8 em_px[16U * 16U * 4U];
+    for (rmj_u32 i = 0U; i < 16U * 16U; ++i) {
+        em_px[i * 4U + 0U] = 255U;
+        em_px[i * 4U + 1U] = 0U;
+        em_px[i * 4U + 2U] = 0U;
+        em_px[i * 4U + 3U] = 255U;
+    }
+    rmj_vk_tex_h t_alb = RMJ_VK_TEX_H_INVALID, t_nrm = RMJ_VK_TEX_H_INVALID;
+    rmj_vk_tex_h t_mr = RMJ_VK_TEX_H_INVALID, t_em = RMJ_VK_TEX_H_INVALID;
+    rmj_texture_payload p_alb = { alb_px, 64U, 64U, true };
+    rmj_texture_payload p_nrm = { nrm_px, 16U, 16U, false };
+    rmj_texture_payload p_mr  = { mr_px,  16U, 16U, false };
+    rmj_texture_payload p_em  = { em_px,  16U, 16U, true };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_texture(vk, &p_alb, &t_alb)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_texture(vk, &p_nrm, &t_nrm)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_texture(vk, &p_mr,  &t_mr)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_texture(vk, &p_em,  &t_em)));
+
+    rmj_vk_material_ubo t_mats[2] = {
+        draw_mats[0],
+        { rmj_v4(1.0f, 1.0f, 1.0f, 1.0f), rmj_v4(0.0f, 0.0f, 0.0f, 0.0f), 1.0f, 1.0f, 1.0f, 0.0f }
+    };
+    rmj_vk_material_textures t_bind[2] = {
+        { RMJ_VK_TEX_H_INVALID, RMJ_VK_TEX_H_INVALID, RMJ_VK_TEX_H_INVALID, RMJ_VK_TEX_H_INVALID },
+        { t_alb, t_nrm, t_mr, RMJ_VK_TEX_H_INVALID }
+    };
+    rmj_u32 tx = 0U, ty = 0U;
+    ASSERT_TRUE(project_px(snap.camera.view_proj, rmj_v3(0.0f, 1.5f, 1.0f), 128U, 128U, &tx, &ty));
+
+    /* A) Textured cyan cube with flat normal (normal_scale=0) */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen_textured(
+        vk, &snap, draw_meshes, t_mats, t_bind, 2U,
+        sun_dir, 4.0f, rmj_v3(1.0f, 1.0f, 1.0f), 1.0f, img_shad, 128U * 128U * 4U)));
+    const rmj_u8* c_flat = img_shad + ((rmj_usize)ty * 128U + tx) * 4U;
+    const rmj_u8 flat_r = c_flat[0], flat_g = c_flat[1], flat_b = c_flat[2];
+    rmj_f32 l_flat = px_luma(img_shad, 128U, tx, ty);
+    ASSERT_TRUE(flat_b > flat_r + 60U && flat_g > flat_r + 50U);
+
+    /* B) Same cube with tilted normal map (normal_scale=1.0 -> tilts away from sun -> darker!) */
+    t_mats[1].normal_scale = 1.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen_textured(
+        vk, &snap, draw_meshes, t_mats, t_bind, 2U,
+        sun_dir, 4.0f, rmj_v3(1.0f, 1.0f, 1.0f), 1.0f, img_nosh, 128U * 128U * 4U)));
+    rmj_f32 l_nrm = px_luma(img_nosh, 128U, tx, ty);
+    ASSERT_TRUE(l_nrm < l_flat * 0.65f);
+
+    /* C) Red emissive map glows brightly even with sun_intensity = 0 */
+    t_mats[1].emissive_pad = rmj_v4(3.0f, 3.0f, 3.0f, 0.0f);
+    t_bind[1].emissive = t_em;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen_textured(
+        vk, &snap, draw_meshes, t_mats, t_bind, 2U,
+        sun_dir, 0.0f, rmj_v3(1.0f, 1.0f, 1.0f), 1.0f, img_shad, 128U * 128U * 4U)));
+    const rmj_u8* c_em = img_shad + ((rmj_usize)ty * 128U + tx) * 4U;
+    ASSERT_TRUE(c_em[0] > 180U && c_em[0] > c_em[1] + 100U && c_em[0] > c_em[2] + 100U);
+    printf("[INFO] GPU Textured PBR+Mipmaps: cyan=(%u,%u,%u) flat_luma=%.1f normal_luma=%.1f emissive=(%u,%u,%u)\n",
+           flat_r, flat_g, flat_b, (double)l_flat, (double)l_nrm, c_em[0], c_em[1], c_em[2]);
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_texture(vk, t_alb)));
+    ASSERT_TRUE(rmj_vk_destroy_texture(vk, t_alb) == RMJ_ERR_STALE_HANDLE);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_texture(vk, t_nrm)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_texture(vk, t_mr)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_texture(vk, t_em)));
+
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_mesh(vk, h_cube)));
     ASSERT_TRUE(rmj_vk_destroy_mesh(vk, h_cube) == RMJ_ERR_STALE_HANDLE);
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_mesh(vk, h_ground)));

@@ -18,6 +18,7 @@ _Static_assert(sizeof(rmj_vk_material_ubo) == 48U, "rmj_vk_material_ubo std140 s
 _Static_assert(offsetof(rmj_vk_material_ubo, metallic) == 32U, "metallic offset mismatch");
 _Static_assert(offsetof(rmj_vk_material_ubo, roughness) == 36U, "roughness offset mismatch");
 _Static_assert(offsetof(rmj_vk_material_ubo, ao) == 40U, "ao offset mismatch");
+_Static_assert(offsetof(rmj_vk_material_ubo, normal_scale) == 44U, "normal_scale offset mismatch");
 _Static_assert(sizeof(rmj_vk_object_pc) == 128U, "rmj_vk_object_pc exceeds minimum 128B Vulkan push constant");
 
 typedef struct rmj_vk_retired_mesh {
@@ -29,6 +30,15 @@ typedef struct rmj_vk_retired_mesh {
     const rmj_allocator* alloc;
 } rmj_vk_retired_mesh;
 
+typedef struct rmj_vk_retired_tex {
+    VkDevice       device;
+    VkImage        img;
+    VkDeviceMemory mem;
+    VkImageView    view;
+    VkSampler      sampler;
+    const rmj_allocator* alloc;
+} rmj_vk_retired_tex;
+
 static void retire_gpu_mesh_cb(void* handle, void* user_data) {
     (void)user_data;
     rmj_vk_retired_mesh* rm = (rmj_vk_retired_mesh*)handle;
@@ -38,6 +48,17 @@ static void retire_gpu_mesh_cb(void* handle, void* user_data) {
     if (rm->ibo != VK_NULL_HANDLE) vkDestroyBuffer(rm->device, rm->ibo, NULL);
     if (rm->ibo_mem != VK_NULL_HANDLE) vkFreeMemory(rm->device, rm->ibo_mem, NULL);
     rmj_free_aligned(rm->alloc, rm, sizeof(*rm), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+}
+
+static void retire_gpu_tex_cb(void* handle, void* user_data) {
+    (void)user_data;
+    rmj_vk_retired_tex* rt = (rmj_vk_retired_tex*)handle;
+    if (!rt) return;
+    if (rt->sampler != VK_NULL_HANDLE) vkDestroySampler(rt->device, rt->sampler, NULL);
+    if (rt->view != VK_NULL_HANDLE) vkDestroyImageView(rt->device, rt->view, NULL);
+    if (rt->img != VK_NULL_HANDLE) vkDestroyImage(rt->device, rt->img, NULL);
+    if (rt->mem != VK_NULL_HANDLE) vkFreeMemory(rt->device, rt->mem, NULL);
+    rmj_free_aligned(rt->alloc, rt, sizeof(*rt), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
 }
 
 static bool find_mem_type(VkPhysicalDevice pd, uint32_t type_filter,
@@ -356,6 +377,287 @@ static rmj_result ensure_mat_ubo_capacity(rmj_vk_backend* vk, rmj_u32 need_slots
     return RMJ_OK;
 }
 
+static rmj_result ensure_tex_desc_pool(rmj_vk_backend* vk, rmj_u32 need_sets) {
+    rmj_vk_pipeline_state* p = &vk->pipe;
+    if (need_sets == 0U) return RMJ_OK;
+    if (need_sets <= p->tex_desc_cap) return RMJ_OK;
+
+    rmj_u32 ncap = p->tex_desc_cap ? p->tex_desc_cap : 256U;
+    while (ncap < need_sets) {
+        if (ncap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
+        ncap *= 2U;
+    }
+    rmj_usize set_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)ncap, sizeof(VkDescriptorSet), &set_bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
+    if (ncap > UINT32_MAX / 4U) return RMJ_ERR_CAPACITY;
+
+    VkDescriptorPoolSize psz = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ncap * 4U };
+    VkDescriptorPoolCreateInfo dpci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = ncap, .poolSizeCount = 1U, .pPoolSizes = &psz
+    };
+    VkDescriptorPool npool = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(vk->device, &dpci, NULL, &npool) != VK_SUCCESS) {
+        return RMJ_ERR_INTERNAL;
+    }
+    VkDescriptorSet* nsets = (VkDescriptorSet*)rmj_alloc_aligned(
+        vk->alloc, set_bytes, _Alignof(VkDescriptorSet), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    if (!nsets) {
+        vkDestroyDescriptorPool(vk->device, npool, NULL);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    VkDescriptorSetLayout* layouts = (VkDescriptorSetLayout*)rmj_alloc_aligned(
+        vk->alloc, sizeof(VkDescriptorSetLayout) * (rmj_usize)ncap,
+        _Alignof(VkDescriptorSetLayout), RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    if (!layouts) {
+        rmj_free_aligned(vk->alloc, nsets, set_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        vkDestroyDescriptorPool(vk->device, npool, NULL);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    for (rmj_u32 i = 0U; i < ncap; ++i) layouts[i] = p->set2_layout;
+    VkDescriptorSetAllocateInfo dsai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = npool, .descriptorSetCount = ncap, .pSetLayouts = layouts
+    };
+    VkResult vr = vkAllocateDescriptorSets(vk->device, &dsai, nsets);
+    rmj_free_aligned(vk->alloc, layouts, sizeof(VkDescriptorSetLayout) * (rmj_usize)ncap,
+                     RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    if (vr != VK_SUCCESS) {
+        rmj_free_aligned(vk->alloc, nsets, set_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        vkDestroyDescriptorPool(vk->device, npool, NULL);
+        return RMJ_ERR_INTERNAL;
+    }
+
+    if (p->tex_desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(vk->device, p->tex_desc_pool, NULL);
+    if (p->tex_desc_sets) {
+        rmj_free_aligned(vk->alloc, p->tex_desc_sets,
+                         sizeof(VkDescriptorSet) * (rmj_usize)p->tex_desc_cap,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    }
+    p->tex_desc_pool = npool;
+    p->tex_desc_sets = nsets;
+    p->tex_desc_cap = ncap;
+    return RMJ_OK;
+}
+
+static rmj_u32 calc_mip_levels(rmj_u32 w, rmj_u32 h) {
+    rmj_u32 m = w > h ? w : h;
+    rmj_u32 levels = 1U;
+    while (m > 1U) { m >>= 1U; levels++; }
+    return levels;
+}
+
+static rmj_result upload_texture_internal(rmj_vk_backend* vk, const rmj_texture_payload* tex,
+                                          rmj_vk_tex_h* out_handle) {
+    if (!vk || !tex || !out_handle || !tex->pixels || tex->width == 0U || tex->height == 0U) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    *out_handle = RMJ_VK_TEX_H_INVALID;
+    rmj_vk_pipeline_state* p = &vk->pipe;
+    if (tex->width > vk->caps.max_image_dim_2d || tex->height > vk->caps.max_image_dim_2d) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (rmj_handle_pool_live_count(&p->tex_handles) >= p->max_textures) return RMJ_ERR_CAPACITY;
+
+    rmj_usize px_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)tex->width, (rmj_usize)tex->height, &px_bytes) ||
+        !rmj_mul_size_checked(px_bytes, 4U, &px_bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
+
+    VkFormat fmt = tex->is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(vk->phys_device, fmt, &fp);
+    bool can_linear_filter = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0U;
+    bool can_blit_mips = can_linear_filter &&
+                         (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0U &&
+                         (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0U;
+    rmj_u32 mip_levels = (can_blit_mips && (tex->width > 1U || tex->height > 1U))
+        ? calc_mip_levels(tex->width, tex->height) : 1U;
+
+    rmj_handle h;
+    rmj_result r = rmj_handle_pool_alloc(&p->tex_handles, &h);
+    if (!rmj_result_is_ok(r) || h.index >= p->max_textures) {
+        if (rmj_result_is_ok(r)) (void)rmj_handle_pool_free(&p->tex_handles, h);
+        return rmj_result_is_ok(r) ? RMJ_ERR_CAPACITY : r;
+    }
+
+    VkBuffer stg = VK_NULL_HANDLE;
+    VkDeviceMemory stg_mem = VK_NULL_HANDLE;
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory img_mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    void* ptr = NULL;
+
+    r = create_buffer(vk, (VkDeviceSize)px_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &stg, &stg_mem);
+    if (!rmj_result_is_ok(r)) goto tex_cleanup;
+    if (vkMapMemory(vk->device, stg_mem, 0, (VkDeviceSize)px_bytes, 0, &ptr) != VK_SUCCESS) {
+        r = RMJ_ERR_INTERNAL; goto tex_cleanup;
+    }
+    memcpy(ptr, tex->pixels, px_bytes);
+    vkUnmapMemory(vk->device, stg_mem);
+
+    VkImageCreateInfo ici;
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = fmt;
+    ici.extent.width = tex->width;
+    ici.extent.height = tex->height;
+    ici.extent.depth = 1U;
+    ici.mipLevels = mip_levels;
+    ici.arrayLayers = 1U;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                (mip_levels > 1U ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0U);
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(vk->device, &ici, NULL, &img) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto tex_cleanup; }
+
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(vk->device, img, &req);
+    uint32_t mt = 0U;
+    if (!find_mem_type(vk->phys_device, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &mt)) {
+        r = RMJ_ERR_NOT_FOUND; goto tex_cleanup;
+    }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = mt
+    };
+    if (vkAllocateMemory(vk->device, &mai, NULL, &img_mem) != VK_SUCCESS) { r = RMJ_ERR_OUT_OF_MEMORY; goto tex_cleanup; }
+    if (vkBindImageMemory(vk->device, img, img_mem, 0) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto tex_cleanup; }
+
+    VkCommandBuffer cmd = p->cmd_buf;
+    (void)vkResetCommandBuffer(cmd, 0U);
+    VkCommandBufferBeginInfo cbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+    };
+    if (vkBeginCommandBuffer(cmd, &cbi) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto tex_cleanup; }
+
+    VkImageMemoryBarrier bar;
+    memset(&bar, 0, sizeof(bar));
+    bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.image = img;
+    bar.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    bar.subresourceRange.levelCount = mip_levels;
+    bar.subresourceRange.layerCount = 1U;
+    bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.srcAccessMask = 0U;
+    bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0U, 0U, NULL, 0U, NULL, 1U, &bar);
+
+    VkBufferImageCopy bic;
+    memset(&bic, 0, sizeof(bic));
+    bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    bic.imageSubresource.layerCount = 1U;
+    bic.imageExtent.width = tex->width;
+    bic.imageExtent.height = tex->height;
+    bic.imageExtent.depth = 1U;
+    vkCmdCopyBufferToImage(cmd, stg, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &bic);
+
+    bar.subresourceRange.levelCount = 1U;
+    int32_t mw = (int32_t)tex->width;
+    int32_t mh = (int32_t)tex->height;
+    for (rmj_u32 level = 1U; level < mip_levels; ++level) {
+        bar.subresourceRange.baseMipLevel = level - 1U;
+        bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0U, 0U, NULL, 0U, NULL, 1U, &bar);
+
+        int32_t nw = mw > 1 ? mw / 2 : 1;
+        int32_t nh = mh > 1 ? mh / 2 : 1;
+        VkImageBlit blit;
+        memset(&blit, 0, sizeof(blit));
+        blit.srcOffsets[1] = (VkOffset3D){ mw, mh, 1 };
+        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.srcSubresource.mipLevel = level - 1U;
+        blit.srcSubresource.layerCount = 1U;
+        blit.dstOffsets[1] = (VkOffset3D){ nw, nh, 1 };
+        blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.dstSubresource.mipLevel = level;
+        blit.dstSubresource.layerCount = 1U;
+        vkCmdBlitImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &blit, VK_FILTER_LINEAR);
+
+        bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0U, 0U, NULL, 0U, NULL, 1U, &bar);
+        mw = nw; mh = nh;
+    }
+    bar.subresourceRange.baseMipLevel = mip_levels - 1U;
+    bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0U, 0U, NULL, 0U, NULL, 1U, &bar);
+
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto tex_cleanup; }
+    r = submit_and_wait(vk, cmd);
+    if (!rmj_result_is_ok(r)) goto tex_cleanup;
+    vkDestroyBuffer(vk->device, stg, NULL); stg = VK_NULL_HANDLE;
+    vkFreeMemory(vk->device, stg_mem, NULL); stg_mem = VK_NULL_HANDLE;
+
+    VkImageViewCreateInfo ivci;
+    memset(&ivci, 0, sizeof(ivci));
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = img;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = fmt;
+    ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ivci.subresourceRange.levelCount = mip_levels;
+    ivci.subresourceRange.layerCount = 1U;
+    if (vkCreateImageView(vk->device, &ivci, NULL, &view) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto tex_cleanup; }
+
+    VkFilter filt = can_linear_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    VkSamplerCreateInfo smci;
+    memset(&smci, 0, sizeof(smci));
+    smci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    smci.magFilter = filt;
+    smci.minFilter = filt;
+    smci.mipmapMode = can_linear_filter ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    smci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    smci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    smci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    smci.maxLod = (float)mip_levels;
+    if (vkCreateSampler(vk->device, &smci, NULL, &sampler) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto tex_cleanup; }
+
+    p->textures[h.index] = (rmj_vk_gpu_tex){
+        .img = img, .mem = img_mem, .view = view, .sampler = sampler,
+        .width = tex->width, .height = tex->height, .mip_levels = mip_levels,
+        .is_srgb = tex->is_srgb, .active = true
+    };
+    out_handle->handle = h;
+    return RMJ_OK;
+
+tex_cleanup:
+    if (stg) vkDestroyBuffer(vk->device, stg, NULL);
+    if (stg_mem) vkFreeMemory(vk->device, stg_mem, NULL);
+    if (sampler) vkDestroySampler(vk->device, sampler, NULL);
+    if (view) vkDestroyImageView(vk->device, view, NULL);
+    if (img) vkDestroyImage(vk->device, img, NULL);
+    if (img_mem) vkFreeMemory(vk->device, img_mem, NULL);
+    (void)rmj_handle_pool_free(&p->tex_handles, h);
+    return r;
+}
+
 void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk) {
     if (!vk || vk->device == VK_NULL_HANDLE) return;
     rmj_vk_pipeline_state* p = &vk->pipe;
@@ -372,6 +674,28 @@ void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk) {
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
         p->meshes = NULL;
         rmj_handle_pool_destroy(&p->mesh_handles);
+    }
+
+    if (p->textures) {
+        for (rmj_u32 i = 0U; i < p->max_textures; ++i) {
+            if (!p->textures[i].active) continue;
+            if (p->textures[i].sampler != VK_NULL_HANDLE) vkDestroySampler(vk->device, p->textures[i].sampler, NULL);
+            if (p->textures[i].view != VK_NULL_HANDLE) vkDestroyImageView(vk->device, p->textures[i].view, NULL);
+            if (p->textures[i].img != VK_NULL_HANDLE) vkDestroyImage(vk->device, p->textures[i].img, NULL);
+            if (p->textures[i].mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, p->textures[i].mem, NULL);
+        }
+        rmj_free_aligned(vk->alloc, p->textures, sizeof(rmj_vk_gpu_tex) * (rmj_usize)p->max_textures,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        p->textures = NULL;
+        rmj_handle_pool_destroy(&p->tex_handles);
+    }
+
+    if (p->tex_desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(vk->device, p->tex_desc_pool, NULL);
+    if (p->tex_desc_sets) {
+        rmj_free_aligned(vk->alloc, p->tex_desc_sets,
+                         sizeof(VkDescriptorSet) * (rmj_usize)p->tex_desc_cap,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        p->tex_desc_sets = NULL;
     }
 
     destroy_offscreen_targets(vk);
@@ -404,6 +728,7 @@ void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk) {
     if (p->desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(vk->device, p->desc_pool, NULL);
     if (p->pbr_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(vk->device, p->pbr_layout, NULL);
     if (p->shadow_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(vk->device, p->shadow_layout, NULL);
+    if (p->set2_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(vk->device, p->set2_layout, NULL);
     if (p->set1_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(vk->device, p->set1_layout, NULL);
     if (p->set0_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(vk->device, p->set0_layout, NULL);
     if (p->submit_fence != VK_NULL_HANDLE) vkDestroyFence(vk->device, p->submit_fence, NULL);
@@ -450,8 +775,10 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     p->min_ubo_align = props.limits.minUniformBufferOffsetAlignment ? props.limits.minUniformBufferOffsetAlignment : 256U;
     p->mat_stride = (VkDeviceSize)RMJ_ALIGN_UP(sizeof(rmj_vk_material_ubo), (rmj_usize)p->min_ubo_align);
     p->max_meshes = desc->max_gpu_meshes ? desc->max_gpu_meshes : 1024U;
-    rmj_usize mesh_bytes = 0U;
-    if (!rmj_mul_size_checked((rmj_usize)p->max_meshes, sizeof(rmj_vk_gpu_mesh), &mesh_bytes)) {
+    p->max_textures = desc->max_gpu_textures ? desc->max_gpu_textures : 1024U;
+    rmj_usize mesh_bytes = 0U, tex_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)p->max_meshes, sizeof(rmj_vk_gpu_mesh), &mesh_bytes) ||
+        !rmj_mul_size_checked((rmj_usize)p->max_textures, sizeof(rmj_vk_gpu_tex), &tex_bytes)) {
         return RMJ_ERR_CAPACITY;
     }
 
@@ -469,6 +796,14 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
         return RMJ_ERR_OUT_OF_MEMORY;
     }
     memset(p->meshes, 0, mesh_bytes);
+
+    hpd.initial_capacity = p->max_textures;
+    r = rmj_handle_pool_init(&p->tex_handles, &hpd);
+    if (!rmj_result_is_ok(r)) goto fail;
+    p->textures = (rmj_vk_gpu_tex*)rmj_alloc_aligned(
+        vk->alloc, tex_bytes, _Alignof(rmj_vk_gpu_tex), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    if (!p->textures) { rmj_handle_pool_destroy(&p->tex_handles); goto fail; }
+    memset(p->textures, 0, tex_bytes);
 
     VkCommandPoolCreateInfo cpci;
     memset(&cpci, 0, sizeof(cpci));
@@ -490,7 +825,7 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     fenci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (vkCreateFence(vk->device, &fenci, NULL, &p->submit_fence) != VK_SUCCESS) goto fail;
 
-    /* Descriptor layouts: set 0 (FrameUBO + CSM sampler2DArrayShadow), set 1 (MaterialUBO dynamic) */
+    /* Descriptor layouts: set 0 (FrameUBO + CSM), set 1 (MaterialUBO dynamic), set 2 (4 PBR samplers) */
     VkDescriptorSetLayoutBinding s0b[2];
     memset(s0b, 0, sizeof(s0b));
     s0b[0].binding = 0U;
@@ -519,14 +854,28 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     };
     if (vkCreateDescriptorSetLayout(vk->device, &dsl1, NULL, &p->set1_layout) != VK_SUCCESS) goto fail;
 
-    VkDescriptorSetLayout set_layouts[2] = { p->set0_layout, p->set1_layout };
+    VkDescriptorSetLayoutBinding s2b[4];
+    memset(s2b, 0, sizeof(s2b));
+    for (uint32_t b = 0U; b < 4U; ++b) {
+        s2b[b].binding = b;
+        s2b[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        s2b[b].descriptorCount = 1U;
+        s2b[b].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dsl2 = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 4U, .pBindings = s2b
+    };
+    if (vkCreateDescriptorSetLayout(vk->device, &dsl2, NULL, &p->set2_layout) != VK_SUCCESS) goto fail;
+
+    VkDescriptorSetLayout set_layouts[3] = { p->set0_layout, p->set1_layout, p->set2_layout };
     VkPushConstantRange pbr_pcr = {
         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
         .offset = 0U, .size = sizeof(rmj_vk_object_pc)
     };
     VkPipelineLayoutCreateInfo plci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 2U, .pSetLayouts = set_layouts,
+        .setLayoutCount = 3U, .pSetLayouts = set_layouts,
         .pushConstantRangeCount = 1U, .pPushConstantRanges = &pbr_pcr
     };
     if (vkCreatePipelineLayout(vk->device, &plci, NULL, &p->pbr_layout) != VK_SUCCESS) goto fail;
@@ -808,24 +1157,25 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
 
     VkDescriptorPoolSize pool_sizes[3] = {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5U },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1U }
     };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 2U, .poolSizeCount = 3U, .pPoolSizes = pool_sizes
+        .maxSets = 3U, .poolSizeCount = 3U, .pPoolSizes = pool_sizes
     };
     if (vkCreateDescriptorPool(vk->device, &dpci, NULL, &p->desc_pool) != VK_SUCCESS) goto fail;
 
     VkDescriptorSetAllocateInfo dsai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = p->desc_pool,
-        .descriptorSetCount = 2U, .pSetLayouts = set_layouts
+        .descriptorSetCount = 3U, .pSetLayouts = set_layouts
     };
-    VkDescriptorSet sets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkDescriptorSet sets[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
     if (vkAllocateDescriptorSets(vk->device, &dsai, sets) != VK_SUCCESS) goto fail;
     p->set0 = sets[0];
     p->set1 = sets[1];
+    p->set2_default = sets[2];
 
     VkDescriptorBufferInfo fbi = { .buffer = p->frame_ubo_buf, .offset = 0, .range = sizeof(rmj_vk_frame_ubo) };
     VkDescriptorImageInfo sii = {
@@ -843,6 +1193,41 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     vkUpdateDescriptorSets(vk->device, 2U, writes, 0U, NULL);
 
     if (!rmj_result_is_ok(ensure_mat_ubo_capacity(vk, 64U))) goto fail;
+    if (!rmj_result_is_ok(ensure_tex_desc_pool(vk, 256U))) goto fail;
+
+    /* Create 1x1 default fallback textures (white sRGB, white UNORM, flat normal UNORM) */
+    {
+        rmj_u8 px_white[4]  = { 255U, 255U, 255U, 255U };
+        rmj_u8 px_normal[4] = { 128U, 128U, 255U, 255U };
+        rmj_texture_payload t_ws = { px_white, 1U, 1U, true };
+        rmj_texture_payload t_wu = { px_white, 1U, 1U, false };
+        rmj_texture_payload t_nu = { px_normal, 1U, 1U, false };
+        if (!rmj_result_is_ok(upload_texture_internal(vk, &t_ws, &p->default_white_srgb)) ||
+            !rmj_result_is_ok(upload_texture_internal(vk, &t_wu, &p->default_white_unorm)) ||
+            !rmj_result_is_ok(upload_texture_internal(vk, &t_nu, &p->default_normal_unorm))) {
+            goto fail;
+        }
+        const rmj_vk_gpu_tex* g_ws = &p->textures[p->default_white_srgb.handle.index];
+        const rmj_vk_gpu_tex* g_wu = &p->textures[p->default_white_unorm.handle.index];
+        const rmj_vk_gpu_tex* g_nu = &p->textures[p->default_normal_unorm.handle.index];
+        VkDescriptorImageInfo dii[4] = {
+            { g_ws->sampler, g_ws->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            { g_nu->sampler, g_nu->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            { g_wu->sampler, g_wu->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+            { g_ws->sampler, g_ws->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+        };
+        VkWriteDescriptorSet dw[4];
+        memset(dw, 0, sizeof(dw));
+        for (uint32_t b = 0U; b < 4U; ++b) {
+            dw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            dw[b].dstSet = p->set2_default;
+            dw[b].dstBinding = b;
+            dw[b].descriptorCount = 1U;
+            dw[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            dw[b].pImageInfo = &dii[b];
+        }
+        vkUpdateDescriptorSets(vk->device, 4U, dw, 0U, NULL);
+    }
 
     /* Transition all CSM array layers into DEPTH_STENCIL_READ_ONLY_OPTIMAL so set0 matches even if cascade_count < 4 */
     {
@@ -1009,11 +1394,64 @@ rmj_result rmj_vk_destroy_mesh(rmj_vk_backend* vk, rmj_vk_mesh_h handle) {
     return rmj_handle_pool_free(&vk->pipe.mesh_handles, handle.handle);
 }
 
-rmj_result rmj_vk_render_offscreen(
+rmj_result rmj_vk_upload_texture(rmj_vk_backend* vk, const rmj_texture_payload* tex, rmj_vk_tex_h* out_handle) {
+    if (!vk || !vk->pipe.ready) return vk ? RMJ_ERR_INVALID_STATE : RMJ_ERR_INVALID_ARG;
+    return upload_texture_internal(vk, tex, out_handle);
+}
+
+rmj_result rmj_vk_destroy_texture(rmj_vk_backend* vk, rmj_vk_tex_h handle) {
+    if (!vk || !vk->pipe.ready) return vk ? RMJ_ERR_INVALID_STATE : RMJ_ERR_INVALID_ARG;
+    if (rmj_handle_eq(handle.handle, vk->pipe.default_white_srgb.handle) ||
+        rmj_handle_eq(handle.handle, vk->pipe.default_white_unorm.handle) ||
+        rmj_handle_eq(handle.handle, vk->pipe.default_normal_unorm.handle)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    rmj_result vr = rmj_handle_pool_validate(&vk->pipe.tex_handles, handle.handle);
+    if (!rmj_result_is_ok(vr)) return vr;
+    rmj_vk_gpu_tex* gt = &vk->pipe.textures[handle.handle.index];
+    if (!gt->active) return RMJ_ERR_STALE_HANDLE;
+
+    rmj_vk_retired_tex* rt = (rmj_vk_retired_tex*)rmj_alloc_aligned(
+        vk->alloc, sizeof(rmj_vk_retired_tex), _Alignof(rmj_vk_retired_tex),
+        RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    if (rt) {
+        *rt = (rmj_vk_retired_tex){
+            .device = vk->device, .img = gt->img, .mem = gt->mem,
+            .view = gt->view, .sampler = gt->sampler, .alloc = vk->alloc
+        };
+        if (!rmj_result_is_ok(rmj_vk_defer_retire(vk, vk->next_timeline_value, retire_gpu_tex_cb, rt, NULL))) {
+            (void)vkDeviceWaitIdle(vk->device);
+            retire_gpu_tex_cb(rt, NULL);
+        }
+    } else {
+        (void)vkDeviceWaitIdle(vk->device);
+        if (gt->sampler != VK_NULL_HANDLE) vkDestroySampler(vk->device, gt->sampler, NULL);
+        if (gt->view != VK_NULL_HANDLE) vkDestroyImageView(vk->device, gt->view, NULL);
+        if (gt->img != VK_NULL_HANDLE) vkDestroyImage(vk->device, gt->img, NULL);
+        if (gt->mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, gt->mem, NULL);
+    }
+    memset(gt, 0, sizeof(*gt));
+    return rmj_handle_pool_free(&vk->pipe.tex_handles, handle.handle);
+}
+
+static const rmj_vk_gpu_tex* resolve_tex_or_fallback(const rmj_vk_pipeline_state* p,
+                                                     rmj_vk_tex_h req,
+                                                     rmj_vk_tex_h fallback,
+                                                     bool* out_custom) {
+    if (rmj_result_is_ok(rmj_handle_pool_validate(&p->tex_handles, req.handle)) &&
+        p->textures[req.handle.index].active) {
+        if (out_custom) *out_custom = true;
+        return &p->textures[req.handle.index];
+    }
+    return &p->textures[fallback.handle.index];
+}
+
+rmj_result rmj_vk_render_offscreen_textured(
     rmj_vk_backend* vk,
     const rmj_render_snapshot* snap,
     const rmj_vk_mesh_h* draw_meshes,
     const rmj_vk_material_ubo* draw_materials,
+    const rmj_vk_material_textures* draw_textures,
     rmj_u32 draw_count,
     rmj_vec3 sun_dir,
     rmj_f32 sun_intensity,
@@ -1032,8 +1470,12 @@ rmj_result rmj_vk_render_offscreen(
 
     rmj_result r = ensure_mat_ubo_capacity(vk, draw_count ? draw_count : 1U);
     if (!rmj_result_is_ok(r)) return r;
+    if (draw_textures && draw_count > 0U) {
+        r = ensure_tex_desc_pool(vk, draw_count);
+        if (!rmj_result_is_ok(r)) return r;
+    }
 
-    /* Populate FrameUBO + MaterialUBO */
+    /* Populate FrameUBO + MaterialUBO + per-draw set2 texture descriptor sets */
     rmj_vk_frame_ubo fubo;
     memset(&fubo, 0, sizeof(fubo));
     fubo.view = snap->camera.view;
@@ -1056,6 +1498,34 @@ rmj_result rmj_vk_render_offscreen(
     for (rmj_u32 i = 0U; i < draw_count; ++i) {
         rmj_u8* dst = (rmj_u8*)p->mat_ubo_mapped + (rmj_usize)i * (rmj_usize)p->mat_stride;
         memcpy(dst, &draw_materials[i], sizeof(rmj_vk_material_ubo));
+    }
+
+    if (draw_textures) {
+        for (rmj_u32 i = 0U; i < draw_count; ++i) {
+            bool any_custom = false;
+            const rmj_vk_gpu_tex* t0 = resolve_tex_or_fallback(p, draw_textures[i].albedo,   p->default_white_srgb,   &any_custom);
+            const rmj_vk_gpu_tex* t1 = resolve_tex_or_fallback(p, draw_textures[i].normal,   p->default_normal_unorm, &any_custom);
+            const rmj_vk_gpu_tex* t2 = resolve_tex_or_fallback(p, draw_textures[i].mr,       p->default_white_unorm,  &any_custom);
+            const rmj_vk_gpu_tex* t3 = resolve_tex_or_fallback(p, draw_textures[i].emissive, p->default_white_srgb,   &any_custom);
+            if (!any_custom) continue;
+            VkDescriptorImageInfo ii[4] = {
+                { t0->sampler, t0->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                { t1->sampler, t1->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                { t2->sampler, t2->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                { t3->sampler, t3->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+            };
+            VkWriteDescriptorSet dw[4];
+            memset(dw, 0, sizeof(dw));
+            for (uint32_t b = 0U; b < 4U; ++b) {
+                dw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                dw[b].dstSet = p->tex_desc_sets[i];
+                dw[b].dstBinding = b;
+                dw[b].descriptorCount = 1U;
+                dw[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                dw[b].pImageInfo = &ii[b];
+            }
+            vkUpdateDescriptorSets(vk->device, 4U, dw, 0U, NULL);
+        }
     }
 
     VkCommandBuffer cmd = p->cmd_buf;
@@ -1133,8 +1603,18 @@ rmj_result rmj_vk_render_offscreen(
             .world = snap->draws[i].world,
             .normal_mat = snap->draws[i].normal_mat
         };
+        VkDescriptorSet s2 = p->set2_default;
+        if (draw_textures) {
+            bool any_custom = false;
+            (void)resolve_tex_or_fallback(p, draw_textures[i].albedo,   p->default_white_srgb,   &any_custom);
+            (void)resolve_tex_or_fallback(p, draw_textures[i].normal,   p->default_normal_unorm, &any_custom);
+            (void)resolve_tex_or_fallback(p, draw_textures[i].mr,       p->default_white_unorm,  &any_custom);
+            (void)resolve_tex_or_fallback(p, draw_textures[i].emissive, p->default_white_srgb,   &any_custom);
+            if (any_custom) s2 = p->tex_desc_sets[i];
+        }
         VkDeviceSize off = 0;
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 1U, 1U, &p->set1, 1U, &dyn_off);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 2U, 1U, &s2, 0U, NULL);
         vkCmdPushConstants(cmd, p->pbr_layout, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc), &pc);
         vkCmdBindVertexBuffers(cmd, 0U, 1U, &gm->vbo, &off);
         vkCmdBindIndexBuffer(cmd, gm->ibo, 0, VK_INDEX_TYPE_UINT32);
@@ -1176,4 +1656,22 @@ rmj_result rmj_vk_render_offscreen(
         memcpy(out_rgba8, p->readback_mapped, (rmj_usize)p->readback_bytes);
     }
     return RMJ_OK;
+}
+
+rmj_result rmj_vk_render_offscreen(
+    rmj_vk_backend* vk,
+    const rmj_render_snapshot* snap,
+    const rmj_vk_mesh_h* draw_meshes,
+    const rmj_vk_material_ubo* draw_materials,
+    rmj_u32 draw_count,
+    rmj_vec3 sun_dir,
+    rmj_f32 sun_intensity,
+    rmj_vec3 sun_color,
+    rmj_f32 exposure,
+    rmj_u8* out_rgba8,
+    rmj_usize out_rgba_bytes
+) {
+    return rmj_vk_render_offscreen_textured(
+        vk, snap, draw_meshes, draw_materials, NULL, draw_count,
+        sun_dir, sun_intensity, sun_color, exposure, out_rgba8, out_rgba_bytes);
 }

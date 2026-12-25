@@ -10,18 +10,26 @@ extern "C" {
 /*
  * Zero-dependency glTF 2.0 Binary (.glb) Importer (v1: first mesh primitive).
  *
- * Decodes mesh primitive attributes (POSITION, NORMAL, TEXCOORD_0, COLOR_0,
- * JOINTS_0 with indices <= 255, WEIGHTS_0, indices U8/U16/U32) and first PBR
- * metallic-roughness material factors directly into CPU rmj_mesh_payload /
- * rmj_material_payload owned by caller. Multi-mesh / node-TRS scene import
- * and >255-bone skinning are tracked for subsequent asset pipeline upgrades.
+ * Decodes mesh primitive attributes (POSITION, NORMAL, TANGENT, TEXCOORD_0/1,
+ * COLOR_0, JOINTS_0, WEIGHTS_0, indices U8/U16/U32), PBR metallic-roughness
+ * material factors, and (when built with libpng) embedded PNG images referenced
+ * by baseColorTexture, metallicRoughnessTexture, normalTexture, and
+ * emissiveTexture directly into caller-owned CPU payloads.
  * Strict bounds checks reject truncated/malformed/oversized GLB inputs safely.
  */
 
 typedef struct rmj_gltf_import_result {
-    rmj_mesh_payload mesh;
+    rmj_mesh_payload     mesh;
     rmj_material_payload material;
-    bool has_material;
+    bool                 has_material;
+    rmj_texture_payload  albedo_tex;
+    bool                 has_albedo_tex;
+    rmj_texture_payload  normal_tex;
+    bool                 has_normal_tex;
+    rmj_texture_payload  mr_tex;
+    bool                 has_mr_tex;
+    rmj_texture_payload  emissive_tex;
+    bool                 has_emissive_tex;
 } rmj_gltf_import_result;
 
 RMJ_API rmj_result rmj_gltf_import_glb_memory(
