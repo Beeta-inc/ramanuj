@@ -22,64 +22,50 @@ _Static_assert(offsetof(rmj_vk_material_ubo, normal_scale) == 44U, "normal_scale
 _Static_assert(sizeof(rmj_vk_object_pc) == 128U, "rmj_vk_object_pc exceeds minimum 128B Vulkan push constant");
 
 typedef struct rmj_vk_retired_mesh {
-    VkDevice       device;
-    VkBuffer       vbo;
-    VkDeviceMemory vbo_mem;
-    VkBuffer       ibo;
-    VkDeviceMemory ibo_mem;
-    const rmj_allocator* alloc;
+    rmj_vk_backend*  vk;
+    VkBuffer         vbo;
+    rmj_vk_mem_alloc vbo_mem;
+    VkBuffer         ibo;
+    rmj_vk_mem_alloc ibo_mem;
 } rmj_vk_retired_mesh;
 
 typedef struct rmj_vk_retired_tex {
-    VkDevice       device;
-    VkImage        img;
-    VkDeviceMemory mem;
-    VkImageView    view;
-    VkSampler      sampler;
-    const rmj_allocator* alloc;
+    rmj_vk_backend*  vk;
+    VkImage          img;
+    rmj_vk_mem_alloc mem;
+    VkImageView      view;
+    VkSampler        sampler;
 } rmj_vk_retired_tex;
 
 static void retire_gpu_mesh_cb(void* handle, void* user_data) {
     (void)user_data;
     rmj_vk_retired_mesh* rm = (rmj_vk_retired_mesh*)handle;
-    if (!rm) return;
-    if (rm->vbo != VK_NULL_HANDLE) vkDestroyBuffer(rm->device, rm->vbo, NULL);
-    if (rm->vbo_mem != VK_NULL_HANDLE) vkFreeMemory(rm->device, rm->vbo_mem, NULL);
-    if (rm->ibo != VK_NULL_HANDLE) vkDestroyBuffer(rm->device, rm->ibo, NULL);
-    if (rm->ibo_mem != VK_NULL_HANDLE) vkFreeMemory(rm->device, rm->ibo_mem, NULL);
-    rmj_free_aligned(rm->alloc, rm, sizeof(*rm), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    if (!rm || !rm->vk) return;
+    rmj_vk_backend* vk = rm->vk;
+    if (rm->vbo != VK_NULL_HANDLE) vkDestroyBuffer(vk->device, rm->vbo, NULL);
+    rmj_vk_vram_free(vk, &rm->vbo_mem);
+    if (rm->ibo != VK_NULL_HANDLE) vkDestroyBuffer(vk->device, rm->ibo, NULL);
+    rmj_vk_vram_free(vk, &rm->ibo_mem);
+    rmj_free_aligned(vk->alloc, rm, sizeof(*rm), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
 }
 
 static void retire_gpu_tex_cb(void* handle, void* user_data) {
     (void)user_data;
     rmj_vk_retired_tex* rt = (rmj_vk_retired_tex*)handle;
-    if (!rt) return;
-    if (rt->sampler != VK_NULL_HANDLE) vkDestroySampler(rt->device, rt->sampler, NULL);
-    if (rt->view != VK_NULL_HANDLE) vkDestroyImageView(rt->device, rt->view, NULL);
-    if (rt->img != VK_NULL_HANDLE) vkDestroyImage(rt->device, rt->img, NULL);
-    if (rt->mem != VK_NULL_HANDLE) vkFreeMemory(rt->device, rt->mem, NULL);
-    rmj_free_aligned(rt->alloc, rt, sizeof(*rt), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
-}
-
-static bool find_mem_type(VkPhysicalDevice pd, uint32_t type_filter,
-                          VkMemoryPropertyFlags req_flags, uint32_t* out_idx) {
-    VkPhysicalDeviceMemoryProperties mp;
-    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-    for (uint32_t i = 0U; i < mp.memoryTypeCount; ++i) {
-        if ((type_filter & (1U << i)) != 0U &&
-            (mp.memoryTypes[i].propertyFlags & req_flags) == req_flags) {
-            *out_idx = i;
-            return true;
-        }
-    }
-    return false;
+    if (!rt || !rt->vk) return;
+    rmj_vk_backend* vk = rt->vk;
+    if (rt->sampler != VK_NULL_HANDLE) vkDestroySampler(vk->device, rt->sampler, NULL);
+    if (rt->view != VK_NULL_HANDLE) vkDestroyImageView(vk->device, rt->view, NULL);
+    if (rt->img != VK_NULL_HANDLE) vkDestroyImage(vk->device, rt->img, NULL);
+    rmj_vk_vram_free(vk, &rt->mem);
+    rmj_free_aligned(vk->alloc, rt, sizeof(*rt), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
 }
 
 static rmj_result create_buffer(rmj_vk_backend* vk, VkDeviceSize size, VkBufferUsageFlags usage,
                                 VkMemoryPropertyFlags mem_flags, VkBuffer* out_buf,
-                                VkDeviceMemory* out_mem) {
+                                rmj_vk_mem_alloc* out_mem) {
     *out_buf = VK_NULL_HANDLE;
-    *out_mem = VK_NULL_HANDLE;
+    memset(out_mem, 0, sizeof(*out_mem));
     VkBufferCreateInfo bci;
     memset(&bci, 0, sizeof(bci));
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -92,37 +78,34 @@ static rmj_result create_buffer(rmj_vk_backend* vk, VkDeviceSize size, VkBufferU
     }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(vk->device, *out_buf, &req);
-    uint32_t mt = 0U;
-    if (!find_mem_type(vk->phys_device, req.memoryTypeBits, mem_flags, &mt)) {
+    rmj_result r = rmj_vk_vram_alloc(vk, &req, mem_flags, RMJ_VK_MEM_CLASS_BUFFER, false, out_mem);
+    if (!rmj_result_is_ok(r)) {
         vkDestroyBuffer(vk->device, *out_buf, NULL);
         *out_buf = VK_NULL_HANDLE;
-        return RMJ_ERR_NOT_FOUND;
+        return r;
     }
-    VkMemoryAllocateInfo mai;
-    memset(&mai, 0, sizeof(mai));
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mt;
-    if (vkAllocateMemory(vk->device, &mai, NULL, out_mem) != VK_SUCCESS) {
+    if (vkBindBufferMemory(vk->device, *out_buf, out_mem->memory, out_mem->offset) != VK_SUCCESS) {
+        rmj_vk_vram_free(vk, out_mem);
         vkDestroyBuffer(vk->device, *out_buf, NULL);
         *out_buf = VK_NULL_HANDLE;
-        return RMJ_ERR_OUT_OF_MEMORY;
-    }
-    if (vkBindBufferMemory(vk->device, *out_buf, *out_mem, 0) != VK_SUCCESS) {
-        vkFreeMemory(vk->device, *out_mem, NULL);
-        vkDestroyBuffer(vk->device, *out_buf, NULL);
-        *out_buf = VK_NULL_HANDLE;
-        *out_mem = VK_NULL_HANDLE;
         return RMJ_ERR_INTERNAL;
     }
     return RMJ_OK;
 }
 
+static void destroy_buffer(rmj_vk_backend* vk, VkBuffer* buf, rmj_vk_mem_alloc* mem) {
+    if (*buf != VK_NULL_HANDLE) {
+        vkDestroyBuffer(vk->device, *buf, NULL);
+        *buf = VK_NULL_HANDLE;
+    }
+    rmj_vk_vram_free(vk, mem);
+}
+
 static rmj_result create_image_2d(rmj_vk_backend* vk, uint32_t w, uint32_t h, uint32_t layers,
-                                  VkFormat fmt, VkImageUsageFlags usage, VkImage* out_img,
-                                  VkDeviceMemory* out_mem) {
+                                  uint32_t mip_levels, VkFormat fmt, VkImageUsageFlags usage,
+                                  VkImage* out_img, rmj_vk_mem_alloc* out_mem) {
     *out_img = VK_NULL_HANDLE;
-    *out_mem = VK_NULL_HANDLE;
+    memset(out_mem, 0, sizeof(*out_mem));
     VkImageCreateInfo ici;
     memset(&ici, 0, sizeof(ici));
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -131,7 +114,7 @@ static rmj_result create_image_2d(rmj_vk_backend* vk, uint32_t w, uint32_t h, ui
     ici.extent.width = w;
     ici.extent.height = h;
     ici.extent.depth = 1U;
-    ici.mipLevels = 1U;
+    ici.mipLevels = mip_levels;
     ici.arrayLayers = layers;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -143,30 +126,28 @@ static rmj_result create_image_2d(rmj_vk_backend* vk, uint32_t w, uint32_t h, ui
     }
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(vk->device, *out_img, &req);
-    uint32_t mt = 0U;
-    if (!find_mem_type(vk->phys_device, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &mt)) {
+    rmj_result r = rmj_vk_vram_alloc(vk, &req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                     RMJ_VK_MEM_CLASS_IMAGE_OPTIMAL, false, out_mem);
+    if (!rmj_result_is_ok(r)) {
         vkDestroyImage(vk->device, *out_img, NULL);
         *out_img = VK_NULL_HANDLE;
-        return RMJ_ERR_NOT_FOUND;
+        return r;
     }
-    VkMemoryAllocateInfo mai;
-    memset(&mai, 0, sizeof(mai));
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = mt;
-    if (vkAllocateMemory(vk->device, &mai, NULL, out_mem) != VK_SUCCESS) {
+    if (vkBindImageMemory(vk->device, *out_img, out_mem->memory, out_mem->offset) != VK_SUCCESS) {
+        rmj_vk_vram_free(vk, out_mem);
         vkDestroyImage(vk->device, *out_img, NULL);
         *out_img = VK_NULL_HANDLE;
-        return RMJ_ERR_OUT_OF_MEMORY;
-    }
-    if (vkBindImageMemory(vk->device, *out_img, *out_mem, 0) != VK_SUCCESS) {
-        vkFreeMemory(vk->device, *out_mem, NULL);
-        vkDestroyImage(vk->device, *out_img, NULL);
-        *out_img = VK_NULL_HANDLE;
-        *out_mem = VK_NULL_HANDLE;
         return RMJ_ERR_INTERNAL;
     }
     return RMJ_OK;
+}
+
+static void destroy_image(rmj_vk_backend* vk, VkImage* img, rmj_vk_mem_alloc* mem) {
+    if (*img != VK_NULL_HANDLE) {
+        vkDestroyImage(vk->device, *img, NULL);
+        *img = VK_NULL_HANDLE;
+    }
+    rmj_vk_vram_free(vk, mem);
 }
 
 static rmj_result create_shader_module(rmj_vk_backend* vk, const void* code, rmj_usize size,
@@ -185,7 +166,24 @@ static rmj_result create_shader_module(rmj_vk_backend* vk, const void* code, rmj
         ? RMJ_OK : RMJ_ERR_CORRUPT_DATA;
 }
 
-static rmj_result submit_and_wait(rmj_vk_backend* vk, VkCommandBuffer cmd) {
+static rmj_result wait_timeline_value(rmj_vk_backend* vk, rmj_u64 val) {
+    if (val == 0ULL) return RMJ_OK;
+    if (vk->timeline_sem != VK_NULL_HANDLE) {
+        uint64_t uv = (uint64_t)val;
+        VkSemaphoreWaitInfo wi;
+        memset(&wi, 0, sizeof(wi));
+        wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wi.semaphoreCount = 1U;
+        wi.pSemaphores = &vk->timeline_sem;
+        wi.pValues = &uv;
+        return (vkWaitSemaphores(vk->device, &wi, UINT64_MAX) == VK_SUCCESS)
+            ? RMJ_OK : RMJ_ERR_INTERNAL;
+    }
+    return RMJ_OK;
+}
+
+static rmj_result submit_cmd(rmj_vk_backend* vk, VkCommandBuffer cmd, VkFence fallback_fence,
+                             bool wait_now, rmj_u64* out_signal) {
     VkSubmitInfo si;
     memset(&si, 0, sizeof(si));
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -206,9 +204,9 @@ static rmj_result submit_and_wait(rmj_vk_backend* vk, VkCommandBuffer cmd) {
     }
 
     VkFence fence_to_signal = VK_NULL_HANDLE;
-    if (vk->timeline_sem == VK_NULL_HANDLE && vk->pipe.submit_fence != VK_NULL_HANDLE) {
-        (void)vkResetFences(vk->device, 1U, &vk->pipe.submit_fence);
-        fence_to_signal = vk->pipe.submit_fence;
+    if (vk->timeline_sem == VK_NULL_HANDLE && fallback_fence != VK_NULL_HANDLE) {
+        (void)vkResetFences(vk->device, 1U, &fallback_fence);
+        fence_to_signal = fallback_fence;
     }
     VkResult vr = vkQueueSubmit(vk->graphics_queue, 1U, &si, fence_to_signal);
     if (vr != VK_SUCCESS) {
@@ -217,20 +215,47 @@ static rmj_result submit_and_wait(rmj_vk_backend* vk, VkCommandBuffer cmd) {
     }
     if (vk->timeline_sem != VK_NULL_HANDLE) {
         vk->next_timeline_value = sig_val;
-        VkSemaphoreWaitInfo wi;
-        memset(&wi, 0, sizeof(wi));
-        wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-        wi.semaphoreCount = 1U;
-        wi.pSemaphores = &vk->timeline_sem;
-        wi.pValues = &sig_val;
-        vr = vkWaitSemaphores(vk->device, &wi, UINT64_MAX);
-        if (vr != VK_SUCCESS) return RMJ_ERR_INTERNAL;
+        if (out_signal) *out_signal = (rmj_u64)sig_val;
+        if (wait_now) {
+            rmj_result wr = wait_timeline_value(vk, (rmj_u64)sig_val);
+            if (!rmj_result_is_ok(wr)) return wr;
+        }
     } else if (fence_to_signal != VK_NULL_HANDLE) {
         vk->next_timeline_value++;
-        vr = vkWaitForFences(vk->device, 1U, &fence_to_signal, VK_TRUE, UINT64_MAX);
-        if (vr != VK_SUCCESS) return RMJ_ERR_INTERNAL;
+        if (out_signal) *out_signal = vk->next_timeline_value;
+        if (wait_now) {
+            vr = vkWaitForFences(vk->device, 1U, &fence_to_signal, VK_TRUE, UINT64_MAX);
+            if (vr != VK_SUCCESS) return RMJ_ERR_INTERNAL;
+        }
     }
     (void)rmj_vk_collect_retired(vk, rmj_vk_completed_timeline_value(vk));
+    return RMJ_OK;
+}
+
+static rmj_result wait_frame_slot(rmj_vk_backend* vk, rmj_vk_frame_slot* slot) {
+    if (!slot->submitted_once) return RMJ_OK;
+    if (vk->timeline_sem != VK_NULL_HANDLE) {
+        return wait_timeline_value(vk, slot->signal_value);
+    }
+    if (slot->submit_fence != VK_NULL_HANDLE) {
+        return (vkWaitForFences(vk->device, 1U, &slot->submit_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS)
+            ? RMJ_OK : RMJ_ERR_INTERNAL;
+    }
+    return RMJ_OK;
+}
+
+static void destroy_frame_readback(rmj_vk_backend* vk, rmj_vk_frame_slot* slot) {
+    destroy_buffer(vk, &slot->readback_buf, &slot->readback_mem);
+    slot->readback_bytes = 0U;
+}
+
+static rmj_result create_frame_readback(rmj_vk_backend* vk, rmj_vk_frame_slot* slot, rmj_usize rb_bytes) {
+    destroy_frame_readback(vk, slot);
+    rmj_result r = create_buffer(vk, (VkDeviceSize)rb_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 &slot->readback_buf, &slot->readback_mem);
+    if (!rmj_result_is_ok(r)) return r;
+    slot->readback_bytes = (VkDeviceSize)rb_bytes;
     return RMJ_OK;
 }
 
@@ -238,31 +263,24 @@ static void destroy_offscreen_targets(rmj_vk_backend* vk) {
     rmj_vk_pipeline_state* p = &vk->pipe;
     if (p->main_fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(vk->device, p->main_fb, NULL); p->main_fb = VK_NULL_HANDLE; }
     if (p->color_view != VK_NULL_HANDLE) { vkDestroyImageView(vk->device, p->color_view, NULL); p->color_view = VK_NULL_HANDLE; }
-    if (p->color_img != VK_NULL_HANDLE) { vkDestroyImage(vk->device, p->color_img, NULL); p->color_img = VK_NULL_HANDLE; }
-    if (p->color_mem != VK_NULL_HANDLE) { vkFreeMemory(vk->device, p->color_mem, NULL); p->color_mem = VK_NULL_HANDLE; }
+    destroy_image(vk, &p->color_img, &p->color_mem);
     if (p->depth_view != VK_NULL_HANDLE) { vkDestroyImageView(vk->device, p->depth_view, NULL); p->depth_view = VK_NULL_HANDLE; }
-    if (p->depth_img != VK_NULL_HANDLE) { vkDestroyImage(vk->device, p->depth_img, NULL); p->depth_img = VK_NULL_HANDLE; }
-    if (p->depth_mem != VK_NULL_HANDLE) { vkFreeMemory(vk->device, p->depth_mem, NULL); p->depth_mem = VK_NULL_HANDLE; }
-    if (p->readback_buf != VK_NULL_HANDLE) {
-        if (p->readback_mapped) vkUnmapMemory(vk->device, p->readback_mem);
-        vkDestroyBuffer(vk->device, p->readback_buf, NULL);
-        p->readback_buf = VK_NULL_HANDLE;
-        p->readback_mapped = NULL;
+    destroy_image(vk, &p->depth_img, &p->depth_mem);
+    for (rmj_u32 f = 0U; f < vk->frames_in_flight; ++f) {
+        destroy_frame_readback(vk, &p->frames[f]);
     }
-    if (p->readback_mem != VK_NULL_HANDLE) { vkFreeMemory(vk->device, p->readback_mem, NULL); p->readback_mem = VK_NULL_HANDLE; }
-    p->readback_bytes = 0U;
 }
 
 static rmj_result create_offscreen_targets(rmj_vk_backend* vk, rmj_u32 w, rmj_u32 h) {
     rmj_vk_pipeline_state* p = &vk->pipe;
     rmj_result r = create_image_2d(
-        vk, w, h, 1U, VK_FORMAT_R8G8B8A8_UNORM,
+        vk, w, h, 1U, 1U, VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
         &p->color_img, &p->color_mem);
     if (!rmj_result_is_ok(r)) return r;
 
     r = create_image_2d(
-        vk, w, h, 1U, VK_FORMAT_D32_SFLOAT,
+        vk, w, h, 1U, 1U, VK_FORMAT_D32_SFLOAT,
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
         &p->depth_img, &p->depth_mem);
     if (!rmj_result_is_ok(r)) { destroy_offscreen_targets(vk); return r; }
@@ -309,26 +327,21 @@ static rmj_result create_offscreen_targets(rmj_vk_backend* vk, rmj_u32 w, rmj_u3
         destroy_offscreen_targets(vk);
         return RMJ_ERR_CAPACITY;
     }
-    r = create_buffer(vk, (VkDeviceSize)rb_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      &p->readback_buf, &p->readback_mem);
-    if (!rmj_result_is_ok(r)) { destroy_offscreen_targets(vk); return r; }
-    if (vkMapMemory(vk->device, p->readback_mem, 0, (VkDeviceSize)rb_bytes, 0, &p->readback_mapped) != VK_SUCCESS) {
-        destroy_offscreen_targets(vk);
-        return RMJ_ERR_INTERNAL;
+    for (rmj_u32 f = 0U; f < vk->frames_in_flight; ++f) {
+        r = create_frame_readback(vk, &p->frames[f], rb_bytes);
+        if (!rmj_result_is_ok(r)) { destroy_offscreen_targets(vk); return r; }
     }
-    p->readback_bytes = (VkDeviceSize)rb_bytes;
     p->width = w;
     p->height = h;
     return RMJ_OK;
 }
 
-static rmj_result ensure_mat_ubo_capacity(rmj_vk_backend* vk, rmj_u32 need_slots) {
+static rmj_result ensure_slot_mat_ubo_capacity(rmj_vk_backend* vk, rmj_vk_frame_slot* slot, rmj_u32 need_slots) {
     rmj_vk_pipeline_state* p = &vk->pipe;
     if (need_slots == 0U) need_slots = 1U;
-    if (need_slots <= p->mat_ubo_cap_slots) return RMJ_OK;
+    if (need_slots <= slot->mat_ubo_cap_slots) return RMJ_OK;
 
-    rmj_u32 ncap = p->mat_ubo_cap_slots ? p->mat_ubo_cap_slots : 64U;
+    rmj_u32 ncap = slot->mat_ubo_cap_slots ? slot->mat_ubo_cap_slots : 64U;
     while (ncap < need_slots) {
         if (ncap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
         ncap *= 2U;
@@ -338,39 +351,24 @@ static rmj_result ensure_mat_ubo_capacity(rmj_vk_backend* vk, rmj_u32 need_slots
         nbytes_sz > (rmj_usize)UINT32_MAX) {
         return RMJ_ERR_CAPACITY;
     }
-    VkDeviceSize nbytes = (VkDeviceSize)nbytes_sz;
+
     VkBuffer nbuf = VK_NULL_HANDLE;
-    VkDeviceMemory nmem = VK_NULL_HANDLE;
-    void* nmapped = NULL;
-    rmj_result r = create_buffer(vk, nbytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+    rmj_vk_mem_alloc nmem;
+    rmj_result r = create_buffer(vk, (VkDeviceSize)nbytes_sz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                  &nbuf, &nmem);
     if (!rmj_result_is_ok(r)) return r;
-    if (vkMapMemory(vk->device, nmem, 0, nbytes, 0, &nmapped) != VK_SUCCESS) {
-        vkFreeMemory(vk->device, nmem, NULL);
-        vkDestroyBuffer(vk->device, nbuf, NULL);
-        return RMJ_ERR_INTERNAL;
-    }
 
-    if (p->mat_ubo_buf != VK_NULL_HANDLE) {
-        if (p->mat_ubo_mapped) vkUnmapMemory(vk->device, p->mat_ubo_mem);
-        vkDestroyBuffer(vk->device, p->mat_ubo_buf, NULL);
-        vkFreeMemory(vk->device, p->mat_ubo_mem, NULL);
-    }
-    p->mat_ubo_buf = nbuf;
-    p->mat_ubo_mem = nmem;
-    p->mat_ubo_mapped = nmapped;
-    p->mat_ubo_cap_slots = ncap;
+    destroy_buffer(vk, &slot->mat_ubo_buf, &slot->mat_ubo_mem);
+    slot->mat_ubo_buf = nbuf;
+    slot->mat_ubo_mem = nmem;
+    slot->mat_ubo_cap_slots = ncap;
 
-    VkDescriptorBufferInfo dbi;
-    memset(&dbi, 0, sizeof(dbi));
-    dbi.buffer = p->mat_ubo_buf;
-    dbi.offset = 0;
-    dbi.range = sizeof(rmj_vk_material_ubo);
+    VkDescriptorBufferInfo dbi = { slot->mat_ubo_buf, 0, sizeof(rmj_vk_material_ubo) };
     VkWriteDescriptorSet wds;
     memset(&wds, 0, sizeof(wds));
     wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    wds.dstSet = p->set1;
+    wds.dstSet = slot->set1;
     wds.dstBinding = 0U;
     wds.descriptorCount = 1U;
     wds.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
@@ -379,21 +377,20 @@ static rmj_result ensure_mat_ubo_capacity(rmj_vk_backend* vk, rmj_u32 need_slots
     return RMJ_OK;
 }
 
-static rmj_result ensure_tex_desc_pool(rmj_vk_backend* vk, rmj_u32 need_sets) {
+static rmj_result ensure_slot_tex_desc_pool(rmj_vk_backend* vk, rmj_vk_frame_slot* slot, rmj_u32 need_sets) {
     rmj_vk_pipeline_state* p = &vk->pipe;
-    if (need_sets == 0U) return RMJ_OK;
-    if (need_sets <= p->tex_desc_cap) return RMJ_OK;
+    if (need_sets == 0U || need_sets <= slot->tex_desc_cap) return RMJ_OK;
 
-    rmj_u32 ncap = p->tex_desc_cap ? p->tex_desc_cap : 256U;
+    rmj_u32 ncap = slot->tex_desc_cap ? slot->tex_desc_cap : 64U;
     while (ncap < need_sets) {
         if (ncap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
         ncap *= 2U;
     }
     rmj_usize set_bytes = 0U;
-    if (!rmj_mul_size_checked((rmj_usize)ncap, sizeof(VkDescriptorSet), &set_bytes)) {
+    if (!rmj_mul_size_checked((rmj_usize)ncap, sizeof(VkDescriptorSet), &set_bytes) ||
+        ncap > UINT32_MAX / 4U) {
         return RMJ_ERR_CAPACITY;
     }
-    if (ncap > UINT32_MAX / 4U) return RMJ_ERR_CAPACITY;
 
     VkDescriptorPoolSize psz = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ncap * 4U };
     VkDescriptorPoolCreateInfo dpci = {
@@ -406,15 +403,12 @@ static rmj_result ensure_tex_desc_pool(rmj_vk_backend* vk, rmj_u32 need_sets) {
     }
     VkDescriptorSet* nsets = (VkDescriptorSet*)rmj_alloc_aligned(
         vk->alloc, set_bytes, _Alignof(VkDescriptorSet), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
-    if (!nsets) {
-        vkDestroyDescriptorPool(vk->device, npool, NULL);
-        return RMJ_ERR_OUT_OF_MEMORY;
-    }
     VkDescriptorSetLayout* layouts = (VkDescriptorSetLayout*)rmj_alloc_aligned(
         vk->alloc, sizeof(VkDescriptorSetLayout) * (rmj_usize)ncap,
         _Alignof(VkDescriptorSetLayout), RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
-    if (!layouts) {
-        rmj_free_aligned(vk->alloc, nsets, set_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    if (!nsets || !layouts) {
+        if (nsets) rmj_free_aligned(vk->alloc, nsets, set_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        if (layouts) rmj_free_aligned(vk->alloc, layouts, sizeof(VkDescriptorSetLayout) * (rmj_usize)ncap, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
         vkDestroyDescriptorPool(vk->device, npool, NULL);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
@@ -432,15 +426,15 @@ static rmj_result ensure_tex_desc_pool(rmj_vk_backend* vk, rmj_u32 need_sets) {
         return RMJ_ERR_INTERNAL;
     }
 
-    if (p->tex_desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(vk->device, p->tex_desc_pool, NULL);
-    if (p->tex_desc_sets) {
-        rmj_free_aligned(vk->alloc, p->tex_desc_sets,
-                         sizeof(VkDescriptorSet) * (rmj_usize)p->tex_desc_cap,
+    if (slot->tex_desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(vk->device, slot->tex_desc_pool, NULL);
+    if (slot->tex_desc_sets) {
+        rmj_free_aligned(vk->alloc, slot->tex_desc_sets,
+                         sizeof(VkDescriptorSet) * (rmj_usize)slot->tex_desc_cap,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
     }
-    p->tex_desc_pool = npool;
-    p->tex_desc_sets = nsets;
-    p->tex_desc_cap = ncap;
+    slot->tex_desc_pool = npool;
+    slot->tex_desc_sets = nsets;
+    slot->tex_desc_cap = ncap;
     return RMJ_OK;
 }
 
@@ -487,55 +481,27 @@ static rmj_result upload_texture_internal(rmj_vk_backend* vk, const rmj_texture_
     }
 
     VkBuffer stg = VK_NULL_HANDLE;
-    VkDeviceMemory stg_mem = VK_NULL_HANDLE;
+    rmj_vk_mem_alloc stg_mem;
+    memset(&stg_mem, 0, sizeof(stg_mem));
     VkImage img = VK_NULL_HANDLE;
-    VkDeviceMemory img_mem = VK_NULL_HANDLE;
+    rmj_vk_mem_alloc img_mem;
+    memset(&img_mem, 0, sizeof(img_mem));
     VkImageView view = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
-    void* ptr = NULL;
 
     r = create_buffer(vk, (VkDeviceSize)px_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                       &stg, &stg_mem);
     if (!rmj_result_is_ok(r)) goto tex_cleanup;
-    if (vkMapMemory(vk->device, stg_mem, 0, (VkDeviceSize)px_bytes, 0, &ptr) != VK_SUCCESS) {
-        r = RMJ_ERR_INTERNAL; goto tex_cleanup;
-    }
-    memcpy(ptr, tex->pixels, px_bytes);
-    vkUnmapMemory(vk->device, stg_mem);
+    memcpy(stg_mem.mapped, tex->pixels, px_bytes);
 
-    VkImageCreateInfo ici;
-    memset(&ici, 0, sizeof(ici));
-    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
-    ici.format = fmt;
-    ici.extent.width = tex->width;
-    ici.extent.height = tex->height;
-    ici.extent.depth = 1U;
-    ici.mipLevels = mip_levels;
-    ici.arrayLayers = 1U;
-    ici.samples = VK_SAMPLE_COUNT_1_BIT;
-    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                (mip_levels > 1U ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0U);
-    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(vk->device, &ici, NULL, &img) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto tex_cleanup; }
+    r = create_image_2d(vk, tex->width, tex->height, 1U, mip_levels, fmt,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                        (mip_levels > 1U ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0U),
+                        &img, &img_mem);
+    if (!rmj_result_is_ok(r)) goto tex_cleanup;
 
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(vk->device, img, &req);
-    uint32_t mt = 0U;
-    if (!find_mem_type(vk->phys_device, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &mt)) {
-        r = RMJ_ERR_NOT_FOUND; goto tex_cleanup;
-    }
-    VkMemoryAllocateInfo mai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = req.size, .memoryTypeIndex = mt
-    };
-    if (vkAllocateMemory(vk->device, &mai, NULL, &img_mem) != VK_SUCCESS) { r = RMJ_ERR_OUT_OF_MEMORY; goto tex_cleanup; }
-    if (vkBindImageMemory(vk->device, img, img_mem, 0) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto tex_cleanup; }
-
-    VkCommandBuffer cmd = p->cmd_buf;
+    VkCommandBuffer cmd = p->upload_cmd_buf;
     (void)vkResetCommandBuffer(cmd, 0U);
     VkCommandBufferBeginInfo cbi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -612,10 +578,9 @@ static rmj_result upload_texture_internal(rmj_vk_backend* vk, const rmj_texture_
                          0U, 0U, NULL, 0U, NULL, 1U, &bar);
 
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto tex_cleanup; }
-    r = submit_and_wait(vk, cmd);
+    r = submit_cmd(vk, cmd, p->upload_fence, true, NULL);
     if (!rmj_result_is_ok(r)) goto tex_cleanup;
-    vkDestroyBuffer(vk->device, stg, NULL); stg = VK_NULL_HANDLE;
-    vkFreeMemory(vk->device, stg_mem, NULL); stg_mem = VK_NULL_HANDLE;
+    destroy_buffer(vk, &stg, &stg_mem);
 
     VkImageViewCreateInfo ivci;
     memset(&ivci, 0, sizeof(ivci));
@@ -650,12 +615,10 @@ static rmj_result upload_texture_internal(rmj_vk_backend* vk, const rmj_texture_
     return RMJ_OK;
 
 tex_cleanup:
-    if (stg) vkDestroyBuffer(vk->device, stg, NULL);
-    if (stg_mem) vkFreeMemory(vk->device, stg_mem, NULL);
-    if (sampler) vkDestroySampler(vk->device, sampler, NULL);
-    if (view) vkDestroyImageView(vk->device, view, NULL);
-    if (img) vkDestroyImage(vk->device, img, NULL);
-    if (img_mem) vkFreeMemory(vk->device, img_mem, NULL);
+    destroy_buffer(vk, &stg, &stg_mem);
+    if (sampler != VK_NULL_HANDLE) vkDestroySampler(vk->device, sampler, NULL);
+    if (view != VK_NULL_HANDLE) vkDestroyImageView(vk->device, view, NULL);
+    destroy_image(vk, &img, &img_mem);
     (void)rmj_handle_pool_free(&p->tex_handles, h);
     return r;
 }
@@ -667,10 +630,8 @@ void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk) {
     if (p->meshes) {
         for (rmj_u32 i = 0U; i < p->max_meshes; ++i) {
             if (!p->meshes[i].active) continue;
-            if (p->meshes[i].vbo != VK_NULL_HANDLE) vkDestroyBuffer(vk->device, p->meshes[i].vbo, NULL);
-            if (p->meshes[i].vbo_mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, p->meshes[i].vbo_mem, NULL);
-            if (p->meshes[i].ibo != VK_NULL_HANDLE) vkDestroyBuffer(vk->device, p->meshes[i].ibo, NULL);
-            if (p->meshes[i].ibo_mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, p->meshes[i].ibo_mem, NULL);
+            destroy_buffer(vk, &p->meshes[i].vbo, &p->meshes[i].vbo_mem);
+            destroy_buffer(vk, &p->meshes[i].ibo, &p->meshes[i].ibo_mem);
         }
         rmj_free_aligned(vk->alloc, p->meshes, sizeof(rmj_vk_gpu_mesh) * (rmj_usize)p->max_meshes,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
@@ -683,8 +644,7 @@ void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk) {
             if (!p->textures[i].active) continue;
             if (p->textures[i].sampler != VK_NULL_HANDLE) vkDestroySampler(vk->device, p->textures[i].sampler, NULL);
             if (p->textures[i].view != VK_NULL_HANDLE) vkDestroyImageView(vk->device, p->textures[i].view, NULL);
-            if (p->textures[i].img != VK_NULL_HANDLE) vkDestroyImage(vk->device, p->textures[i].img, NULL);
-            if (p->textures[i].mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, p->textures[i].mem, NULL);
+            destroy_image(vk, &p->textures[i].img, &p->textures[i].mem);
         }
         rmj_free_aligned(vk->alloc, p->textures, sizeof(rmj_vk_gpu_tex) * (rmj_usize)p->max_textures,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
@@ -692,27 +652,22 @@ void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk) {
         rmj_handle_pool_destroy(&p->tex_handles);
     }
 
-    if (p->tex_desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(vk->device, p->tex_desc_pool, NULL);
-    if (p->tex_desc_sets) {
-        rmj_free_aligned(vk->alloc, p->tex_desc_sets,
-                         sizeof(VkDescriptorSet) * (rmj_usize)p->tex_desc_cap,
-                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
-        p->tex_desc_sets = NULL;
-    }
-
     destroy_offscreen_targets(vk);
 
-    if (p->frame_ubo_buf != VK_NULL_HANDLE) {
-        if (p->frame_ubo_mapped) vkUnmapMemory(vk->device, p->frame_ubo_mem);
-        vkDestroyBuffer(vk->device, p->frame_ubo_buf, NULL);
+    for (rmj_u32 f = 0U; f < RMJ_VK_MAX_FRAMES; ++f) {
+        rmj_vk_frame_slot* fs = &p->frames[f];
+        if (fs->tex_desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(vk->device, fs->tex_desc_pool, NULL);
+        if (fs->tex_desc_sets) {
+            rmj_free_aligned(vk->alloc, fs->tex_desc_sets,
+                             sizeof(VkDescriptorSet) * (rmj_usize)fs->tex_desc_cap,
+                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        }
+        destroy_buffer(vk, &fs->frame_ubo_buf, &fs->frame_ubo_mem);
+        destroy_buffer(vk, &fs->mat_ubo_buf, &fs->mat_ubo_mem);
+        destroy_frame_readback(vk, fs);
+        if (fs->submit_fence != VK_NULL_HANDLE) vkDestroyFence(vk->device, fs->submit_fence, NULL);
+        if (fs->cmd_pool != VK_NULL_HANDLE) vkDestroyCommandPool(vk->device, fs->cmd_pool, NULL);
     }
-    if (p->frame_ubo_mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, p->frame_ubo_mem, NULL);
-
-    if (p->mat_ubo_buf != VK_NULL_HANDLE) {
-        if (p->mat_ubo_mapped) vkUnmapMemory(vk->device, p->mat_ubo_mem);
-        vkDestroyBuffer(vk->device, p->mat_ubo_buf, NULL);
-    }
-    if (p->mat_ubo_mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, p->mat_ubo_mem, NULL);
 
     for (rmj_u32 c = 0U; c < RMJ_RENDER_MAX_CSM_CASCADES; ++c) {
         if (p->shadow_fbs[c] != VK_NULL_HANDLE) vkDestroyFramebuffer(vk->device, p->shadow_fbs[c], NULL);
@@ -720,8 +675,7 @@ void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk) {
     }
     if (p->shadow_sampler != VK_NULL_HANDLE) vkDestroySampler(vk->device, p->shadow_sampler, NULL);
     if (p->shadow_array_view != VK_NULL_HANDLE) vkDestroyImageView(vk->device, p->shadow_array_view, NULL);
-    if (p->shadow_img != VK_NULL_HANDLE) vkDestroyImage(vk->device, p->shadow_img, NULL);
-    if (p->shadow_mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, p->shadow_mem, NULL);
+    destroy_image(vk, &p->shadow_img, &p->shadow_mem);
 
     if (p->pbr_pipe != VK_NULL_HANDLE) vkDestroyPipeline(vk->device, p->pbr_pipe, NULL);
     if (p->shadow_pipe != VK_NULL_HANDLE) vkDestroyPipeline(vk->device, p->shadow_pipe, NULL);
@@ -733,8 +687,8 @@ void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk) {
     if (p->set2_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(vk->device, p->set2_layout, NULL);
     if (p->set1_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(vk->device, p->set1_layout, NULL);
     if (p->set0_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(vk->device, p->set0_layout, NULL);
-    if (p->submit_fence != VK_NULL_HANDLE) vkDestroyFence(vk->device, p->submit_fence, NULL);
-    if (p->cmd_pool != VK_NULL_HANDLE) vkDestroyCommandPool(vk->device, p->cmd_pool, NULL);
+    if (p->upload_fence != VK_NULL_HANDLE) vkDestroyFence(vk->device, p->upload_fence, NULL);
+    if (p->upload_cmd_pool != VK_NULL_HANDLE) vkDestroyCommandPool(vk->device, p->upload_cmd_pool, NULL);
     memset(p, 0, sizeof(*p));
 }
 
@@ -791,8 +745,7 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     rmj_result r = rmj_handle_pool_init(&p->mesh_handles, &hpd);
     if (!rmj_result_is_ok(r)) return r;
     p->meshes = (rmj_vk_gpu_mesh*)rmj_alloc_aligned(
-        vk->alloc, mesh_bytes,
-        _Alignof(rmj_vk_gpu_mesh), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        vk->alloc, mesh_bytes, _Alignof(rmj_vk_gpu_mesh), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
     if (!p->meshes) {
         rmj_handle_pool_destroy(&p->mesh_handles);
         return RMJ_ERR_OUT_OF_MEMORY;
@@ -807,25 +760,30 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     if (!p->textures) { rmj_handle_pool_destroy(&p->tex_handles); goto fail; }
     memset(p->textures, 0, tex_bytes);
 
-    VkCommandPoolCreateInfo cpci;
-    memset(&cpci, 0, sizeof(cpci));
-    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    cpci.queueFamilyIndex = vk->graphics_family;
-    if (vkCreateCommandPool(vk->device, &cpci, NULL, &p->cmd_pool) != VK_SUCCESS) goto fail;
+    /* Upload command pool/buffer/fence */
+    VkCommandPoolCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = vk->graphics_family
+    };
+    if (vkCreateCommandPool(vk->device, &cpci, NULL, &p->upload_cmd_pool) != VK_SUCCESS) goto fail;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = p->upload_cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1U
+    };
+    if (vkAllocateCommandBuffers(vk->device, &cbai, &p->upload_cmd_buf) != VK_SUCCESS) goto fail;
+    VkFenceCreateInfo fenci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (vkCreateFence(vk->device, &fenci, NULL, &p->upload_fence) != VK_SUCCESS) goto fail;
 
-    VkCommandBufferAllocateInfo cbai;
-    memset(&cbai, 0, sizeof(cbai));
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = p->cmd_pool;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1U;
-    if (vkAllocateCommandBuffers(vk->device, &cbai, &p->cmd_buf) != VK_SUCCESS) goto fail;
-
-    VkFenceCreateInfo fenci;
-    memset(&fenci, 0, sizeof(fenci));
-    fenci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    if (vkCreateFence(vk->device, &fenci, NULL, &p->submit_fence) != VK_SUCCESS) goto fail;
+    /* Per-frame command pools, command buffers, and fallback fences */
+    for (rmj_u32 f = 0U; f < vk->frames_in_flight; ++f) {
+        if (vkCreateCommandPool(vk->device, &cpci, NULL, &p->frames[f].cmd_pool) != VK_SUCCESS) goto fail;
+        cbai.commandPool = p->frames[f].cmd_pool;
+        if (vkAllocateCommandBuffers(vk->device, &cbai, &p->frames[f].cmd_buf) != VK_SUCCESS) goto fail;
+        if (vkCreateFence(vk->device, &fenci, NULL, &p->frames[f].submit_fence) != VK_SUCCESS) goto fail;
+    }
 
     /* Descriptor layouts: set 0 (FrameUBO + CSM), set 1 (MaterialUBO dynamic), set 2 (4 PBR samplers) */
     VkDescriptorSetLayoutBinding s0b[2];
@@ -892,7 +850,7 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     };
     if (vkCreatePipelineLayout(vk->device, &sh_plci, NULL, &p->shadow_layout) != VK_SUCCESS) goto fail;
 
-    /* Shadow RenderPass (standard-Z D32_SFLOAT) */
+    /* Shadow RenderPass (standard-Z D32_SFLOAT) with explicit external sync barriers */
     VkAttachmentDescription sh_att = {
         .format = VK_FORMAT_D32_SFLOAT,
         .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -911,9 +869,11 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     VkSubpassDependency sh_deps[2] = {
         {
             .srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0U,
-            .srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            .srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
             .dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
-            .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .srcAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
         },
         {
@@ -932,7 +892,7 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     };
     if (vkCreateRenderPass(vk->device, &sh_rpci, NULL, &p->shadow_rp) != VK_SUCCESS) goto fail;
 
-    /* Main PBR RenderPass (RGBA8_UNORM + reverse-Z D32_SFLOAT) */
+    /* Main PBR RenderPass (RGBA8_UNORM + reverse-Z D32_SFLOAT) with SyncVal-clean external deps */
     VkAttachmentDescription m_atts[2] = {
         {
             .format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -996,7 +956,7 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
 
     /* Shadow map image array (4 cascades) + per-layer framebuffers + PCF sampler */
     if (!rmj_result_is_ok(create_image_2d(
-            vk, sres, sres, RMJ_RENDER_MAX_CSM_CASCADES, VK_FORMAT_D32_SFLOAT,
+            vk, sres, sres, RMJ_RENDER_MAX_CSM_CASCADES, 1U, VK_FORMAT_D32_SFLOAT,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             &p->shadow_img, &p->shadow_mem))) goto fail;
 
@@ -1091,7 +1051,6 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT
     };
 
-    /* Shadow pipeline (standard-Z LESS_OR_EQUAL, depth bias against acne) */
     VkPipelineShaderStageCreateInfo sh_stage = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
         .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = smod, .pName = "main"
@@ -1099,7 +1058,7 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     VkPipelineRasterizationStateCreateInfo sh_rs = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .polygonMode = VK_POLYGON_MODE_FILL,
-        .cullMode = VK_CULL_MODE_NONE, /* double-sided shadow casting supports single-sided planes cleanly */
+        .cullMode = VK_CULL_MODE_NONE,
         .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
         .depthBiasEnable = VK_TRUE,
         .depthBiasConstantFactor = 1.5f,
@@ -1127,7 +1086,6 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     };
     VkResult vr = vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1U, &sh_gpci, NULL, &p->shadow_pipe);
 
-    /* Main PBR pipeline (reverse-Z GREATER_OR_EQUAL) */
     VkPipelineShaderStageCreateInfo pbr_stages[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vmod, .pName = "main" },
@@ -1175,52 +1133,58 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     vkDestroyShaderModule(vk->device, smod, NULL);
     if (vr != VK_SUCCESS || vr2 != VK_SUCCESS) goto fail;
 
-    /* Uniform buffers & Descriptor Pool/Sets */
-    if (!rmj_result_is_ok(create_buffer(
-            vk, sizeof(rmj_vk_frame_ubo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            &p->frame_ubo_buf, &p->frame_ubo_mem))) goto fail;
-    if (vkMapMemory(vk->device, p->frame_ubo_mem, 0, sizeof(rmj_vk_frame_ubo), 0, &p->frame_ubo_mapped) != VK_SUCCESS) goto fail;
-
+    /* Core descriptor pool: frames_in_flight * (set0 + set1) + 1 shared set2_default */
+    rmj_u32 fif = vk->frames_in_flight;
     VkDescriptorPoolSize pool_sizes[3] = {
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5U },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1U }
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, fif },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, fif + 4U },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, fif }
     };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 3U, .poolSizeCount = 3U, .pPoolSizes = pool_sizes
+        .maxSets = fif * 2U + 1U, .poolSizeCount = 3U, .pPoolSizes = pool_sizes
     };
     if (vkCreateDescriptorPool(vk->device, &dpci, NULL, &p->desc_pool) != VK_SUCCESS) goto fail;
 
-    VkDescriptorSetAllocateInfo dsai = {
+    VkDescriptorSetLayout dset_def_l = p->set2_layout;
+    VkDescriptorSetAllocateInfo def_ai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = p->desc_pool,
-        .descriptorSetCount = 3U, .pSetLayouts = set_layouts
+        .descriptorPool = p->desc_pool, .descriptorSetCount = 1U, .pSetLayouts = &dset_def_l
     };
-    VkDescriptorSet sets[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
-    if (vkAllocateDescriptorSets(vk->device, &dsai, sets) != VK_SUCCESS) goto fail;
-    p->set0 = sets[0];
-    p->set1 = sets[1];
-    p->set2_default = sets[2];
+    if (vkAllocateDescriptorSets(vk->device, &def_ai, &p->set2_default) != VK_SUCCESS) goto fail;
 
-    VkDescriptorBufferInfo fbi = { .buffer = p->frame_ubo_buf, .offset = 0, .range = sizeof(rmj_vk_frame_ubo) };
-    VkDescriptorImageInfo sii = {
-        .sampler = p->shadow_sampler, .imageView = p->shadow_array_view,
-        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-    };
-    VkWriteDescriptorSet writes[2];
-    memset(writes, 0, sizeof(writes));
-    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[0].dstSet = p->set0; writes[0].dstBinding = 0U; writes[0].descriptorCount = 1U;
-    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; writes[0].pBufferInfo = &fbi;
-    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    writes[1].dstSet = p->set0; writes[1].dstBinding = 1U; writes[1].descriptorCount = 1U;
-    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; writes[1].pImageInfo = &sii;
-    vkUpdateDescriptorSets(vk->device, 2U, writes, 0U, NULL);
+    for (rmj_u32 f = 0U; f < fif; ++f) {
+        rmj_vk_frame_slot* fs = &p->frames[f];
+        if (!rmj_result_is_ok(create_buffer(
+                vk, sizeof(rmj_vk_frame_ubo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                &fs->frame_ubo_buf, &fs->frame_ubo_mem))) goto fail;
 
-    if (!rmj_result_is_ok(ensure_mat_ubo_capacity(vk, 64U))) goto fail;
-    if (!rmj_result_is_ok(ensure_tex_desc_pool(vk, 256U))) goto fail;
+        VkDescriptorSetLayout pair_l[2] = { p->set0_layout, p->set1_layout };
+        VkDescriptorSetAllocateInfo fai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = p->desc_pool, .descriptorSetCount = 2U, .pSetLayouts = pair_l
+        };
+        VkDescriptorSet fsets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+        if (vkAllocateDescriptorSets(vk->device, &fai, fsets) != VK_SUCCESS) goto fail;
+        fs->set0 = fsets[0];
+        fs->set1 = fsets[1];
+
+        VkDescriptorBufferInfo fbi = { fs->frame_ubo_buf, 0, sizeof(rmj_vk_frame_ubo) };
+        VkDescriptorImageInfo sii = { p->shadow_sampler, p->shadow_array_view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
+        VkWriteDescriptorSet writes[2];
+        memset(writes, 0, sizeof(writes));
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = fs->set0; writes[0].dstBinding = 0U; writes[0].descriptorCount = 1U;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; writes[0].pBufferInfo = &fbi;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = fs->set0; writes[1].dstBinding = 1U; writes[1].descriptorCount = 1U;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; writes[1].pImageInfo = &sii;
+        vkUpdateDescriptorSets(vk->device, 2U, writes, 0U, NULL);
+
+        if (!rmj_result_is_ok(ensure_slot_mat_ubo_capacity(vk, fs, 64U))) goto fail;
+        if (!rmj_result_is_ok(ensure_slot_tex_desc_pool(vk, fs, 64U))) goto fail;
+    }
 
     /* Create 1x1 default fallback textures (white sRGB, white UNORM, flat normal UNORM) */
     {
@@ -1256,39 +1220,37 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
         vkUpdateDescriptorSets(vk->device, 4U, dw, 0U, NULL);
     }
 
-    /* Transition all CSM array layers into DEPTH_STENCIL_READ_ONLY_OPTIMAL so set0 matches even if cascade_count < 4 */
+    /* Clear all CSM array layers to 1.0f and transition to DEPTH_STENCIL_READ_ONLY_OPTIMAL */
     {
-        VkCommandBuffer cmd = p->cmd_buf;
+        VkCommandBuffer cmd = p->upload_cmd_buf;
         (void)vkResetCommandBuffer(cmd, 0U);
         VkCommandBufferBeginInfo cbi = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
         };
         if (vkBeginCommandBuffer(cmd, &cbi) != VK_SUCCESS) goto fail;
-        VkImageMemoryBarrier imb;
-        memset(&imb, 0, sizeof(imb));
-        imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        imb.srcAccessMask = 0U;
-        imb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        imb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        imb.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-        imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        imb.image = p->shadow_img;
-        imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        imb.subresourceRange.levelCount = 1U;
-        imb.subresourceRange.layerCount = RMJ_RENDER_MAX_CSM_CASCADES;
-        vkCmdPipelineBarrier(cmd,
-                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                             0U, 0U, NULL, 0U, NULL, 1U, &imb);
+        VkClearValue sh_clr;
+        sh_clr.depthStencil.depth = 1.0f;
+        sh_clr.depthStencil.stencil = 0U;
+        VkRect2D sh_sc = { { 0, 0 }, { p->shadow_res, p->shadow_res } };
+        for (rmj_u32 c = 0U; c < RMJ_RENDER_MAX_CSM_CASCADES; ++c) {
+            VkRenderPassBeginInfo rpbi = {
+                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = p->shadow_rp,
+                .framebuffer = p->shadow_fbs[c],
+                .renderArea = sh_sc,
+                .clearValueCount = 1U, .pClearValues = &sh_clr
+            };
+            vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdEndRenderPass(cmd);
+        }
         if (vkEndCommandBuffer(cmd) != VK_SUCCESS) goto fail;
-        if (!rmj_result_is_ok(submit_and_wait(vk, cmd))) goto fail;
+        if (!rmj_result_is_ok(submit_cmd(vk, cmd, p->upload_fence, true, NULL))) goto fail;
     }
 
     p->ready = true;
-    RMJ_LOGI("vulkan", "Offscreen PBR+CSM pipeline ready (%ux%u, shadow=%ux%ux4, mat_stride=%llu)",
-             p->width, p->height, p->shadow_res, p->shadow_res, (unsigned long long)p->mat_stride);
+    RMJ_LOGI("vulkan", "Offscreen PBR+CSM pipeline ready (%ux%u, shadow=%ux%ux4, frames_in_flight=%u, mat_stride=%llu)",
+             p->width, p->height, p->shadow_res, p->shadow_res, vk->frames_in_flight, (unsigned long long)p->mat_stride);
     return RMJ_OK;
 
 fail:
@@ -1328,8 +1290,11 @@ rmj_result rmj_vk_upload_mesh(rmj_vk_backend* vk, const rmj_mesh_payload* mesh, 
     }
 
     VkBuffer stg_v = VK_NULL_HANDLE, stg_i = VK_NULL_HANDLE, vbo = VK_NULL_HANDLE, ibo = VK_NULL_HANDLE;
-    VkDeviceMemory sm_v = VK_NULL_HANDLE, sm_i = VK_NULL_HANDLE, vm = VK_NULL_HANDLE, im = VK_NULL_HANDLE;
-    void* ptr = NULL;
+    rmj_vk_mem_alloc sm_v, sm_i, vm, im;
+    memset(&sm_v, 0, sizeof(sm_v));
+    memset(&sm_i, 0, sizeof(sm_i));
+    memset(&vm, 0, sizeof(vm));
+    memset(&im, 0, sizeof(im));
 
     r = create_buffer(vk, (VkDeviceSize)vb_sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &stg_v, &sm_v);
@@ -1337,12 +1302,8 @@ rmj_result rmj_vk_upload_mesh(rmj_vk_backend* vk, const rmj_mesh_payload* mesh, 
     r = create_buffer(vk, (VkDeviceSize)ib_sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &stg_i, &sm_i);
     if (!rmj_result_is_ok(r)) goto cleanup;
-    if (vkMapMemory(vk->device, sm_v, 0, (VkDeviceSize)vb_sz, 0, &ptr) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto cleanup; }
-    memcpy(ptr, mesh->vertices, vb_sz);
-    vkUnmapMemory(vk->device, sm_v);
-    if (vkMapMemory(vk->device, sm_i, 0, (VkDeviceSize)ib_sz, 0, &ptr) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto cleanup; }
-    memcpy(ptr, mesh->indices, ib_sz);
-    vkUnmapMemory(vk->device, sm_i);
+    memcpy(sm_v.mapped, mesh->vertices, vb_sz);
+    memcpy(sm_i.mapped, mesh->indices, ib_sz);
 
     r = create_buffer(vk, (VkDeviceSize)vb_sz,
                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -1353,7 +1314,7 @@ rmj_result rmj_vk_upload_mesh(rmj_vk_backend* vk, const rmj_mesh_payload* mesh, 
                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ibo, &im);
     if (!rmj_result_is_ok(r)) goto cleanup;
 
-    VkCommandBuffer cmd = vk->pipe.cmd_buf;
+    VkCommandBuffer cmd = vk->pipe.upload_cmd_buf;
     (void)vkResetCommandBuffer(cmd, 0U);
     VkCommandBufferBeginInfo cbi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -1365,11 +1326,11 @@ rmj_result rmj_vk_upload_mesh(rmj_vk_backend* vk, const rmj_mesh_payload* mesh, 
     vkCmdCopyBuffer(cmd, stg_v, vbo, 1U, &vc);
     vkCmdCopyBuffer(cmd, stg_i, ibo, 1U, &ic);
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto cleanup; }
-    r = submit_and_wait(vk, cmd);
+    r = submit_cmd(vk, cmd, vk->pipe.upload_fence, true, NULL);
     if (!rmj_result_is_ok(r)) goto cleanup;
 
-    vkDestroyBuffer(vk->device, stg_v, NULL); vkFreeMemory(vk->device, sm_v, NULL);
-    vkDestroyBuffer(vk->device, stg_i, NULL); vkFreeMemory(vk->device, sm_i, NULL);
+    destroy_buffer(vk, &stg_v, &sm_v);
+    destroy_buffer(vk, &stg_i, &sm_i);
 
     vk->pipe.meshes[h.index] = (rmj_vk_gpu_mesh){
         .vbo = vbo, .vbo_mem = vm, .ibo = ibo, .ibo_mem = im,
@@ -1379,14 +1340,10 @@ rmj_result rmj_vk_upload_mesh(rmj_vk_backend* vk, const rmj_mesh_payload* mesh, 
     return RMJ_OK;
 
 cleanup:
-    if (stg_v) vkDestroyBuffer(vk->device, stg_v, NULL);
-    if (sm_v) vkFreeMemory(vk->device, sm_v, NULL);
-    if (stg_i) vkDestroyBuffer(vk->device, stg_i, NULL);
-    if (sm_i) vkFreeMemory(vk->device, sm_i, NULL);
-    if (vbo) vkDestroyBuffer(vk->device, vbo, NULL);
-    if (vm) vkFreeMemory(vk->device, vm, NULL);
-    if (ibo) vkDestroyBuffer(vk->device, ibo, NULL);
-    if (im) vkFreeMemory(vk->device, im, NULL);
+    destroy_buffer(vk, &stg_v, &sm_v);
+    destroy_buffer(vk, &stg_i, &sm_i);
+    destroy_buffer(vk, &vbo, &vm);
+    destroy_buffer(vk, &ibo, &im);
     (void)rmj_handle_pool_free(&vk->pipe.mesh_handles, h);
     return r;
 }
@@ -1403,19 +1360,18 @@ rmj_result rmj_vk_destroy_mesh(rmj_vk_backend* vk, rmj_vk_mesh_h handle) {
         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
     if (rm) {
         *rm = (rmj_vk_retired_mesh){
-            .device = vk->device, .vbo = gm->vbo, .vbo_mem = gm->vbo_mem,
-            .ibo = gm->ibo, .ibo_mem = gm->ibo_mem, .alloc = vk->alloc
+            .vk = vk, .vbo = gm->vbo, .vbo_mem = gm->vbo_mem,
+            .ibo = gm->ibo, .ibo_mem = gm->ibo_mem
         };
-        if (!rmj_result_is_ok(rmj_vk_defer_retire(vk, vk->next_timeline_value, retire_gpu_mesh_cb, rm, NULL))) {
+        if (vk->timeline_sem == VK_NULL_HANDLE ||
+            !rmj_result_is_ok(rmj_vk_defer_retire(vk, vk->next_timeline_value, retire_gpu_mesh_cb, rm, NULL))) {
             (void)vkDeviceWaitIdle(vk->device);
             retire_gpu_mesh_cb(rm, NULL);
         }
     } else {
         (void)vkDeviceWaitIdle(vk->device);
-        if (gm->vbo != VK_NULL_HANDLE) vkDestroyBuffer(vk->device, gm->vbo, NULL);
-        if (gm->vbo_mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, gm->vbo_mem, NULL);
-        if (gm->ibo != VK_NULL_HANDLE) vkDestroyBuffer(vk->device, gm->ibo, NULL);
-        if (gm->ibo_mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, gm->ibo_mem, NULL);
+        destroy_buffer(vk, &gm->vbo, &gm->vbo_mem);
+        destroy_buffer(vk, &gm->ibo, &gm->ibo_mem);
     }
     memset(gm, 0, sizeof(*gm));
     return rmj_handle_pool_free(&vk->pipe.mesh_handles, handle.handle);
@@ -1443,10 +1399,10 @@ rmj_result rmj_vk_destroy_texture(rmj_vk_backend* vk, rmj_vk_tex_h handle) {
         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
     if (rt) {
         *rt = (rmj_vk_retired_tex){
-            .device = vk->device, .img = gt->img, .mem = gt->mem,
-            .view = gt->view, .sampler = gt->sampler, .alloc = vk->alloc
+            .vk = vk, .img = gt->img, .mem = gt->mem, .view = gt->view, .sampler = gt->sampler
         };
-        if (!rmj_result_is_ok(rmj_vk_defer_retire(vk, vk->next_timeline_value, retire_gpu_tex_cb, rt, NULL))) {
+        if (vk->timeline_sem == VK_NULL_HANDLE ||
+            !rmj_result_is_ok(rmj_vk_defer_retire(vk, vk->next_timeline_value, retire_gpu_tex_cb, rt, NULL))) {
             (void)vkDeviceWaitIdle(vk->device);
             retire_gpu_tex_cb(rt, NULL);
         }
@@ -1454,8 +1410,7 @@ rmj_result rmj_vk_destroy_texture(rmj_vk_backend* vk, rmj_vk_tex_h handle) {
         (void)vkDeviceWaitIdle(vk->device);
         if (gt->sampler != VK_NULL_HANDLE) vkDestroySampler(vk->device, gt->sampler, NULL);
         if (gt->view != VK_NULL_HANDLE) vkDestroyImageView(vk->device, gt->view, NULL);
-        if (gt->img != VK_NULL_HANDLE) vkDestroyImage(vk->device, gt->img, NULL);
-        if (gt->mem != VK_NULL_HANDLE) vkFreeMemory(vk->device, gt->mem, NULL);
+        destroy_image(vk, &gt->img, &gt->mem);
     }
     memset(gt, 0, sizeof(*gt));
     return rmj_handle_pool_free(&vk->pipe.tex_handles, handle.handle);
@@ -1492,17 +1447,24 @@ rmj_result rmj_vk_render_offscreen_textured(
     }
     if (!vk->pipe.ready || vk->pipe.main_fb == VK_NULL_HANDLE) return RMJ_ERR_INVALID_STATE;
     if (draw_count > snap->draw_count) return RMJ_ERR_INVALID_ARG;
-    rmj_vk_pipeline_state* p = &vk->pipe;
-    if (out_rgba8 && out_rgba_bytes < (rmj_usize)p->readback_bytes) return RMJ_ERR_INVALID_ARG;
 
-    rmj_result r = ensure_mat_ubo_capacity(vk, draw_count ? draw_count : 1U);
+    rmj_vk_pipeline_state* p = &vk->pipe;
+    rmj_u32 fidx = p->frame_cursor % vk->frames_in_flight;
+    rmj_vk_frame_slot* slot = &p->frames[fidx];
+    if (out_rgba8 && out_rgba_bytes < (rmj_usize)slot->readback_bytes) return RMJ_ERR_INVALID_ARG;
+
+    /* Wait ONLY for this ring slot's previous execution (allows CPU to pipeline frames_in_flight ahead) */
+    rmj_result r = wait_frame_slot(vk, slot);
+    if (!rmj_result_is_ok(r)) return r;
+    (void)rmj_vk_collect_retired(vk, rmj_vk_completed_timeline_value(vk));
+
+    r = ensure_slot_mat_ubo_capacity(vk, slot, draw_count ? draw_count : 1U);
     if (!rmj_result_is_ok(r)) return r;
     if (draw_textures && draw_count > 0U) {
-        r = ensure_tex_desc_pool(vk, draw_count);
+        r = ensure_slot_tex_desc_pool(vk, slot, draw_count);
         if (!rmj_result_is_ok(r)) return r;
     }
 
-    /* Populate FrameUBO + MaterialUBO + per-draw set2 texture descriptor sets */
     rmj_vk_frame_ubo fubo;
     memset(&fubo, 0, sizeof(fubo));
     fubo.view = snap->camera.view;
@@ -1520,10 +1482,10 @@ rmj_result rmj_vk_render_offscreen_textured(
         snap->cascades[0].split_depth, snap->cascades[1].split_depth,
         snap->cascades[2].split_depth, snap->cascades[3].split_depth);
     fubo.params = rmj_v4((rmj_f32)ccount, 1.0f / (rmj_f32)p->shadow_res, 0.002f, 0.0f);
-    memcpy(p->frame_ubo_mapped, &fubo, sizeof(fubo));
+    memcpy(slot->frame_ubo_mem.mapped, &fubo, sizeof(fubo));
 
     for (rmj_u32 i = 0U; i < draw_count; ++i) {
-        rmj_u8* dst = (rmj_u8*)p->mat_ubo_mapped + (rmj_usize)i * (rmj_usize)p->mat_stride;
+        rmj_u8* dst = (rmj_u8*)slot->mat_ubo_mem.mapped + (rmj_usize)i * (rmj_usize)p->mat_stride;
         memcpy(dst, &draw_materials[i], sizeof(rmj_vk_material_ubo));
     }
 
@@ -1545,7 +1507,7 @@ rmj_result rmj_vk_render_offscreen_textured(
             memset(dw, 0, sizeof(dw));
             for (uint32_t b = 0U; b < 4U; ++b) {
                 dw[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                dw[b].dstSet = p->tex_desc_sets[i];
+                dw[b].dstSet = slot->tex_desc_sets[i];
                 dw[b].dstBinding = b;
                 dw[b].descriptorCount = 1U;
                 dw[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1555,7 +1517,7 @@ rmj_result rmj_vk_render_offscreen_textured(
         }
     }
 
-    VkCommandBuffer cmd = p->cmd_buf;
+    VkCommandBuffer cmd = slot->cmd_buf;
     (void)vkResetCommandBuffer(cmd, 0U);
     VkCommandBufferBeginInfo cbi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -1563,7 +1525,7 @@ rmj_result rmj_vk_render_offscreen_textured(
     };
     if (vkBeginCommandBuffer(cmd, &cbi) != VK_SUCCESS) return RMJ_ERR_INTERNAL;
 
-    /* Pass 1: CSM Shadow Maps (standard-Z D32_SFLOAT) */
+    /* Pass 1: CSM Shadow Maps */
     VkViewport sh_vp = { 0.0f, 0.0f, (float)p->shadow_res, (float)p->shadow_res, 0.0f, 1.0f };
     VkRect2D sh_sc = { { 0, 0 }, { p->shadow_res, p->shadow_res } };
     VkClearValue sh_clr;
@@ -1597,13 +1559,13 @@ rmj_result rmj_vk_render_offscreen_textured(
         vkCmdEndRenderPass(cmd);
     }
 
-    /* Pass 2: Main Offscreen PBR Pass (reverse-Z depth, negative-height viewport keeps +Y up & CCW front faces) */
+    /* Pass 2: Main Offscreen PBR Pass (reverse-Z depth, negative-height viewport) */
     VkClearValue m_clr[2];
     m_clr[0].color.float32[0] = 0.08f;
     m_clr[0].color.float32[1] = 0.11f;
     m_clr[0].color.float32[2] = 0.16f;
     m_clr[0].color.float32[3] = 1.0f;
-    m_clr[1].depthStencil.depth = 0.0f; /* reverse-Z far plane clear */
+    m_clr[1].depthStencil.depth = 0.0f;
     m_clr[1].depthStencil.stencil = 0U;
 
     VkRect2D m_sc = { { 0, 0 }, { p->width, p->height } };
@@ -1619,7 +1581,7 @@ rmj_result rmj_vk_render_offscreen_textured(
     vkCmdSetViewport(cmd, 0U, 1U, &m_vp);
     vkCmdSetScissor(cmd, 0U, 1U, &m_sc);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_pipe);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 0U, 1U, &p->set0, 0U, NULL);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 0U, 1U, &slot->set0, 0U, NULL);
 
     for (rmj_u32 i = 0U; i < draw_count; ++i) {
         if (!rmj_result_is_ok(rmj_handle_pool_validate(&p->mesh_handles, draw_meshes[i].handle))) continue;
@@ -1637,10 +1599,10 @@ rmj_result rmj_vk_render_offscreen_textured(
             (void)resolve_tex_or_fallback(p, draw_textures[i].normal,   p->default_normal_unorm, &any_custom);
             (void)resolve_tex_or_fallback(p, draw_textures[i].mr,       p->default_white_unorm,  &any_custom);
             (void)resolve_tex_or_fallback(p, draw_textures[i].emissive, p->default_white_srgb,   &any_custom);
-            if (any_custom) s2 = p->tex_desc_sets[i];
+            if (any_custom) s2 = slot->tex_desc_sets[i];
         }
         VkDeviceSize off = 0;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 1U, 1U, &p->set1, 1U, &dyn_off);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 1U, 1U, &slot->set1, 1U, &dyn_off);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 2U, 1U, &s2, 0U, NULL);
         vkCmdPushConstants(cmd, p->pbr_layout, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc), &pc);
         vkCmdBindVertexBuffers(cmd, 0U, 1U, &gm->vbo, &off);
@@ -1657,7 +1619,7 @@ rmj_result rmj_vk_render_offscreen_textured(
         bic.imageExtent.width = p->width;
         bic.imageExtent.height = p->height;
         bic.imageExtent.depth = 1U;
-        vkCmdCopyImageToBuffer(cmd, p->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p->readback_buf, 1U, &bic);
+        vkCmdCopyImageToBuffer(cmd, p->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot->readback_buf, 1U, &bic);
 
         VkBufferMemoryBarrier bmb;
         memset(&bmb, 0, sizeof(bmb));
@@ -1666,21 +1628,23 @@ rmj_result rmj_vk_render_offscreen_textured(
         bmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        bmb.buffer = p->readback_buf;
+        bmb.buffer = slot->readback_buf;
         bmb.offset = 0;
-        bmb.size = p->readback_bytes;
-        vkCmdPipelineBarrier(cmd,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_HOST_BIT,
+        bmb.size = slot->readback_bytes;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                              0U, 0U, NULL, 1U, &bmb, 0U, NULL);
     }
 
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return RMJ_ERR_INTERNAL;
-    r = submit_and_wait(vk, cmd);
+    rmj_u64 sig = 0ULL;
+    r = submit_cmd(vk, cmd, slot->submit_fence, (out_rgba8 != NULL), &sig);
     if (!rmj_result_is_ok(r)) return r;
+    slot->signal_value = sig;
+    slot->submitted_once = true;
+    p->frame_cursor = (fidx + 1U) % vk->frames_in_flight;
 
     if (out_rgba8) {
-        memcpy(out_rgba8, p->readback_mapped, (rmj_usize)p->readback_bytes);
+        memcpy(out_rgba8, slot->readback_mem.mapped, (rmj_usize)slot->readback_bytes);
     }
     return RMJ_OK;
 }

@@ -318,6 +318,7 @@ static int test_vulkan_offscreen_pbr_and_csm(void) {
     rmj_vk_desc vd = RMJ_DESC_INIT(rmj_vk_desc);
     vd.app_name = "RamanujGpuPbrTest";
     vd.enable_validation = true;
+    vd.frames_in_flight = 3U;
     rmj_vk_backend* vk = NULL;
     rmj_result r = rmj_vk_create(&vd, &vk);
     if (!rmj_result_is_ok(r)) {
@@ -511,6 +512,19 @@ static int test_vulkan_offscreen_pbr_and_csm(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_texture(vk, &p_mr,  &t_mr)));
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_texture(vk, &p_em,  &t_em)));
 
+    /* Verify GPU block sub-allocator packs small buffers/images into pooled blocks while the 16 MiB CSM array is dedicated */
+    rmj_vk_mem_stats ms;
+    rmj_vk_get_mem_stats(vk, &ms);
+    printf("[INFO] GPU VRAM allocator: blocks=%u suballocs=%u dedicated=%u live=%llu MiB block_bytes=%llu MiB peak=%llu MiB\n",
+           ms.block_count, ms.suballoc_count, ms.dedicated_count,
+           (unsigned long long)(ms.live_bytes / (1024ULL * 1024ULL)),
+           (unsigned long long)(ms.block_bytes / (1024ULL * 1024ULL)),
+           (unsigned long long)(ms.peak_live_bytes / (1024ULL * 1024ULL)));
+    ASSERT_TRUE(ms.block_count > 0U && ms.block_count <= 4U);
+    ASSERT_TRUE(ms.suballoc_count >= 16U);
+    ASSERT_TRUE(ms.dedicated_count == 1U); /* 1024x1024x4 D32_SFLOAT shadow map = 16 MiB >= 32 MiB/2 */
+    ASSERT_TRUE(ms.live_bytes > 0ULL && ms.peak_live_bytes >= ms.live_bytes);
+
     rmj_vk_material_ubo t_mats[2] = {
         draw_mats[0],
         { rmj_v4(1.0f, 1.0f, 1.0f, 1.0f), rmj_v4(0.0f, 0.0f, 0.0f, 0.0f), 1.0f, 1.0f, 1.0f, 0.0f }
@@ -550,6 +564,36 @@ static int test_vulkan_offscreen_pbr_and_csm(void) {
     printf("[INFO] GPU Textured PBR+Mipmaps: cyan=(%u,%u,%u) flat_luma=%.1f normal_luma=%.1f emissive=(%u,%u,%u)\n",
            flat_r, flat_g, flat_b, (double)l_flat, (double)l_nrm, c_em[0], c_em[1], c_em[2]);
 
+    /* D) Pipelined async ring stress: 8 consecutive frames (out_rgba8=NULL) across 3 slots,
+     *    interleaving deferred mesh & texture destruction while frames are in flight. */
+    rmj_vk_mesh_h temp_mesh = RMJ_VK_MESH_H_INVALID;
+    rmj_vk_tex_h temp_tex = RMJ_VK_TEX_H_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_mesh(vk, &c_pay, &temp_mesh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_texture(vk, &p_alb, &temp_tex)));
+    for (rmj_u32 f = 0U; f < 8U; ++f) {
+        rmj_vk_mesh_h fm[2] = { h_ground, (f == 0U || f == 1U) ? temp_mesh : h_cube };
+        rmj_vk_material_textures ft[2] = {
+            t_bind[0],
+            { (f == 0U || f == 1U) ? temp_tex : t_alb, t_nrm, t_mr, t_em }
+        };
+        snap.draws[1].world = rmj_mat4_translate(rmj_v3((rmj_f32)f * 0.1f, 1.5f, 0.0f));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen_textured(
+            vk, &snap, fm, t_mats, ft, 2U,
+            sun_dir, 4.0f, rmj_v3(1.0f, 1.0f, 1.0f), 1.0f, NULL, 0U)));
+        if (f == 1U) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_mesh(vk, temp_mesh)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_texture(vk, temp_tex)));
+        }
+        /* Also test draw_count == 0 shadow pass for SyncVal WAW cleanliness */
+        if (f == 5U) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen_textured(
+                vk, &snap, NULL, NULL, NULL, 0U,
+                sun_dir, 4.0f, rmj_v3(1.0f, 1.0f, 1.0f), 1.0f, NULL, 0U)));
+        }
+    }
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_wait_idle(vk)));
+    ASSERT_TRUE(rmj_vk_completed_timeline_value(vk) == rmj_vk_current_timeline_value(vk));
+
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_texture(vk, t_alb)));
     ASSERT_TRUE(rmj_vk_destroy_texture(vk, t_alb) == RMJ_ERR_STALE_HANDLE);
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_texture(vk, t_nrm)));
@@ -560,6 +604,12 @@ static int test_vulkan_offscreen_pbr_and_csm(void) {
     ASSERT_TRUE(rmj_vk_destroy_mesh(vk, h_cube) == RMJ_ERR_STALE_HANDLE);
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_mesh(vk, h_ground)));
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_wait_idle(vk)));
+    (void)rmj_vk_collect_retired(vk, rmj_vk_completed_timeline_value(vk));
+    rmj_vk_get_mem_stats(vk, &ms);
+    printf("[INFO] GPU VRAM post-free: blocks=%u suballocs=%u dedicated=%u live=%llu KiB\n",
+           ms.block_count, ms.suballoc_count, ms.dedicated_count,
+           (unsigned long long)(ms.live_bytes / 1024ULL));
+    ASSERT_TRUE(ms.live_bytes < 18ULL * 1024ULL * 1024ULL); /* only pipeline targets (incl. 16 MiB CSM) + defaults remain */
     ASSERT_TRUE(rmj_vk_validation_errors(vk) == 0ULL);
 
     rmj_free_aligned(alloc, img_shad, fb_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);

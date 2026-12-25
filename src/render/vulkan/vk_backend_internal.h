@@ -8,6 +8,53 @@
 #include <vulkan/vulkan.h>
 
 #define RMJ_VK_MAX_RETIRE 512U
+#define RMJ_VK_MAX_FRAMES 4U
+
+typedef enum rmj_vk_mem_class {
+    RMJ_VK_MEM_CLASS_BUFFER = 0,
+    RMJ_VK_MEM_CLASS_IMAGE_OPTIMAL = 1
+} rmj_vk_mem_class;
+
+typedef struct rmj_vk_mem_node {
+    VkDeviceSize offset;
+    VkDeviceSize size;
+    bool         used;
+    struct rmj_vk_mem_node* prev;
+    struct rmj_vk_mem_node* next;
+} rmj_vk_mem_node;
+
+typedef struct rmj_vk_mem_block {
+    VkDeviceMemory   memory;
+    VkDeviceSize     size;
+    uint32_t         mem_type;
+    rmj_vk_mem_class mem_class;
+    bool             host_visible;
+    bool             dedicated;
+    void*            mapped;
+    rmj_u32          alloc_count;
+    rmj_vk_mem_node* head;
+    struct rmj_vk_mem_block* next;
+} rmj_vk_mem_block;
+
+typedef struct rmj_vk_mem_alloc {
+    rmj_vk_mem_block* block;
+    rmj_vk_mem_node*  node;
+    VkDeviceMemory    memory;
+    VkDeviceSize      offset;
+    VkDeviceSize      size;
+    void*             mapped;
+} rmj_vk_mem_alloc;
+
+typedef struct rmj_vk_allocator {
+    rmj_mutex         lock;
+    bool              lock_ready;
+    rmj_vk_mem_block* blocks;
+    rmj_vk_mem_stats  stats;
+    VkDeviceSize      device_local_block_size;
+    VkDeviceSize      host_visible_block_size;
+    VkDeviceSize      buffer_image_granularity;
+    VkPhysicalDeviceMemoryProperties mem_props;
+} rmj_vk_allocator;
 
 typedef struct rmj_vk_retire_item {
     bool active;
@@ -18,26 +65,52 @@ typedef struct rmj_vk_retire_item {
 } rmj_vk_retire_item;
 
 typedef struct rmj_vk_gpu_mesh {
-    VkBuffer       vbo;
-    VkDeviceMemory vbo_mem;
-    VkBuffer       ibo;
-    VkDeviceMemory ibo_mem;
-    rmj_u32        vertex_count;
-    rmj_u32        index_count;
-    bool           active;
+    VkBuffer         vbo;
+    rmj_vk_mem_alloc vbo_mem;
+    VkBuffer         ibo;
+    rmj_vk_mem_alloc ibo_mem;
+    rmj_u32          vertex_count;
+    rmj_u32          index_count;
+    bool             active;
 } rmj_vk_gpu_mesh;
 
 typedef struct rmj_vk_gpu_tex {
-    VkImage        img;
-    VkDeviceMemory mem;
-    VkImageView    view;
-    VkSampler      sampler;
-    rmj_u32        width;
-    rmj_u32        height;
-    rmj_u32        mip_levels;
-    bool           is_srgb;
-    bool           active;
+    VkImage          img;
+    rmj_vk_mem_alloc mem;
+    VkImageView      view;
+    VkSampler        sampler;
+    rmj_u32          width;
+    rmj_u32          height;
+    rmj_u32          mip_levels;
+    bool             is_srgb;
+    bool             active;
 } rmj_vk_gpu_tex;
+
+typedef struct rmj_vk_frame_slot {
+    VkCommandPool    cmd_pool;
+    VkCommandBuffer  cmd_buf;
+    VkFence          submit_fence;
+    rmj_u64          signal_value;
+    bool             submitted_once;
+
+    VkDescriptorSet  set0;
+    VkDescriptorSet  set1;
+
+    VkDescriptorPool tex_desc_pool;
+    VkDescriptorSet* tex_desc_sets;
+    rmj_u32          tex_desc_cap;
+
+    VkBuffer         frame_ubo_buf;
+    rmj_vk_mem_alloc frame_ubo_mem;
+
+    VkBuffer         mat_ubo_buf;
+    rmj_vk_mem_alloc mat_ubo_mem;
+    rmj_u32          mat_ubo_cap_slots;
+
+    VkBuffer         readback_buf;
+    rmj_vk_mem_alloc readback_mem;
+    VkDeviceSize     readback_bytes;
+} rmj_vk_frame_slot;
 
 typedef struct rmj_vk_pipeline_state {
     bool ready;
@@ -47,9 +120,10 @@ typedef struct rmj_vk_pipeline_state {
     VkDeviceSize min_ubo_align;
     VkDeviceSize mat_stride;
 
-    VkCommandPool   cmd_pool;
-    VkCommandBuffer cmd_buf;
-    VkFence         submit_fence;
+    /* Dedicated pool for synchronous staging->VRAM uploads & init barriers */
+    VkCommandPool   upload_cmd_pool;
+    VkCommandBuffer upload_cmd_buf;
+    VkFence         upload_fence;
 
     VkDescriptorSetLayout set0_layout; /* FrameUBO + CSM shadow sampler */
     VkDescriptorSetLayout set1_layout; /* MaterialUBO dynamic */
@@ -57,13 +131,7 @@ typedef struct rmj_vk_pipeline_state {
     VkPipelineLayout      pbr_layout;
     VkPipelineLayout      shadow_layout;
     VkDescriptorPool      desc_pool;
-    VkDescriptorSet       set0;
-    VkDescriptorSet       set1;
     VkDescriptorSet       set2_default;
-
-    VkDescriptorPool      tex_desc_pool;
-    VkDescriptorSet*      tex_desc_sets;
-    rmj_u32               tex_desc_cap;
 
     VkRenderPass  shadow_rp;
     VkRenderPass  main_rp;
@@ -71,36 +139,25 @@ typedef struct rmj_vk_pipeline_state {
     VkPipeline    pbr_pipe;
 
     /* Shadow map array (4 cascades, D32_SFLOAT) */
-    VkImage        shadow_img;
-    VkDeviceMemory shadow_mem;
-    VkImageView    shadow_array_view;
-    VkImageView    shadow_layer_views[RMJ_RENDER_MAX_CSM_CASCADES];
-    VkFramebuffer  shadow_fbs[RMJ_RENDER_MAX_CSM_CASCADES];
-    VkSampler      shadow_sampler;
+    VkImage          shadow_img;
+    rmj_vk_mem_alloc shadow_mem;
+    VkImageView      shadow_array_view;
+    VkImageView      shadow_layer_views[RMJ_RENDER_MAX_CSM_CASCADES];
+    VkFramebuffer    shadow_fbs[RMJ_RENDER_MAX_CSM_CASCADES];
+    VkSampler        shadow_sampler;
 
     /* Offscreen color (RGBA8_UNORM) + reverse-Z depth (D32_SFLOAT) */
-    VkImage        color_img;
-    VkDeviceMemory color_mem;
-    VkImageView    color_view;
-    VkImage        depth_img;
-    VkDeviceMemory depth_mem;
-    VkImageView    depth_view;
-    VkFramebuffer  main_fb;
+    VkImage          color_img;
+    rmj_vk_mem_alloc color_mem;
+    VkImageView      color_view;
+    VkImage          depth_img;
+    rmj_vk_mem_alloc depth_mem;
+    VkImageView      depth_view;
+    VkFramebuffer    main_fb;
 
-    /* Per-frame uniform buffers + optional host-visible readback buffer */
-    VkBuffer       frame_ubo_buf;
-    VkDeviceMemory frame_ubo_mem;
-    void*          frame_ubo_mapped;
-
-    VkBuffer       mat_ubo_buf;
-    VkDeviceMemory mat_ubo_mem;
-    void*          mat_ubo_mapped;
-    rmj_u32        mat_ubo_cap_slots;
-
-    VkBuffer       readback_buf;
-    VkDeviceMemory readback_mem;
-    void*          readback_mapped;
-    VkDeviceSize   readback_bytes;
+    /* Multi-frame-in-flight command & uniform ring */
+    rmj_vk_frame_slot frames[RMJ_VK_MAX_FRAMES];
+    rmj_u32           frame_cursor;
 
     /* GPU mesh & texture handle pools + 1x1 fallback textures */
     rmj_handle_pool  mesh_handles;
@@ -128,6 +185,8 @@ struct rmj_vk_backend {
     rmj_u64 next_timeline_value;
     rmj_u32 frames_in_flight;
 
+    rmj_vk_allocator vram;
+
     rmj_mutex retire_lock;
     bool retire_lock_ready;
     rmj_vk_retire_item* retire_queue;
@@ -136,6 +195,13 @@ struct rmj_vk_backend {
 
     rmj_vk_pipeline_state pipe;
 };
+
+rmj_result rmj_vk_vram_init(rmj_vk_backend* vk);
+void       rmj_vk_vram_shutdown(rmj_vk_backend* vk);
+rmj_result rmj_vk_vram_alloc(rmj_vk_backend* vk, const VkMemoryRequirements* req,
+                             VkMemoryPropertyFlags prop_flags, rmj_vk_mem_class mem_class,
+                             bool force_dedicated, rmj_vk_mem_alloc* out_alloc);
+void       rmj_vk_vram_free(rmj_vk_backend* vk, rmj_vk_mem_alloc* alloc);
 
 void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk);
 

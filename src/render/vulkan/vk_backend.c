@@ -332,6 +332,10 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
         return RMJ_ERR_INTERNAL;
     }
     vkGetDeviceQueue(vk->device, best_qf, 0U, &vk->graphics_queue);
+    if (!rmj_result_is_ok(rmj_vk_vram_init(vk))) {
+        rmj_vk_destroy(vk);
+        return RMJ_ERR_INTERNAL;
+    }
 
     if (vk->caps.has_timeline_semaphores) {
         VkSemaphoreTypeCreateInfo stci;
@@ -369,6 +373,7 @@ void rmj_vk_destroy(rmj_vk_backend* vk) {
     /* Drain all remaining deferred retirements on shutdown after device idle */
     (void)rmj_vk_collect_retired(vk, UINT64_MAX);
     rmj_vk_pipeline_shutdown_internal(vk);
+    rmj_vk_vram_shutdown(vk);
     if (vk->retire_queue && vk->retire_cap > 0U) {
         rmj_free_aligned(vk->alloc, vk->retire_queue,
                          sizeof(rmj_vk_retire_item) * (rmj_usize)vk->retire_cap,

@@ -241,6 +241,7 @@ if(RMJ_BUILD_RENDERER)
     add_library(rmj_render ${RMJ_LIB_TYPE}
         src/render/snapshot.c
         src/render/render_graph.c
+        src/render/vulkan/vk_alloc.c
         src/render/vulkan/vk_backend.c
         src/render/vulkan/vk_pipeline.c
     )

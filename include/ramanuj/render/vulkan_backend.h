@@ -119,7 +119,15 @@ typedef struct rmj_vk_desc {
     rmj_u32 frames_in_flight; /* 0 defaults to 2 (clamped [2..4]) */
 } rmj_vk_desc;
 
-/* Initialize Vulkan instance/device. Returns RMJ_ERR_NOT_FOUND cleanly if no ICD/GPU exists. */
+typedef struct rmj_vk_mem_stats {
+    rmj_u32 block_count;
+    rmj_u32 suballoc_count;
+    rmj_u32 dedicated_count;
+    rmj_u64 live_bytes;
+    rmj_u64 block_bytes;
+    rmj_u64 peak_live_bytes;
+} rmj_vk_mem_stats;
+
 RMJ_API rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk);
 RMJ_API void       rmj_vk_destroy(rmj_vk_backend* vk);
 
@@ -127,6 +135,7 @@ RMJ_API void       rmj_vk_get_caps(const rmj_vk_backend* vk, rmj_vk_caps* out_ca
 RMJ_API rmj_u64    rmj_vk_current_timeline_value(const rmj_vk_backend* vk);
 RMJ_API rmj_u64    rmj_vk_completed_timeline_value(const rmj_vk_backend* vk);
 RMJ_API rmj_u64    rmj_vk_validation_errors(const rmj_vk_backend* vk);
+RMJ_API void       rmj_vk_get_mem_stats(const rmj_vk_backend* vk, rmj_vk_mem_stats* out_stats);
 
 /* Initialize/resize the offscreen PBR + 4-cascade CSM graphics pipeline using caller-loaded SPIR-V. */
 RMJ_API rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* desc);
