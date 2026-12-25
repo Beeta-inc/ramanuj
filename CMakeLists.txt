@@ -231,6 +231,7 @@ if(RMJ_BUILD_RENDERER)
         src/render/snapshot.c
         src/render/render_graph.c
         src/render/vulkan/vk_backend.c
+        src/render/vulkan/vk_pipeline.c
     )
     add_library(ramanuj::render ALIAS rmj_render)
     list(APPEND RMJ_EXPORT_TARGETS rmj_render)
@@ -261,7 +262,7 @@ if(RMJ_BUILD_RENDERER)
         set(RMJ_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
         file(MAKE_DIRECTORY "${RMJ_SPV_DIR}")
         set(RMJ_SPV_OUTPUTS "")
-        foreach(SH pbr.vert pbr.frag)
+        foreach(SH pbr.vert pbr.frag shadow.vert)
             set(OUT_SPV "${RMJ_SPV_DIR}/${SH}.spv")
             if(RMJ_SPIRV_VAL)
                 add_custom_command(
@@ -459,6 +460,10 @@ if(BUILD_TESTING)
             target_link_libraries(rmj_test_render PRIVATE m)
         endif()
         add_test(NAME render.unit COMMAND rmj_test_render)
+        if(RMJ_GLSLANG)
+            target_compile_definitions(rmj_test_render PRIVATE RMJ_SHADER_SPV_DIR="${RMJ_SPV_DIR}")
+            add_dependencies(rmj_test_render rmj_shaders)
+        endif()
         if(RMJ_SANITIZE_ASAN)
             set_tests_properties(render.unit PROPERTIES
                 ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"

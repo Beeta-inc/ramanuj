@@ -1,10 +1,12 @@
 #include "ramanuj/core/log.h"
+#include "ramanuj/core/platform.h"
 #include "ramanuj/render/render_graph.h"
 #include "ramanuj/render/snapshot.h"
 #include "ramanuj/render/vulkan_backend.h"
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define ASSERT_TRUE(cond) do {                                           \
@@ -268,6 +270,217 @@ static int test_vulkan_backend_and_retirement(void) {
     return 0;
 }
 
+#ifdef RMJ_SHADER_SPV_DIR
+static rmj_vertex make_vtx(rmj_f32 px, rmj_f32 py, rmj_f32 pz,
+                           rmj_f32 nx, rmj_f32 ny, rmj_f32 nz,
+                           rmj_f32 u, rmj_f32 v) {
+    rmj_vertex vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.pos = rmj_v3(px, py, pz);
+    vt.normal = rmj_v3(nx, ny, nz);
+    vt.tangent = rmj_v4(1.0f, 0.0f, 0.0f, 1.0f);
+    vt.uv = rmj_v2(u, v);
+    vt.color = rmj_v4(1.0f, 1.0f, 1.0f, 1.0f);
+    return vt;
+}
+
+static bool project_px(rmj_mat4 vp, rmj_vec3 wp, rmj_u32 w, rmj_u32 h, rmj_u32* out_x, rmj_u32* out_y) {
+    rmj_vec4 c = rmj_mat4_mul_v4(vp, rmj_v4(wp.x, wp.y, wp.z, 1.0f));
+    if (c.w <= 1e-5f) return false;
+    rmj_f32 nx = c.x / c.w;
+    rmj_f32 ny = c.y / c.w;
+    if (nx < -1.0f || nx > 1.0f || ny < -1.0f || ny > 1.0f) return false;
+    rmj_f32 fx = (nx * 0.5f + 0.5f) * (rmj_f32)w;
+    rmj_f32 fy = (1.0f - (ny * 0.5f + 0.5f)) * (rmj_f32)h;
+    if (fx < 0.0f) fx = 0.0f;
+    if (fy < 0.0f) fy = 0.0f;
+    if (fx >= (rmj_f32)w) fx = (rmj_f32)(w - 1U);
+    if (fy >= (rmj_f32)h) fy = (rmj_f32)(h - 1U);
+    *out_x = (rmj_u32)fx;
+    *out_y = (rmj_u32)fy;
+    return true;
+}
+
+static rmj_f32 px_luma(const rmj_u8* rgba, rmj_u32 w, rmj_u32 x, rmj_u32 y) {
+    const rmj_u8* p = rgba + ((rmj_usize)y * (rmj_usize)w + (rmj_usize)x) * 4U;
+    return 0.2126f * (rmj_f32)p[0] + 0.7152f * (rmj_f32)p[1] + 0.0722f * (rmj_f32)p[2];
+}
+
+static int test_vulkan_offscreen_pbr_and_csm(void) {
+    rmj_u8 *vert_spv = NULL, *frag_spv = NULL, *shad_spv = NULL;
+    rmj_usize vert_sz = 0U, frag_sz = 0U, shad_sz = 0U;
+    const rmj_allocator* alloc = rmj_memory_default_allocator();
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_read_file_all(RMJ_SHADER_SPV_DIR "/pbr.vert.spv", 16U * 1024U * 1024U, &vert_spv, &vert_sz)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_read_file_all(RMJ_SHADER_SPV_DIR "/pbr.frag.spv", 16U * 1024U * 1024U, &frag_spv, &frag_sz)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_read_file_all(RMJ_SHADER_SPV_DIR "/shadow.vert.spv", 16U * 1024U * 1024U, &shad_spv, &shad_sz)));
+
+    rmj_vk_desc vd = RMJ_DESC_INIT(rmj_vk_desc);
+    vd.app_name = "RamanujGpuPbrTest";
+    vd.enable_validation = true;
+    rmj_vk_backend* vk = NULL;
+    rmj_result r = rmj_vk_create(&vd, &vk);
+    if (!rmj_result_is_ok(r)) {
+        rmj_free_aligned(alloc, vert_spv, vert_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        rmj_free_aligned(alloc, frag_spv, frag_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        rmj_free_aligned(alloc, shad_spv, shad_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        if (r == RMJ_ERR_NOT_FOUND) {
+            printf("[SKIP] No Vulkan ICD/GPU present for offscreen PBR+CSM test\n");
+            return 0;
+        }
+        return 1;
+    }
+
+    const rmj_u32 W = 256U, H = 256U;
+    rmj_vk_pipeline_desc pd = RMJ_DESC_INIT(rmj_vk_pipeline_desc);
+    pd.vert_spv = vert_spv; pd.vert_spv_size = vert_sz;
+    pd.frag_spv = frag_spv; pd.frag_spv_size = frag_sz;
+    pd.shadow_vert_spv = shad_spv; pd.shadow_vert_spv_size = shad_sz;
+    pd.width = W; pd.height = H; pd.shadow_resolution = 1024U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_pipeline_init(vk, &pd)));
+    rmj_free_aligned(alloc, vert_spv, vert_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    rmj_free_aligned(alloc, frag_spv, frag_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    rmj_free_aligned(alloc, shad_spv, shad_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+
+    /* Upload ground quad (CCW +Y) */
+    rmj_vertex g_verts[4] = {
+        make_vtx(-6.0f, 0.0f,  6.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f),
+        make_vtx( 6.0f, 0.0f,  6.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f),
+        make_vtx( 6.0f, 0.0f, -6.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f),
+        make_vtx(-6.0f, 0.0f, -6.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f)
+    };
+    rmj_u32 g_idx[6] = { 0U, 1U, 2U, 0U, 2U, 3U };
+    rmj_mesh_payload g_pay = { g_verts, 4U, g_idx, 6U, { rmj_v3(-6.0f, 0.0f, -6.0f), rmj_v3(6.0f, 0.0f, 6.0f) }, { 0ULL } };
+
+    /* Upload unit cube ([-1,1]^3, flat CCW outward faces) */
+    rmj_vertex c_verts[24] = {
+        /* +Z front */
+        make_vtx(-1,-1, 1,  0, 0, 1, 0,0), make_vtx( 1,-1, 1,  0, 0, 1, 1,0),
+        make_vtx( 1, 1, 1,  0, 0, 1, 1,1), make_vtx(-1, 1, 1,  0, 0, 1, 0,1),
+        /* -Z back */
+        make_vtx( 1,-1,-1,  0, 0,-1, 0,0), make_vtx(-1,-1,-1,  0, 0,-1, 1,0),
+        make_vtx(-1, 1,-1,  0, 0,-1, 1,1), make_vtx( 1, 1,-1,  0, 0,-1, 0,1),
+        /* +X right */
+        make_vtx( 1,-1, 1,  1, 0, 0, 0,0), make_vtx( 1,-1,-1,  1, 0, 0, 1,0),
+        make_vtx( 1, 1,-1,  1, 0, 0, 1,1), make_vtx( 1, 1, 1,  1, 0, 0, 0,1),
+        /* -X left */
+        make_vtx(-1,-1,-1, -1, 0, 0, 0,0), make_vtx(-1,-1, 1, -1, 0, 0, 1,0),
+        make_vtx(-1, 1, 1, -1, 0, 0, 1,1), make_vtx(-1, 1,-1, -1, 0, 0, 0,1),
+        /* +Y top */
+        make_vtx(-1, 1, 1,  0, 1, 0, 0,0), make_vtx( 1, 1, 1,  0, 1, 0, 1,0),
+        make_vtx( 1, 1,-1,  0, 1, 0, 1,1), make_vtx(-1, 1,-1,  0, 1, 0, 0,1),
+        /* -Y bottom */
+        make_vtx(-1,-1,-1,  0,-1, 0, 0,0), make_vtx( 1,-1,-1,  0,-1, 0, 1,0),
+        make_vtx( 1,-1, 1,  0,-1, 0, 1,1), make_vtx(-1,-1, 1,  0,-1, 0, 0,1)
+    };
+    rmj_u32 c_idx[36];
+    for (rmj_u32 f = 0U; f < 6U; ++f) {
+        rmj_u32 v0 = f * 4U;
+        rmj_u32 i0 = f * 6U;
+        c_idx[i0 + 0U] = v0; c_idx[i0 + 1U] = v0 + 1U; c_idx[i0 + 2U] = v0 + 2U;
+        c_idx[i0 + 3U] = v0; c_idx[i0 + 4U] = v0 + 2U; c_idx[i0 + 5U] = v0 + 3U;
+    }
+    rmj_mesh_payload c_pay = { c_verts, 24U, c_idx, 36U, { rmj_v3(-1.0f, -1.0f, -1.0f), rmj_v3(1.0f, 1.0f, 1.0f) }, { 0ULL } };
+
+    rmj_vk_mesh_h h_ground = RMJ_VK_MESH_H_INVALID, h_cube = RMJ_VK_MESH_H_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_mesh(vk, &g_pay, &h_ground)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_mesh(vk, &c_pay, &h_cube)));
+
+    rmj_render_snapshot snap;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_render_snapshot_init(&snap, alloc, 8U, 4U)));
+    memset(&snap.camera, 0, sizeof(snap.camera));
+    snap.camera.position = rmj_v3(0.0f, 5.0f, 8.0f);
+    snap.camera.rotation = rmj_quat_from_axis_angle(rmj_v3(1.0f, 0.0f, 0.0f), atan2f(-4.2f, 8.0f));
+    snap.camera.fov_y_rad = 1.04719755f;
+    snap.camera.aspect = 1.0f;
+    snap.camera.near_z = 0.1f;
+    snap.camera.far_z = 0.0f;
+    snap.camera.reverse_z = true;
+    rmj_render_camera_build(&snap.camera);
+
+    rmj_vec3 sun_dir = rmj_v3_norm(rmj_v3(0.95f, -0.60f, -0.20f));
+    rmj_render_compute_csm(&snap.camera, sun_dir, 40.0f, 4U, 0.65f, snap.cascades);
+    snap.cascade_count = 4U;
+
+    snap.draws[0].world = rmj_mat4_id();
+    snap.draws[0].normal_mat = rmj_mat4_id();
+    snap.draws[0].casts_shadow = false;
+    snap.draws[1].world = rmj_mat4_translate(rmj_v3(0.0f, 1.5f, 0.0f));
+    snap.draws[1].normal_mat = rmj_mat4_id();
+    snap.draws[1].casts_shadow = true;
+    snap.draw_count = 2U;
+
+    rmj_vk_mesh_h draw_meshes[2] = { h_ground, h_cube };
+    rmj_vk_material_ubo draw_mats[2] = {
+        { rmj_v4(0.75f, 0.75f, 0.75f, 1.0f), rmj_v4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f, 0.85f, 1.0f, 0.0f },
+        { rmj_v4(0.90f, 0.35f, 0.15f, 1.0f), rmj_v4(0.0f, 0.0f, 0.0f, 0.0f), 0.2f, 0.35f, 1.0f, 0.0f }
+    };
+
+    const rmj_usize fb_bytes = (rmj_usize)W * (rmj_usize)H * 4U;
+    rmj_u8* img_shad = (rmj_u8*)rmj_alloc_aligned(alloc, fb_bytes, 16U, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    rmj_u8* img_nosh = (rmj_u8*)rmj_alloc_aligned(alloc, fb_bytes, 16U, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    ASSERT_TRUE(img_shad && img_nosh);
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen(
+        vk, &snap, draw_meshes, draw_mats, 2U,
+        sun_dir, 4.0f, rmj_v3(1.0f, 0.96f, 0.90f), 1.0f,
+        img_shad, fb_bytes)));
+    rmj_u64 tv = rmj_vk_current_timeline_value(vk);
+    ASSERT_TRUE(tv > 0ULL && tv == rmj_vk_completed_timeline_value(vk));
+
+    snap.cascade_count = 0U; /* verify shadow-disabled pass also runs cleanly */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen(
+        vk, &snap, draw_meshes, draw_mats, 2U,
+        sun_dir, 4.0f, rmj_v3(1.0f, 0.96f, 0.90f), 1.0f,
+        img_nosh, fb_bytes)));
+
+    /* Probe 1: Sky pixel at top center matches clear color (0.08, 0.11, 0.16, 1.0) -> (20, 28, 41, 255) */
+    const rmj_u8* sky = img_shad + (4U * W + 128U) * 4U;
+    ASSERT_TRUE(abs((int)sky[0] - 20) <= 2 && abs((int)sky[1] - 28) <= 2 && abs((int)sky[2] - 41) <= 2 && sky[3] == 255U);
+
+    /* Probe 2: Cube front face (+Z) is strongly orange (R > G > B) and brighter than sky */
+    rmj_u32 cx = 0U, cy = 0U, lx = 0U, ly = 0U, sx = 0U, sy = 0U;
+    ASSERT_TRUE(project_px(snap.camera.view_proj, rmj_v3(0.0f, 1.5f, 1.0f), W, H, &cx, &cy));
+    const rmj_u8* cube_px = img_shad + ((rmj_usize)cy * W + cx) * 4U;
+    ASSERT_TRUE(cube_px[0] > cube_px[1] && cube_px[1] > cube_px[2] && cube_px[0] > 120U);
+
+    /* Probe 3: Lit ground vs shadowed ground cast by elevated cube (unoccluded right of cube) */
+    ASSERT_TRUE(project_px(snap.camera.view_proj, rmj_v3(-2.5f, 0.0f, 0.0f), W, H, &lx, &ly));
+    ASSERT_TRUE(project_px(snap.camera.view_proj, rmj_v3(2.375f, 0.0f, -0.50f), W, H, &sx, &sy));
+    const rmj_u8* lit_px = img_shad + ((rmj_usize)ly * W + lx) * 4U;
+    const rmj_u8* sh_px  = img_shad + ((rmj_usize)sy * W + sx) * 4U;
+    const rmj_u8* no_px  = img_nosh + ((rmj_usize)sy * W + sx) * 4U;
+    rmj_f32 luma_lit = px_luma(img_shad, W, lx, ly);
+    rmj_f32 luma_sh  = px_luma(img_shad, W, sx, sy);
+    rmj_f32 luma_no  = px_luma(img_nosh, W, sx, sy);
+    printf("[INFO] GPU PBR+CSM readback: sky=(%u,%u,%u) cube=(%u,%u,%u) lit=(%u,%u,%u %.1f) shadow=(%u,%u,%u %.1f) unshadowed=(%u,%u,%u %.1f)\n",
+           sky[0], sky[1], sky[2], cube_px[0], cube_px[1], cube_px[2],
+           lit_px[0], lit_px[1], lit_px[2], (double)luma_lit,
+           sh_px[0], sh_px[1], sh_px[2], (double)luma_sh,
+           no_px[0], no_px[1], no_px[2], (double)luma_no);
+    ASSERT_TRUE(luma_lit > 100.0f);
+    ASSERT_TRUE(luma_sh < luma_lit * 0.55f);
+    ASSERT_TRUE(luma_no > luma_sh * 1.8f);
+
+    /* Resize & verify clean re-render + stale mesh handle rejection */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_pipeline_resize(vk, 128U, 128U)));
+    snap.cascade_count = 4U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen(
+        vk, &snap, draw_meshes, draw_mats, 2U,
+        sun_dir, 4.0f, rmj_v3(1.0f, 0.96f, 0.90f), 1.0f,
+        img_shad, 128U * 128U * 4U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_mesh(vk, h_cube)));
+    ASSERT_TRUE(rmj_vk_destroy_mesh(vk, h_cube) == RMJ_ERR_STALE_HANDLE);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_mesh(vk, h_ground)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vk_wait_idle(vk)));
+
+    rmj_free_aligned(alloc, img_shad, fb_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    rmj_free_aligned(alloc, img_nosh, fb_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    rmj_render_snapshot_destroy(&snap, alloc);
+    rmj_vk_destroy(vk);
+    return 0;
+}
+#endif
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -281,10 +494,16 @@ int main(void) {
     ASSERT_TRUE(test_vulkan_backend_and_retirement() == 0);
     printf("[PASS] Vulkan backend capability query & growable timeline-safe GPU retirement\n");
 
+#ifdef RMJ_SHADER_SPV_DIR
+    ASSERT_TRUE(test_vulkan_offscreen_pbr_and_csm() == 0);
+    printf("[PASS] Vulkan live GPU offscreen PBR + 4-cascade CSM shadow readback & timeline sync\n");
+#endif
+
+    rmj_u64 val_errs = rmj_memory_validation_errors();
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();
     rmj_log_shutdown();
-    ASSERT_TRUE(leaks == 0U);
+    ASSERT_TRUE(val_errs == 0U && leaks == 0U);
     printf("All render tests passed!\n");
     return 0;
 }

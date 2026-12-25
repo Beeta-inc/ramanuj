@@ -1,38 +1,7 @@
-#include "ramanuj/render/vulkan_backend.h"
+#include "vk_backend_internal.h"
 #include "ramanuj/core/log.h"
-#include "ramanuj/core/platform.h"
 
 #include <string.h>
-#include <vulkan/vulkan.h>
-
-#define RMJ_VK_MAX_RETIRE 512U
-
-typedef struct rmj_vk_retire_item {
-    bool active;
-    rmj_u64 after_value;
-    rmj_vk_retire_fn fn;
-    void* handle;
-    void* user_data;
-} rmj_vk_retire_item;
-
-struct rmj_vk_backend {
-    const rmj_allocator* alloc;
-    rmj_vk_caps caps;
-    VkInstance instance;
-    VkDebugUtilsMessengerEXT debug_messenger;
-    VkPhysicalDevice phys_device;
-    VkDevice device;
-    VkQueue graphics_queue;
-    rmj_u32 graphics_family;
-    VkSemaphore timeline_sem;
-    rmj_u64 next_timeline_value;
-    rmj_u32 frames_in_flight;
-
-    rmj_mutex retire_lock;
-    bool retire_lock_ready;
-    rmj_vk_retire_item* retire_queue;
-    rmj_u32 retire_cap;
-};
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL vk_debug_callback(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -397,6 +366,7 @@ void rmj_vk_destroy(rmj_vk_backend* vk) {
     }
     /* Drain all remaining deferred retirements on shutdown after device idle */
     (void)rmj_vk_collect_retired(vk, UINT64_MAX);
+    rmj_vk_pipeline_shutdown_internal(vk);
     if (vk->retire_queue && vk->retire_cap > 0U) {
         rmj_free_aligned(vk->alloc, vk->retire_queue,
                          sizeof(rmj_vk_retire_item) * (rmj_usize)vk->retire_cap,

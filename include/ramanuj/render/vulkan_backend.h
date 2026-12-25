@@ -1,8 +1,12 @@
 #ifndef RAMANUJ_RENDER_VULKAN_BACKEND_H
 #define RAMANUJ_RENDER_VULKAN_BACKEND_H
 
+#include "../assets/assets.h"
 #include "../core/alloc.h"
+#include "../core/handle.h"
+#include "../core/math.h"
 #include "../core/result.h"
+#include "snapshot.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -16,6 +20,12 @@ extern "C" {
  */
 
 typedef struct rmj_vk_backend rmj_vk_backend;
+
+typedef struct rmj_vk_mesh_h {
+    rmj_handle handle;
+} rmj_vk_mesh_h;
+
+#define RMJ_VK_MESH_H_INVALID ((rmj_vk_mesh_h){ RMJ_HANDLE_INVALID })
 
 typedef enum rmj_vk_quality_tier {
     RMJ_VK_QUALITY_NONE = 0,
@@ -44,6 +54,47 @@ typedef struct rmj_vk_caps {
     char                 device_name[256];
 } rmj_vk_caps;
 
+/* Shared std140 UBO/PC structs verified against shaders/pbr.{vert,frag} via _Static_assert */
+typedef struct rmj_vk_frame_ubo {
+    rmj_mat4 view;
+    rmj_mat4 view_proj;
+    rmj_vec4 camera_pos;
+    rmj_vec4 sun_dir_intensity;  /* xyz = world dir light travels, w = intensity */
+    rmj_vec4 sun_color_exposure; /* rgb = linear color, w = exposure */
+    rmj_mat4 csm_vp[RMJ_RENDER_MAX_CSM_CASCADES];
+    rmj_vec4 csm_splits;         /* split view depths (x,y,z,w) */
+    rmj_vec4 params;             /* x=cascade_count, y=shadow_texel_size, z=shadow_bias, w=reserved */
+} rmj_vk_frame_ubo;
+
+typedef struct rmj_vk_material_ubo {
+    rmj_vec4 base_color;
+    rmj_vec4 emissive_pad;
+    rmj_f32  metallic;
+    rmj_f32  roughness;
+    rmj_f32  ao;
+    rmj_f32  _pad;
+} rmj_vk_material_ubo;
+
+typedef struct rmj_vk_object_pc {
+    rmj_mat4 world;
+    rmj_mat4 normal_mat;
+} rmj_vk_object_pc;
+
+typedef struct rmj_vk_pipeline_desc {
+    rmj_u32      struct_size;
+    rmj_u32      version;
+    const void*  vert_spv;
+    rmj_usize    vert_spv_size;
+    const void*  frag_spv;
+    rmj_usize    frag_spv_size;
+    const void*  shadow_vert_spv;
+    rmj_usize    shadow_vert_spv_size;
+    rmj_u32      width;             /* offscreen target width (0 defaults to 1280) */
+    rmj_u32      height;            /* offscreen target height (0 defaults to 720) */
+    rmj_u32      shadow_resolution; /* CSM per-cascade res (0 defaults to 1024; power of 2 clamped [256..4096]) */
+    rmj_u32      max_gpu_meshes;    /* 0 defaults to 1024 */
+} rmj_vk_pipeline_desc;
+
 typedef void (*rmj_vk_retire_fn)(void* handle, void* user_data);
 
 typedef struct rmj_vk_desc {
@@ -55,13 +106,41 @@ typedef struct rmj_vk_desc {
     rmj_u32 frames_in_flight; /* 0 defaults to 2 (clamped [2..4]) */
 } rmj_vk_desc;
 
-/* Initialize Vulkan instance/device headless probe. Returns RMJ_ERR_NOT_FOUND cleanly if no ICD/GPU exists. */
+/* Initialize Vulkan instance/device. Returns RMJ_ERR_NOT_FOUND cleanly if no ICD/GPU exists. */
 RMJ_API rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk);
 RMJ_API void       rmj_vk_destroy(rmj_vk_backend* vk);
 
 RMJ_API void       rmj_vk_get_caps(const rmj_vk_backend* vk, rmj_vk_caps* out_caps);
 RMJ_API rmj_u64    rmj_vk_current_timeline_value(const rmj_vk_backend* vk);
 RMJ_API rmj_u64    rmj_vk_completed_timeline_value(const rmj_vk_backend* vk);
+
+/* Initialize/resize the offscreen PBR + 4-cascade CSM graphics pipeline using caller-loaded SPIR-V. */
+RMJ_API rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* desc);
+RMJ_API rmj_result rmj_vk_pipeline_resize(rmj_vk_backend* vk, rmj_u32 width, rmj_u32 height);
+
+/* Upload a CPU mesh payload into DEVICE_LOCAL VRAM via staging buffer + transfer barrier. */
+RMJ_API rmj_result rmj_vk_upload_mesh(rmj_vk_backend* vk, const rmj_mesh_payload* mesh, rmj_vk_mesh_h* out_handle);
+RMJ_API rmj_result rmj_vk_destroy_mesh(rmj_vk_backend* vk, rmj_vk_mesh_h handle);
+
+/*
+ * Record & submit a full GPU frame: CSM shadow pass (snap->cascade_count cascades;
+ * 0 disables shadows) -> reverse-Z opaque PBR pass -> optional RGBA8 readback into
+ * out_rgba8 (must be >= width * height * 4 bytes).
+ * Signals the backend timeline semaphore and collects safely completed deferred retirements.
+ */
+RMJ_API rmj_result rmj_vk_render_offscreen(
+    rmj_vk_backend* vk,
+    const rmj_render_snapshot* snap,
+    const rmj_vk_mesh_h* draw_meshes,
+    const rmj_vk_material_ubo* draw_materials,
+    rmj_u32 draw_count,
+    rmj_vec3 sun_dir,
+    rmj_f32 sun_intensity,
+    rmj_vec3 sun_color,
+    rmj_f32 exposure,
+    rmj_u8* out_rgba8,
+    rmj_usize out_rgba_bytes
+);
 
 /*
  * Deferred GPU retirement queue: callbacks run ONLY once the GPU timeline/fence
