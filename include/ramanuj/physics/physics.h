@@ -135,6 +135,7 @@ typedef struct rmj_phys_body_desc {
     bool allow_sleep;
     bool lock_rotation;         /* locks angular integration (useful for capsules/chars) */
     bool start_sleeping;
+    rmj_f32 break_impulse;      /* >0 emits RMJ_PHYS_DESTRUCT_BODY_FRACTURED on exceeding contact impulse */
 } rmj_phys_body_desc;
 
 typedef struct rmj_phys_body_state {
@@ -227,6 +228,7 @@ typedef struct rmj_physics_world_desc {
     bool zero_gravity;          /* explicitly keep gravity == (0,0,0) */
     rmj_u32 max_bodies;         /* 0 = default (1024) */
     rmj_u32 max_vehicles;       /* 0 = default (64) */
+    rmj_u32 max_joints;         /* 0 = default (512) */
     rmj_u32 solver_iterations;  /* 0 = default (8) */
     rmj_f32 sleep_linear_eps;   /* 0 = default (0.05 m/s) */
     rmj_f32 sleep_angular_eps;  /* 0 = default (0.05 rad/s) */
@@ -237,9 +239,11 @@ typedef struct rmj_physics_stats {
     rmj_u32 body_count;
     rmj_u32 dynamic_count;
     rmj_u32 sleeping_count;
+    rmj_u32 active_joints;
     rmj_u32 broadphase_pairs;
     rmj_u32 active_contacts;
     rmj_u32 contact_events;
+    rmj_u32 destruction_events;
     rmj_u32 ccd_substeps;
     rmj_u64 step_count;
 } rmj_physics_stats;
@@ -332,10 +336,38 @@ RMJ_API rmj_comp_id rmj_ecs_physics_comp_id(const rmj_ecs_world* ecs);
 RMJ_API rmj_result rmj_physics_sync_static_from_ecs(rmj_physics_world* world, rmj_ecs_world* ecs);
 RMJ_API rmj_result rmj_physics_sync_to_ecs(const rmj_physics_world* world, rmj_ecs_world* ecs);
 
-/* Joints / Constraints (foundation for ragdolls, chains, doors, swinging props) */
+/* Destruction / fracture events (emitted at step boundary for gameplay, collision & visuals) */
+typedef enum rmj_phys_destruction_type {
+    RMJ_PHYS_DESTRUCT_JOINT_BROKEN = 0,
+    RMJ_PHYS_DESTRUCT_BODY_FRACTURED
+} rmj_phys_destruction_type;
+
+typedef struct rmj_phys_destruction_event {
+    rmj_phys_destruction_type type;
+    rmj_phys_joint_h          joint;
+    rmj_phys_body_h           body_a;
+    rmj_phys_body_h           body_b;
+    rmj_entity                entity_a;
+    rmj_entity                entity_b;
+    rmj_vec3                  point;
+    rmj_vec3                  normal;
+    rmj_f32                   impulse;
+    rmj_f32                   force;
+    rmj_f32                   torque;
+} rmj_phys_destruction_event;
+
+RMJ_API rmj_result rmj_physics_body_set_break_impulse(rmj_physics_world* world, rmj_phys_body_h body,
+                                                      rmj_f32 break_impulse);
+RMJ_API rmj_u32    rmj_physics_get_destruction_events(const rmj_physics_world* world,
+                                                      const rmj_phys_destruction_event** out_events);
+
+/* Joints / Constraints (ragdolls, doors, chains, breakable fixed welds) */
 typedef enum rmj_phys_joint_type {
     RMJ_PHYS_JOINT_DISTANCE = 0,
-    RMJ_PHYS_JOINT_BALL_SOCKET
+    RMJ_PHYS_JOINT_BALL_SOCKET,
+    RMJ_PHYS_JOINT_HINGE,
+    RMJ_PHYS_JOINT_CONE_TWIST,
+    RMJ_PHYS_JOINT_FIXED
 } rmj_phys_joint_type;
 
 typedef struct rmj_phys_joint_desc {
@@ -346,14 +378,41 @@ typedef struct rmj_phys_joint_desc {
     rmj_phys_body_h body_b;
     rmj_vec3 local_anchor_a;
     rmj_vec3 local_anchor_b;
-    rmj_f32 distance;     /* RMJ_PHYS_JOINT_DISTANCE: target length (<0 uses initial distance) */
-    rmj_f32 stiffness;    /* [0..1] Baumgarte position stabilization factor (0 defaults to 0.2) */
+    rmj_vec3 local_axis_a;      /* HINGE pin / CONE_TWIST bone axis (zero -> (0,1,0)) */
+    rmj_vec3 local_axis_b;      /* zero -> rotated from local_axis_a at create time */
+    rmj_vec3 local_ref_a;       /* reference perpendicular axis for angle/twist (zero -> auto) */
+    rmj_vec3 local_ref_b;       /* zero -> rotated from local_ref_a at create time */
+    rmj_f32 distance;           /* RMJ_PHYS_JOINT_DISTANCE: target length (<0 uses initial distance) */
+    rmj_f32 stiffness;          /* [0..1] Baumgarte position stabilization factor (0 defaults to 0.2) */
+    bool enable_limits;         /* HINGE [min,max] or CONE_TWIST swing/twist limits */
+    rmj_f32 min_angle_rad;      /* HINGE lower limit in [-pi..pi] */
+    rmj_f32 max_angle_rad;      /* HINGE upper limit in [-pi..pi] */
+    rmj_f32 swing_limit_rad;    /* CONE_TWIST half-cone angle in [0..pi] */
+    rmj_f32 twist_limit_rad;    /* CONE_TWIST symmetric twist limit in [0..pi] */
+    bool enable_motor;          /* HINGE angular velocity motor */
+    rmj_f32 motor_target_vel;   /* rad/s (body B relative to body A around hinge axis) */
+    rmj_f32 max_motor_torque;   /* N*m */
+    rmj_f32 break_force;        /* >0 breaks joint when linear constraint force (N) exceeds limit */
+    rmj_f32 break_torque;       /* >0 breaks joint when angular constraint torque (N*m) exceeds limit */
     bool collide_connected;
 } rmj_phys_joint_desc;
+
+typedef struct rmj_phys_joint_state {
+    bool active;
+    bool broken;
+    rmj_f32 angle_rad;          /* HINGE angle or CONE_TWIST swing angle */
+    rmj_f32 twist_rad;          /* CONE_TWIST twist angle */
+    rmj_f32 reaction_force;     /* N */
+    rmj_f32 reaction_torque;    /* N*m */
+} rmj_phys_joint_state;
 
 RMJ_API rmj_result rmj_physics_joint_create(rmj_physics_world* world, const rmj_phys_joint_desc* desc,
                                             rmj_phys_joint_h* out_joint);
 RMJ_API rmj_result rmj_physics_joint_destroy(rmj_physics_world* world, rmj_phys_joint_h joint);
+RMJ_API rmj_result rmj_physics_joint_get_state(const rmj_physics_world* world, rmj_phys_joint_h joint,
+                                               rmj_phys_joint_state* out_state);
+RMJ_API rmj_result rmj_physics_joint_set_motor(rmj_physics_world* world, rmj_phys_joint_h joint,
+                                               bool enable, rmj_f32 target_vel, rmj_f32 max_torque);
 
 /* Heightfield helper shared by terrain/collision/tests */
 RMJ_API bool rmj_phys_sample_heightfield(

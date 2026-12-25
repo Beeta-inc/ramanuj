@@ -148,6 +148,9 @@ typedef struct rmj_phys_body {
     bool sleeping;
     rmj_f32 sleep_timer;
 
+    rmj_f32 break_impulse;
+    bool fractured_this_step;
+
     rmj_aabb world_aabb;
     bool unbounded; /* true for infinite planes */
     rmj_u32 bvh_proxy;
@@ -200,17 +203,43 @@ typedef struct rmj_phys_vehicle {
 
 typedef struct rmj_phys_joint {
     bool active;
+    bool broken;
     rmj_phys_joint_h handle;
     rmj_phys_joint_type type;
     rmj_phys_body_h body_a;
     rmj_phys_body_h body_b;
     rmj_vec3 local_anchor_a;
     rmj_vec3 local_anchor_b;
+    rmj_vec3 local_axis_a;
+    rmj_vec3 local_axis_b;
+    rmj_vec3 local_ref_a;
+    rmj_vec3 local_ref_b;
+    rmj_quat rel_rot_init;
     rmj_f32 distance;
     rmj_f32 stiffness;
+    bool enable_limits;
+    rmj_f32 min_angle_rad;
+    rmj_f32 max_angle_rad;
+    rmj_f32 swing_limit_rad;
+    rmj_f32 twist_limit_rad;
+    bool enable_motor;
+    rmj_f32 motor_target_vel;
+    rmj_f32 max_motor_torque;
+    rmj_f32 break_force;
+    rmj_f32 break_torque;
     bool collide_connected;
+    /* Per-step accumulated impulses & telemetry */
     rmj_f32 lambda_dist;
-    rmj_vec3 lambda_ball;
+    rmj_vec3 lambda_lin;
+    rmj_vec3 lambda_ang;
+    rmj_f32 lambda_limit;
+    rmj_f32 lambda_swing;
+    rmj_f32 lambda_twist;
+    rmj_f32 lambda_motor;
+    rmj_f32 cur_angle_rad;
+    rmj_f32 cur_twist_rad;
+    rmj_f32 last_force;
+    rmj_f32 last_torque;
 } rmj_phys_joint;
 
 struct rmj_physics_world {
@@ -249,8 +278,13 @@ struct rmj_physics_world {
     rmj_u32 event_count;
     rmj_u32 event_cap;
 
+    rmj_phys_destruction_event* destruct_events;
+    rmj_u32 destruct_count;
+    rmj_u32 destruct_cap;
+
     rmj_u32 overflow_contacts;
     rmj_u32 overflow_events;
+    rmj_u32 overflow_destruct;
 
     rmj_physics_stats stats;
 };

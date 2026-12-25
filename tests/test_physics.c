@@ -673,6 +673,199 @@ static int test_wave2b_bvh_and_joints(void) {
     return 0;
 }
 
+static int test_v2_joints_ragdoll_and_destruction(void) {
+    rmj_physics_world* w = create_default_world(false);
+    ASSERT_TRUE(w != NULL);
+
+    /* 1. HINGE joint with angular limits [-0.5, +0.5] and reversible angular motor */
+    rmj_phys_body_desc post_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+    post_d.type = RMJ_PHYS_BODY_STATIC;
+    post_d.shape.type = RMJ_PHYS_SHAPE_BOX;
+    post_d.shape.leaf.data.box.half_extents = rmj_v3(0.2f, 1.0f, 0.2f);
+    post_d.position = rmj_v3(0.0f, 5.0f, 0.0f);
+    rmj_phys_body_h post, door;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &post_d, &post)));
+
+    rmj_phys_body_desc door_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+    door_d.type = RMJ_PHYS_BODY_DYNAMIC;
+    door_d.shape.type = RMJ_PHYS_SHAPE_BOX;
+    door_d.shape.leaf.data.box.half_extents = rmj_v3(0.5f, 1.0f, 0.05f);
+    door_d.position = rmj_v3(0.7f, 5.0f, 0.0f);
+    door_d.mass = 2.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &door_d, &door)));
+
+    rmj_phys_joint_desc hd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+    hd.type = RMJ_PHYS_JOINT_HINGE;
+    hd.body_a = post;
+    hd.body_b = door;
+    hd.local_anchor_a = rmj_v3(0.2f, 0.0f, 0.0f);
+    hd.local_anchor_b = rmj_v3(-0.5f, 0.0f, 0.0f);
+    hd.local_axis_a = rmj_v3(0.0f, 1.0f, 0.0f);
+    hd.enable_limits = true;
+    hd.min_angle_rad = 0.5f;
+    hd.max_angle_rad = -0.5f; /* invalid */
+    rmj_phys_joint_h hinge;
+    ASSERT_TRUE(rmj_physics_joint_create(w, &hd, &hinge) == RMJ_ERR_INVALID_ARG);
+
+    hd.min_angle_rad = -0.5f;
+    hd.max_angle_rad = 0.5f;
+    hd.enable_motor = true;
+    hd.motor_target_vel = 3.0f;
+    hd.max_motor_torque = 50.0f;
+    hd.stiffness = 0.3f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &hd, &hinge)));
+
+    for (int i = 0; i < 90; ++i) ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    rmj_phys_joint_state jst;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, hinge, &jst)));
+    ASSERT_TRUE(jst.active && !jst.broken);
+    ASSERT_TRUE(jst.angle_rad > 0.35f && jst.angle_rad < 0.62f);
+
+    /* Reverse motor drives door to lower limit */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_set_motor(w, hinge, true, -3.0f, 50.0f)));
+    for (int i = 0; i < 120; ++i) ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, hinge, &jst)));
+    ASSERT_TRUE(jst.angle_rad < -0.35f && jst.angle_rad > -0.62f);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_destroy(w, hinge)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, door)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, post)));
+
+    /* 2. CONE_TWIST + HINGE ragdoll arm chain under gravity & lateral impulse */
+    rmj_phys_body_desc limb_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+    limb_d.type = RMJ_PHYS_BODY_STATIC;
+    limb_d.shape.type = RMJ_PHYS_SHAPE_CAPSULE;
+    limb_d.shape.leaf.data.capsule.radius = 0.15f;
+    limb_d.shape.leaf.data.capsule.half_height = 0.3f;
+    limb_d.position = rmj_v3(0.0f, 8.0f, 0.0f);
+    rmj_phys_body_h torso, upper, fore;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &limb_d, &torso)));
+    limb_d.type = RMJ_PHYS_BODY_DYNAMIC;
+    limb_d.mass = 3.0f;
+    limb_d.position = rmj_v3(0.0f, 7.1f, 0.0f);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &limb_d, &upper)));
+    limb_d.mass = 2.0f;
+    limb_d.position = rmj_v3(0.0f, 6.2f, 0.0f);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &limb_d, &fore)));
+
+    rmj_phys_joint_desc ct = RMJ_DESC_INIT(rmj_phys_joint_desc);
+    ct.type = RMJ_PHYS_JOINT_CONE_TWIST;
+    ct.body_a = torso;
+    ct.body_b = upper;
+    ct.local_anchor_a = rmj_v3(0.0f, -0.45f, 0.0f);
+    ct.local_anchor_b = rmj_v3(0.0f,  0.45f, 0.0f);
+    ct.local_axis_a = rmj_v3(0.0f, -1.0f, 0.0f);
+    ct.enable_limits = true;
+    ct.swing_limit_rad = 0.6f;
+    ct.twist_limit_rad = 0.4f;
+    rmj_phys_joint_h shoulder, elbow;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &ct, &shoulder)));
+
+    rmj_phys_joint_desc el = RMJ_DESC_INIT(rmj_phys_joint_desc);
+    el.type = RMJ_PHYS_JOINT_HINGE;
+    el.body_a = upper;
+    el.body_b = fore;
+    el.local_anchor_a = rmj_v3(0.0f, -0.45f, 0.0f);
+    el.local_anchor_b = rmj_v3(0.0f,  0.45f, 0.0f);
+    el.local_axis_a = rmj_v3(1.0f, 0.0f, 0.0f);
+    el.enable_limits = true;
+    el.min_angle_rad = 0.0f;
+    el.max_angle_rad = 1.6f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &el, &elbow)));
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_add_impulse(w, fore, rmj_v3(20.0f, 0.0f, 15.0f))));
+    for (int i = 0; i < 180; ++i) ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, shoulder, &jst)));
+    ASSERT_TRUE(isfinite(jst.angle_rad) && jst.angle_rad < 0.85f);
+    ASSERT_TRUE(isfinite(jst.twist_rad) && fabsf(jst.twist_rad) < 0.65f);
+    rmj_phys_body_state u_st, f_st;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, upper, &u_st)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, fore, &f_st)));
+    ASSERT_TRUE(isfinite(u_st.position.x) && isfinite(f_st.position.y) && f_st.position.y > 5.0f);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, fore)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, upper)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, torso)));
+
+    /* 3. FIXED breakable weld + wake propagation + RMJ_PHYS_DESTRUCT_JOINT_BROKEN */
+    rmj_phys_body_desc w_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+    w_d.type = RMJ_PHYS_BODY_STATIC;
+    w_d.shape.type = RMJ_PHYS_SHAPE_BOX;
+    w_d.shape.leaf.data.box.half_extents = rmj_v3(0.5f, 0.5f, 0.5f);
+    w_d.position = rmj_v3(0.0f, 10.0f, 0.0f);
+    rmj_phys_body_h wall_a, wall_b;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &w_d, &wall_a)));
+    w_d.type = RMJ_PHYS_BODY_DYNAMIC;
+    w_d.mass = 2.0f;
+    w_d.position = rmj_v3(1.0f, 10.0f, 0.0f);
+    w_d.allow_sleep = true;
+    w_d.start_sleeping = true;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &w_d, &wall_b)));
+
+    rmj_phys_joint_desc fx = RMJ_DESC_INIT(rmj_phys_joint_desc);
+    fx.type = RMJ_PHYS_JOINT_FIXED;
+    fx.body_a = wall_a;
+    fx.body_b = wall_b;
+    fx.local_anchor_a = rmj_v3(0.5f, 0.0f, 0.0f);
+    fx.local_anchor_b = rmj_v3(-0.5f, 0.0f, 0.0f);
+    fx.stiffness = 0.35f;
+    fx.break_force = 200.0f;
+    rmj_phys_joint_h weld;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &fx, &weld)));
+
+    for (int i = 0; i < 60; ++i) ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, weld, &jst)));
+    ASSERT_TRUE(jst.active && !jst.broken);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, wall_b, &u_st)));
+    ASSERT_TRUE(rmj_v3_len(rmj_v3_sub(u_st.position, rmj_v3(1.0f, 10.0f, 0.0f))) < 0.08f);
+
+    /* Blast exceeds 200N weld limit -> snaps joint & emits destruction event */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_add_impulse(w, wall_b, rmj_v3(40.0f, 0.0f, 0.0f))));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, weld, &jst)));
+    ASSERT_TRUE(!jst.active && jst.broken);
+    const rmj_phys_destruction_event* devs = NULL;
+    rmj_u32 dcnt = rmj_physics_get_destruction_events(w, &devs);
+    ASSERT_TRUE(dcnt == 1U && devs[0].type == RMJ_PHYS_DESTRUCT_JOINT_BROKEN);
+    ASSERT_TRUE(rmj_handle_eq(devs[0].joint.handle, weld.handle));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, wall_b)));
+    ASSERT_TRUE(rmj_physics_joint_get_state(w, weld, &jst) == RMJ_ERR_STALE_HANDLE);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, wall_a)));
+
+    /* 4. Fragile body impact fracture emits exactly ONE RMJ_PHYS_DESTRUCT_BODY_FRACTURED per step */
+    rmj_phys_body_desc pl = RMJ_DESC_INIT(rmj_phys_body_desc);
+    pl.type = RMJ_PHYS_BODY_STATIC;
+    pl.shape.type = RMJ_PHYS_SHAPE_PLANE;
+    pl.shape.leaf.data.plane.normal = rmj_v3(0.0f, 1.0f, 0.0f);
+    pl.shape.leaf.data.plane.distance = 0.0f;
+    rmj_phys_body_h floor_b, fragile;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &pl, &floor_b)));
+
+    rmj_phys_body_desc fr = RMJ_DESC_INIT(rmj_phys_body_desc);
+    fr.type = RMJ_PHYS_BODY_DYNAMIC;
+    fr.shape.type = RMJ_PHYS_SHAPE_BOX;
+    fr.shape.leaf.data.box.half_extents = rmj_v3(0.5f, 0.5f, 0.5f);
+    fr.position = rmj_v3(0.0f, 6.0f, 0.0f);
+    fr.mass = 2.0f;
+    fr.break_impulse = 5.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &fr, &fragile)));
+
+    rmj_u32 fracture_hits = 0U;
+    for (int i = 0; i < 120; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        dcnt = rmj_physics_get_destruction_events(w, &devs);
+        if (dcnt > 0U) {
+            ASSERT_TRUE(dcnt == 1U && devs[0].type == RMJ_PHYS_DESTRUCT_BODY_FRACTURED);
+            ASSERT_TRUE(rmj_handle_eq(devs[0].body_a.handle, fragile.handle));
+            ASSERT_TRUE(devs[0].impulse > 5.0f && devs[0].normal.y > 0.9f);
+            fracture_hits++;
+            break;
+        }
+    }
+    ASSERT_TRUE(fracture_hits == 1U);
+
+    rmj_physics_destroy(w);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -697,6 +890,9 @@ int main(void) {
 
     ASSERT_TRUE(test_wave2b_bvh_and_joints() == 0);
     printf("[PASS] Wave 2B: split DBVT broadphase, 512-tri static BVH raycast & distance/ball-socket joints\n");
+
+    ASSERT_TRUE(test_v2_joints_ragdoll_and_destruction() == 0);
+    printf("[PASS] T2.2 Physics v2: HINGE motor/limits, CONE_TWIST ragdoll chain, breakable FIXED weld & body fracture events\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();
