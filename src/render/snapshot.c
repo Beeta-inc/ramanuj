@@ -54,6 +54,7 @@ rmj_result rmj_render_snapshot_init(rmj_render_snapshot* snap, const rmj_allocat
     snap->draw_cap = dcap;
     snap->light_cap = lcap;
     snap->pinned_cap = pcap;
+    snap->alloc = a;
     return RMJ_OK;
 }
 
@@ -70,7 +71,7 @@ static void release_snapshot_pins(rmj_render_snapshot* snap) {
 void rmj_render_snapshot_destroy(rmj_render_snapshot* snap, const rmj_allocator* alloc) {
     if (!snap) return;
     release_snapshot_pins(snap);
-    const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
+    const rmj_allocator* a = snap->alloc ? snap->alloc : (alloc ? alloc : rmj_memory_default_allocator());
     if (snap->draws && snap->draw_cap > 0U) {
         rmj_free_aligned(a, snap->draws, sizeof(rmj_render_draw_item) * (rmj_usize)snap->draw_cap,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
@@ -242,17 +243,17 @@ rmj_result rmj_render_extract_snapshot_pinned(
             continue;
         }
         if (out_snap->draw_count >= out_snap->draw_cap) {
-            release_snapshot_pins(out_snap);
+            rmj_render_snapshot_reset(out_snap);
             return RMJ_ERR_CAPACITY;
         }
         rmj_result pr = pin_asset_if_present(out_snap, mr->mesh_id);
         if (!rmj_result_is_ok(pr)) {
-            release_snapshot_pins(out_snap);
+            rmj_render_snapshot_reset(out_snap);
             return pr;
         }
         pr = pin_asset_if_present(out_snap, mr->material_id);
         if (!rmj_result_is_ok(pr)) {
-            release_snapshot_pins(out_snap);
+            rmj_render_snapshot_reset(out_snap);
             return pr;
         }
         rmj_render_draw_item* di = &out_snap->draws[out_snap->draw_count++];

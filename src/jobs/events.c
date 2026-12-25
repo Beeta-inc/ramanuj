@@ -130,14 +130,19 @@ rmj_result rmj_event_subscribe(
     rmj_handle h;
     rmj_result r = rmj_handle_pool_alloc(&bus->sub_handles, &h);
     if (rmj_result_is_ok(r)) {
-        bus->listeners[h.index] = (rmj_listener_slot){
-            .event_type = event_type,
-            .phase = phase,
-            .handler = handler,
-            .user_data = user_data,
-            .active = true
-        };
-        out_sub->handle = h;
+        if (h.index >= bus->max_listeners) {
+            (void)rmj_handle_pool_free(&bus->sub_handles, h);
+            r = RMJ_ERR_CAPACITY;
+        } else {
+            bus->listeners[h.index] = (rmj_listener_slot){
+                .event_type = event_type,
+                .phase = phase,
+                .handler = handler,
+                .user_data = user_data,
+                .active = true
+            };
+            out_sub->handle = h;
+        }
     }
     rmj_mutex_unlock(&bus->lock);
     return r;

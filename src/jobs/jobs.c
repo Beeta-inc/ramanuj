@@ -585,9 +585,14 @@ rmj_result rmj_job_fence_create(rmj_job_system* js, rmj_job_fence* out_fence) {
     rmj_handle h;
     rmj_result r = rmj_handle_pool_alloc(&js->fence_handles, &h);
     if (rmj_result_is_ok(r)) {
-        js->fences[h.index].remaining = 0U;
-        js->fences[h.index].waiters_head = RMJ_JOB_NONE;
-        out_fence->handle = h;
+        if (h.index >= js->max_fences) {
+            (void)rmj_handle_pool_free(&js->fence_handles, h);
+            r = RMJ_ERR_CAPACITY;
+        } else {
+            js->fences[h.index].remaining = 0U;
+            js->fences[h.index].waiters_head = RMJ_JOB_NONE;
+            out_fence->handle = h;
+        }
     }
     rmj_mutex_unlock(&js->lock);
     return r;

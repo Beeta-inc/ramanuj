@@ -237,12 +237,15 @@ rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system_desc* d
         (desc->write_count > 0U && !desc->write_comps)) {
         return RMJ_ERR_INVALID_ARG;
     }
+    rmj_u32 comp_limit = rt->ecs ? rmj_ecs_component_count(rt->ecs) : 0U;
     for (rmj_u32 i = 0U; i < desc->read_count; ++i) {
+        if (desc->read_comps[i] >= comp_limit) return RMJ_ERR_INVALID_ARG;
         if (comps_has(desc->write_comps, desc->write_count, desc->read_comps[i])) {
             return RMJ_ERR_INVALID_ARG; /* self read+write conflict */
         }
     }
     for (rmj_u32 i = 0U; i < desc->write_count; ++i) {
+        if (desc->write_comps[i] >= comp_limit) return RMJ_ERR_INVALID_ARG;
         if (comps_has(desc->write_comps + i + 1U, desc->write_count - (i + 1U), desc->write_comps[i])) {
             return RMJ_ERR_INVALID_ARG; /* duplicate write */
         }
