@@ -1448,11 +1448,11 @@ static void solve_single_joint(rmj_phys_joint* j, rmj_phys_body* a, rmj_phys_bod
                     rmj_f32 rel_w = rmj_v3_dot(rmj_v3_sub(a->angular_vel, b->angular_vel), wa);
                     rmj_f32 bias = clampf((j->stiffness / dt) * err, 0.0f, 10.0f);
                     rmj_f32 dj = -(rel_w + bias) * k;
-                    rmj_f32 old_l = j->lambda_limit;
+                    rmj_f32 old_l = j->lambda_limit_min;
                     rmj_f32 new_l = old_l + dj;
                     if (new_l > 0.0f) new_l = 0.0f;
                     dj = new_l - old_l;
-                    j->lambda_limit = new_l;
+                    j->lambda_limit_min = new_l;
                     if (dj != 0.0f) {
                         j->lambda_ang = rmj_v3_add(j->lambda_ang, rmj_v3_scale(wa, dj));
                         apply_pair_angular_impulse(a, b, rmj_v3_scale(wa, dj));
@@ -1462,11 +1462,11 @@ static void solve_single_joint(rmj_phys_joint* j, rmj_phys_body* a, rmj_phys_bod
                     rmj_f32 rel_w = rmj_v3_dot(rmj_v3_sub(a->angular_vel, b->angular_vel), wa);
                     rmj_f32 bias = clampf((j->stiffness / dt) * err, -10.0f, 0.0f);
                     rmj_f32 dj = -(rel_w + bias) * k;
-                    rmj_f32 old_l = j->lambda_limit;
+                    rmj_f32 old_l = j->lambda_limit_max;
                     rmj_f32 new_l = old_l + dj;
                     if (new_l < 0.0f) new_l = 0.0f;
                     dj = new_l - old_l;
-                    j->lambda_limit = new_l;
+                    j->lambda_limit_max = new_l;
                     if (dj != 0.0f) {
                         j->lambda_ang = rmj_v3_add(j->lambda_ang, rmj_v3_scale(wa, dj));
                         apply_pair_angular_impulse(a, b, rmj_v3_scale(wa, dj));
@@ -1572,24 +1572,37 @@ static void solve_single_joint(rmj_phys_joint* j, rmj_phys_body* a, rmj_phys_bod
 
 /* Accumulated Sequential Impulses solver with warm-starting, 2-axis friction, v2 joints & destruction */
 static void stage_solve_contacts(rmj_physics_world* w, rmj_f32 dt) {
-    /* 0. Reset per-step joint accumulated impulses & propagate wake across active joints */
+    /* 0. Reset per-step joint accumulated impulses & propagate wake across whole joint components */
     for (rmj_u32 ji = 0U; ji < w->max_joints; ++ji) {
         rmj_phys_joint* j = &w->joints[ji];
         if (!j->active) continue;
         j->lambda_dist = 0.0f;
         j->lambda_lin = rmj_v3(0.0f, 0.0f, 0.0f);
         j->lambda_ang = rmj_v3(0.0f, 0.0f, 0.0f);
-        j->lambda_limit = 0.0f;
+        j->lambda_limit_min = 0.0f;
+        j->lambda_limit_max = 0.0f;
         j->lambda_swing = 0.0f;
         j->lambda_twist = 0.0f;
         j->lambda_motor = 0.0f;
-        rmj_phys_body* a = get_body_mut(w, j->body_a);
-        rmj_phys_body* b = get_body_mut(w, j->body_b);
-        if (!a || !b) continue;
-        if (a->type == RMJ_PHYS_BODY_DYNAMIC && !a->sleeping && b->type == RMJ_PHYS_BODY_DYNAMIC && b->sleeping) {
-            b->sleeping = false; b->sleep_timer = 0.0f;
-        } else if (b->type == RMJ_PHYS_BODY_DYNAMIC && !b->sleeping && a->type == RMJ_PHYS_BODY_DYNAMIC && a->sleeping) {
-            a->sleeping = false; a->sleep_timer = 0.0f;
+    }
+    bool woke_any = true;
+    while (woke_any) {
+        woke_any = false;
+        for (rmj_u32 ji = 0U; ji < w->max_joints; ++ji) {
+            const rmj_phys_joint* j = &w->joints[ji];
+            if (!j->active) continue;
+            rmj_phys_body* a = get_body_mut(w, j->body_a);
+            rmj_phys_body* b = get_body_mut(w, j->body_b);
+            if (!a || !b) continue;
+            if (a->type == RMJ_PHYS_BODY_DYNAMIC && !a->sleeping &&
+                b->type == RMJ_PHYS_BODY_DYNAMIC && b->sleeping) {
+                b->sleeping = false; b->sleep_timer = 0.0f;
+                woke_any = true;
+            } else if (b->type == RMJ_PHYS_BODY_DYNAMIC && !b->sleeping &&
+                       a->type == RMJ_PHYS_BODY_DYNAMIC && a->sleeping) {
+                a->sleeping = false; a->sleep_timer = 0.0f;
+                woke_any = true;
+            }
         }
     }
 
@@ -1715,58 +1728,74 @@ static void stage_solve_contacts(rmj_physics_world* w, rmj_f32 dt) {
         }
     }
 
-    /* 3. Write back solved normal impulses into contact events, warm-start cache & body fracture checks */
+    /* 3. Write back solved normal impulses into contact events, warm-start cache & summed-manifold fracture checks */
     for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
         w->bodies[i].fractured_this_step = false;
     }
-    for (rmj_u32 ci = 0U; ci < w->contact_count; ++ci) {
-        const rmj_phys_contact* c = &w->contacts[ci];
-        if (c->is_trigger) continue;
-        if (c->event_index < w->event_count) {
-            w->events[c->event_index].normal_impulse += c->normal_impulse;
+    for (rmj_u32 ci = 0U; ci < w->contact_count; ) {
+        rmj_phys_pair_id pid = w->contacts[ci].pair_id;
+        rmj_u32 end = ci + 1U;
+        while (end < w->contact_count && rmj_phys_pair_id_eq(w->contacts[end].pair_id, pid)) {
+            end++;
         }
-        rmj_phys_body* a = &w->bodies[c->idx_a];
-        rmj_phys_body* b = &w->bodies[c->idx_b];
-        if (a->break_impulse > 0.0f && !a->fractured_this_step && c->normal_impulse > a->break_impulse) {
-            a->fractured_this_step = true;
-            rmj_phys_destruction_event dev;
-            memset(&dev, 0, sizeof(dev));
-            dev.type = RMJ_PHYS_DESTRUCT_BODY_FRACTURED;
-            dev.joint = RMJ_PHYS_JOINT_INVALID;
-            dev.body_a = a->handle;
-            dev.body_b = b->handle;
-            dev.entity_a = a->entity;
-            dev.entity_b = b->entity;
-            dev.point = c->point;
-            dev.normal = c->normal;
-            dev.impulse = c->normal_impulse;
-            dev.force = c->normal_impulse * inv_dt;
-            push_destruction_event(w, &dev);
+
+        rmj_f32 pair_impulse_sum = 0.0f;
+        const rmj_phys_contact* best = &w->contacts[ci];
+        bool is_trig = best->is_trigger;
+        for (rmj_u32 k = ci; k < end; ++k) {
+            const rmj_phys_contact* c = &w->contacts[k];
+            if (c->is_trigger) continue;
+            if (c->event_index < w->event_count) {
+                w->events[c->event_index].normal_impulse += c->normal_impulse;
+            }
+            pair_impulse_sum += c->normal_impulse;
+            if (c->normal_impulse > best->normal_impulse) best = c;
+            rmj_phys_pair_prev* pair = NULL;
+            if (find_prev_pair(w, c->pair_id, &pair) && pair->warm_count < RMJ_PHYS_MAX_MANIFOLD_PTS) {
+                pair->warm[pair->warm_count++] = (rmj_phys_warm_point){
+                    .feature_id = c->feature_id,
+                    .normal_impulse = c->normal_impulse,
+                    .tangent_impulse = { c->tangent_impulse[0], c->tangent_impulse[1] }
+                };
+            }
         }
-        if (b->break_impulse > 0.0f && !b->fractured_this_step && c->normal_impulse > b->break_impulse) {
-            b->fractured_this_step = true;
-            rmj_phys_destruction_event dev;
-            memset(&dev, 0, sizeof(dev));
-            dev.type = RMJ_PHYS_DESTRUCT_BODY_FRACTURED;
-            dev.joint = RMJ_PHYS_JOINT_INVALID;
-            dev.body_a = b->handle;
-            dev.body_b = a->handle;
-            dev.entity_a = b->entity;
-            dev.entity_b = a->entity;
-            dev.point = c->point;
-            dev.normal = rmj_v3_scale(c->normal, -1.0f);
-            dev.impulse = c->normal_impulse;
-            dev.force = c->normal_impulse * inv_dt;
-            push_destruction_event(w, &dev);
+        if (!is_trig && pair_impulse_sum > 0.0f) {
+            rmj_phys_body* a = &w->bodies[best->idx_a];
+            rmj_phys_body* b = &w->bodies[best->idx_b];
+            if (a->break_impulse > 0.0f && !a->fractured_this_step && pair_impulse_sum > a->break_impulse) {
+                a->fractured_this_step = true;
+                rmj_phys_destruction_event dev;
+                memset(&dev, 0, sizeof(dev));
+                dev.type = RMJ_PHYS_DESTRUCT_BODY_FRACTURED;
+                dev.joint = RMJ_PHYS_JOINT_INVALID;
+                dev.body_a = a->handle;
+                dev.body_b = b->handle;
+                dev.entity_a = a->entity;
+                dev.entity_b = b->entity;
+                dev.point = best->point;
+                dev.normal = best->normal;
+                dev.impulse = pair_impulse_sum;
+                dev.force = pair_impulse_sum * inv_dt;
+                push_destruction_event(w, &dev);
+            }
+            if (b->break_impulse > 0.0f && !b->fractured_this_step && pair_impulse_sum > b->break_impulse) {
+                b->fractured_this_step = true;
+                rmj_phys_destruction_event dev;
+                memset(&dev, 0, sizeof(dev));
+                dev.type = RMJ_PHYS_DESTRUCT_BODY_FRACTURED;
+                dev.joint = RMJ_PHYS_JOINT_INVALID;
+                dev.body_a = b->handle;
+                dev.body_b = a->handle;
+                dev.entity_a = b->entity;
+                dev.entity_b = a->entity;
+                dev.point = best->point;
+                dev.normal = rmj_v3_scale(best->normal, -1.0f);
+                dev.impulse = pair_impulse_sum;
+                dev.force = pair_impulse_sum * inv_dt;
+                push_destruction_event(w, &dev);
+            }
         }
-        rmj_phys_pair_prev* pair = NULL;
-        if (find_prev_pair(w, c->pair_id, &pair) && pair->warm_count < RMJ_PHYS_MAX_MANIFOLD_PTS) {
-            pair->warm[pair->warm_count++] = (rmj_phys_warm_point){
-                .feature_id = c->feature_id,
-                .normal_impulse = c->normal_impulse,
-                .tangent_impulse = { c->tangent_impulse[0], c->tangent_impulse[1] }
-            };
-        }
+        ci = end;
     }
 
     /* 4. Gentle NGS positional projection: once per contiguous pair manifold on its deepest point */
@@ -2393,11 +2422,11 @@ rmj_result rmj_physics_sync_to_ecs(const rmj_physics_world* w, rmj_ecs_world* ec
     rmj_comp_id hid = rmj_ecs_hierarchy_comp_id(ecs);
     if (pid == RMJ_COMP_INVALID || tid == RMJ_COMP_INVALID) return RMJ_OK;
 
-    rmj_comp_id reads[2] = { pid, hid };
+    rmj_comp_id reads[1] = { pid };
     rmj_comp_id writes[1] = { tid };
     rmj_ecs_query_desc qd = RMJ_DESC_INIT(rmj_ecs_query_desc);
     qd.read_comps = reads;
-    qd.read_count = (hid != RMJ_COMP_INVALID) ? 2U : 1U;
+    qd.read_count = 1U;
     qd.write_comps = writes;
     qd.write_count = 1U;
     rmj_ecs_query_iter it;

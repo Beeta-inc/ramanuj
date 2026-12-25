@@ -845,7 +845,7 @@ static int test_v2_joints_ragdoll_and_destruction(void) {
     fr.shape.leaf.data.box.half_extents = rmj_v3(0.5f, 0.5f, 0.5f);
     fr.position = rmj_v3(0.0f, 6.0f, 0.0f);
     fr.mass = 2.0f;
-    fr.break_impulse = 5.0f;
+    fr.break_impulse = 12.0f; /* exceeds any single flat-corner (~5.2 N*s), below summed manifold (~20.8 N*s) */
     ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &fr, &fragile)));
 
     rmj_u32 fracture_hits = 0U;
@@ -855,13 +855,214 @@ static int test_v2_joints_ragdoll_and_destruction(void) {
         if (dcnt > 0U) {
             ASSERT_TRUE(dcnt == 1U && devs[0].type == RMJ_PHYS_DESTRUCT_BODY_FRACTURED);
             ASSERT_TRUE(rmj_handle_eq(devs[0].body_a.handle, fragile.handle));
-            ASSERT_TRUE(devs[0].impulse > 5.0f && devs[0].normal.y > 0.9f);
+            ASSERT_TRUE(devs[0].impulse > 12.0f && devs[0].normal.y > 0.9f);
             fracture_hits++;
             break;
         }
     }
     ASSERT_TRUE(fracture_hits == 1U);
 
+    rmj_physics_destroy(w);
+    return 0;
+}
+
+static int test_v2_hardening_and_12bone_ragdoll(void) {
+    rmj_physics_world* w = create_default_world(false);
+    ASSERT_TRUE(w != NULL);
+
+    /* 1. break_torque snaps FIXED weld under pure torque impulse (break_force == 0) */
+    rmj_phys_body_desc bd = RMJ_DESC_INIT(rmj_phys_body_desc);
+    bd.type = RMJ_PHYS_BODY_STATIC;
+    bd.shape.type = RMJ_PHYS_SHAPE_BOX;
+    bd.shape.leaf.data.box.half_extents = rmj_v3(0.4f, 0.4f, 0.4f);
+    bd.position = rmj_v3(0.0f, 10.0f, 0.0f);
+    rmj_phys_body_h ba, bb;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bd, &ba)));
+    bd.type = RMJ_PHYS_BODY_DYNAMIC;
+    bd.mass = 2.0f;
+    bd.position = rmj_v3(0.8f, 10.0f, 0.0f);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bd, &bb)));
+
+    rmj_phys_joint_desc jd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+    jd.type = RMJ_PHYS_JOINT_FIXED;
+    jd.body_a = ba;
+    jd.body_b = bb;
+    jd.local_anchor_a = rmj_v3(0.4f, 0.0f, 0.0f);
+    jd.local_anchor_b = rmj_v3(-0.4f, 0.0f, 0.0f);
+    jd.stiffness = 0.35f;
+    jd.break_force = 0.0f;
+    jd.break_torque = 100.0f;
+    rmj_phys_joint_h tjoint;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &jd, &tjoint)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_add_torque(w, bb, rmj_v3(500.0f, 0.0f, 0.0f))));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    rmj_phys_joint_state jst;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, tjoint, &jst)));
+    ASSERT_TRUE(!jst.active && jst.broken && jst.reaction_torque > 100.0f);
+    const rmj_phys_destruction_event* devs = NULL;
+    rmj_u32 dcnt = rmj_physics_get_destruction_events(w, &devs);
+    ASSERT_TRUE(dcnt == 1U && devs[0].type == RMJ_PHYS_DESTRUCT_JOINT_BROKEN && devs[0].torque > 100.0f);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, bb)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_destroy(w, ba)));
+
+    /* 2. Full-component 1-step wake propagation in reverse joint order */
+    rmj_physics_world* w_zg = create_default_world(true);
+    ASSERT_TRUE(w_zg != NULL);
+    rmj_phys_body_h zchain[4];
+    for (int i = 0; i < 4; ++i) {
+        rmj_phys_body_desc cd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        cd.type = RMJ_PHYS_BODY_DYNAMIC;
+        cd.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+        cd.shape.leaf.data.sphere.radius = 0.25f;
+        cd.position = rmj_v3((rmj_f32)i * 1.0f, 5.0f, 0.0f);
+        cd.mass = 1.0f;
+        cd.allow_sleep = true;
+        cd.start_sleeping = true;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w_zg, &cd, &zchain[i])));
+    }
+    for (int i = 2; i >= 0; --i) {
+        rmj_phys_joint_desc cd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+        cd.type = RMJ_PHYS_JOINT_DISTANCE;
+        cd.body_a = zchain[i];
+        cd.body_b = zchain[i + 1];
+        cd.distance = 1.0f;
+        rmj_phys_joint_h jh;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w_zg, &cd, &jh)));
+    }
+    /* Let all 4 fall asleep under zero gravity (sleep_time_sec = 0.5) */
+    for (int s = 0; s < 60; ++s) ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w_zg, 1.0f / 60.0f)));
+    rmj_phys_body_state bs;
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w_zg, zchain[i], &bs)));
+        ASSERT_TRUE(bs.sleeping);
+    }
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_wake(w_zg, zchain[0])));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w_zg, 1.0f / 60.0f)));
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w_zg, zchain[i], &bs)));
+        ASSERT_TRUE(!bs.sleeping); /* entire chain woke in ONE step */
+    }
+    rmj_physics_destroy(w_zg);
+
+    /* 3. Full 12-bone free-falling dynamic ragdoll onto uneven heightfield + ECS sync */
+    rmj_f32 hf_data[16 * 16];
+    for (rmj_u32 z = 0; z < 16; ++z) {
+        for (rmj_u32 x = 0; x < 16; ++x) {
+            hf_data[z * 16 + x] = 0.35f * sinf((rmj_f32)x * 0.45f) + 0.25f * cosf((rmj_f32)z * 0.4f);
+        }
+    }
+    rmj_phys_body_desc hfd = RMJ_DESC_INIT(rmj_phys_body_desc);
+    hfd.type = RMJ_PHYS_BODY_STATIC;
+    hfd.shape.type = RMJ_PHYS_SHAPE_HEIGHTFIELD;
+    hfd.shape.leaf.data.heightfield = (rmj_phys_heightfield_desc){
+        hf_data, 16U, 16U, 1.0f, 1.0f, 1.0f
+    };
+    hfd.position = rmj_v3(-8.0f, 0.0f, -8.0f);
+    rmj_phys_body_h terrain;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &hfd, &terrain)));
+
+    rmj_ecs_world* ecs = NULL;
+    rmj_ecs_world_desc wd = RMJ_DESC_INIT(rmj_ecs_world_desc);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_world_create(&wd, &ecs)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_transform_components(ecs, NULL, NULL)));
+    rmj_comp_id phys_cid = RMJ_COMP_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_physics_component(ecs, &phys_cid)));
+
+    enum {
+        B_PELVIS = 0, B_SPINE, B_CHEST, B_HEAD,
+        B_UA_L, B_FA_L, B_UA_R, B_FA_R,
+        B_TH_L, B_CA_L, B_TH_R, B_CA_R,
+        B_COUNT
+    };
+    const rmj_vec3 pos[B_COUNT] = {
+        {  0.0f, 5.0f, 0.0f }, /* pelvis */
+        {  0.0f, 5.45f, 0.0f }, /* spine */
+        {  0.0f, 5.9f, 0.0f },  /* chest */
+        {  0.0f, 6.45f, 0.0f }, /* head */
+        { -0.45f, 5.8f, 0.0f }, /* L upper arm */
+        { -0.45f, 5.15f, 0.0f },/* L forearm */
+        {  0.45f, 5.8f, 0.0f }, /* R upper arm */
+        {  0.45f, 5.15f, 0.0f },/* R forearm */
+        { -0.2f, 4.35f, 0.0f }, /* L thigh */
+        { -0.2f, 3.65f, 0.0f }, /* L calf */
+        {  0.2f, 4.35f, 0.0f }, /* R thigh */
+        {  0.2f, 3.65f, 0.0f }  /* R calf */
+    };
+    rmj_phys_body_h bones[B_COUNT];
+    rmj_entity ents[B_COUNT];
+    for (int i = 0; i < B_COUNT; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(ecs, &ents[i])));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(ecs, ents[i], (rmj_transform){
+            pos[i], rmj_quat_id(), rmj_v3(1.0f, 1.0f, 1.0f)
+        })));
+        rmj_phys_body_desc b = RMJ_DESC_INIT(rmj_phys_body_desc);
+        b.type = RMJ_PHYS_BODY_DYNAMIC;
+        b.entity = ents[i];
+        b.shape.type = (i == B_HEAD) ? RMJ_PHYS_SHAPE_SPHERE : RMJ_PHYS_SHAPE_CAPSULE;
+        if (i == B_HEAD) {
+            b.shape.leaf.data.sphere.radius = 0.2f;
+        } else {
+            b.shape.leaf.data.capsule.radius = 0.12f;
+            b.shape.leaf.data.capsule.half_height = 0.18f;
+        }
+        b.position = pos[i];
+        b.mass = (i == B_PELVIS || i == B_CHEST) ? 8.0f : 3.0f;
+        b.linear_damping = 0.15f;
+        b.angular_damping = 0.25f;
+        b.allow_sleep = true;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &b, &bones[i])));
+        rmj_comp_physics_body pcomp = { bones[i], RMJ_PHYS_BODY_DYNAMIC, true };
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_add(ecs, ents[i], phys_cid, &pcomp)));
+    }
+    const struct { int a, b; rmj_phys_joint_type t; rmj_vec3 la, lb, ax; rmj_f32 l0, l1; } links[] = {
+        { B_PELVIS, B_SPINE, RMJ_PHYS_JOINT_CONE_TWIST, { 0, 0.22f, 0 }, { 0,-0.22f, 0 }, { 0, 1, 0 }, 0.5f, 0.35f },
+        { B_SPINE,  B_CHEST, RMJ_PHYS_JOINT_CONE_TWIST, { 0, 0.22f, 0 }, { 0,-0.22f, 0 }, { 0, 1, 0 }, 0.5f, 0.35f },
+        { B_CHEST,  B_HEAD,  RMJ_PHYS_JOINT_CONE_TWIST, { 0, 0.30f, 0 }, { 0,-0.22f, 0 }, { 0, 1, 0 }, 0.7f, 0.5f  },
+        { B_CHEST,  B_UA_L,  RMJ_PHYS_JOINT_CONE_TWIST, {-0.30f,0.1f,0}, { 0, 0.25f, 0 }, { 0,-1, 0 }, 1.2f, 0.6f  },
+        { B_UA_L,   B_FA_L,  RMJ_PHYS_JOINT_HINGE,      { 0,-0.32f, 0 }, { 0, 0.32f, 0 }, { 1, 0, 0 }, 0.0f, 2.0f  },
+        { B_CHEST,  B_UA_R,  RMJ_PHYS_JOINT_CONE_TWIST, { 0.30f,0.1f,0}, { 0, 0.25f, 0 }, { 0,-1, 0 }, 1.2f, 0.6f  },
+        { B_UA_R,   B_FA_R,  RMJ_PHYS_JOINT_HINGE,      { 0,-0.32f, 0 }, { 0, 0.32f, 0 }, { 1, 0, 0 }, 0.0f, 2.0f  },
+        { B_PELVIS, B_TH_L,  RMJ_PHYS_JOINT_CONE_TWIST, {-0.2f,-0.25f,0},{ 0, 0.32f, 0 }, { 0,-1, 0 }, 1.0f, 0.4f  },
+        { B_TH_L,   B_CA_L,  RMJ_PHYS_JOINT_HINGE,      { 0,-0.35f, 0 }, { 0, 0.35f, 0 }, { 1, 0, 0 },-2.0f, 0.0f  },
+        { B_PELVIS, B_TH_R,  RMJ_PHYS_JOINT_CONE_TWIST, { 0.2f,-0.25f,0},{ 0, 0.32f, 0 }, { 0,-1, 0 }, 1.0f, 0.4f  },
+        { B_TH_R,   B_CA_R,  RMJ_PHYS_JOINT_HINGE,      { 0,-0.35f, 0 }, { 0, 0.35f, 0 }, { 1, 0, 0 },-2.0f, 0.0f  }
+    };
+    for (rmj_usize i = 0U; i < sizeof(links) / sizeof(links[0]); ++i) {
+        rmj_phys_joint_desc rj = RMJ_DESC_INIT(rmj_phys_joint_desc);
+        rj.type = links[i].t;
+        rj.body_a = bones[links[i].a];
+        rj.body_b = bones[links[i].b];
+        rj.local_anchor_a = links[i].la;
+        rj.local_anchor_b = links[i].lb;
+        rj.local_axis_a = links[i].ax;
+        rj.enable_limits = true;
+        if (links[i].t == RMJ_PHYS_JOINT_CONE_TWIST) {
+            rj.swing_limit_rad = links[i].l0;
+            rj.twist_limit_rad = links[i].l1;
+        } else {
+            rj.min_angle_rad = links[i].l0;
+            rj.max_angle_rad = links[i].l1;
+        }
+        rmj_phys_joint_h jh;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &rj, &jh)));
+    }
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_add_impulse(w, bones[B_CHEST], rmj_v3(6.0f, 0.0f, 4.0f))));
+    for (int s = 0; s < 240; ++s) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    }
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_sync_to_ecs(w, ecs)));
+
+    rmj_comp_id tid = rmj_ecs_transform_comp_id(ecs);
+    for (int i = 0; i < B_COUNT; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, bones[i], &bs)));
+        ASSERT_TRUE(isfinite(bs.position.x) && isfinite(bs.position.y) && isfinite(bs.position.z));
+        ASSERT_TRUE(bs.position.y > -2.0f && bs.position.y < 5.0f);
+        const rmj_comp_transform* tr = (const rmj_comp_transform*)rmj_ecs_get_const(ecs, ents[i], tid);
+        ASSERT_TRUE(tr && fabsf(tr->world.m[13] - bs.position.y) < 1e-4f);
+    }
+
+    rmj_ecs_world_destroy(ecs);
     rmj_physics_destroy(w);
     return 0;
 }
@@ -892,7 +1093,10 @@ int main(void) {
     printf("[PASS] Wave 2B: split DBVT broadphase, 512-tri static BVH raycast & distance/ball-socket joints\n");
 
     ASSERT_TRUE(test_v2_joints_ragdoll_and_destruction() == 0);
-    printf("[PASS] T2.2 Physics v2: HINGE motor/limits, CONE_TWIST ragdoll chain, breakable FIXED weld & body fracture events\n");
+    printf("[PASS] T2.2 Physics v2: HINGE motor/limits, CONE_TWIST ragdoll chain, breakable FIXED weld & summed-manifold fracture\n");
+
+    ASSERT_TRUE(test_v2_hardening_and_12bone_ragdoll() == 0);
+    printf("[PASS] T2.2 Hardening: break_torque, 1-step full-chain wake & 12-bone ragdoll on uneven terrain + ECS sync\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

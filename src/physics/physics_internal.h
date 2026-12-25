@@ -232,7 +232,8 @@ typedef struct rmj_phys_joint {
     rmj_f32 lambda_dist;
     rmj_vec3 lambda_lin;
     rmj_vec3 lambda_ang;
-    rmj_f32 lambda_limit;
+    rmj_f32 lambda_limit_min;
+    rmj_f32 lambda_limit_max;
     rmj_f32 lambda_swing;
     rmj_f32 lambda_twist;
     rmj_f32 lambda_motor;
