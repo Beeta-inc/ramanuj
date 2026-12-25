@@ -210,6 +210,29 @@ set_target_properties(rmj_assets PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# World Partition & Asynchronous Sector Streaming (T2.1, zero GPU/Qt/OS headers)
+add_library(rmj_world ${RMJ_LIB_TYPE}
+    src/world/world_partition.c
+)
+add_library(ramanuj::world ALIAS rmj_world)
+list(APPEND RMJ_EXPORT_TARGETS rmj_world)
+
+target_link_libraries(rmj_world
+    PUBLIC
+        ramanuj::core
+        ramanuj::jobs
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_world PRIVATE m)
+endif()
+set_target_properties(rmj_world PROPERTIES
+    EXPORT_NAME world
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Physics Service & native deterministic C11 backend (ADR-005)
 add_library(rmj_physics ${RMJ_LIB_TYPE}
     src/physics/bvh.c
@@ -459,6 +482,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_serialize_assets PRIVATE m)
     endif()
     add_test(NAME serialize_assets.unit COMMAND rmj_test_serialize_assets)
+
+    add_executable(rmj_test_world_partition tests/test_world_partition.c)
+    target_link_libraries(rmj_test_world_partition PRIVATE ramanuj::world rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_world_partition PRIVATE m)
+    endif()
+    add_test(NAME world.unit COMMAND rmj_test_world_partition)
 
     add_executable(rmj_test_physics tests/test_physics.c)
     target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime rmj_internal_flags)

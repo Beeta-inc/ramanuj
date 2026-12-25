@@ -10,7 +10,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 |---|---|---|---|
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
 | **Track 1** | Foundation Runtime (`v0.1`) | 11 / 11 | Complete |
-| **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 0 / 7 | Pending |
+| **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 1 / 7 | In Progress |
 | **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | Pending |
 
 ---
@@ -75,7 +75,9 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 
 ## Track 2 — Game Production Systems (`v0.3`–`v0.5`)
 
-- [ ] **T2.1 — World Partition & Sector Streaming** (independent CPU / Physics / AI / GPU readiness, safe unload)
+- [x] **T2.1 — World Partition & Sector Streaming** (`08`, `02`)
+  - Deliverables: `rmj_world` library target (`include/ramanuj/world/world_partition.h`, `src/world/world_partition.c`, exported as `ramanuj::world`, pure C11, zero Qt/Vulkan/OS headers), `tests/test_world_partition.c` (`world.unit`) — bijective 64-bit sector IDs <-> `(i32 x, z)` coords & origin-safe floor cell lookup; open-addressing O(1) lookup with automatic tombstone rebuild; independent per-domain state machines (`CPU`, `PHYSICS`, `AI`, `GPU`) where `CPU` precedes dependents and `PHYSICS`/`AI`/`GPU` load/fail/unload independently (`RMJ_SECTOR_MASK_HEADLESS` skips `GPU` completely); pluggable async loader vtable over `rmj_job_system` (plus sync fallback) with cooperative `cancel_flag`, safe fence-gated teardown, and caller-thread `unload_fn`; per-domain pins preventing eviction & unregister; hysteresis (`unload_radius > load_radius`), multi-anchor velocity look-ahead priority sorting, preallocated zero-alloc tick candidate buffer, per-tick rate caps, retry cooldown + `retry_failed`, and proactive CPU/GPU budget eviction for waiting hot sectors
+  - Gate: `world.unit` passes on all 6 presets (`headless` 10/10; `dev`, `clang`, `asan`, `tsan`, `release` 11/11 each) with 0 warnings/leaks/UB/races, `NO_BARE_ALLOC`, and `NO_LAYER_LEAK`. *(Honest limits: in-flight load byte sizes are accounted upon completion rather than estimated up-front; terrain/heightfield data and persistent sector-delta disk serialization are not yet wired into `rmj_world`.)*
 - [ ] **T2.2 — Production Physics v2** (CCD, suspension vehicles, character controller, ragdoll, destruction events)
 - [ ] **T2.3 — Animation Pipeline v1** (skeleton + clips, state machine, blendspaces, layer masking, IK, root motion)
 - [ ] **T2.4 — AI, Navigation & Crowd Simulation LOD** (perception, memory, BT/StateTree, NavMesh, avoidance, Full/Reduced/Macro/Dormant)
