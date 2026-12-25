@@ -1,0 +1,208 @@
+#include "ramanuj/core/alloc.h"
+#include "ramanuj/core/log.h"
+#include "ramanuj/core/platform.h"
+#include "ramanuj/editor/editor.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ASSERT_TRUE(cond) do {                                           \
+    if (!(cond)) {                                                       \
+        fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        return 1;                                                        \
+    }                                                                    \
+} while (0)
+
+static void write_u32_le(rmj_u8* dst, rmj_u32 v) {
+    dst[0] = (rmj_u8)(v & 0xFFU);
+    dst[1] = (rmj_u8)((v >> 8U) & 0xFFU);
+    dst[2] = (rmj_u8)((v >> 16U) & 0xFFU);
+    dst[3] = (rmj_u8)((v >> 24U) & 0xFFU);
+}
+
+static void write_f32_le(rmj_u8* dst, rmj_f32 v) {
+    rmj_u32 u = 0U;
+    memcpy(&u, &v, sizeof(u));
+    write_u32_le(dst, u);
+}
+
+static rmj_result write_sample_glb(const char* filepath) {
+    const char* json =
+        "{"
+        "\"asset\":{\"version\":\"2.0\"},"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":72,\"byteLength\":6}"
+        "],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+        "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+        "{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+        "],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":2}]}]"
+        "}";
+    rmj_usize jlen = strlen(json);
+    rmj_usize jpad = RMJ_ALIGN_UP(jlen, 4U);
+    rmj_u8 bin[80];
+    memset(bin, 0, sizeof(bin));
+    write_f32_le(bin + 0,  -0.5f); write_f32_le(bin + 4,  0.0f); write_f32_le(bin + 8,  0.0f);
+    write_f32_le(bin + 12,  0.5f); write_f32_le(bin + 16, 0.0f); write_f32_le(bin + 20, 0.0f);
+    write_f32_le(bin + 24,  0.0f); write_f32_le(bin + 28, 1.0f); write_f32_le(bin + 32, 0.0f);
+    for (int i = 0; i < 3; ++i) {
+        write_f32_le(bin + 36 + (rmj_usize)i * 12U, 0.0f);
+        write_f32_le(bin + 40 + (rmj_usize)i * 12U, 0.0f);
+        write_f32_le(bin + 44 + (rmj_usize)i * 12U, 1.0f);
+    }
+    bin[72] = 0U; bin[74] = 1U; bin[76] = 2U;
+
+    rmj_usize total = 12U + 8U + jpad + 8U + sizeof(bin);
+    rmj_u8 glb[2048];
+    if (total > sizeof(glb)) return RMJ_ERR_CAPACITY;
+    memset(glb, 0, total);
+    write_u32_le(glb + 0, 0x46546C67U);
+    write_u32_le(glb + 4, 2U);
+    write_u32_le(glb + 8, (rmj_u32)total);
+    write_u32_le(glb + 12, (rmj_u32)jpad);
+    write_u32_le(glb + 16, 0x4E4F534AU);
+    memcpy(glb + 20, json, jlen);
+    for (rmj_usize i = jlen; i < jpad; ++i) glb[20 + i] = ' ';
+    rmj_usize boff = 20U + jpad;
+    write_u32_le(glb + boff, (rmj_u32)sizeof(bin));
+    write_u32_le(glb + boff + 4, 0x004E4942U);
+    memcpy(glb + boff + 8, bin, sizeof(bin));
+    return rmj_platform_write_file_atomic(filepath, glb, total);
+}
+
+static int test_track1_exit_proof(void) {
+    char proj_dir[256];
+    snprintf(proj_dir, sizeof(proj_dir), "rmj_exit_proof_tmp_%llu", (unsigned long long)rmj_platform_time_ns());
+    char proj_file[320];
+    snprintf(proj_file, sizeof(proj_file), "%s/project.rmjproj", proj_dir);
+    char glb_file[320];
+    snprintf(glb_file, sizeof(glb_file), "%s/assets/prism.glb", proj_dir);
+
+    rmj_editor* ed = NULL;
+    rmj_editor_desc d = RMJ_DESC_INIT(rmj_editor_desc);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_create(&d, &ed)));
+
+    /* 1. Create empty project */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_new_project(ed, proj_dir, "ExitProofProj")));
+    ASSERT_TRUE(rmj_editor_entity_count(ed) == 0U);
+    ASSERT_TRUE(rmj_editor_asset_count(ed) == 0U);
+    rmj_u64 h_empty = rmj_editor_world_hash(ed);
+
+    /* 2. Import real .glb -> cooks .rmjmesh v2 & registers in asset manager */
+    ASSERT_TRUE(rmj_result_is_ok(write_sample_glb(glb_file)));
+    rmj_asset_id mesh_id = RMJ_ASSET_ID_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_import_glb(ed, glb_file, "meshes/prism.rmjmesh", &mesh_id)));
+    ASSERT_TRUE(mesh_id.value != 0ULL && rmj_editor_asset_count(ed) == 1U);
+    ASSERT_TRUE(rmj_handle_is_valid(rmj_asset_find_by_id(rmj_editor_assets(ed), mesh_id).handle));
+
+    /* 3. Author hierarchy + mesh + dynamic physics body with Undo/Redo */
+    rmj_entity_uuid ground = 0ULL, root = 0ULL, child = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_create_entity(ed, "Ground", 0ULL, &ground)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_add_component(ed, ground, RMJ_EDITOR_COMP_BODY)));
+    rmj_variant v_static = { .type = RMJ_FIELD_ENUM, .val = { .i64 = RMJ_PHYS_BODY_STATIC } };
+    rmj_variant v_plane  = { .type = RMJ_FIELD_ENUM, .val = { .i64 = RMJ_EDITOR_SHAPE_PLANE } };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_set_property(ed, ground, RMJ_EDITOR_COMP_BODY, "body_type", &v_static)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_set_property(ed, ground, RMJ_EDITOR_COMP_BODY, "shape_type", &v_plane)));
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_create_entity(ed, "HeroRig", 0ULL, &root)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_create_entity(ed, "Prism", root, &child)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_assign_mesh(ed, child, mesh_id, RMJ_ASSET_ID_INVALID)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_add_component(ed, root, RMJ_EDITOR_COMP_BODY)));
+
+    rmj_variant v_pos = { .type = RMJ_FIELD_VEC3, .val = { .v3 = rmj_v3(0.0f, 5.0f, 0.0f) } };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_set_property(ed, root, RMJ_EDITOR_COMP_TRANSFORM, "local.pos", &v_pos)));
+    rmj_u64 h_before_edit = rmj_editor_world_hash(ed);
+
+    /* Edit + invalid edit guards (must NOT alter state or undo history) */
+    rmj_variant v_nan = { .type = RMJ_FIELD_VEC3, .val = { .v3 = rmj_v3(0.0f, 0.0f / 0.0f, 0.0f) } };
+    ASSERT_TRUE(rmj_editor_cmd_set_property(ed, root, RMJ_EDITOR_COMP_TRANSFORM, "local.pos", &v_nan) == RMJ_ERR_INVALID_ARG);
+    rmj_variant v_ro = { .type = RMJ_FIELD_AABB, .val = { .aabb = { rmj_v3(0, 0, 0), rmj_v3(1, 1, 1) } } };
+    ASSERT_TRUE(rmj_editor_cmd_set_property(ed, child, RMJ_EDITOR_COMP_MESH, "local_bounds", &v_ro) == RMJ_ERR_INVALID_STATE);
+    ASSERT_TRUE(rmj_editor_cmd_set_parent(ed, root, child) == RMJ_ERR_INVALID_ARG); /* cycle rejected */
+    ASSERT_TRUE(rmj_editor_world_hash(ed) == h_before_edit);
+
+    rmj_variant v_pos2 = { .type = RMJ_FIELD_VEC3, .val = { .v3 = rmj_v3(2.5f, 8.0f, -1.0f) } };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_set_property(ed, root, RMJ_EDITOR_COMP_TRANSFORM, "local.pos", &v_pos2)));
+    ASSERT_TRUE(rmj_editor_world_hash(ed) != h_before_edit);
+    rmj_u64 h_edited = rmj_editor_world_hash(ed);
+
+    /* Destroy + Undo restores exact UUID & hierarchy */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_destroy_entity(ed, child)));
+    ASSERT_TRUE(rmj_editor_entity_count(ed) == 2U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_undo(ed)));
+    ASSERT_TRUE(rmj_editor_world_hash(ed) == h_edited);
+    ASSERT_TRUE(rmj_editor_entity_parent(ed, child) == root);
+
+    /* Undo property edit -> Redo property edit */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_undo(ed)));
+    ASSERT_TRUE(rmj_editor_world_hash(ed) == h_before_edit);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_redo(ed)));
+    ASSERT_TRUE(rmj_editor_world_hash(ed) == h_edited);
+    ASSERT_TRUE(h_edited != h_empty);
+
+    /* 4. Save project atomically -> Reload into fresh editor instance */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_save_project(ed)));
+    rmj_u64 h_saved = rmj_editor_world_hash(ed);
+    rmj_editor_destroy(ed);
+
+    rmj_editor* ed2 = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_create(&d, &ed2)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_open_project(ed2, proj_file)));
+    ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_saved);
+    ASSERT_TRUE(rmj_editor_asset_count(ed2) == 1U);
+    ASSERT_TRUE(rmj_handle_is_valid(rmj_asset_find_by_id(rmj_editor_assets(ed2), mesh_id).handle));
+
+    /* 5. PIE runs dynamic physics simulation, blocks authoring edits, and rolls back byte-for-byte */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_start(ed2)));
+    ASSERT_TRUE(rmj_editor_is_pie_active(ed2));
+    ASSERT_TRUE(rmj_editor_cmd_set_entity_name(ed2, root, "IllegalPIE") == RMJ_ERR_INVALID_STATE);
+    for (int f = 0; f < 30; ++f) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_step(ed2, 1.0f / 60.0f)));
+    }
+    rmj_mat4 w_pie;
+    ASSERT_TRUE(rmj_editor_entity_get_world_matrix(ed2, root, &w_pie));
+    ASSERT_TRUE(w_pie.m[13] < 7.5f); /* fell dynamically under gravity from y=8.0 */
+    rmj_u64 h_pie_end = rmj_editor_world_hash(ed2);
+    ASSERT_TRUE(h_pie_end != h_saved);
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_stop(ed2)));
+    ASSERT_TRUE(!rmj_editor_is_pie_active(ed2));
+    ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_saved); /* exact rollback! */
+
+    /* 6. Determinism check: identical second PIE run produces identical hash */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_start(ed2)));
+    for (int f = 0; f < 30; ++f) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_step(ed2, 1.0f / 60.0f)));
+    }
+    ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_pie_end);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_stop(ed2)));
+    ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_saved);
+
+    rmj_editor_destroy(ed2);
+
+    /* Clean temp project directory */
+    char cmd[384];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s", proj_dir);
+    ASSERT_TRUE(system(cmd) == 0);
+    return 0;
+}
+
+int main(void) {
+    ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
+
+    ASSERT_TRUE(test_track1_exit_proof() == 0);
+    printf("[PASS] Track 1 Exit Proof: empty .rmjproj -> .glb import/cook -> Undo/Redo -> Save/Reload -> PIE drop & exact rollback -> deterministic replay\n");
+
+    rmj_u64 leaks = rmj_memory_check_leaks(true);
+    rmj_memory_shutdown();
+    rmj_log_shutdown();
+    ASSERT_TRUE(leaks == 0U);
+    return 0;
+}

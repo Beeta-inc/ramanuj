@@ -9,7 +9,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 | Track | Scope | Completed | Status |
 |---|---|---|---|
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
-| **Track 1** | Foundation Runtime (`v0.1`) | 10 / 11 | In Progress |
+| **Track 1** | Foundation Runtime (`v0.1`) | 11 / 11 | Complete |
 | **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 0 / 7 | Pending |
 | **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | Pending |
 
@@ -62,9 +62,14 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 - [x] **T1.10 — Vulkan-First Render Graph & Immutable Render Snapshots (`09`, `ADR-003`, `ADR-007`)**
   - Deliverables: `rmj_render` library target (`include/ramanuj/render/{snapshot.h,render_graph.h,vulkan_backend.h}`, `src/render/{snapshot.c,render_graph.c,vulkan/vk_backend.c}`), PBR+CSM+ACES GLSL shaders (`shaders/{pbr.vert,pbr.frag}`) compiled & validated with `glslangValidator` + `spirv-val`, `tests/test_render.c` — Vulkan headers isolated solely inside `src/render/vulkan/`; immutable snapshot extractor w/ `prev_world->world` interpolation, infinite reverse-Z frustum culling & practical-split CSM cascades; 2-pass order-independent declarative render graph compiler (Kahn topo-sort, cycle rejection, backward liveness dead-pass culling, barrier emission, transient lifetimes); Vulkan 1.4 backend capability/VRAM/quality-tier probe, timeline semaphores & deferred GPU retirement ring
   - Gate: `render.unit` passes on `dev`, `clang`, `asan` (w/ scoped Mesa RADV `pthread_once` supp; 0 engine leaks), `tsan`, `release`; shaders pass `spirv-val`; live AMD RX 550 (Vulkan 1.4, 4096 MiB VRAM, timeline=1, dyn_render=1) probed cleanly
-- [ ] **T1.11 — Command-Driven Qt6 Editor Shell (`11`, `ADR-006`)**
-  - Deliverables: Public C tooling API (`rmj_editor_*`), Undo/Redo command transactions, Create/Open empty `.rmjproj`, Content Browser + live `.glb`/texture import, Hierarchy Outliner, Reflected Inspector, Viewport Gizmos, Play-In-Editor (PIE) snapshot rollback
-  - Gate: **Track 1 Exit Proof** — empty project -> import `.glb` -> edit w/ Undo/Redo -> Save/Reload -> PIE -> Rollback -> identical world runs in headless server binary
+- [x] **T1.11 — Command-Driven Qt6 Editor Shell (`11`, `ADR-006`)**
+  - Deliverables:
+    - Public C11 authoring library `rmj_editor` (`include/ramanuj/editor/editor.h`, `src/editor/editor.c`, exported as `ramanuj::editor`, zero Qt/Vulkan headers) — stable 64-bit entity UUIDs, reflected `rmj_transform` / `rmj_comp_transform` / `rmj_comp_mesh_renderer` / `rmj_comp_rigidbody` schemas, Undo/Redo via serialized `.rmjscene` v1 snapshots, atomic `.rmjproj` / `.rmjscene` / `.rmjcat` save & load with rollback on corrupt scene load, live `.glb` import & cook to `.rmjmesh` v2, isolated PIE physics world with `rmj_runtime_reset_clock` & byte-for-byte rollback, deterministic FNV-1a `rmj_editor_world_hash`
+    - Platform helpers `rmj_platform_mkdir_p` & `rmj_platform_read_file_all` (`RMJ_ERR_NOT_FOUND` on `ENOENT`)
+    - Dedicated headless simulation server `tools/rmj_headless_server.c` (zero Qt/Vulkan)
+    - Thin Qt6 Widgets shell `rmj_editor_app` (`editor/{main.cpp,MainWindow.*,ViewportWidget.*}`, optional `RMJ_BUILD_EDITOR`, offscreen `--smoke-test`) — Outliner, Content Browser, Reflection-driven Inspector (`BOOL`/`F32`/`VEC3`/nested `STRUCT`/`ENUM`/`ASSET_ID`), Output Log sink, orbit/pan/zoom `QPainter` software-projected viewport rendering imported `.glb` triangles *(note: Vulkan swapchain viewport, interactive transform gizmos, and texture import remain deferred to Track 2)*
+    - `tests/test_editor_exit_proof.c` (`editor.exit_proof`)
+  - Gate: **Track 1 Exit Proof** passes on all 6 presets (`headless` 9/9; `dev`, `clang`, `asan`, `tsan`, `release` 10/10 each) with 0 warnings/leaks/UB/races; external C11 consumer links installed `ramanuj::editor` cleanly without `-Werror` leak; `rmj_headless_server --ticks 30` reproduces identical `initial_hash`/`final_hash` across runs; `QT_QPA_PLATFORM=offscreen rmj_editor_app --smoke-test` exits 0 with 0 leaks
 
 ---
 

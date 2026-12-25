@@ -10,6 +10,7 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_C_COMPILER": "gcc",
         "RMJ_BUILD_RENDERER": "OFF",
+        "RMJ_BUILD_EDITOR": "OFF",
         "BUILD_TESTING": "ON"
       }
     },

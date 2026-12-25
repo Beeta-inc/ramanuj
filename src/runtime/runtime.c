@@ -456,6 +456,18 @@ rmj_f32 rmj_runtime_get_time_scale(const rmj_runtime* rt) {
     return rt ? rt->time_scale : 0.0f;
 }
 
+rmj_result rmj_runtime_reset_clock(rmj_runtime* rt) {
+    if (!rt) return RMJ_ERR_INVALID_ARG;
+    if (rt->in_step) return RMJ_ERR_INVALID_STATE;
+    rt->accumulator = 0.0;
+    rt->stats.accumulator_sec = 0.0;
+    rt->stats.last_alpha = 0.0f;
+    rt->stats.last_ticks_run = 0U;
+    rt->stats.tick_count = 0U;
+    rt->last_time_ns = rmj_platform_time_ns();
+    return RMJ_OK;
+}
+
 void rmj_runtime_request_quit(rmj_runtime* rt) {
     if (rt) rt->should_quit = true;
 }

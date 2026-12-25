@@ -101,6 +101,20 @@ RMJ_API rmj_result rmj_thread_join(rmj_thread* t);
  */
 RMJ_API rmj_result rmj_platform_write_file_atomic(const char* filepath, const void* data, rmj_usize size);
 
+/* Recursively create directories (succeeds if directory already exists). */
+RMJ_API rmj_result rmj_platform_mkdir_p(const char* dirpath);
+
+/*
+ * Read entire binary file into caller-owned buffer allocated via rmj_alloc_aligned
+ * (class RMJ_ALLOC_SCRATCH, tag RMJ_MEM_CORE). Caller frees with rmj_free_aligned.
+ */
+RMJ_API rmj_result rmj_platform_read_file_all(
+    const char* filepath,
+    rmj_usize max_bytes,
+    rmj_u8** out_data,
+    rmj_usize* out_size
+);
+
 #ifdef __cplusplus
 }
 #endif

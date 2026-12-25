@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -348,4 +349,68 @@ rmj_result rmj_platform_write_file_atomic(const char* filepath, const void* data
 
     if (heap_tmp) rmj_platform_aligned_free(tmp_path);
     return res;
+}
+
+rmj_result rmj_platform_mkdir_p(const char* dirpath) {
+    if (!dirpath || !dirpath[0]) return RMJ_ERR_INVALID_ARG;
+    rmj_usize len = strlen(dirpath);
+    if (len >= 1024U) return RMJ_ERR_INVALID_ARG;
+    char buf[1024];
+    memcpy(buf, dirpath, len + 1U);
+    while (len > 1U && buf[len - 1U] == '/') buf[--len] = '\0';
+
+    for (char* p = buf + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
+                return RMJ_ERR_IO;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
+        return RMJ_ERR_IO;
+    }
+    struct stat st;
+    if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return RMJ_ERR_IO;
+    }
+    return RMJ_OK;
+}
+
+rmj_result rmj_platform_read_file_all(
+    const char* filepath,
+    rmj_usize max_bytes,
+    rmj_u8** out_data,
+    rmj_usize* out_size
+) {
+    if (!filepath || !filepath[0] || !out_data || !out_size || max_bytes == 0U) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    *out_data = NULL;
+    *out_size = 0U;
+
+    FILE* f = fopen(filepath, "rb");
+    if (!f) return (errno == ENOENT) ? RMJ_ERR_NOT_FOUND : RMJ_ERR_IO;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return RMJ_ERR_IO; }
+    long sz = ftell(f);
+    if (sz < 0 || (rmj_usize)sz > max_bytes) { fclose(f); return RMJ_ERR_CORRUPT_DATA; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return RMJ_ERR_IO; }
+
+    rmj_usize usz = (rmj_usize)sz;
+    if (usz == 0U) {
+        fclose(f);
+        return RMJ_OK;
+    }
+    rmj_u8* buf = (rmj_u8*)rmj_alloc_aligned(NULL, usz, 8U, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    if (!buf) { fclose(f); return RMJ_ERR_OUT_OF_MEMORY; }
+    rmj_usize nread = fread(buf, 1U, usz, f);
+    fclose(f);
+    if (nread != usz) {
+        rmj_free_aligned(NULL, buf, usz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        return RMJ_ERR_IO;
+    }
+    *out_data = buf;
+    *out_size = usz;
+    return RMJ_OK;
 }

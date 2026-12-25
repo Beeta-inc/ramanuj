@@ -285,6 +285,75 @@ if(RMJ_BUILD_RENDERER)
     endif()
 endif()
 
+# Command-driven Editor & Authoring library (pure C11, zero Qt/Vulkan headers)
+add_library(rmj_editor ${RMJ_LIB_TYPE}
+    src/editor/editor.c
+)
+add_library(ramanuj::editor ALIAS rmj_editor)
+list(APPEND RMJ_EXPORT_TARGETS rmj_editor)
+
+target_link_libraries(rmj_editor
+    PUBLIC
+        ramanuj::core
+        ramanuj::runtime
+        ramanuj::serialize
+        ramanuj::assets
+        ramanuj::physics
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_editor PRIVATE m)
+endif()
+set_target_properties(rmj_editor PROPERTIES
+    EXPORT_NAME editor
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
+# Dedicated headless simulation server (zero Qt/Vulkan)
+add_executable(rmj_headless_server tools/rmj_headless_server.c)
+target_link_libraries(rmj_headless_server PRIVATE ramanuj::editor rmj_internal_flags)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_headless_server PRIVATE m)
+endif()
+
+# Optional thin Qt6 Editor shell (ADR-006; zero OpenGL/Vulkan, zero private headers)
+option(RMJ_BUILD_EDITOR "Build Qt6 Editor shell (requires Qt6 Widgets)" ON)
+if(RMJ_BUILD_EDITOR)
+    enable_language(CXX)
+    find_package(Qt6 COMPONENTS Widgets QUIET)
+    if(Qt6_FOUND)
+        set(CMAKE_CXX_STANDARD 17)
+        set(CMAKE_CXX_STANDARD_REQUIRED ON)
+        set(CMAKE_CXX_EXTENSIONS OFF)
+        add_executable(rmj_editor_app
+            editor/main.cpp
+            editor/MainWindow.hpp
+            editor/MainWindow.cpp
+            editor/ViewportWidget.hpp
+            editor/ViewportWidget.cpp
+        )
+        set_target_properties(rmj_editor_app PROPERTIES AUTOMOC ON)
+        target_link_libraries(rmj_editor_app PRIVATE ramanuj::editor Qt6::Widgets)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(rmj_editor_app PRIVATE -Wall -Wextra -Wshadow)
+            if(RMJ_WERROR)
+                target_compile_options(rmj_editor_app PRIVATE -Werror)
+            endif()
+            if(RMJ_SANITIZE_ASAN)
+                target_compile_options(rmj_editor_app PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+                target_link_options(rmj_editor_app PRIVATE -fsanitize=address,undefined)
+            elseif(RMJ_SANITIZE_TSAN)
+                target_compile_options(rmj_editor_app PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+                target_link_options(rmj_editor_app PRIVATE -fsanitize=thread)
+            endif()
+        endif()
+    else()
+        message(STATUS "Qt6 Widgets not found; skipping rmj_editor_app")
+    endif()
+endif()
+
 # Install & CMake Package Config export (enables external C11 consumer find_package(Ramanuj))
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -373,6 +442,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_reflect PRIVATE m)
     endif()
     add_test(NAME reflect.unit COMMAND rmj_test_reflect)
+
+    add_executable(rmj_test_editor_exit_proof tests/test_editor_exit_proof.c)
+    target_link_libraries(rmj_test_editor_exit_proof PRIVATE ramanuj::editor rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_editor_exit_proof PRIVATE m)
+    endif()
+    add_test(NAME editor.exit_proof COMMAND rmj_test_editor_exit_proof)
 
     if(RMJ_BUILD_RENDERER)
         add_executable(rmj_test_render tests/test_render.c)
