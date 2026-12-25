@@ -4,6 +4,7 @@
 #include "ramanuj/render/vulkan_backend.h"
 #include "ramanuj/core/platform.h"
 
+#include <stdatomic.h>
 #include <vulkan/vulkan.h>
 
 #define RMJ_VK_MAX_RETIRE 512U
@@ -131,6 +132,7 @@ struct rmj_vk_backend {
     bool retire_lock_ready;
     rmj_vk_retire_item* retire_queue;
     rmj_u32 retire_cap;
+    _Atomic rmj_u64 val_error_count;
 
     rmj_vk_pipeline_state pipe;
 };

@@ -126,6 +126,7 @@ RMJ_API void       rmj_vk_destroy(rmj_vk_backend* vk);
 RMJ_API void       rmj_vk_get_caps(const rmj_vk_backend* vk, rmj_vk_caps* out_caps);
 RMJ_API rmj_u64    rmj_vk_current_timeline_value(const rmj_vk_backend* vk);
 RMJ_API rmj_u64    rmj_vk_completed_timeline_value(const rmj_vk_backend* vk);
+RMJ_API rmj_u64    rmj_vk_validation_errors(const rmj_vk_backend* vk);
 
 /* Initialize/resize the offscreen PBR + 4-cascade CSM graphics pipeline using caller-loaded SPIR-V. */
 RMJ_API rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* desc);

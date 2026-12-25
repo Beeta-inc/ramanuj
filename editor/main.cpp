@@ -4,6 +4,7 @@
 #include <QMetaObject>
 #include <QTimer>
 
+#include <cstdio>
 #include <cstring>
 
 extern "C" {
@@ -14,7 +15,10 @@ extern "C" {
 
 static MainWindow* g_win = nullptr;
 
-static void editor_log_sink(rmj_log_level /*level*/, rmj_u64 /*ts*/, const char* cat, const char* msg, void* /*ud*/) {
+static void editor_log_sink(rmj_log_level level, rmj_u64 /*ts*/, const char* cat, const char* msg, void* /*ud*/) {
+    if (level == RMJ_LOG_ERROR) {
+        std::fprintf(stderr, "[ERROR] [%s] %s\n", cat ? cat : "engine", msg ? msg : "");
+    }
     if (!g_win) return;
     const QString line = QString("[%1] %2").arg(QString::fromUtf8(cat ? cat : "engine"),
                                                 QString::fromUtf8(msg ? msg : ""));
@@ -56,6 +60,7 @@ int main(int argc, char** argv) {
                 smokeRc = 2;
             } else {
                 win.refreshAll();
+                win.renderViewportNow();
                 QTimer::singleShot(150, &app, &QApplication::quit);
             }
         }

@@ -261,6 +261,7 @@ static int test_vulkan_backend_and_retirement(void) {
     for (rmj_u32 i = 0U; i < 600U; ++i) {
         ASSERT_TRUE(rmj_result_is_ok(rmj_vk_defer_retire(vk, 100ULL + (rmj_u64)i, on_retire_cb, NULL, &g_retired_hits)));
     }
+    ASSERT_TRUE(rmj_vk_validation_errors(vk) == 0ULL);
     rmj_vk_destroy(vk);
     ASSERT_TRUE(g_retired_hits == 601U); /* shutdown drains all 600 deferred items after idle */
     printf("[INFO] Vulkan probed: %s (Vulkan %u.%u, %llu MiB VRAM, tier=%d, timeline=%d, val=%d)\n",
@@ -559,6 +560,7 @@ static int test_vulkan_offscreen_pbr_and_csm(void) {
     ASSERT_TRUE(rmj_vk_destroy_mesh(vk, h_cube) == RMJ_ERR_STALE_HANDLE);
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_mesh(vk, h_ground)));
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_wait_idle(vk)));
+    ASSERT_TRUE(rmj_vk_validation_errors(vk) == 0ULL);
 
     rmj_free_aligned(alloc, img_shad, fb_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
     rmj_free_aligned(alloc, img_nosh, fb_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);

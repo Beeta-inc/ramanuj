@@ -138,6 +138,10 @@ void MainWindow::refreshAll() {
     updateWindowTitle();
 }
 
+void MainWindow::renderViewportNow() {
+    if (m_viewport) m_viewport->renderFrameNow();
+}
+
 void MainWindow::rebuildOutliner() {
     m_rebuilding = true;
     m_outliner->clear();

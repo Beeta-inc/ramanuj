@@ -493,7 +493,11 @@ if(BUILD_TESTING)
         endif()
         if(RMJ_SANITIZE_ASAN)
             set_tests_properties(render.unit PROPERTIES
-                ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"
+                ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"
+            )
+        else()
+            set_tests_properties(render.unit PROPERTIES
+                ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1"
             )
         endif()
     endif()

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -165,12 +166,19 @@ bool ViewportWidget::ensureVulkan(int w, int h) {
     (void)rmj_vk_upload_texture(m_vk, &tp, &m_floorTex);
 
     m_vkReady = true;
+    RMJ_LOGI("editor", "Vulkan viewport ready: %s (val=%d, timeline=%d)",
+             m_vkCaps.device_name, (int)m_vkCaps.validation_enabled, (int)m_vkCaps.has_timeline_semaphores);
     return true;
 }
 
 void ViewportWidget::shutdownVulkan() {
     if (m_vk) {
         (void)rmj_vk_wait_idle(m_vk);
+        const rmj_u64 valErrs = rmj_vk_validation_errors(m_vk);
+        if (valErrs != 0ULL) {
+            std::fprintf(stderr, "ERROR: Vulkan viewport recorded %llu validation errors\n",
+                         static_cast<unsigned long long>(valErrs));
+        }
         for (auto& kv : m_meshCache) {
             if (rmj_handle_is_valid(kv.second.handle.handle)) {
                 (void)rmj_vk_destroy_mesh(m_vk, kv.second.handle);

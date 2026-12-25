@@ -10,9 +10,10 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vk_debug_callback(
     void* user_data
 ) {
     (void)types;
-    (void)user_data;
+    rmj_vk_backend* vk = (rmj_vk_backend*)user_data;
     const char* msg = (cb_data && cb_data->pMessage) ? cb_data->pMessage : "(null)";
     if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0U) {
+        if (vk) atomic_fetch_add_explicit(&vk->val_error_count, 1ULL, memory_order_relaxed);
         RMJ_LOGE("vulkan", "%s", msg);
     } else if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0U) {
         RMJ_LOGW("vulkan", "%s", msg);
@@ -151,6 +152,7 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
                          VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
                          VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
     dbg_ci.pfnUserCallback = vk_debug_callback;
+    dbg_ci.pUserData = vk;
 
     VkInstanceCreateInfo ici;
     memset(&ici, 0, sizeof(ici));
@@ -410,6 +412,10 @@ rmj_u64 rmj_vk_completed_timeline_value(const rmj_vk_backend* vk) {
         return 0ULL;
     }
     return (rmj_u64)val;
+}
+
+rmj_u64 rmj_vk_validation_errors(const rmj_vk_backend* vk) {
+    return vk ? atomic_load_explicit(&vk->val_error_count, memory_order_relaxed) : 0ULL;
 }
 
 rmj_result rmj_vk_defer_retire(rmj_vk_backend* vk, rmj_u64 retire_after_value,

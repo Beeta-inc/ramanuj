@@ -21,6 +21,7 @@ public:
     ~MainWindow() override;
 
     void refreshAll();
+    void renderViewportNow();
     void appendLogLine(const QString& line);
 
 private slots:

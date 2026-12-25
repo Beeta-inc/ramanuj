@@ -205,10 +205,12 @@ static rmj_result submit_and_wait(rmj_vk_backend* vk, VkCommandBuffer cmd) {
         si.pSignalSemaphores = &vk->timeline_sem;
     }
 
-    if (vk->pipe.submit_fence != VK_NULL_HANDLE) {
+    VkFence fence_to_signal = VK_NULL_HANDLE;
+    if (vk->timeline_sem == VK_NULL_HANDLE && vk->pipe.submit_fence != VK_NULL_HANDLE) {
         (void)vkResetFences(vk->device, 1U, &vk->pipe.submit_fence);
+        fence_to_signal = vk->pipe.submit_fence;
     }
-    VkResult vr = vkQueueSubmit(vk->graphics_queue, 1U, &si, vk->pipe.submit_fence);
+    VkResult vr = vkQueueSubmit(vk->graphics_queue, 1U, &si, fence_to_signal);
     if (vr != VK_SUCCESS) {
         RMJ_LOGE("vulkan", "vkQueueSubmit failed (VkResult=%d)", (int)vr);
         return RMJ_ERR_INTERNAL;
@@ -223,9 +225,9 @@ static rmj_result submit_and_wait(rmj_vk_backend* vk, VkCommandBuffer cmd) {
         wi.pValues = &sig_val;
         vr = vkWaitSemaphores(vk->device, &wi, UINT64_MAX);
         if (vr != VK_SUCCESS) return RMJ_ERR_INTERNAL;
-    } else if (vk->pipe.submit_fence != VK_NULL_HANDLE) {
+    } else if (fence_to_signal != VK_NULL_HANDLE) {
         vk->next_timeline_value++;
-        vr = vkWaitForFences(vk->device, 1U, &vk->pipe.submit_fence, VK_TRUE, UINT64_MAX);
+        vr = vkWaitForFences(vk->device, 1U, &fence_to_signal, VK_TRUE, UINT64_MAX);
         if (vr != VK_SUCCESS) return RMJ_ERR_INTERNAL;
     }
     (void)rmj_vk_collect_retired(vk, rmj_vk_completed_timeline_value(vk));
@@ -906,10 +908,27 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
         .pDepthStencilAttachment = &sh_ref
     };
+    VkSubpassDependency sh_deps[2] = {
+        {
+            .srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0U,
+            .srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+            .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+        },
+        {
+            .srcSubpass = 0U, .dstSubpass = VK_SUBPASS_EXTERNAL,
+            .srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT
+        }
+    };
     VkRenderPassCreateInfo sh_rpci = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
         .attachmentCount = 1U, .pAttachments = &sh_att,
-        .subpassCount = 1U, .pSubpasses = &sh_sp
+        .subpassCount = 1U, .pSubpasses = &sh_sp,
+        .dependencyCount = 2U, .pDependencies = sh_deps
     };
     if (vkCreateRenderPass(vk->device, &sh_rpci, NULL, &p->shadow_rp) != VK_SUCCESS) goto fail;
 
@@ -946,10 +965,18 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
     VkSubpassDependency m_deps[2] = {
         {
             .srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0U,
-            .srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-            .dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-            .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT
+            .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_TRANSFER_READ_BIT,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_SHADER_READ_BIT
         },
         {
             .srcSubpass = 0U, .dstSubpass = VK_SUBPASS_EXTERNAL,
