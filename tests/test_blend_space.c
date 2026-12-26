@@ -151,8 +151,9 @@ static int test_2d_delaunay_grid_and_boundary(rmj_skeleton_registry* sreg,
     bd.sample_count = 9U;
     rmj_blend_space_h bs = RMJ_BLEND_SPACE_H_INVALID;
     ASSERT_TRUE(rmj_result_is_ok(rmj_blend_space_create(bsreg, &bd, &bs)));
-    /* 3x3 grid must triangulate into exactly 8 triangles */
+    /* 3x3 grid must triangulate into exactly 8 triangles and EXACTLY 8 boundary hull edges */
     ASSERT_TRUE(rmj_blend_space_triangle_count(bsreg, bs) == 8U);
+    ASSERT_TRUE(rmj_blend_space_hull_edge_count(bsreg, bs) == 8U);
 
     rmj_anim_pose scratch, out;
     ASSERT_TRUE(rmj_result_is_ok(rmj_anim_pose_init(&scratch, NULL, 1U)));
@@ -188,6 +189,28 @@ static int test_2d_delaunay_grid_and_boundary(rmj_skeleton_registry* sreg,
         bsreg, bs, sreg, sk, creg, -4.0f, -4.0f, 0.0f, false, &scratch, &out, false, false)));
     ASSERT_TRUE(rmj_approx_eqf(out.local_transforms[0].pos.x, -1.0f, 1e-4f));
     ASSERT_TRUE(rmj_approx_eqf(out.local_transforms[0].pos.y, -1.0f, 1e-4f));
+
+    /* Regression: scale invariance at tiny (0.001) and huge (10000) coordinate spans */
+    static const rmj_f32 scales[2] = { 0.001f, 10000.0f };
+    for (int sc = 0; sc < 2; ++sc) {
+        rmj_blend_sample_desc scaled[9];
+        for (rmj_u32 i = 0U; i < 9U; ++i) {
+            scaled[i] = samples[i];
+            scaled[i].x *= scales[sc];
+            scaled[i].y *= scales[sc];
+        }
+        rmj_blend_space_desc sbd = bd;
+        sbd.samples = scaled;
+        rmj_blend_space_h sbs = RMJ_BLEND_SPACE_H_INVALID;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_blend_space_create(bsreg, &sbd, &sbs)));
+        ASSERT_TRUE(rmj_blend_space_triangle_count(bsreg, sbs) == 8U);
+        ASSERT_TRUE(rmj_blend_space_hull_edge_count(bsreg, sbs) == 8U);
+        rmj_blend_weights sw;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_blend_space_compute_weights(
+            bsreg, sbs, 0.25f * scales[sc], -0.35f * scales[sc], &sw)));
+        ASSERT_TRUE(sw.active_count == 3U);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_blend_space_destroy(bsreg, sbs)));
+    }
 
     /* Collinear 2D fallback (3 samples along diagonal y = x) */
     rmj_blend_sample_desc col_s[3] = {

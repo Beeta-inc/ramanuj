@@ -90,7 +90,9 @@ static bool point_in_circumcircle(rmj_f64 px, rmj_f64 py,
                                   rmj_f64 bx, rmj_f64 by,
                                   rmj_f64 cx, rmj_f64 cy) {
     /* Ensure CCW order so determinant > 0 strictly means inside circumcircle */
-    if (orient2d(ax, ay, bx, by, cx, cy) < 0.0) {
+    rmj_f64 o2 = orient2d(ax, ay, bx, by, cx, cy);
+    if (fabs(o2) <= 1e-12) return false;
+    if (o2 < 0.0) {
         rmj_f64 tx = bx, ty = by;
         bx = cx; by = cy;
         cx = tx; cy = ty;
@@ -197,15 +199,16 @@ static rmj_result build_delaunay_2d(const rmj_allocator* a, bs_def_data* d) {
         goto cleanup;
     }
 
-    for (rmj_u32 i = 0U; i < n; ++i) {
-        px[i] = d->samples[i].x;
-        py[i] = d->samples[i].y;
-    }
     rmj_f64 cx = (min_x + max_x) * 0.5;
     rmj_f64 cy = (min_y + max_y) * 0.5;
-    px[n]      = cx - 20.0 * dmax; py[n]      = cy - dmax;
-    px[n + 1U] = cx + 20.0 * dmax; py[n + 1U] = cy - dmax;
-    px[n + 2U] = cx;               py[n + 2U] = cy + 20.0 * dmax;
+    rmj_f64 inv_d = 1.0 / dmax;
+    for (rmj_u32 i = 0U; i < n; ++i) {
+        px[i] = ((rmj_f64)d->samples[i].x - cx) * inv_d;
+        py[i] = ((rmj_f64)d->samples[i].y - cy) * inv_d;
+    }
+    px[n]      = -20.0; py[n]      = -1.0;
+    px[n + 1U] =  20.0; py[n + 1U] = -1.0;
+    px[n + 2U] =   0.0; py[n + 2U] =  20.0;
 
     rmj_u32 tcnt = 1U;
     tris[0] = (bs_tri){ n, n + 1U, n + 2U };
@@ -270,7 +273,7 @@ static rmj_result build_delaunay_2d(const rmj_allocator* a, bs_def_data* d) {
         rmj_f64 area2 = orient2d(px[tris[t].i0], py[tris[t].i0],
                                  px[tris[t].i1], py[tris[t].i1],
                                  px[tris[t].i2], py[tris[t].i2]);
-        if (fabs(area2) <= 1e-10 * dmax * dmax) continue;
+        if (fabs(area2) <= 1e-10) continue;
         if (area2 < 0.0) {
             rmj_u32 tmp = tris[t].i1; tris[t].i1 = tris[t].i2; tris[t].i2 = tmp;
         }
@@ -282,23 +285,35 @@ static rmj_result build_delaunay_2d(const rmj_allocator* a, bs_def_data* d) {
         goto cleanup;
     }
 
-    /* Collect boundary (convex hull) edges appearing in exactly one final triangle */
-    rmj_u32 all_e = 0U;
-    for (rmj_u32 t = 0U; t < final_t; ++t) {
-        poly[all_e++] = (bs_edge){ tris[t].i0, tris[t].i1 };
-        poly[all_e++] = (bs_edge){ tris[t].i1, tris[t].i2 };
-        poly[all_e++] = (bs_edge){ tris[t].i2, tris[t].i0 };
-    }
+    /* Collect boundary (convex hull) edges directly from final_t triangles (zero aliasing!) */
     rmj_u32 hcnt = 0U;
-    for (rmj_u32 e = 0U; e < all_e; ++e) {
-        bool shared = false;
-        for (rmj_u32 o = 0U; o < all_e; ++o) {
-            if (o != e && same_undirected_edge(poly[e], poly[o])) {
-                shared = true;
-                break;
+    for (rmj_u32 t = 0U; t < final_t; ++t) {
+        bs_edge te[3] = {
+            { tris[t].i0, tris[t].i1 },
+            { tris[t].i1, tris[t].i2 },
+            { tris[t].i2, tris[t].i0 }
+        };
+        for (int e = 0; e < 3; ++e) {
+            bool shared = false;
+            for (rmj_u32 t2 = 0U; t2 < final_t && !shared; ++t2) {
+                if (t2 == t) continue;
+                bs_edge oe[3] = {
+                    { tris[t2].i0, tris[t2].i1 },
+                    { tris[t2].i1, tris[t2].i2 },
+                    { tris[t2].i2, tris[t2].i0 }
+                };
+                for (int e2 = 0; e2 < 3; ++e2) {
+                    if (same_undirected_edge(te[e], oe[e2])) {
+                        shared = true;
+                        break;
+                    }
+                }
+            }
+            if (!shared) {
+                if (hcnt >= edge_cap) { res = RMJ_ERR_CAPACITY; goto cleanup; }
+                poly[hcnt++] = te[e];
             }
         }
-        if (!shared) poly[hcnt++] = poly[e];
     }
 
     rmj_usize ft_bytes = sizeof(bs_tri) * (rmj_usize)final_t;
@@ -527,6 +542,11 @@ rmj_u32 rmj_blend_space_triangle_count(const rmj_blend_space_registry* reg, rmj_
     return d ? d->tri_count : 0U;
 }
 
+rmj_u32 rmj_blend_space_hull_edge_count(const rmj_blend_space_registry* reg, rmj_blend_space_h bs) {
+    const bs_def_data* d = get_bs(reg, bs);
+    return d ? d->hull_edge_count : 0U;
+}
+
 rmj_result rmj_blend_space_compute_weights(const rmj_blend_space_registry* reg,
                                            rmj_blend_space_h bs,
                                            rmj_f32 param_x,
@@ -557,7 +577,7 @@ rmj_result rmj_blend_space_compute_weights(const rmj_blend_space_registry* reg,
         rmj_f64 x1 = d->samples[tr->i1].x, y1 = d->samples[tr->i1].y;
         rmj_f64 x2 = d->samples[tr->i2].x, y2 = d->samples[tr->i2].y;
         rmj_f64 denom = orient2d(x0, y0, x1, y1, x2, y2);
-        if (fabs(denom) <= 1e-12) continue;
+        if (fabs(denom) <= 1e-18) continue;
         rmj_f64 w0 = orient2d(qx, qy, x1, y1, x2, y2) / denom;
         rmj_f64 w1 = orient2d(x0, y0, qx, qy, x2, y2) / denom;
         rmj_f64 w2 = 1.0 - w0 - w1;
@@ -588,7 +608,7 @@ rmj_result rmj_blend_space_compute_weights(const rmj_blend_space_registry* reg,
         rmj_f64 bx = d->samples[ib].x, by = d->samples[ib].y;
         rmj_f64 ex = bx - ax, ey = by - ay;
         rmj_f64 elen_sq = ex * ex + ey * ey;
-        rmj_f64 t = (elen_sq > 1e-12) ? (((qx - ax) * ex + (qy - ay) * ey) / elen_sq) : 0.0;
+        rmj_f64 t = (elen_sq > 1e-18) ? (((qx - ax) * ex + (qy - ay) * ey) / elen_sq) : 0.0;
         if (t < 0.0) t = 0.0;
         if (t > 1.0) t = 1.0;
         rmj_f64 cx = ax + ex * t, cy = ay + ey * t;

@@ -34,4 +34,12 @@ struct rmj_anim_clip_registry {
 const rmj_anim_clip_data* rmj_anim_clip_get_data(const rmj_anim_clip_registry* reg,
                                                  rmj_anim_clip_h clip);
 
+rmj_result rmj_anim_clip_sample_internal(const rmj_anim_clip_registry* reg,
+                                         rmj_anim_clip_h clip,
+                                         rmj_f32 time_sec,
+                                         bool loop,
+                                         const rmj_f32* mask_weights,
+                                         rmj_u32 mask_count,
+                                         rmj_anim_pose* out_pose);
+
 #endif /* RAMANUJ_ANIMATION_INTERNAL_H */

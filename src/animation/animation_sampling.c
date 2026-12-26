@@ -56,12 +56,17 @@ static rmj_quat sample_quat_track(const rmj_quat_key* keys, rmj_u32 count,
     return rmj_quat_slerp(keys[lo].value, keys[hi].value, alpha);
 }
 
-rmj_result rmj_anim_clip_sample(const rmj_anim_clip_registry* reg,
-                                rmj_anim_clip_h clip,
-                                rmj_f32 time_sec,
-                                bool loop,
-                                rmj_anim_pose* out_pose) {
+rmj_result rmj_anim_clip_sample_internal(const rmj_anim_clip_registry* reg,
+                                         rmj_anim_clip_h clip,
+                                         rmj_f32 time_sec,
+                                         bool loop,
+                                         const rmj_f32* mask_weights,
+                                         rmj_u32 mask_count,
+                                         rmj_anim_pose* out_pose) {
     if (!reg || !out_pose || !out_pose->local_transforms || !isfinite(time_sec)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (mask_weights && mask_count != out_pose->bone_count) {
         return RMJ_ERR_INVALID_ARG;
     }
     const rmj_anim_clip_data* c = rmj_anim_clip_get_data(reg, clip);
@@ -71,6 +76,7 @@ rmj_result rmj_anim_clip_sample(const rmj_anim_clip_registry* reg,
     for (rmj_u32 i = 0U; i < c->channel_count; ++i) {
         const rmj_anim_channel_data* ch = &c->channels[i];
         if (ch->target_bone >= out_pose->bone_count) continue;
+        if (mask_weights && mask_weights[ch->target_bone] <= 1e-6f) continue;
         rmj_transform* dst = &out_pose->local_transforms[ch->target_bone];
         if (ch->pos_count > 0U) {
             dst->pos = sample_vec3_track(ch->pos_keys, ch->pos_count, t, ch->interp);
@@ -87,6 +93,14 @@ rmj_result rmj_anim_clip_sample(const rmj_anim_clip_registry* reg,
     return RMJ_OK;
 }
 
+rmj_result rmj_anim_clip_sample(const rmj_anim_clip_registry* reg,
+                                rmj_anim_clip_h clip,
+                                rmj_f32 time_sec,
+                                bool loop,
+                                rmj_anim_pose* out_pose) {
+    return rmj_anim_clip_sample_internal(reg, clip, time_sec, loop, NULL, 0U, out_pose);
+}
+
 rmj_result rmj_anim_clip_sample_normalized(const rmj_anim_clip_registry* reg,
                                            rmj_anim_clip_h clip,
                                            rmj_f32 norm_time,
@@ -95,5 +109,5 @@ rmj_result rmj_anim_clip_sample_normalized(const rmj_anim_clip_registry* reg,
     const rmj_anim_clip_data* c = rmj_anim_clip_get_data(reg, clip);
     if (!c) return RMJ_ERR_STALE_HANDLE;
     rmj_f32 nt = norm_time < 0.0f ? 0.0f : (norm_time > 1.0f ? 1.0f : norm_time);
-    return rmj_anim_clip_sample(reg, clip, nt * c->duration, false, out_pose);
+    return rmj_anim_clip_sample_internal(reg, clip, nt * c->duration, false, NULL, 0U, out_pose);
 }
