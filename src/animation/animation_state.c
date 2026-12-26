@@ -729,6 +729,15 @@ void rmj_anim_sm_instance_destroy(rmj_anim_sm_instance* inst) {
     rmj_free_aligned(a, inst, sizeof(*inst), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
 }
 
+rmj_usize rmj_anim_sm_instance_memory_bytes(const rmj_anim_sm_instance* inst) {
+    if (!inst) return 0U;
+    rmj_usize bytes = sizeof(*inst);
+    bytes += sizeof(rmj_anim_param_val) * (rmj_usize)inst->param_count;
+    rmj_usize bc = (rmj_usize)inst->current_pose.bone_count;
+    bytes += 3U * bc * (sizeof(rmj_transform) + 2U * sizeof(rmj_mat4));
+    return bytes;
+}
+
 rmj_result rmj_anim_sm_set_float(rmj_anim_sm_instance* inst, const char* name, rmj_f32 val) {
     if (!inst || !name || !isfinite(val)) return RMJ_ERR_INVALID_ARG;
     const rmj_anim_sm_def_data* def = get_def(inst->sm_reg, inst->sm_def);

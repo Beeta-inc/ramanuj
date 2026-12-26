@@ -305,6 +305,17 @@ RMJ_API rmj_result rmj_physics_raycast(
     rmj_phys_ray_hit* out_hit
 );
 
+RMJ_API rmj_result rmj_physics_raycast_ignore_list(
+    const rmj_physics_world* world,
+    rmj_vec3 origin,
+    rmj_vec3 dir,
+    rmj_f32 max_dist,
+    rmj_u32 layer_mask,
+    const rmj_phys_body_h* ignore_bodies,
+    rmj_u32 ignore_count,
+    rmj_phys_ray_hit* out_hit
+);
+
 RMJ_API rmj_result rmj_physics_overlap_sphere(
     const rmj_physics_world* world,
     rmj_vec3 center,

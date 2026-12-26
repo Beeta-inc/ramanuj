@@ -196,6 +196,7 @@ RMJ_API rmj_u32 rmj_anim_sm_poll_events(rmj_anim_sm_instance* inst,
                                         rmj_anim_sm_event* out_events,
                                         rmj_u32 max_events);
 RMJ_API rmj_u64 rmj_anim_sm_dropped_event_count(const rmj_anim_sm_instance* inst);
+RMJ_API rmj_usize rmj_anim_sm_instance_memory_bytes(const rmj_anim_sm_instance* inst);
 
 #ifdef __cplusplus
 }

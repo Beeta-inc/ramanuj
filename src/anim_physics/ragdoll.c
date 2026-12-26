@@ -31,6 +31,7 @@ struct rmj_ragdoll {
     rmj_vec3*                    last_ang_vel;     /* [binding_count] */
     bool*                        has_prev_body;    /* [binding_count] */
     rmj_phys_body_type*          prev_types;       /* [binding_count] rollback scratch */
+    rmj_phys_body_h*             ignore_bodies;    /* [binding_count] raycast ignore scratch */
 };
 
 static bool v3_finite(rmj_vec3 v) {
@@ -170,6 +171,7 @@ static void free_ragdoll_buffers(rmj_ragdoll* rd) {
     if (rd->last_ang_vel)   rmj_free_aligned(a, rd->last_ang_vel,   sizeof(*rd->last_ang_vel) * nc,   RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
     if (rd->has_prev_body)  rmj_free_aligned(a, rd->has_prev_body,  sizeof(*rd->has_prev_body) * nc,  RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
     if (rd->prev_types)     rmj_free_aligned(a, rd->prev_types,     sizeof(*rd->prev_types) * nc,     RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    if (rd->ignore_bodies)  rmj_free_aligned(a, rd->ignore_bodies,  sizeof(*rd->ignore_bodies) * nc,  RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
     rmj_free_aligned(a, rd, sizeof(*rd), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
 }
 
@@ -262,10 +264,12 @@ rmj_result rmj_ragdoll_create(const rmj_ragdoll_desc* desc, rmj_ragdoll** out_ra
     rd->last_ang_vel   = (rmj_vec3*)rmj_alloc_aligned(alloc, sizeof(*rd->last_ang_vel) * nc, _Alignof(rmj_vec3), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
     rd->has_prev_body  = (bool*)rmj_alloc_aligned(alloc, sizeof(*rd->has_prev_body) * nc, _Alignof(bool), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
     rd->prev_types     = (rmj_phys_body_type*)rmj_alloc_aligned(alloc, sizeof(*rd->prev_types) * nc, _Alignof(rmj_phys_body_type), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    rd->ignore_bodies  = (rmj_phys_body_h*)rmj_alloc_aligned(alloc, sizeof(*rd->ignore_bodies) * nc, _Alignof(rmj_phys_body_h), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
 
     if (!rd->bindings || !rd->inv_offsets || !rd->bind_map || !rd->world_tr ||
         !rd->snapshot_local || !rd->prev_body_pos || !rd->prev_body_rot ||
-        !rd->last_lin_vel || !rd->last_ang_vel || !rd->has_prev_body || !rd->prev_types) {
+        !rd->last_lin_vel || !rd->last_ang_vel || !rd->has_prev_body ||
+        !rd->prev_types || !rd->ignore_bodies) {
         free_ragdoll_buffers(rd);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
@@ -281,6 +285,7 @@ rmj_result rmj_ragdoll_create(const rmj_ragdoll_desc* desc, rmj_ragdoll** out_ra
     memset(rd->last_ang_vel,  0, sizeof(*rd->last_ang_vel) * nc);
     memset(rd->has_prev_body, 0, sizeof(*rd->has_prev_body) * nc);
     memset(rd->prev_types,    0, sizeof(*rd->prev_types) * nc);
+    memset(rd->ignore_bodies, 0, sizeof(*rd->ignore_bodies) * nc);
 
     for (rmj_u32 i = 0U; i < desc->binding_count; ++i) {
         const rmj_ragdoll_bone_binding* b = &desc->bindings[i];
@@ -320,6 +325,7 @@ rmj_result rmj_ragdoll_create(const rmj_ragdoll_desc* desc, rmj_ragdoll** out_ra
         rd->bindings[i].body_offset = off_rigid;
         rd->inv_offsets[i] = inv_off;
         rd->bind_map[b->bone_index] = i;
+        rd->ignore_bodies[i] = b->body;
     }
 
     for (rmj_u32 i = 0U; i < desc->binding_count; ++i) {
@@ -602,8 +608,9 @@ rmj_result rmj_ragdoll_recover(rmj_ragdoll* rd,
                 rmj_u32 mask   = cfg->ground_layer_mask ? cfg->ground_layer_mask : RMJ_PHYS_LAYER_DEFAULT;
                 rmj_vec3 ray_o = rmj_v3_add(root_bone_w.pos, rmj_v3_scale(up_u, up_off));
                 rmj_phys_ray_hit hit;
-                rmj_result rr = rmj_physics_raycast(rd->phys_world, ray_o, rmj_v3_neg(up_u),
-                                                    max_d, mask, rd->bindings[rbi].body, &hit);
+                rmj_result rr = rmj_physics_raycast_ignore_list(rd->phys_world, ray_o, rmj_v3_neg(up_u),
+                                                                max_d, mask, rd->ignore_bodies,
+                                                                rd->binding_count, &hit);
                 if (rmj_result_is_ok(rr) && hit.hit) {
                     new_pos = rmj_v3_add(hit.point, rmj_v3_scale(up_u, cfg->foot_height_offset));
                 }
@@ -650,6 +657,81 @@ rmj_result rmj_ragdoll_recover(rmj_ragdoll* rd,
         rd->mode = RMJ_RAGDOLL_ANIMATED;
         rd->blend_timer = 0.0f;
         rd->blend_duration = 0.0f;
+    }
+    return RMJ_OK;
+}
+
+static rmj_vec3 clamp_vec3_mag(rmj_vec3 v, rmj_f32 max_mag) {
+    if (max_mag <= 0.0f) return v;
+    rmj_f32 lsq = rmj_v3_len_sq(v);
+    if (lsq <= max_mag * max_mag) return v;
+    return rmj_v3_scale(v, max_mag / sqrtf(lsq));
+}
+
+rmj_result rmj_ragdoll_apply_pd_drive(rmj_ragdoll* rd,
+                                      const rmj_transform* character_world_tr,
+                                      const rmj_anim_pose* target_pose,
+                                      const rmj_ragdoll_pd_config* cfg) {
+    if (!rd || !character_world_tr || !target_pose || !target_pose->local_transforms || !cfg ||
+        !tr_finite_valid(*character_world_tr)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (target_pose->bone_count != rd->bone_count) return RMJ_ERR_INVALID_ARG;
+    if (!isfinite(cfg->linear_kp) || cfg->linear_kp < 0.0f ||
+        !isfinite(cfg->linear_kd) || cfg->linear_kd < 0.0f ||
+        !isfinite(cfg->angular_kp) || cfg->angular_kp < 0.0f ||
+        !isfinite(cfg->angular_kd) || cfg->angular_kd < 0.0f ||
+        !isfinite(cfg->max_force) || cfg->max_force < 0.0f ||
+        !isfinite(cfg->max_torque) || cfg->max_torque < 0.0f) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    const rmj_u32* topo = NULL;
+    rmj_result vr = validate_ragdoll_live(rd, &topo, NULL);
+    if (!rmj_result_is_ok(vr)) return vr;
+
+    if (rd->mode == RMJ_RAGDOLL_ANIMATED || rd->mode == RMJ_RAGDOLL_RECOVERING) {
+        return RMJ_OK;
+    }
+
+    (void)eval_world_from_pose(rd, topo, *character_world_tr, target_pose);
+    for (rmj_u32 i = 0U; i < rd->binding_count; ++i) {
+        rmj_f32 w = (rd->mode == RMJ_RAGDOLL_PARTIAL) ? rd->bindings[i].weight : 1.0f;
+        if (rd->mode == RMJ_RAGDOLL_PARTIAL && w <= RMJ_RAGDOLL_WEIGHT_EPS) continue;
+
+        rmj_phys_body_state st;
+        rmj_result sr = rmj_physics_body_get_state(rd->phys_world, rd->bindings[i].body, &st);
+        if (!rmj_result_is_ok(sr)) return sr;
+
+        rmj_u32 bone = rd->bindings[i].bone_index;
+        rmj_transform bone_rigid = rigid_only(rd->world_tr[bone]);
+        rmj_transform tgt_body = rmj_transform_mul(bone_rigid, rd->bindings[i].body_offset);
+
+        if (cfg->linear_kp > 0.0f || cfg->linear_kd > 0.0f) {
+            rmj_vec3 pos_err = rmj_v3_sub(tgt_body.pos, st.position);
+            rmj_vec3 force = rmj_v3_sub(
+                rmj_v3_scale(pos_err, cfg->linear_kp * w),
+                rmj_v3_scale(st.linear_velocity, cfg->linear_kd * w));
+            force = clamp_vec3_mag(force, cfg->max_force);
+            sr = rmj_physics_body_add_force(rd->phys_world, rd->bindings[i].body, force);
+            if (!rmj_result_is_ok(sr)) return sr;
+        }
+        if (cfg->angular_kp > 0.0f || cfg->angular_kd > 0.0f) {
+            rmj_quat q_cur = safe_quat_norm(st.rotation);
+            rmj_quat q_err = rmj_quat_norm(rmj_quat_mul(tgt_body.rot, rmj_quat_conj(q_cur)));
+            if (q_err.w < 0.0f) {
+                q_err = (rmj_quat){ -q_err.x, -q_err.y, -q_err.z, -q_err.w };
+            }
+            rmj_vec3 qv = rmj_v3(q_err.x, q_err.y, q_err.z);
+            rmj_f32 s = rmj_v3_len(qv);
+            rmj_vec3 rot_err = (s > 1e-6f) ? rmj_v3_scale(qv, (2.0f * atan2f(s, q_err.w)) / s)
+                                           : rmj_v3(0.0f, 0.0f, 0.0f);
+            rmj_vec3 torque = rmj_v3_sub(
+                rmj_v3_scale(rot_err, cfg->angular_kp * w),
+                rmj_v3_scale(st.angular_velocity, cfg->angular_kd * w));
+            torque = clamp_vec3_mag(torque, cfg->max_torque);
+            sr = rmj_physics_body_add_torque(rd->phys_world, rd->bindings[i].body, torque);
+            if (!rmj_result_is_ok(sr)) return sr;
+        }
     }
     return RMJ_OK;
 }

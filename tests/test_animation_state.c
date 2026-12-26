@@ -19,7 +19,7 @@ static rmj_anim_clip_h make_const_x_clip(rmj_anim_clip_registry* creg, const cha
         { 0.0f, { x_start, 0.0f, 0.0f } },
         { duration, { x_end, 0.0f, 0.0f } }
     };
-    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, NULL, 0U, NULL, 0U };
+    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, NULL, 0U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
     rmj_anim_clip_desc cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
     cd.name = name;
     cd.duration = duration;

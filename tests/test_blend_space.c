@@ -19,7 +19,7 @@ static rmj_anim_clip_h make_pos_clip(rmj_anim_clip_registry* creg, const char* n
         { 0.0f, start_p },
         { duration, end_p }
     };
-    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, NULL, 0U, NULL, 0U };
+    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, NULL, 0U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
     rmj_anim_clip_desc cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
     cd.name = name;
     cd.duration = duration;
@@ -271,8 +271,8 @@ static int test_3sample_antipodal_quat_and_parallel(rmj_skeleton_registry* sreg,
     rmj_quat q_neg = { -q_pos.x, -q_pos.y, -q_pos.z, -q_pos.w }; /* antipodal = same orientation! */
     rmj_quat_key rk0[1] = { { 0.0f, q_pos } };
     rmj_quat_key rk1[1] = { { 0.0f, q_neg } };
-    rmj_anim_channel_desc ch0 = { 0U, RMJ_ANIM_INTERP_LINEAR, NULL, 0U, rk0, 1U, NULL, 0U };
-    rmj_anim_channel_desc ch1 = { 0U, RMJ_ANIM_INTERP_LINEAR, NULL, 0U, rk1, 1U, NULL, 0U };
+    rmj_anim_channel_desc ch0 = { 0U, RMJ_ANIM_INTERP_LINEAR, NULL, 0U, rk0, 1U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
+    rmj_anim_channel_desc ch1 = { 0U, RMJ_ANIM_INTERP_LINEAR, NULL, 0U, rk1, 1U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
     rmj_anim_clip_desc cd0 = RMJ_DESC_INIT(rmj_anim_clip_desc);
     cd0.channels = &ch0; cd0.channel_count = 1U; cd0.duration = 1.0f;
     rmj_anim_clip_desc cd1 = RMJ_DESC_INIT(rmj_anim_clip_desc);

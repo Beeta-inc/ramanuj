@@ -15,14 +15,12 @@ extern "C" {
  *    COLOR_0, JOINTS_0, WEIGHTS_0, indices U8/U16/U32)
  *  - PBR metallic-roughness material factors and (with libpng) embedded PNGs
  *  - Node hierarchies (TRS or column-major matrix), skins (joint lists, derived
- *    parent indices within each skin, MAT4 inverseBindMatrices), and animations
- *    (STEP / LINEAR translation, rotation, scale; CUBICSPLINE rejected loudly)
+ *    parent indices within each skin, non-joint ancestor transform baking, MAT4
+ *    inverseBindMatrices), and animations (STEP / LINEAR / CUBICSPLINE translation,
+ *    rotation, scale)
  *
  * All outputs are caller-owned pure CPU payloads with zero dependency on Vulkan,
  * Qt, or rmj_animation. Meshless skin/animation-only GLBs are accepted.
- * Note: joint local_bind_pose is taken directly from each joint node's own
- * TRS/matrix (singular or sheared matrices are rejected); intermediate
- * non-joint ancestor transforms are not baked.
  * Strict bounds checks reject truncated/malformed/oversized GLB inputs safely.
  */
 
@@ -30,7 +28,8 @@ extern "C" {
 
 typedef enum rmj_gltf_anim_interp {
     RMJ_GLTF_ANIM_INTERP_STEP = 0,
-    RMJ_GLTF_ANIM_INTERP_LINEAR = 1
+    RMJ_GLTF_ANIM_INTERP_LINEAR = 1,
+    RMJ_GLTF_ANIM_INTERP_CUBICSPLINE = 2
 } rmj_gltf_anim_interp;
 
 typedef enum rmj_gltf_anim_path {
@@ -53,7 +52,7 @@ typedef struct rmj_gltf_joint_payload {
     char          name[RMJ_GLTF_NAME_CAP];
     rmj_i32       node_index;          /* Original glTF node index */
     rmj_u32       parent_index;        /* Index within joints[] or UINT32_MAX for root(s) */
-    rmj_transform local_bind_pose;     /* Local bind TRS (decomposed from matrix if present) */
+    rmj_transform local_bind_pose;     /* Local bind TRS (with non-joint ancestors baked) */
     bool          has_inverse_bind;
     rmj_mat4      inverse_bind_matrix; /* Column-major IBM if provided */
 } rmj_gltf_joint_payload;
@@ -69,8 +68,12 @@ typedef struct rmj_gltf_anim_channel_payload {
     rmj_u32              target_joint; /* Index in skins[0].joints[] if mapped, else UINT32_MAX */
     rmj_gltf_anim_path   path;
     rmj_gltf_anim_interp interp;
-    rmj_gltf_vec3_key*   vec3_keys;    /* Populated for TRANSLATION or SCALE */
-    rmj_gltf_quat_key*   quat_keys;    /* Populated for ROTATION */
+    rmj_gltf_vec3_key*   vec3_keys;         /* Populated for TRANSLATION or SCALE */
+    rmj_vec3*            vec3_in_tangents;  /* Populated when CUBICSPLINE */
+    rmj_vec3*            vec3_out_tangents; /* Populated when CUBICSPLINE */
+    rmj_gltf_quat_key*   quat_keys;         /* Populated for ROTATION */
+    rmj_quat*            quat_in_tangents;  /* Populated when CUBICSPLINE */
+    rmj_quat*            quat_out_tangents; /* Populated when CUBICSPLINE */
     rmj_u32              key_count;
 } rmj_gltf_anim_channel_payload;
 

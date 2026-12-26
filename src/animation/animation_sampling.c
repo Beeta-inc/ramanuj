@@ -15,8 +15,12 @@ static rmj_f32 resolve_sample_time(rmj_f32 time_sec, rmj_f32 duration, bool loop
     return time_sec;
 }
 
-static rmj_vec3 sample_vec3_track(const rmj_vec3_key* keys, rmj_u32 count,
-                                  rmj_f32 t, rmj_anim_interp interp) {
+rmj_vec3 rmj_anim_eval_vec3_track(const rmj_vec3_key* keys,
+                                  const rmj_vec3* in_tan,
+                                  const rmj_vec3* out_tan,
+                                  rmj_u32 count,
+                                  rmj_f32 t,
+                                  rmj_anim_interp interp) {
     if (count == 1U || t <= keys[0].time) return keys[0].value;
     if (t >= keys[count - 1U].time) return keys[count - 1U].value;
 
@@ -30,14 +34,35 @@ static rmj_vec3 sample_vec3_track(const rmj_vec3_key* keys, rmj_u32 count,
     if (interp == RMJ_ANIM_INTERP_STEP) return keys[lo].value;
     rmj_f32 span = keys[hi].time - keys[lo].time;
     if (span <= 1e-8f) return keys[hi].value;
-    rmj_f32 alpha = (t - keys[lo].time) / span;
-    if (alpha < 0.0f) alpha = 0.0f;
-    if (alpha > 1.0f) alpha = 1.0f;
-    return rmj_v3_lerp(keys[lo].value, keys[hi].value, alpha);
+    rmj_f32 s = (t - keys[lo].time) / span;
+    if (s < 0.0f) s = 0.0f;
+    if (s > 1.0f) s = 1.0f;
+    if (interp == RMJ_ANIM_INTERP_CUBICSPLINE && in_tan && out_tan) {
+        rmj_f32 s2 = s * s;
+        rmj_f32 s3 = s2 * s;
+        rmj_f32 h00 = 2.0f * s3 - 3.0f * s2 + 1.0f;
+        rmj_f32 h10 = s3 - 2.0f * s2 + s;
+        rmj_f32 h01 = -2.0f * s3 + 3.0f * s2;
+        rmj_f32 h11 = s3 - s2;
+        rmj_vec3 p0 = keys[lo].value;
+        rmj_vec3 p1 = keys[hi].value;
+        rmj_vec3 m0 = rmj_v3_scale(out_tan[lo], span);
+        rmj_vec3 m1 = rmj_v3_scale(in_tan[hi], span);
+        return (rmj_vec3){
+            h00 * p0.x + h10 * m0.x + h01 * p1.x + h11 * m1.x,
+            h00 * p0.y + h10 * m0.y + h01 * p1.y + h11 * m1.y,
+            h00 * p0.z + h10 * m0.z + h01 * p1.z + h11 * m1.z
+        };
+    }
+    return rmj_v3_lerp(keys[lo].value, keys[hi].value, s);
 }
 
-static rmj_quat sample_quat_track(const rmj_quat_key* keys, rmj_u32 count,
-                                  rmj_f32 t, rmj_anim_interp interp) {
+rmj_quat rmj_anim_eval_quat_track(const rmj_quat_key* keys,
+                                  const rmj_quat* in_tan,
+                                  const rmj_quat* out_tan,
+                                  rmj_u32 count,
+                                  rmj_f32 t,
+                                  rmj_anim_interp interp) {
     if (count == 1U || t <= keys[0].time) return keys[0].value;
     if (t >= keys[count - 1U].time) return keys[count - 1U].value;
 
@@ -50,10 +75,29 @@ static rmj_quat sample_quat_track(const rmj_quat_key* keys, rmj_u32 count,
     if (interp == RMJ_ANIM_INTERP_STEP) return keys[lo].value;
     rmj_f32 span = keys[hi].time - keys[lo].time;
     if (span <= 1e-8f) return keys[hi].value;
-    rmj_f32 alpha = (t - keys[lo].time) / span;
-    if (alpha < 0.0f) alpha = 0.0f;
-    if (alpha > 1.0f) alpha = 1.0f;
-    return rmj_quat_slerp(keys[lo].value, keys[hi].value, alpha);
+    rmj_f32 s = (t - keys[lo].time) / span;
+    if (s < 0.0f) s = 0.0f;
+    if (s > 1.0f) s = 1.0f;
+    if (interp == RMJ_ANIM_INTERP_CUBICSPLINE && in_tan && out_tan) {
+        rmj_f32 s2 = s * s;
+        rmj_f32 s3 = s2 * s;
+        rmj_f32 h00 = 2.0f * s3 - 3.0f * s2 + 1.0f;
+        rmj_f32 h10 = s3 - 2.0f * s2 + s;
+        rmj_f32 h01 = -2.0f * s3 + 3.0f * s2;
+        rmj_f32 h11 = s3 - s2;
+        rmj_quat p0 = keys[lo].value;
+        rmj_quat p1 = keys[hi].value;
+        rmj_quat m0 = out_tan[lo];
+        rmj_quat m1 = in_tan[hi];
+        rmj_quat q = {
+            h00 * p0.x + h10 * span * m0.x + h01 * p1.x + h11 * span * m1.x,
+            h00 * p0.y + h10 * span * m0.y + h01 * p1.y + h11 * span * m1.y,
+            h00 * p0.z + h10 * span * m0.z + h01 * p1.z + h11 * span * m1.z,
+            h00 * p0.w + h10 * span * m0.w + h01 * p1.w + h11 * span * m1.w
+        };
+        return (rmj_quat_dot(q, q) > 1e-12f) ? rmj_quat_norm(q) : p0;
+    }
+    return rmj_quat_slerp(keys[lo].value, keys[hi].value, s);
 }
 
 rmj_result rmj_anim_clip_sample_internal(const rmj_anim_clip_registry* reg,
@@ -79,13 +123,16 @@ rmj_result rmj_anim_clip_sample_internal(const rmj_anim_clip_registry* reg,
         if (mask_weights && mask_weights[ch->target_bone] <= 1e-6f) continue;
         rmj_transform* dst = &out_pose->local_transforms[ch->target_bone];
         if (ch->pos_count > 0U) {
-            dst->pos = sample_vec3_track(ch->pos_keys, ch->pos_count, t, ch->interp);
+            dst->pos = rmj_anim_eval_vec3_track(ch->pos_keys, ch->pos_in_tangents, ch->pos_out_tangents,
+                                                ch->pos_count, t, ch->interp);
         }
         if (ch->rot_count > 0U) {
-            dst->rot = sample_quat_track(ch->rot_keys, ch->rot_count, t, ch->interp);
+            dst->rot = rmj_anim_eval_quat_track(ch->rot_keys, ch->rot_in_tangents, ch->rot_out_tangents,
+                                                ch->rot_count, t, ch->interp);
         }
         if (ch->scale_count > 0U) {
-            dst->scale = sample_vec3_track(ch->scale_keys, ch->scale_count, t, ch->interp);
+            dst->scale = rmj_anim_eval_vec3_track(ch->scale_keys, ch->scale_in_tangents, ch->scale_out_tangents,
+                                                  ch->scale_count, t, ch->interp);
         }
     }
     out_pose->globals_valid = false;

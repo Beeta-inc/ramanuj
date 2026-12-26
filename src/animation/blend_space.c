@@ -796,3 +796,11 @@ rmj_result rmj_blend_space_evaluate(const rmj_blend_space_registry* reg,
     }
     return RMJ_OK;
 }
+
+rmj_anim_clip_h rmj_blend_space_get_sample_clip(const rmj_blend_space_registry* reg,
+                                                rmj_blend_space_h bs,
+                                                rmj_u32 sample_index) {
+    const bs_def_data* d = get_bs(reg, bs);
+    if (!d || sample_index >= d->sample_count) return RMJ_ANIM_CLIP_H_INVALID;
+    return d->samples[sample_index].clip;
+}

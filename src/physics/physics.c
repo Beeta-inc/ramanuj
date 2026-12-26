@@ -1994,7 +1994,8 @@ typedef struct ray_q_ctx {
     rmj_vec3 ndir;
     rmj_f32 best_t;
     rmj_u32 mask;
-    rmj_phys_body_h ignore_body;
+    const rmj_phys_body_h* ignore_bodies;
+    rmj_u32 ignore_count;
     rmj_phys_ray_hit* out_hit;
 } ray_q_ctx;
 
@@ -2002,7 +2003,12 @@ static void ray_q_visit(rmj_u32 body_idx, void* vctx) {
     ray_q_ctx* c = (ray_q_ctx*)vctx;
     const rmj_phys_body* b = &c->w->bodies[body_idx];
     if (!b->active || b->is_trigger) return;
-    if (rmj_handle_is_valid(c->ignore_body.handle) && rmj_handle_eq(b->handle.handle, c->ignore_body.handle)) return;
+    for (rmj_u32 i = 0U; i < c->ignore_count; ++i) {
+        if (rmj_handle_is_valid(c->ignore_bodies[i].handle) &&
+            rmj_handle_eq(b->handle.handle, c->ignore_bodies[i].handle)) {
+            return;
+        }
+    }
     if ((b->layer & c->mask) == 0U) return;
     rmj_f32 t = 0.0f; rmj_vec3 n;
     if (rmj_phys_raycast_body(b, c->origin, c->ndir, c->best_t, &t, &n) && t <= c->best_t) {
@@ -2016,6 +2022,35 @@ static void ray_q_visit(rmj_u32 body_idx, void* vctx) {
     }
 }
 
+rmj_result rmj_physics_raycast_ignore_list(
+    const rmj_physics_world* w,
+    rmj_vec3 origin,
+    rmj_vec3 dir,
+    rmj_f32 max_dist,
+    rmj_u32 layer_mask,
+    const rmj_phys_body_h* ignore_bodies,
+    rmj_u32 ignore_count,
+    rmj_phys_ray_hit* out_hit
+) {
+    if (!w || !out_hit || !v3_finite(origin) || !v3_finite(dir) ||
+        !isfinite(max_dist) || max_dist <= 0.0f) return RMJ_ERR_INVALID_ARG;
+    if (ignore_count > 0U && !ignore_bodies) return RMJ_ERR_INVALID_ARG;
+    memset(out_hit, 0, sizeof(*out_hit));
+    rmj_f32 dlen = rmj_v3_len(dir);
+    if (!isfinite(dlen) || dlen <= 1e-6f) return RMJ_ERR_INVALID_ARG;
+    rmj_vec3 ndir = rmj_v3_scale(dir, 1.0f / dlen);
+    rmj_u32 mask = layer_mask ? layer_mask : RMJ_PHYS_LAYER_ALL;
+
+    ray_q_ctx ctx = { w, origin, ndir, max_dist, mask, ignore_bodies, ignore_count, out_hit };
+    rmj_ray r = { origin, ndir };
+    rmj_dbvt_query_ray(&w->dynamic_bvh, r, max_dist, ray_q_visit, &ctx);
+    rmj_dbvt_query_ray(&w->static_bvh, r, max_dist, ray_q_visit, &ctx);
+    for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
+        if (w->bodies[i].active && w->bodies[i].unbounded) ray_q_visit(i, &ctx);
+    }
+    return RMJ_OK;
+}
+
 rmj_result rmj_physics_raycast(
     const rmj_physics_world* w,
     rmj_vec3 origin,
@@ -2025,22 +2060,9 @@ rmj_result rmj_physics_raycast(
     rmj_phys_body_h ignore_body,
     rmj_phys_ray_hit* out_hit
 ) {
-    if (!w || !out_hit || !v3_finite(origin) || !v3_finite(dir) ||
-        !isfinite(max_dist) || max_dist <= 0.0f) return RMJ_ERR_INVALID_ARG;
-    memset(out_hit, 0, sizeof(*out_hit));
-    rmj_f32 dlen = rmj_v3_len(dir);
-    if (!isfinite(dlen) || dlen <= 1e-6f) return RMJ_ERR_INVALID_ARG;
-    rmj_vec3 ndir = rmj_v3_scale(dir, 1.0f / dlen);
-    rmj_u32 mask = layer_mask ? layer_mask : RMJ_PHYS_LAYER_ALL;
-
-    ray_q_ctx ctx = { w, origin, ndir, max_dist, mask, ignore_body, out_hit };
-    rmj_ray r = { origin, ndir };
-    rmj_dbvt_query_ray(&w->dynamic_bvh, r, max_dist, ray_q_visit, &ctx);
-    rmj_dbvt_query_ray(&w->static_bvh, r, max_dist, ray_q_visit, &ctx);
-    for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
-        if (w->bodies[i].active && w->bodies[i].unbounded) ray_q_visit(i, &ctx);
-    }
-    return RMJ_OK;
+    rmj_u32 cnt = rmj_handle_is_valid(ignore_body.handle) ? 1U : 0U;
+    return rmj_physics_raycast_ignore_list(w, origin, dir, max_dist, layer_mask,
+                                             cnt ? &ignore_body : NULL, cnt, out_hit);
 }
 
 typedef struct ov_q_ctx {

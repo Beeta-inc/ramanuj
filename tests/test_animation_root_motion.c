@@ -38,7 +38,7 @@ static int test_root_motion_forward_reverse_loops_and_strip(void) {
     rmj_quat q0 = rmj_quat_id();
     rmj_quat q1 = rmj_quat_from_axis_angle(rmj_v3(0.0f, 1.0f, 0.0f), RMJ_HALF_PI);
     rmj_quat_key rkeys[2] = { { 0.0f, q0 }, { 1.0f, q1 } };
-    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, rkeys, 2U, NULL, 0U };
+    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, rkeys, 2U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
     rmj_anim_clip_desc cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
     cd.name = "motion"; cd.duration = 1.0f; cd.channels = &ch; cd.channel_count = 1U;
     rmj_anim_clip_h clip = RMJ_ANIM_CLIP_H_INVALID;
@@ -124,7 +124,7 @@ static int test_root_motion_audit_regressions(void) {
     rmj_quat q_start = rmj_quat_id();
     rmj_quat q_end   = rmj_quat_from_axis_angle(rmj_v3(0.0f, 1.0f, 0.0f), RMJ_HALF_PI);
     rmj_quat_key rkeys[2] = { { 0.0f, q_start }, { 1.0f, q_end } };
-    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, rkeys, 2U, NULL, 0U };
+    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, rkeys, 2U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
     rmj_anim_clip_desc cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
     cd.name = "loop_edge"; cd.duration = 1.0f; cd.channels = &ch; cd.channel_count = 1U;
     rmj_anim_clip_h clip = RMJ_ANIM_CLIP_H_INVALID;
@@ -165,7 +165,7 @@ static int test_root_motion_audit_regressions(void) {
         { 0.0f, rmj_quat_from_axis_angle(rmj_v3(1.0f, 0.0f, 0.0f), 30.0f * RMJ_DEG2RAD) },
         { 1.0f, rmj_quat_from_axis_angle(rmj_v3(0.0f, 0.0f, 1.0f), 30.0f * RMJ_DEG2RAD) }
     };
-    rmj_anim_channel_desc pr_ch = { 0U, RMJ_ANIM_INTERP_LINEAR, NULL, 0U, pr_keys, 2U, NULL, 0U };
+    rmj_anim_channel_desc pr_ch = { 0U, RMJ_ANIM_INTERP_LINEAR, NULL, 0U, pr_keys, 2U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
     rmj_anim_clip_desc pr_cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
     pr_cd.name = "pitch_roll"; pr_cd.duration = 1.0f; pr_cd.channels = &pr_ch; pr_cd.channel_count = 1U;
     rmj_anim_clip_h pr_clip = RMJ_ANIM_CLIP_H_INVALID;

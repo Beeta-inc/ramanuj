@@ -46,54 +46,13 @@ static rmj_transform sample_root_at_time(const rmj_anim_clip_data* c,
         const rmj_anim_channel_data* ch = &c->channels[i];
         if (ch->target_bone != root_bone) continue;
         if (ch->pos_count > 0U) {
-            const rmj_vec3_key* keys = ch->pos_keys;
-            rmj_u32 n = ch->pos_count;
-            if (n == 1U || t <= keys[0].time) {
-                tr.pos = keys[0].value;
-            } else if (t >= keys[n - 1U].time) {
-                tr.pos = keys[n - 1U].value;
-            } else {
-                rmj_u32 lo = 0U, hi = n - 1U;
-                while (lo + 1U < hi) {
-                    rmj_u32 mid = lo + (hi - lo) / 2U;
-                    if (keys[mid].time <= t) lo = mid;
-                    else hi = mid;
-                }
-                if (ch->interp == RMJ_ANIM_INTERP_STEP) {
-                    tr.pos = keys[lo].value;
-                } else {
-                    rmj_f32 span = keys[hi].time - keys[lo].time;
-                    rmj_f32 a = (span > 1e-8f) ? ((t - keys[lo].time) / span) : 1.0f;
-                    if (a < 0.0f) a = 0.0f;
-                    if (a > 1.0f) a = 1.0f;
-                    tr.pos = rmj_v3_lerp(keys[lo].value, keys[hi].value, a);
-                }
-            }
+            tr.pos = rmj_anim_eval_vec3_track(ch->pos_keys, ch->pos_in_tangents, ch->pos_out_tangents,
+                                              ch->pos_count, t, ch->interp);
         }
         if (ch->rot_count > 0U) {
-            const rmj_quat_key* keys = ch->rot_keys;
-            rmj_u32 n = ch->rot_count;
-            if (n == 1U || t <= keys[0].time) {
-                tr.rot = safe_quat_norm(keys[0].value);
-            } else if (t >= keys[n - 1U].time) {
-                tr.rot = safe_quat_norm(keys[n - 1U].value);
-            } else {
-                rmj_u32 lo = 0U, hi = n - 1U;
-                while (lo + 1U < hi) {
-                    rmj_u32 mid = lo + (hi - lo) / 2U;
-                    if (keys[mid].time <= t) lo = mid;
-                    else hi = mid;
-                }
-                if (ch->interp == RMJ_ANIM_INTERP_STEP) {
-                    tr.rot = safe_quat_norm(keys[lo].value);
-                } else {
-                    rmj_f32 span = keys[hi].time - keys[lo].time;
-                    rmj_f32 a = (span > 1e-8f) ? ((t - keys[lo].time) / span) : 1.0f;
-                    if (a < 0.0f) a = 0.0f;
-                    if (a > 1.0f) a = 1.0f;
-                    tr.rot = safe_quat_norm(rmj_quat_slerp(keys[lo].value, keys[hi].value, a));
-                }
-            }
+            tr.rot = safe_quat_norm(rmj_anim_eval_quat_track(
+                ch->rot_keys, ch->rot_in_tangents, ch->rot_out_tangents,
+                ch->rot_count, t, ch->interp));
         }
     }
     return tr;

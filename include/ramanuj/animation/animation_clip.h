@@ -30,7 +30,8 @@ typedef struct rmj_anim_clip_h {
 
 typedef enum rmj_anim_interp {
     RMJ_ANIM_INTERP_STEP = 0,
-    RMJ_ANIM_INTERP_LINEAR = 1
+    RMJ_ANIM_INTERP_LINEAR = 1,
+    RMJ_ANIM_INTERP_CUBICSPLINE = 2
 } rmj_anim_interp;
 
 typedef struct rmj_vec3_key {
@@ -52,6 +53,13 @@ typedef struct rmj_anim_channel_desc {
     rmj_u32             rot_count;
     const rmj_vec3_key* scale_keys;
     rmj_u32             scale_count;
+    /* Optional Hermite tangents (required for each populated track when interp == CUBICSPLINE) */
+    const rmj_vec3*     pos_in_tangents;
+    const rmj_vec3*     pos_out_tangents;
+    const rmj_quat*     rot_in_tangents;
+    const rmj_quat*     rot_out_tangents;
+    const rmj_vec3*     scale_in_tangents;
+    const rmj_vec3*     scale_out_tangents;
 } rmj_anim_channel_desc;
 
 typedef struct rmj_anim_clip_desc {

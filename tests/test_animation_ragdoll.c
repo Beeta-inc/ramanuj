@@ -315,6 +315,26 @@ static int test_ragdoll_full_lifecycle(void) {
     ASSERT_TRUE(rmj_approx_eqf(rmj_ragdoll_get_blend_alpha(rd), 0.5f, 1e-3f));
     ASSERT_TRUE(rmj_result_is_ok(rmj_ragdoll_sync_from_physics(rd, 0.15f, &char_tr, false, &partial_pose)));
     ASSERT_TRUE(rmj_ragdoll_get_mode(rd) == RMJ_RAGDOLL_SIMULATED);
+
+    /* PD spring-torque drive pulls hip body smoothly upward toward target pose without overwriting state */
+    rmj_phys_body_state before_pd, after_pd;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(pw, bodies[0], &before_pd)));
+    rmj_transform target_tr = char_tr;
+    target_tr.pos.y += 1.0f;
+    rmj_ragdoll_pd_config pd = { 500.0f, 40.0f, 120.0f, 15.0f, 2000.0f, 500.0f };
+    for (int s = 0; s < 15; ++s) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ragdoll_apply_pd_drive(rd, &target_tr, &standing_pose, &pd)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(pw, dt)));
+    }
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(pw, bodies[0], &after_pd)));
+    ASSERT_TRUE(after_pd.position.y > before_pd.position.y + 0.05f);
+
+    /* Multi-body raycast ignore list skips ALL ragdoll bones even when sharing the same layer */
+    rmj_phys_ray_hit rhit;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_raycast_ignore_list(
+        pw, rmj_v3(after_pd.position.x, 5.0f, after_pd.position.z), rmj_v3(0.0f, -1.0f, 0.0f),
+        10.0f, LAYER_RAGDOLL | LAYER_GROUND, bodies, 3U, &rhit)));
+    ASSERT_TRUE(rhit.hit && rmj_handle_eq(rhit.body.handle, ground.handle));
     rmj_anim_pose_destroy(&partial_pose);
 
     /* Stale handle rejection: destroy body[2], verify atomic RMJ_ERR_STALE_HANDLE */

@@ -23,12 +23,36 @@ static void free_clip_data(const rmj_allocator* a, rmj_anim_clip_data* c) {
                 rmj_free_aligned(a, ch->pos_keys, sizeof(rmj_vec3_key) * (rmj_usize)ch->pos_count,
                                  RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
             }
+            if (ch->pos_in_tangents && ch->pos_count > 0U) {
+                rmj_free_aligned(a, ch->pos_in_tangents, sizeof(rmj_vec3) * (rmj_usize)ch->pos_count,
+                                 RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+            }
+            if (ch->pos_out_tangents && ch->pos_count > 0U) {
+                rmj_free_aligned(a, ch->pos_out_tangents, sizeof(rmj_vec3) * (rmj_usize)ch->pos_count,
+                                 RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+            }
             if (ch->rot_keys && ch->rot_count > 0U) {
                 rmj_free_aligned(a, ch->rot_keys, sizeof(rmj_quat_key) * (rmj_usize)ch->rot_count,
                                  RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
             }
+            if (ch->rot_in_tangents && ch->rot_count > 0U) {
+                rmj_free_aligned(a, ch->rot_in_tangents, sizeof(rmj_quat) * (rmj_usize)ch->rot_count,
+                                 RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+            }
+            if (ch->rot_out_tangents && ch->rot_count > 0U) {
+                rmj_free_aligned(a, ch->rot_out_tangents, sizeof(rmj_quat) * (rmj_usize)ch->rot_count,
+                                 RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+            }
             if (ch->scale_keys && ch->scale_count > 0U) {
                 rmj_free_aligned(a, ch->scale_keys, sizeof(rmj_vec3_key) * (rmj_usize)ch->scale_count,
+                                 RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+            }
+            if (ch->scale_in_tangents && ch->scale_count > 0U) {
+                rmj_free_aligned(a, ch->scale_in_tangents, sizeof(rmj_vec3) * (rmj_usize)ch->scale_count,
+                                 RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+            }
+            if (ch->scale_out_tangents && ch->scale_count > 0U) {
+                rmj_free_aligned(a, ch->scale_out_tangents, sizeof(rmj_vec3) * (rmj_usize)ch->scale_count,
                                  RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
             }
         }
@@ -119,7 +143,9 @@ rmj_result rmj_anim_clip_create(rmj_anim_clip_registry* reg,
     rmj_f32 max_t = 0.0f;
     for (rmj_u32 i = 0U; i < desc->channel_count; ++i) {
         const rmj_anim_channel_desc* ch = &desc->channels[i];
-        if (ch->interp != RMJ_ANIM_INTERP_STEP && ch->interp != RMJ_ANIM_INTERP_LINEAR) {
+        if (ch->interp != RMJ_ANIM_INTERP_STEP &&
+            ch->interp != RMJ_ANIM_INTERP_LINEAR &&
+            ch->interp != RMJ_ANIM_INTERP_CUBICSPLINE) {
             return RMJ_ERR_INVALID_ARG;
         }
         if ((ch->pos_count > 0U && !ch->pos_keys) ||
@@ -127,9 +153,18 @@ rmj_result rmj_anim_clip_create(rmj_anim_clip_registry* reg,
             (ch->scale_count > 0U && !ch->scale_keys)) {
             return RMJ_ERR_INVALID_ARG;
         }
+        bool cubic = (ch->interp == RMJ_ANIM_INTERP_CUBICSPLINE);
+        if (cubic) {
+            if ((ch->pos_count > 0U && (!ch->pos_in_tangents || !ch->pos_out_tangents)) ||
+                (ch->rot_count > 0U && (!ch->rot_in_tangents || !ch->rot_out_tangents)) ||
+                (ch->scale_count > 0U && (!ch->scale_in_tangents || !ch->scale_out_tangents))) {
+                return RMJ_ERR_INVALID_ARG;
+            }
+        }
         for (rmj_u32 k = 0U; k < ch->pos_count; ++k) {
             if (!isfinite(ch->pos_keys[k].time) || ch->pos_keys[k].time < 0.0f ||
                 !v3_finite(ch->pos_keys[k].value) ||
+                (cubic && (!v3_finite(ch->pos_in_tangents[k]) || !v3_finite(ch->pos_out_tangents[k]))) ||
                 (k > 0U && ch->pos_keys[k].time < ch->pos_keys[k - 1U].time)) {
                 return RMJ_ERR_INVALID_ARG;
             }
@@ -139,6 +174,7 @@ rmj_result rmj_anim_clip_create(rmj_anim_clip_registry* reg,
             if (!isfinite(ch->rot_keys[k].time) || ch->rot_keys[k].time < 0.0f ||
                 !quat_finite(ch->rot_keys[k].value) ||
                 rmj_quat_dot(ch->rot_keys[k].value, ch->rot_keys[k].value) < 1e-8f ||
+                (cubic && (!quat_finite(ch->rot_in_tangents[k]) || !quat_finite(ch->rot_out_tangents[k]))) ||
                 (k > 0U && ch->rot_keys[k].time < ch->rot_keys[k - 1U].time)) {
                 return RMJ_ERR_INVALID_ARG;
             }
@@ -147,6 +183,7 @@ rmj_result rmj_anim_clip_create(rmj_anim_clip_registry* reg,
         for (rmj_u32 k = 0U; k < ch->scale_count; ++k) {
             if (!isfinite(ch->scale_keys[k].time) || ch->scale_keys[k].time < 0.0f ||
                 !v3_finite(ch->scale_keys[k].value) ||
+                (cubic && (!v3_finite(ch->scale_in_tangents[k]) || !v3_finite(ch->scale_out_tangents[k]))) ||
                 (k > 0U && ch->scale_keys[k].time < ch->scale_keys[k - 1U].time)) {
                 return RMJ_ERR_INVALID_ARG;
             }
@@ -191,11 +228,13 @@ rmj_result rmj_anim_clip_create(rmj_anim_clip_registry* reg,
         for (rmj_u32 i = 0U; i < desc->channel_count; ++i) {
             const rmj_anim_channel_desc* src = &desc->channels[i];
             rmj_anim_channel_data* dst = &cd.channels[i];
+            bool cubic = (src->interp == RMJ_ANIM_INTERP_CUBICSPLINE);
             dst->target_bone = src->target_bone;
             dst->interp = src->interp;
             if (src->pos_count > 0U) {
-                rmj_usize kb = 0U;
-                if (!rmj_mul_size_checked((rmj_usize)src->pos_count, sizeof(rmj_vec3_key), &kb)) {
+                rmj_usize kb = 0U, tb = 0U;
+                if (!rmj_mul_size_checked((rmj_usize)src->pos_count, sizeof(rmj_vec3_key), &kb) ||
+                    !rmj_mul_size_checked((rmj_usize)src->pos_count, sizeof(rmj_vec3), &tb)) {
                     r = RMJ_ERR_CAPACITY; goto fail;
                 }
                 dst->pos_keys = (rmj_vec3_key*)rmj_alloc_aligned(
@@ -203,10 +242,22 @@ rmj_result rmj_anim_clip_create(rmj_anim_clip_registry* reg,
                 if (!dst->pos_keys) { r = RMJ_ERR_OUT_OF_MEMORY; goto fail; }
                 memcpy(dst->pos_keys, src->pos_keys, kb);
                 dst->pos_count = src->pos_count;
+                if (cubic) {
+                    dst->pos_in_tangents = (rmj_vec3*)rmj_alloc_aligned(
+                        a, tb, _Alignof(rmj_vec3), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+                    dst->pos_out_tangents = (rmj_vec3*)rmj_alloc_aligned(
+                        a, tb, _Alignof(rmj_vec3), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+                    if (!dst->pos_in_tangents || !dst->pos_out_tangents) {
+                        r = RMJ_ERR_OUT_OF_MEMORY; goto fail;
+                    }
+                    memcpy(dst->pos_in_tangents, src->pos_in_tangents, tb);
+                    memcpy(dst->pos_out_tangents, src->pos_out_tangents, tb);
+                }
             }
             if (src->rot_count > 0U) {
-                rmj_usize kb = 0U;
-                if (!rmj_mul_size_checked((rmj_usize)src->rot_count, sizeof(rmj_quat_key), &kb)) {
+                rmj_usize kb = 0U, tb = 0U;
+                if (!rmj_mul_size_checked((rmj_usize)src->rot_count, sizeof(rmj_quat_key), &kb) ||
+                    !rmj_mul_size_checked((rmj_usize)src->rot_count, sizeof(rmj_quat), &tb)) {
                     r = RMJ_ERR_CAPACITY; goto fail;
                 }
                 dst->rot_keys = (rmj_quat_key*)rmj_alloc_aligned(
@@ -217,10 +268,22 @@ rmj_result rmj_anim_clip_create(rmj_anim_clip_registry* reg,
                     dst->rot_keys[k].value = rmj_quat_norm(src->rot_keys[k].value);
                 }
                 dst->rot_count = src->rot_count;
+                if (cubic) {
+                    dst->rot_in_tangents = (rmj_quat*)rmj_alloc_aligned(
+                        a, tb, _Alignof(rmj_quat), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+                    dst->rot_out_tangents = (rmj_quat*)rmj_alloc_aligned(
+                        a, tb, _Alignof(rmj_quat), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+                    if (!dst->rot_in_tangents || !dst->rot_out_tangents) {
+                        r = RMJ_ERR_OUT_OF_MEMORY; goto fail;
+                    }
+                    memcpy(dst->rot_in_tangents, src->rot_in_tangents, tb);
+                    memcpy(dst->rot_out_tangents, src->rot_out_tangents, tb);
+                }
             }
             if (src->scale_count > 0U) {
-                rmj_usize kb = 0U;
-                if (!rmj_mul_size_checked((rmj_usize)src->scale_count, sizeof(rmj_vec3_key), &kb)) {
+                rmj_usize kb = 0U, tb = 0U;
+                if (!rmj_mul_size_checked((rmj_usize)src->scale_count, sizeof(rmj_vec3_key), &kb) ||
+                    !rmj_mul_size_checked((rmj_usize)src->scale_count, sizeof(rmj_vec3), &tb)) {
                     r = RMJ_ERR_CAPACITY; goto fail;
                 }
                 dst->scale_keys = (rmj_vec3_key*)rmj_alloc_aligned(
@@ -228,6 +291,17 @@ rmj_result rmj_anim_clip_create(rmj_anim_clip_registry* reg,
                 if (!dst->scale_keys) { r = RMJ_ERR_OUT_OF_MEMORY; goto fail; }
                 memcpy(dst->scale_keys, src->scale_keys, kb);
                 dst->scale_count = src->scale_count;
+                if (cubic) {
+                    dst->scale_in_tangents = (rmj_vec3*)rmj_alloc_aligned(
+                        a, tb, _Alignof(rmj_vec3), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+                    dst->scale_out_tangents = (rmj_vec3*)rmj_alloc_aligned(
+                        a, tb, _Alignof(rmj_vec3), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+                    if (!dst->scale_in_tangents || !dst->scale_out_tangents) {
+                        r = RMJ_ERR_OUT_OF_MEMORY; goto fail;
+                    }
+                    memcpy(dst->scale_in_tangents, src->scale_in_tangents, tb);
+                    memcpy(dst->scale_out_tangents, src->scale_out_tangents, tb);
+                }
             }
         }
     }

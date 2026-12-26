@@ -67,8 +67,8 @@ static int test_override_additive_and_masked_sample(rmj_skeleton_registry* sreg,
     rmj_vec3_key p0[1] = { { 0.0f, { 9.0f, 0.0f, 0.0f } } };
     rmj_vec3_key p1[1] = { { 0.0f, { 0.0f, 5.0f, 0.0f } } };
     rmj_anim_channel_desc chs[2] = {
-        { 0U, RMJ_ANIM_INTERP_LINEAR, p0, 1U, NULL, 0U, NULL, 0U },
-        { 1U, RMJ_ANIM_INTERP_LINEAR, p1, 1U, NULL, 0U, NULL, 0U }
+        { 0U, RMJ_ANIM_INTERP_LINEAR, p0, 1U, NULL, 0U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL },
+        { 1U, RMJ_ANIM_INTERP_LINEAR, p1, 1U, NULL, 0U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL }
     };
     rmj_anim_clip_desc cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
     cd.channels = chs; cd.channel_count = 2U;

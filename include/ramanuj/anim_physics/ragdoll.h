@@ -109,13 +109,33 @@ RMJ_API rmj_result rmj_ragdoll_set_bone_weight(rmj_ragdoll* ragdoll,
  * Capture the current physics ragdoll pose, switch bound bodies back to KINEMATIC,
  * optionally realign/ground-snap io_character_tr, and smoothly blend back to animation.
  * Passing cfg == NULL performs an immediate in-place reset to ANIMATED.
- * Note: when raycast_ground is true, exclude the ragdoll bone layer from ground_layer_mask
- * because rmj_physics_raycast ignores only the root body.
+ * Ground raycasts automatically ignore every bound ragdoll body via
+ * rmj_physics_raycast_ignore_list.
  */
 RMJ_API rmj_result rmj_ragdoll_recover(rmj_ragdoll* ragdoll,
                                        const rmj_ragdoll_recover_desc* cfg,
                                        rmj_transform* io_character_tr,
                                        const rmj_anim_pose* current_pose);
+
+typedef struct rmj_ragdoll_pd_config {
+    rmj_f32 linear_kp;   /* Positional spring stiffness (N/m, >= 0; 0 disables linear drive) */
+    rmj_f32 linear_kd;   /* Positional velocity damping (N*s/m, >= 0) */
+    rmj_f32 angular_kp;  /* Rotational spring stiffness (N*m/rad, >= 0; 0 disables angular drive) */
+    rmj_f32 angular_kd;  /* Rotational velocity damping (N*m*s/rad, >= 0) */
+    rmj_f32 max_force;   /* Clamped linear force magnitude (N, >= 0; 0 = unclamped) */
+    rmj_f32 max_torque;  /* Clamped angular torque magnitude (N*m, >= 0; 0 = unclamped) */
+} rmj_ragdoll_pd_config;
+
+/*
+ * Active physical-animation PD motor drive: applies clamped spring-damper forces and
+ * shortest-arc torques on active DYNAMIC bound bodies toward target_pose (never overwrites
+ * dynamic body poses or velocities directly — obeys ADR-005). Call before rmj_physics_step.
+ * In PARTIAL mode, per-bone physical weight scales the drive only on dynamic bones.
+ */
+RMJ_API rmj_result rmj_ragdoll_apply_pd_drive(rmj_ragdoll* ragdoll,
+                                              const rmj_transform* character_world_tr,
+                                              const rmj_anim_pose* target_pose,
+                                              const rmj_ragdoll_pd_config* cfg);
 
 /*
  * Read active dynamic body poses back into io_pose in topological order, applying inverse

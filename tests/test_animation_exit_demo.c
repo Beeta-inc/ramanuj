@@ -491,7 +491,10 @@ static int test_full_glb_character_exit_gate(void) {
     ASSERT_TRUE(eval_out.active_state == 1U);
     ASSERT_TRUE(rmj_result_is_ok(rmj_anim_graph_update_and_eval(
         graph, 0.5f, RMJ_ANIM_LOD_FULL, true, NULL, 0U, bus_emit_adapter, bus, &eval_out)));
-    ASSERT_TRUE(rmj_anim_graph_get_pose_const(graph)->local_transforms[0].pos.x < -0.1f); /* strafe blended! */
+    ASSERT_TRUE(eval_out.root_motion.has_motion);
+    ASSERT_TRUE(eval_out.root_motion.delta_pos.x < -0.5f && eval_out.root_motion.delta_pos.z < -0.5f);
+    ASSERT_TRUE(rmj_approx_eqf(rmj_anim_graph_get_pose_const(graph)->local_transforms[0].pos.x, 0.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(rmj_anim_graph_get_pose_const(graph)->local_transforms[0].pos.z, 0.0f, 1e-5f));
 
     /* Step 3: Sprint -> enters state 2 at t=0, then advance 0.5s for RM + event + thigh stride */
     ASSERT_TRUE(rmj_result_is_ok(rmj_anim_graph_set_float(graph, "speed", 5.0f)));

@@ -209,6 +209,7 @@ rmj_result rmj_anim_graph_create(const rmj_anim_graph_desc* desc,
     smid.event_user_data = desc->sm_event_user_data;
     rmj_result r = rmj_anim_sm_instance_create(&smid, &g->sm_inst);
     if (!rmj_result_is_ok(r)) { rmj_anim_graph_destroy(g); return r; }
+    g->owned_bytes += rmj_anim_sm_instance_memory_bytes(g->sm_inst);
     g->prev_state = rmj_anim_sm_get_current_state(g->sm_inst);
 
     r = rmj_anim_pose_init(&g->out_pose, alloc, bc);
@@ -392,9 +393,10 @@ rmj_result rmj_anim_graph_update_and_eval(rmj_anim_graph* g,
         if (!rmj_result_is_ok(r)) return r;
         rmj_f32 cycle_dur = 1.0f;
         (void)rmj_blend_space_get_cycle_duration(g->bs_reg, g->clip_reg, slot->blend_space, &bw, &cycle_dur);
+        rmj_f32 prev_bs_nt = g->bs_norm_time;
+        rmj_f32 d_nt = (cycle_dur > 1e-6f) ? (signed_dt / cycle_dur) : 0.0f;
         if (cycle_dur > 1e-6f) {
-            rmj_f32 nt = g->bs_norm_time + (signed_dt / cycle_dur);
-            g->bs_norm_time = wrap_time_g(nt, 1.0f, slot->looping);
+            g->bs_norm_time = wrap_time_g(prev_bs_nt + d_nt, 1.0f, slot->looping);
         }
         if (rmj_anim_sm_is_transitioning(g->sm_inst) && g->has_bs_pose) {
             rmj_f32 tr_a = rmj_anim_sm_get_transition_alpha(g->sm_inst);
@@ -409,6 +411,53 @@ rmj_result rmj_anim_graph_update_and_eval(rmj_anim_graph* g,
                                          g->clip_reg, px, py, g->bs_norm_time, slot->looping,
                                          &g->scratch_pose, &g->out_pose, false, false);
             if (!rmj_result_is_ok(r)) return r;
+        }
+        if (g->root_motion.mode != RMJ_ROOT_MOTION_DISABLED) {
+            rmj_vec3 sum_dp = rmj_v3(0.0f, 0.0f, 0.0f);
+            rmj_vec3 sum_hdp = rmj_v3(0.0f, 0.0f, 0.0f);
+            rmj_quat sum_dr = { 0.0f, 0.0f, 0.0f, 0.0f };
+            rmj_f32 w_total = 0.0f;
+            for (rmj_u32 k = 0U; k < bw.active_count; ++k) {
+                rmj_f32 wk = bw.weights[k];
+                if (wk <= 1e-6f) continue;
+                rmj_anim_clip_h sc_clip = rmj_blend_space_get_sample_clip(
+                    g->bs_reg, slot->blend_space, bw.sample_indices[k]);
+                if (rmj_handle_eq(sc_clip.handle, RMJ_HANDLE_INVALID)) continue;
+                rmj_f32 c_dur = rmj_anim_clip_get_duration(g->clip_reg, sc_clip);
+                if (c_dur <= 0.0f) continue;
+                rmj_root_motion_delta d_k;
+                r = rmj_root_motion_extract_clip(g->clip_reg, sc_clip, prev_bs_nt * c_dur,
+                                                 d_nt * c_dur, slot->looping,
+                                                 &g->bind_root_local, &g->root_motion, &d_k);
+                if (!rmj_result_is_ok(r)) return r;
+                sum_dp = rmj_v3_add(sum_dp, rmj_v3_scale(d_k.delta_pos, wk));
+                sum_hdp = rmj_v3_add(sum_hdp, rmj_v3_scale(d_k.heading_delta_pos, wk));
+                rmj_f32 sgn = (w_total > 0.0f && rmj_quat_dot(sum_dr, d_k.delta_rot) < 0.0f) ? -wk : wk;
+                sum_dr = (rmj_quat){
+                    sum_dr.x + d_k.delta_rot.x * sgn,
+                    sum_dr.y + d_k.delta_rot.y * sgn,
+                    sum_dr.z + d_k.delta_rot.z * sgn,
+                    sum_dr.w + d_k.delta_rot.w * sgn
+                };
+                w_total += wk;
+            }
+            if (w_total > 1e-6f) {
+                rmj_f32 inv_w = 1.0f / w_total;
+                info.root_motion.delta_pos = rmj_v3_scale(sum_dp, inv_w);
+                info.root_motion.heading_delta_pos = rmj_v3_scale(sum_hdp, inv_w);
+                info.root_motion.delta_rot = (rmj_quat_dot(sum_dr, sum_dr) > 1e-12f)
+                    ? rmj_quat_norm(sum_dr) : rmj_quat_id();
+                if (info.root_motion.delta_rot.w < 0.0f) {
+                    rmj_quat q = info.root_motion.delta_rot;
+                    info.root_motion.delta_rot = (rmj_quat){ -q.x, -q.y, -q.z, -q.w };
+                }
+                info.root_motion.has_motion = (rmj_v3_len_sq(info.root_motion.delta_pos) > 1e-12f) ||
+                                              (fabsf(1.0f - info.root_motion.delta_rot.w) > 1e-7f);
+            }
+            if (g->root_motion.mode == RMJ_ROOT_MOTION_EXTRACT) {
+                r = rmj_root_motion_strip_pose(&g->out_pose, &g->bind_root_local, &g->root_motion);
+                if (!rmj_result_is_ok(r)) return r;
+            }
         }
         used_bs = true;
     }

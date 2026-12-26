@@ -61,7 +61,7 @@ static int test_clip_validation_and_handles(void) {
         { 1.0f, { 0.0f, 0.0f, 0.0f } },
         { 0.5f, { 1.0f, 0.0f, 0.0f } }
     };
-    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, bad_order, 2U, NULL, 0U, NULL, 0U };
+    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, bad_order, 2U, NULL, 0U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
     rmj_anim_clip_desc cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
     cd.name = "bad_order";
     cd.channels = &ch;
@@ -173,8 +173,8 @@ static int test_sampling_linear_step_slerp_and_missing(void) {
         { 1.0f, { 3.0f, 3.0f, 3.0f } }
     };
     rmj_anim_channel_desc chs[2] = {
-        { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, rkeys, 2U, NULL, 0U },
-        { 1U, RMJ_ANIM_INTERP_STEP, NULL, 0U, NULL, 0U, step_skeys, 2U }
+        { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, rkeys, 2U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL },
+        { 1U, RMJ_ANIM_INTERP_STEP, NULL, 0U, NULL, 0U, step_skeys, 2U, NULL, NULL, NULL, NULL, NULL, NULL }
     };
     rmj_anim_clip_desc cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
     cd.name = "test_clip";
@@ -266,7 +266,7 @@ static int test_instances_reverse_and_concurrent_eval(void) {
         { 0.0f, { 0.0f, 0.0f, 0.0f } },
         { 1.0f, { 10.0f, 0.0f, 0.0f } }
     };
-    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, keys, 2U, NULL, 0U, NULL, 0U };
+    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, keys, 2U, NULL, 0U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
     rmj_anim_clip_desc cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
     cd.name = "stride";
     cd.channels = &ch;
@@ -538,15 +538,71 @@ static int test_gltf_skin_and_animation_roundtrip(void) {
     rmj_skeleton_registry_destroy(sreg);
     rmj_gltf_import_result_destroy(&imp, NULL);
 
-    /* Reject CUBICSPLINE loudly */
-    const char* cubic_json =
+    /* Reject malformed CUBICSPLINE (output.count != 3 * input.count) loudly */
+    const char* cubic_bad_json =
         "{\"asset\":{\"version\":\"2.0\"},"
         "\"nodes\":[{\"name\":\"b0\"}],"
         "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":8,\"byteLength\":24}],"
         "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}],"
         "\"animations\":[{\"samplers\":[{\"input\":0,\"output\":1,\"interpolation\":\"CUBICSPLINE\"}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}}]}]}";
-    glb_sz = build_glb(cubic_json, bin, 32U, glb, sizeof(glb));
-    ASSERT_TRUE(rmj_gltf_import_glb_memory(glb, glb_sz, NULL, &imp) == RMJ_ERR_UNSUPPORTED_VERSION);
+    glb_sz = build_glb(cubic_bad_json, bin, 32U, glb, sizeof(glb));
+    ASSERT_TRUE(rmj_gltf_import_glb_memory(glb, glb_sz, NULL, &imp) == RMJ_ERR_CORRUPT_DATA);
+
+    /* Positive glTF 2.0 CUBICSPLINE Hermite curve + non-joint ancestor baking */
+    rmj_u8 cbin[80];
+    memset(cbin, 0, sizeof(cbin));
+    write_f32_le(cbin + 0U, 0.0f); write_f32_le(cbin + 4U, 1.0f); /* times [0, 1] */
+    /* key0: in=(0,0,0), val=(0,0,0), out=(0,6,0) */
+    write_f32_le(cbin + 8U + 24U + 4U, 6.0f);
+    /* key1: in=(0,-6,0), val=(4,0,0), out=(0,0,0) */
+    write_f32_le(cbin + 8U + 36U + 4U, -6.0f);
+    write_f32_le(cbin + 8U + 48U + 0U, 4.0f);
+    const char* cubic_ok_json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"nodes\":[{\"name\":\"non_joint_root\",\"translation\":[0,10,0],\"children\":[1]},"
+        "{\"name\":\"b0\",\"translation\":[0,1,0]}],"
+        "\"skins\":[{\"joints\":[1]}],"
+        "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":8,\"byteLength\":72}],"
+        "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":1,\"componentType\":5126,\"count\":6,\"type\":\"VEC3\"}],"
+        "\"animations\":[{\"name\":\"curve\",\"samplers\":[{\"input\":0,\"output\":1,\"interpolation\":\"CUBICSPLINE\"}],"
+        "\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"translation\"}}]}]}";
+    glb_sz = build_glb(cubic_ok_json, cbin, sizeof(cbin), glb, sizeof(glb));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_gltf_import_glb_memory(glb, glb_sz, NULL, &imp)));
+    ASSERT_TRUE(rmj_approx_eqf(imp.skins[0].joints[0].local_bind_pose.pos.y, 11.0f, 1e-5f)); /* non-joint baked! */
+    ASSERT_TRUE(imp.animations[0].channels[0].interp == RMJ_GLTF_ANIM_INTERP_CUBICSPLINE);
+    {
+        rmj_anim_clip_registry_desc ccrd = RMJ_DESC_INIT(rmj_anim_clip_registry_desc);
+        rmj_anim_clip_registry* ccreg = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_registry_create(&ccrd, &ccreg)));
+        const rmj_gltf_anim_channel_payload* gc = &imp.animations[0].channels[0];
+        rmj_vec3_key pks[2] = {
+            { gc->vec3_keys[0].time, gc->vec3_keys[0].value },
+            { gc->vec3_keys[1].time, gc->vec3_keys[1].value }
+        };
+        rmj_anim_channel_desc cd_ch;
+        memset(&cd_ch, 0, sizeof(cd_ch));
+        cd_ch.target_bone = 0U;
+        cd_ch.interp = RMJ_ANIM_INTERP_CUBICSPLINE;
+        cd_ch.pos_keys = pks; cd_ch.pos_count = 2U;
+        cd_ch.pos_in_tangents = gc->vec3_in_tangents;
+        cd_ch.pos_out_tangents = gc->vec3_out_tangents;
+        rmj_anim_clip_desc ccd = RMJ_DESC_INIT(rmj_anim_clip_desc);
+        ccd.name = "curve"; ccd.duration = 1.0f; ccd.channels = &cd_ch; ccd.channel_count = 1U;
+        rmj_anim_clip_h cch = RMJ_ANIM_CLIP_H_INVALID;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_create(ccreg, &ccd, &cch)));
+        rmj_anim_pose cp;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_pose_init(&cp, NULL, 1U)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_sample(ccreg, cch, 0.5f, false, &cp)));
+        /* Exact Hermite midpoint at s=0.5: x=2.0, y=0.125*6 + (-0.125)*(-6) = 1.5 */
+        ASSERT_TRUE(rmj_approx_eqf(cp.local_transforms[0].pos.x, 2.0f, 1e-4f));
+        ASSERT_TRUE(rmj_approx_eqf(cp.local_transforms[0].pos.y, 1.5f, 1e-4f));
+        /* Missing tangents rejected */
+        cd_ch.pos_in_tangents = NULL;
+        ASSERT_TRUE(rmj_anim_clip_create(ccreg, &ccd, &cch) == RMJ_ERR_INVALID_ARG);
+        rmj_anim_pose_destroy(&cp);
+        rmj_anim_clip_registry_destroy(ccreg);
+    }
+    rmj_gltf_import_result_destroy(&imp, NULL);
 
     /* Reject morph weights loudly */
     const char* morph_json =
@@ -656,8 +712,8 @@ static int test_gltf_skin_and_animation_roundtrip(void) {
         ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_registry_create(&crdesc2, &creg2)));
         rmj_vec3_key lk[2] = { { 0.0f, { 0.0f, 0.0f, 0.0f } }, { 5.0f, { 5.0f, 0.0f, 0.0f } } };
         rmj_vec3_key skk[2] = { { 0.0f, { 0.0f, 0.0f, 0.0f } }, { 1.0f, { 1.0f, 0.0f, 0.0f } } };
-        rmj_anim_channel_desc ch_long = { 0U, RMJ_ANIM_INTERP_LINEAR, lk, 2U, NULL, 0U, NULL, 0U };
-        rmj_anim_channel_desc ch_short = { 0U, RMJ_ANIM_INTERP_LINEAR, skk, 2U, NULL, 0U, NULL, 0U };
+        rmj_anim_channel_desc ch_long = { 0U, RMJ_ANIM_INTERP_LINEAR, lk, 2U, NULL, 0U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
+        rmj_anim_channel_desc ch_short = { 0U, RMJ_ANIM_INTERP_LINEAR, skk, 2U, NULL, 0U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
         rmj_anim_clip_desc cd_l = RMJ_DESC_INIT(rmj_anim_clip_desc);
         cd_l.channels = &ch_long; cd_l.channel_count = 1U;
         rmj_anim_clip_desc cd_s = RMJ_DESC_INIT(rmj_anim_clip_desc);

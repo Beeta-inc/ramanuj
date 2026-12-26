@@ -85,6 +85,9 @@ RMJ_API bool       rmj_blend_space_is_valid(const rmj_blend_space_registry* reg,
 RMJ_API rmj_u32    rmj_blend_space_sample_count(const rmj_blend_space_registry* reg, rmj_blend_space_h bs);
 RMJ_API rmj_u32    rmj_blend_space_triangle_count(const rmj_blend_space_registry* reg, rmj_blend_space_h bs);
 RMJ_API rmj_u32    rmj_blend_space_hull_edge_count(const rmj_blend_space_registry* reg, rmj_blend_space_h bs);
+RMJ_API rmj_anim_clip_h rmj_blend_space_get_sample_clip(const rmj_blend_space_registry* reg,
+                                                        rmj_blend_space_h bs,
+                                                        rmj_u32 sample_index);
 
 /*
  * Compute normalized blending weights at parameter coordinates (param_x, param_y).

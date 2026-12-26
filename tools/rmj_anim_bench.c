@@ -71,7 +71,7 @@ int main(void) {
                 pkeys[b][k] = (rmj_vec3_key){ t, { 0.0f, (b == 0U) ? 0.0f : 0.15f, -t * (rmj_f32)(ci + 1U) } };
                 rkeys[b][k] = (rmj_quat_key){ t, rmj_quat_from_axis_angle(rmj_v3(1.0f, 0.0f, 0.0f), sinf(t * RMJ_TAU) * amp) };
             }
-            chs[b] = (rmj_anim_channel_desc){ b, RMJ_ANIM_INTERP_LINEAR, pkeys[b], 4U, rkeys[b], 4U, NULL, 0U };
+            chs[b] = (rmj_anim_channel_desc){ b, RMJ_ANIM_INTERP_LINEAR, pkeys[b], 4U, rkeys[b], 4U, NULL, 0U, NULL, NULL, NULL, NULL, NULL, NULL };
         }
         rmj_anim_clip_desc cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
         cd.duration = 1.0f; cd.channels = chs; cd.channel_count = BENCH_BONES;

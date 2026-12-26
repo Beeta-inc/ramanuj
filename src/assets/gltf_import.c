@@ -1202,7 +1202,9 @@ static rmj_result parse_skins_pass(
                                 joints[ji].parent_index = UINT32_MAX;
                                 joints[ji].inverse_bind_matrix = rmj_mat4_id();
 
-                                /* Walk node ancestors to find nearest parent joint inside this skin */
+                                /* Walk node ancestors to find nearest parent joint inside this skin,
+                                 * baking any intermediate non-joint ancestor transforms along the way */
+                                rmj_transform baked_local = nodes[ni].local_trs;
                                 rmj_i32 anc = nodes[ni].parent;
                                 rmj_u32 hops = 0U;
                                 while (anc >= 0 && hops < node_cnt) {
@@ -1215,9 +1217,11 @@ static rmj_result parse_skins_pass(
                                         }
                                     }
                                     if (matched) break;
+                                    baked_local = rmj_transform_mul(nodes[anc].local_trs, baked_local);
                                     anc = nodes[anc].parent;
                                     hops++;
                                 }
+                                joints[ji].local_bind_pose = baked_local;
 
                                 if (ibm_acc >= 0) {
                                     const rmj_u8* mp = get_accessor_elem(
@@ -1373,7 +1377,7 @@ static rmj_result parse_animations_pass(
                                                 } else if (strcmp(mode, "STEP") == 0) {
                                                     samplers[si].interp = RMJ_GLTF_ANIM_INTERP_STEP;
                                                 } else if (strcmp(mode, "CUBICSPLINE") == 0) {
-                                                    ares = RMJ_ERR_UNSUPPORTED_VERSION; break;
+                                                    samplers[si].interp = RMJ_GLTF_ANIM_INTERP_CUBICSPLINE;
                                                 } else {
                                                     ares = RMJ_ERR_CORRUPT_DATA; break;
                                                 }
@@ -1529,11 +1533,13 @@ static rmj_result parse_animations_pass(
                                     const gltf_accessor* ia = &accs[sp->input_acc];
                                     const gltf_accessor* oa = &accs[sp->output_acc];
                                     const char* expect_type = (rc->path == RMJ_GLTF_ANIM_PATH_ROTATION) ? "VEC4" : "VEC3";
+                                    bool cubic = (sp->interp == RMJ_GLTF_ANIM_INTERP_CUBICSPLINE);
+                                    rmj_usize expect_out = cubic ? ((rmj_usize)ia->count * 3U) : (rmj_usize)ia->count;
                                     if (ia->is_sparse || ia->normalized || ia->component_type != 5126U ||
                                         strcmp(ia->type, "SCALAR") != 0 || ia->count == 0U ||
                                         ia->count > GLTF_MAX_KEYS_PER_CHANNEL ||
                                         oa->is_sparse || oa->normalized || oa->component_type != 5126U ||
-                                        strcmp(oa->type, expect_type) != 0 || oa->count != ia->count) {
+                                        strcmp(oa->type, expect_type) != 0 || (rmj_usize)oa->count != expect_out) {
                                         ares = RMJ_ERR_CORRUPT_DATA; break;
                                     }
 
@@ -1553,18 +1559,31 @@ static rmj_result parse_animations_pass(
                                     }
 
                                     if (rc->path == RMJ_GLTF_ANIM_PATH_ROTATION) {
-                                        rmj_usize kb = 0U;
-                                        if (!rmj_mul_size_checked((rmj_usize)kc, sizeof(rmj_gltf_quat_key), &kb)) {
+                                        rmj_usize kb = 0U, tb = 0U;
+                                        if (!rmj_mul_size_checked((rmj_usize)kc, sizeof(rmj_gltf_quat_key), &kb) ||
+                                            !rmj_mul_size_checked((rmj_usize)kc, sizeof(rmj_quat), &tb)) {
                                             ares = RMJ_ERR_CAPACITY; break;
                                         }
                                         dc->quat_keys = (rmj_gltf_quat_key*)rmj_alloc_aligned(
                                             a, kb, _Alignof(rmj_gltf_quat_key),
                                             RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
                                         if (!dc->quat_keys) { ares = RMJ_ERR_OUT_OF_MEMORY; break; }
+                                        if (cubic) {
+                                            dc->quat_in_tangents = (rmj_quat*)rmj_alloc_aligned(
+                                                a, tb, _Alignof(rmj_quat), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                                            dc->quat_out_tangents = (rmj_quat*)rmj_alloc_aligned(
+                                                a, tb, _Alignof(rmj_quat), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                                            if (!dc->quat_in_tangents || !dc->quat_out_tangents) {
+                                                ares = RMJ_ERR_OUT_OF_MEMORY;
+                                                dc->key_count = kc;
+                                                break;
+                                            }
+                                        }
                                         dc->key_count = kc;
                                         for (rmj_u32 k = 0U; k < kc; ++k) {
                                             const rmj_u8* tp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ia, k, NULL);
-                                            const rmj_u8* vp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, oa, k, NULL);
+                                            const rmj_u8* vp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, oa,
+                                                                                 cubic ? (k * 3U + 1U) : k, NULL);
                                             if (!tp || !vp) { ares = RMJ_ERR_CORRUPT_DATA; break; }
                                             rmj_f32 t = read_f32_le(tp);
                                             rmj_quat q = {
@@ -1579,23 +1598,48 @@ static rmj_result parse_animations_pass(
                                                 rmj_quat_dot(q, q) < 1e-8f) {
                                                 ares = RMJ_ERR_CORRUPT_DATA; break;
                                             }
+                                            if (cubic) {
+                                                const rmj_u8* inp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, oa, k * 3U, NULL);
+                                                const rmj_u8* outp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, oa, k * 3U + 2U, NULL);
+                                                if (!inp || !outp) { ares = RMJ_ERR_CORRUPT_DATA; break; }
+                                                rmj_quat qi = { read_f32_le(inp), read_f32_le(inp + 4U), read_f32_le(inp + 8U), read_f32_le(inp + 12U) };
+                                                rmj_quat qo = { read_f32_le(outp), read_f32_le(outp + 4U), read_f32_le(outp + 8U), read_f32_le(outp + 12U) };
+                                                if (!f32s_finite(&qi.x, 4U) || !f32s_finite(&qo.x, 4U)) {
+                                                    ares = RMJ_ERR_CORRUPT_DATA; break;
+                                                }
+                                                dc->quat_in_tangents[k] = qi;
+                                                dc->quat_out_tangents[k] = qo;
+                                            }
                                             dc->quat_keys[k].time = t;
                                             dc->quat_keys[k].value = rmj_quat_norm(q);
                                             if (t > max_t) max_t = t;
                                         }
                                     } else {
-                                        rmj_usize kb = 0U;
-                                        if (!rmj_mul_size_checked((rmj_usize)kc, sizeof(rmj_gltf_vec3_key), &kb)) {
+                                        rmj_usize kb = 0U, tb = 0U;
+                                        if (!rmj_mul_size_checked((rmj_usize)kc, sizeof(rmj_gltf_vec3_key), &kb) ||
+                                            !rmj_mul_size_checked((rmj_usize)kc, sizeof(rmj_vec3), &tb)) {
                                             ares = RMJ_ERR_CAPACITY; break;
                                         }
                                         dc->vec3_keys = (rmj_gltf_vec3_key*)rmj_alloc_aligned(
                                             a, kb, _Alignof(rmj_gltf_vec3_key),
                                             RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
                                         if (!dc->vec3_keys) { ares = RMJ_ERR_OUT_OF_MEMORY; break; }
+                                        if (cubic) {
+                                            dc->vec3_in_tangents = (rmj_vec3*)rmj_alloc_aligned(
+                                                a, tb, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                                            dc->vec3_out_tangents = (rmj_vec3*)rmj_alloc_aligned(
+                                                a, tb, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                                            if (!dc->vec3_in_tangents || !dc->vec3_out_tangents) {
+                                                ares = RMJ_ERR_OUT_OF_MEMORY;
+                                                dc->key_count = kc;
+                                                break;
+                                            }
+                                        }
                                         dc->key_count = kc;
                                         for (rmj_u32 k = 0U; k < kc; ++k) {
                                             const rmj_u8* tp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ia, k, NULL);
-                                            const rmj_u8* vp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, oa, k, NULL);
+                                            const rmj_u8* vp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, oa,
+                                                                                 cubic ? (k * 3U + 1U) : k, NULL);
                                             if (!tp || !vp) { ares = RMJ_ERR_CORRUPT_DATA; break; }
                                             rmj_f32 t = read_f32_le(tp);
                                             rmj_vec3 v = rmj_v3(
@@ -1607,6 +1651,18 @@ static rmj_result parse_animations_pass(
                                                 (k > 0U && t < dc->vec3_keys[k - 1U].time) ||
                                                 !f32s_finite(&v.x, 3U)) {
                                                 ares = RMJ_ERR_CORRUPT_DATA; break;
+                                            }
+                                            if (cubic) {
+                                                const rmj_u8* inp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, oa, k * 3U, NULL);
+                                                const rmj_u8* outp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, oa, k * 3U + 2U, NULL);
+                                                if (!inp || !outp) { ares = RMJ_ERR_CORRUPT_DATA; break; }
+                                                rmj_vec3 vi = rmj_v3(read_f32_le(inp), read_f32_le(inp + 4U), read_f32_le(inp + 8U));
+                                                rmj_vec3 vo = rmj_v3(read_f32_le(outp), read_f32_le(outp + 4U), read_f32_le(outp + 8U));
+                                                if (!f32s_finite(&vi.x, 3U) || !f32s_finite(&vo.x, 3U)) {
+                                                    ares = RMJ_ERR_CORRUPT_DATA; break;
+                                                }
+                                                dc->vec3_in_tangents[k] = vi;
+                                                dc->vec3_out_tangents[k] = vo;
                                             }
                                             dc->vec3_keys[k].time = t;
                                             dc->vec3_keys[k].value = v;
@@ -2075,9 +2131,29 @@ void rmj_gltf_import_result_destroy(rmj_gltf_import_result* res, const rmj_alloc
                                          sizeof(rmj_gltf_vec3_key) * (rmj_usize)ch->key_count,
                                          RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
                     }
+                    if (ch->vec3_in_tangents && ch->key_count > 0U) {
+                        rmj_free_aligned(a, ch->vec3_in_tangents,
+                                         sizeof(rmj_vec3) * (rmj_usize)ch->key_count,
+                                         RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    }
+                    if (ch->vec3_out_tangents && ch->key_count > 0U) {
+                        rmj_free_aligned(a, ch->vec3_out_tangents,
+                                         sizeof(rmj_vec3) * (rmj_usize)ch->key_count,
+                                         RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    }
                     if (ch->quat_keys && ch->key_count > 0U) {
                         rmj_free_aligned(a, ch->quat_keys,
                                          sizeof(rmj_gltf_quat_key) * (rmj_usize)ch->key_count,
+                                         RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    }
+                    if (ch->quat_in_tangents && ch->key_count > 0U) {
+                        rmj_free_aligned(a, ch->quat_in_tangents,
+                                         sizeof(rmj_quat) * (rmj_usize)ch->key_count,
+                                         RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    }
+                    if (ch->quat_out_tangents && ch->key_count > 0U) {
+                        rmj_free_aligned(a, ch->quat_out_tangents,
+                                         sizeof(rmj_quat) * (rmj_usize)ch->key_count,
                                          RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
                     }
                 }
