@@ -930,6 +930,11 @@ static bool decompose_gltf_mat4(const rmj_f32 m[16], rmj_transform* out_trs) {
     c0 = rmj_v3_scale(c0, 1.0f / sx);
     c1 = rmj_v3_scale(c1, 1.0f / sy);
     c2 = rmj_v3_scale(c2, 1.0f / sz);
+    if (fabsf(rmj_v3_dot(c0, c1)) > 1e-2f ||
+        fabsf(rmj_v3_dot(c0, c2)) > 1e-2f ||
+        fabsf(rmj_v3_dot(c1, c2)) > 1e-2f) {
+        return false;
+    }
 
     rmj_mat4 rot_m = rmj_mat4_id();
     rot_m.m[0] = c0.x; rot_m.m[1] = c0.y; rot_m.m[2] = c0.z;
@@ -1095,6 +1100,7 @@ static rmj_result parse_skins_pass(
             for (rmj_u32 si = 0U; si < scnt; ++si) {
                 if (!j_consume(&jc, '{')) return RMJ_ERR_CORRUPT_DATA;
                 rmj_i32 ibm_acc = -1;
+                bool has_ibm = false;
                 rmj_i32* joint_nodes = NULL;
                 rmj_u32 jcnt = 0U;
                 rmj_result sres = RMJ_OK;
@@ -1111,9 +1117,10 @@ static rmj_result parse_skins_pass(
                             }
                         } else if (strcmp(sk, "inverseBindMatrices") == 0) {
                             double dv = 0.0;
-                            if (!j_read_number(&jc, &dv) || !json_double_to_i32(dv, &ibm_acc)) {
+                            if (has_ibm || !j_read_number(&jc, &dv) || !json_double_to_i32(dv, &ibm_acc)) {
                                 sres = RMJ_ERR_CORRUPT_DATA; break;
                             }
+                            has_ibm = true;
                         } else if (strcmp(sk, "joints") == 0) {
                             if (joint_nodes) { sres = RMJ_ERR_CORRUPT_DATA; break; }
                             if (!count_json_array_items(jc, &jcnt) || jcnt == 0U ||
@@ -1727,16 +1734,20 @@ rmj_result rmj_gltf_import_glb_memory(
                     if (nodes) { ok = false; }
                     else ok = parse_nodes_array(&jc, a, &nodes, &node_cnt);
                 } else if (strcmp(key, "skins") == 0) {
-                    has_skins_key = true;
-                    ok = j_skip_value(&jc);
+                    if (has_skins_key) ok = false;
+                    else { has_skins_key = true; ok = j_skip_value(&jc); }
                 } else if (strcmp(key, "animations") == 0) {
-                    has_anims_key = true;
-                    ok = j_skip_value(&jc);
+                    if (has_anims_key) ok = false;
+                    else { has_anims_key = true; ok = j_skip_value(&jc); }
                 } else ok = j_skip_value(&jc);
                 if (!ok) break;
                 if (j_consume(&jc, '}')) break;
                 if (!j_consume(&jc, ',')) { ok = false; break; }
             }
+        }
+        if (ok) {
+            j_ws(&jc);
+            if (jc.pos != jc.len) ok = false;
         }
         if (ok && prim.valid && prim.mode == 4 && prim.pos_acc >= 0 && (rmj_u32)prim.pos_acc < acc_cnt) {
             const gltf_accessor* p_acc = &accs[prim.pos_acc];

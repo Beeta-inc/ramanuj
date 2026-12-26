@@ -21,7 +21,8 @@ extern "C" {
  * All outputs are caller-owned pure CPU payloads with zero dependency on Vulkan,
  * Qt, or rmj_animation. Meshless skin/animation-only GLBs are accepted.
  * Note: joint local_bind_pose is taken directly from each joint node's own
- * TRS/matrix; intermediate non-joint ancestor transforms are not baked.
+ * TRS/matrix (singular or sheared matrices are rejected); intermediate
+ * non-joint ancestor transforms are not baked.
  * Strict bounds checks reject truncated/malformed/oversized GLB inputs safely.
  */
 

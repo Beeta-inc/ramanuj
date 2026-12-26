@@ -58,10 +58,21 @@ rmj_result rmj_anim_instance_play(rmj_anim_instance* inst, rmj_anim_clip_h clip,
     inst->looping = loop;
     inst->playing = true;
     inst->paused = false;
+    rmj_f32 dur = rmj_anim_clip_get_duration(inst->clip_reg, clip);
     if (reset_time) {
-        rmj_f32 dur = rmj_anim_clip_get_duration(inst->clip_reg, clip);
         inst->current_time = (inst->speed < 0.0f) ? dur : 0.0f;
         inst->prev_time = inst->current_time;
+    } else if (dur <= 0.0f) {
+        inst->current_time = 0.0f;
+        inst->prev_time = 0.0f;
+    } else if (loop) {
+        rmj_f32 t = fmodf(inst->current_time, dur);
+        if (t < 0.0f) t += dur;
+        if (t >= dur) t = 0.0f;
+        inst->current_time = t;
+    } else {
+        if (inst->current_time < 0.0f) inst->current_time = 0.0f;
+        else if (inst->current_time > dur) inst->current_time = dur;
     }
     return RMJ_OK;
 }

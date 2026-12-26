@@ -607,6 +607,82 @@ static int test_gltf_skin_and_animation_roundtrip(void) {
     ASSERT_TRUE(rmj_approx_eqf(imp.skins[0].joints[0].local_bind_pose.pos.x, 3.0f, 1e-4f));
     rmj_gltf_import_result_destroy(&imp, NULL);
 
+    /* Reject sheared non-orthogonal node matrix */
+    const char* shear_json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"nodes\":[{\"name\":\"sheared\",\"matrix\":[1,0,0,0, 0.5,1,0,0, 0,0,1,0, 0,0,0,1]}],"
+        "\"skins\":[{\"joints\":[0]}]}";
+    glb_sz = build_glb(shear_json, bin, 4U, glb, sizeof(glb));
+    ASSERT_TRUE(rmj_gltf_import_glb_memory(glb, glb_sz, NULL, &imp) == RMJ_ERR_CORRUPT_DATA);
+
+    /* Reject duplicate top-level skins key */
+    const char* dup_skins_json =
+        "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"name\":\"b0\"}],"
+        "\"skins\":[{\"joints\":[0]}],\"skins\":[{\"joints\":[0]}]}";
+    glb_sz = build_glb(dup_skins_json, bin, 4U, glb, sizeof(glb));
+    ASSERT_TRUE(rmj_gltf_import_glb_memory(glb, glb_sz, NULL, &imp) == RMJ_ERR_CORRUPT_DATA);
+
+    /* Reject trailing non-whitespace garbage after root JSON object */
+    const char* trailing_json =
+        "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"name\":\"b0\"}],\"skins\":[{\"joints\":[0]}]} trailing";
+    glb_sz = build_glb(trailing_json, bin, 4U, glb, sizeof(glb));
+    ASSERT_TRUE(rmj_gltf_import_glb_memory(glb, glb_sz, NULL, &imp) == RMJ_ERR_CORRUPT_DATA);
+
+    /* Reject duplicate inverseBindMatrices key inside skin */
+    const char* dup_ibm_json =
+        "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"name\":\"b0\"}],"
+        "\"skins\":[{\"joints\":[0],\"inverseBindMatrices\":0,\"inverseBindMatrices\":0}]}";
+    glb_sz = build_glb(dup_ibm_json, bin, 4U, glb, sizeof(glb));
+    ASSERT_TRUE(rmj_gltf_import_glb_memory(glb, glb_sz, NULL, &imp) == RMJ_ERR_CORRUPT_DATA);
+
+    /* Regression: switching to a shorter clip with reset_time=false clamps current_time immediately */
+    {
+        rmj_skeleton_registry_desc srdesc2 = RMJ_DESC_INIT(rmj_skeleton_registry_desc);
+        rmj_skeleton_registry* sreg2 = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_skeleton_registry_create(&srdesc2, &sreg2)));
+        rmj_bone_desc b0;
+        memset(&b0, 0, sizeof(b0));
+        b0.name = "root";
+        b0.parent_index = RMJ_BONE_NO_PARENT;
+        b0.local_bind_pose = rmj_transform_id();
+        rmj_skeleton_desc sd2 = RMJ_DESC_INIT(rmj_skeleton_desc);
+        sd2.bones = &b0;
+        sd2.bone_count = 1U;
+        rmj_skeleton_h sk2 = RMJ_SKELETON_H_INVALID;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_skeleton_create(sreg2, &sd2, &sk2)));
+
+        rmj_anim_clip_registry_desc crdesc2 = RMJ_DESC_INIT(rmj_anim_clip_registry_desc);
+        rmj_anim_clip_registry* creg2 = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_registry_create(&crdesc2, &creg2)));
+        rmj_vec3_key lk[2] = { { 0.0f, { 0.0f, 0.0f, 0.0f } }, { 5.0f, { 5.0f, 0.0f, 0.0f } } };
+        rmj_vec3_key skk[2] = { { 0.0f, { 0.0f, 0.0f, 0.0f } }, { 1.0f, { 1.0f, 0.0f, 0.0f } } };
+        rmj_anim_channel_desc ch_long = { 0U, RMJ_ANIM_INTERP_LINEAR, lk, 2U, NULL, 0U, NULL, 0U };
+        rmj_anim_channel_desc ch_short = { 0U, RMJ_ANIM_INTERP_LINEAR, skk, 2U, NULL, 0U, NULL, 0U };
+        rmj_anim_clip_desc cd_l = RMJ_DESC_INIT(rmj_anim_clip_desc);
+        cd_l.channels = &ch_long; cd_l.channel_count = 1U;
+        rmj_anim_clip_desc cd_s = RMJ_DESC_INIT(rmj_anim_clip_desc);
+        cd_s.channels = &ch_short; cd_s.channel_count = 1U;
+        rmj_anim_clip_h c_long = RMJ_ANIM_CLIP_H_INVALID, c_short = RMJ_ANIM_CLIP_H_INVALID;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_create(creg2, &cd_l, &c_long)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_create(creg2, &cd_s, &c_short)));
+
+        rmj_anim_instance_desc id2 = RMJ_DESC_INIT(rmj_anim_instance_desc);
+        id2.skel_reg = sreg2; id2.skeleton = sk2; id2.clip_reg = creg2;
+        rmj_anim_instance* inst2 = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_instance_create(&id2, &inst2)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_instance_play(inst2, c_long, false, true)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_instance_set_time(inst2, 4.0f)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_instance_set_speed(inst2, -1.0f)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_instance_play(inst2, c_short, false, false)));
+        ASSERT_TRUE(rmj_approx_eqf(inst2->current_time, 1.0f, 1e-5f));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_anim_instance_advance(inst2, 0.25f)));
+        ASSERT_TRUE(inst2->playing && rmj_approx_eqf(inst2->current_time, 0.75f, 1e-5f));
+
+        rmj_anim_instance_destroy(inst2);
+        rmj_anim_clip_registry_destroy(creg2);
+        rmj_skeleton_registry_destroy(sreg2);
+    }
+
     return 0;
 }
 
