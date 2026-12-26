@@ -281,6 +281,12 @@ RMJ_API rmj_result rmj_physics_body_add_torque(rmj_physics_world* world, rmj_phy
 RMJ_API rmj_result rmj_physics_body_add_impulse(rmj_physics_world* world, rmj_phys_body_h body,
                                                 rmj_vec3 impulse);
 RMJ_API rmj_result rmj_physics_body_wake(rmj_physics_world* world, rmj_phys_body_h body);
+RMJ_API rmj_result rmj_physics_body_get_type(const rmj_physics_world* world, rmj_phys_body_h body,
+                                             rmj_phys_body_type* out_type);
+RMJ_API rmj_result rmj_physics_body_set_type(rmj_physics_world* world, rmj_phys_body_h body,
+                                             rmj_phys_body_type type, rmj_f32 dynamic_mass);
+RMJ_API rmj_result rmj_physics_body_set_filter(rmj_physics_world* world, rmj_phys_body_h body,
+                                               rmj_u32 layer, rmj_u32 mask);
 
 /* Fixed-step simulation & diagnostics */
 RMJ_API rmj_result rmj_physics_step(rmj_physics_world* world, rmj_f32 fixed_dt);

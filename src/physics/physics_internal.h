@@ -132,6 +132,7 @@ typedef struct rmj_phys_body {
     rmj_vec3 torque_accum;
 
     rmj_f32 mass;
+    rmj_f32 base_mass;
     rmj_f32 inv_mass;
     rmj_vec3 inv_inertia_local;
     rmj_f32 friction;

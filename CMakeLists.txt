@@ -289,6 +289,29 @@ set_target_properties(rmj_physics PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Animation <-> Physics Ragdoll Bridge (T2.3-I, keeps rmj_animation pure)
+add_library(rmj_anim_physics ${RMJ_LIB_TYPE}
+    src/anim_physics/ragdoll.c
+)
+add_library(ramanuj::anim_physics ALIAS rmj_anim_physics)
+list(APPEND RMJ_EXPORT_TARGETS rmj_anim_physics)
+
+target_link_libraries(rmj_anim_physics
+    PUBLIC
+        ramanuj::animation
+        ramanuj::physics
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_anim_physics PRIVATE m)
+endif()
+set_target_properties(rmj_anim_physics PROPERTIES
+    EXPORT_NAME anim_physics
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Optional Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
 if(RMJ_BUILD_RENDERER)
     find_package(Vulkan REQUIRED)
@@ -569,6 +592,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_animation_root_motion PRIVATE m)
     endif()
     add_test(NAME animation_root_motion.unit COMMAND rmj_test_animation_root_motion)
+
+    add_executable(rmj_test_animation_ragdoll tests/test_animation_ragdoll.c)
+    target_link_libraries(rmj_test_animation_ragdoll PRIVATE ramanuj::anim_physics rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_animation_ragdoll PRIVATE m)
+    endif()
+    add_test(NAME animation_ragdoll.unit COMMAND rmj_test_animation_ragdoll)
 
     add_executable(rmj_test_physics tests/test_physics.c)
     target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime rmj_internal_flags)

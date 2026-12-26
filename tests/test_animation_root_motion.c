@@ -114,11 +114,91 @@ static int test_root_motion_forward_reverse_loops_and_strip(void) {
     return 0;
 }
 
+static int test_root_motion_audit_regressions(void) {
+    rmj_anim_clip_registry_desc crd = RMJ_DESC_INIT(rmj_anim_clip_registry_desc);
+    rmj_anim_clip_registry* creg = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_registry_create(&crd, &creg)));
+
+    /* 1) Exact reverse-loop multiple boundary & 2000-loop dp/dr consistency */
+    rmj_vec3_key pkeys[2] = { { 0.0f, { 0.0f, 0.0f, 0.0f } }, { 1.0f, { 0.0f, 0.0f, -10.0f } } };
+    rmj_quat q_start = rmj_quat_id();
+    rmj_quat q_end   = rmj_quat_from_axis_angle(rmj_v3(0.0f, 1.0f, 0.0f), RMJ_HALF_PI);
+    rmj_quat_key rkeys[2] = { { 0.0f, q_start }, { 1.0f, q_end } };
+    rmj_anim_channel_desc ch = { 0U, RMJ_ANIM_INTERP_LINEAR, pkeys, 2U, rkeys, 2U, NULL, 0U };
+    rmj_anim_clip_desc cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
+    cd.name = "loop_edge"; cd.duration = 1.0f; cd.channels = &ch; cd.channel_count = 1U;
+    rmj_anim_clip_h clip = RMJ_ANIM_CLIP_H_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_create(creg, &cd, &clip)));
+
+    rmj_root_motion_desc rmd = {
+        0U, RMJ_ROOT_MOTION_EXTRACT,
+        RMJ_RM_FLAG_POS_XZ | RMJ_RM_FLAG_ROT_YAW,
+        rmj_v3(0.0f, 1.0f, 0.0f)
+    };
+    rmj_root_motion_delta d;
+    rmj_transform bind_id = rmj_transform_id();
+
+    /* Exact -k*dur boundary: t0=0.2, signed_dt=-1.2 => raw_end=-1.0 => must be +12.0z (NOT +22.0z!) */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_root_motion_extract_clip(
+        creg, clip, 0.2f, -1.2f, true, &bind_id, &rmd, &d)));
+    ASSERT_TRUE(rmj_approx_eqf(d.delta_pos.z, 12.0f, 1e-3f));
+    rmj_quat expect_rev = rmj_quat_from_axis_angle(rmj_v3(0.0f, 1.0f, 0.0f), -RMJ_HALF_PI * 1.2f);
+    ASSERT_TRUE(fabsf(rmj_quat_dot(d.delta_rot, expect_rev)) > 0.9999f);
+
+    /* Continuity around -1.0 boundary */
+    rmj_root_motion_delta d_lo, d_hi;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_root_motion_extract_clip(
+        creg, clip, 0.2f, -1.1999f, true, &bind_id, &rmd, &d_lo)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_root_motion_extract_clip(
+        creg, clip, 0.2f, -1.2001f, true, &bind_id, &rmd, &d_hi)));
+    ASSERT_TRUE(rmj_approx_eqf(d_lo.delta_pos.z, 11.999f, 1e-2f));
+    ASSERT_TRUE(rmj_approx_eqf(d_hi.delta_pos.z, 12.001f, 1e-2f));
+
+    /* 2001 forward loops: dp == -20010z and dr == Ry(90deg) via binary exponentiation */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_root_motion_extract_clip(
+        creg, clip, 0.0f, 2001.0f, true, &bind_id, &rmd, &d)));
+    ASSERT_TRUE(rmj_approx_eqf(d.delta_pos.z, -20010.0f, 1e-1f));
+    ASSERT_TRUE(fabsf(rmj_quat_dot(d.delta_rot, q_end)) > 0.9999f);
+
+    /* 2) Pure pitch->roll change with zero yaw at both endpoints must yield ZERO yaw delta */
+    rmj_quat_key pr_keys[2] = {
+        { 0.0f, rmj_quat_from_axis_angle(rmj_v3(1.0f, 0.0f, 0.0f), 30.0f * RMJ_DEG2RAD) },
+        { 1.0f, rmj_quat_from_axis_angle(rmj_v3(0.0f, 0.0f, 1.0f), 30.0f * RMJ_DEG2RAD) }
+    };
+    rmj_anim_channel_desc pr_ch = { 0U, RMJ_ANIM_INTERP_LINEAR, NULL, 0U, pr_keys, 2U, NULL, 0U };
+    rmj_anim_clip_desc pr_cd = RMJ_DESC_INIT(rmj_anim_clip_desc);
+    pr_cd.name = "pitch_roll"; pr_cd.duration = 1.0f; pr_cd.channels = &pr_ch; pr_cd.channel_count = 1U;
+    rmj_anim_clip_h pr_clip = RMJ_ANIM_CLIP_H_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_create(creg, &pr_cd, &pr_clip)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_root_motion_extract_clip(
+        creg, pr_clip, 0.0f, 1.0f, false, &bind_id, &rmd, &d)));
+    ASSERT_TRUE(fabsf(rmj_quat_dot(d.delta_rot, rmj_quat_id())) > 0.99999f);
+    ASSERT_TRUE(!d.has_motion);
+
+    /* 3) strip_pose rejects invalid enum mode and handles zero quaternion safely */
+    rmj_anim_pose pose;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_anim_pose_init(&pose, NULL, 1U)));
+    pose.local_transforms[0].rot = (rmj_quat){ 0.0f, 0.0f, 0.0f, 0.0f };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_root_motion_strip_pose(&pose, &bind_id, &rmd)));
+    ASSERT_TRUE(fabsf(rmj_quat_dot(pose.local_transforms[0].rot, rmj_quat_id())) > 0.9999f);
+    rmj_root_motion_desc rmd_bad = rmd;
+    rmd_bad.mode = (rmj_root_motion_mode)99;
+    ASSERT_TRUE(rmj_root_motion_strip_pose(&pose, &bind_id, &rmd_bad) == RMJ_ERR_INVALID_ARG);
+    rmj_anim_pose_destroy(&pose);
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_destroy(creg, pr_clip)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_anim_clip_destroy(creg, clip)));
+    rmj_anim_clip_registry_destroy(creg);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
     ASSERT_TRUE(test_root_motion_forward_reverse_loops_and_strip() == 0);
     printf("[PASS] root motion forward/reverse/multi-loop extraction, heading apply & yaw/XZ strip\n");
+    ASSERT_TRUE(test_root_motion_audit_regressions() == 0);
+    printf("[PASS] root motion audit regressions (reverse boundary, 2001 loops, pitch/roll yaw isolation, guards)\n");
 
     rmj_u64 val_errs = rmj_memory_validation_errors();
     rmj_u64 leaks = rmj_memory_check_leaks(true);

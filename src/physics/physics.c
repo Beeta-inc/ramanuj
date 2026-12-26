@@ -579,7 +579,8 @@ rmj_result rmj_physics_body_create(rmj_physics_world* w, const rmj_phys_body_des
     b->prev_rotation = b->rotation;
     b->linear_vel = desc->linear_velocity;
     b->angular_vel = desc->angular_velocity;
-    b->mass = (desc->type == RMJ_PHYS_BODY_DYNAMIC) ? (desc->mass > 0.0f ? desc->mass : 1.0f) : 0.0f;
+    b->base_mass = (desc->mass > 0.0f) ? desc->mass : 1.0f;
+    b->mass = (desc->type == RMJ_PHYS_BODY_DYNAMIC) ? b->base_mass : 0.0f;
     b->inv_mass = (desc->type == RMJ_PHYS_BODY_DYNAMIC) ? (1.0f / b->mass) : 0.0f;
     b->friction = desc->friction >= 0.0f ? desc->friction : 0.5f;
     b->restitution = clampf(desc->restitution, 0.0f, 1.0f);
@@ -758,6 +759,76 @@ rmj_result rmj_physics_body_wake(rmj_physics_world* w, rmj_phys_body_h body) {
     if (!b) return RMJ_ERR_STALE_HANDLE;
     b->sleeping = false;
     b->sleep_timer = 0.0f;
+    return RMJ_OK;
+}
+
+rmj_result rmj_physics_body_get_type(const rmj_physics_world* w, rmj_phys_body_h body,
+                                     rmj_phys_body_type* out_type) {
+    if (!out_type) return RMJ_ERR_INVALID_ARG;
+    const rmj_phys_body* b = get_body_const(w, body);
+    if (!b) return RMJ_ERR_STALE_HANDLE;
+    *out_type = b->type;
+    return RMJ_OK;
+}
+
+rmj_result rmj_physics_body_set_type(rmj_physics_world* w, rmj_phys_body_h body,
+                                     rmj_phys_body_type type, rmj_f32 dynamic_mass) {
+    if ((rmj_u32)type > (rmj_u32)RMJ_PHYS_BODY_DYNAMIC ||
+        !isfinite(dynamic_mass) || dynamic_mass < 0.0f) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    rmj_phys_body* b = get_body_mut(w, body);
+    if (!b) return RMJ_ERR_STALE_HANDLE;
+    if (b->unbounded && type == RMJ_PHYS_BODY_DYNAMIC) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+
+    bool old_dyn = (b->type == RMJ_PHYS_BODY_DYNAMIC);
+    bool new_dyn = (type == RMJ_PHYS_BODY_DYNAMIC);
+    if (old_dyn != new_dyn && !b->unbounded && b->bvh_proxy != RMJ_PHYS_DBVT_NULL) {
+        rmj_dbvt* old_tree = old_dyn ? &w->dynamic_bvh : &w->static_bvh;
+        rmj_dbvt* new_tree = new_dyn ? &w->dynamic_bvh : &w->static_bvh;
+        rmj_u32 new_proxy = rmj_dbvt_insert(new_tree, b->world_aabb, body.handle.index);
+        if (new_proxy == RMJ_PHYS_DBVT_NULL) {
+            return RMJ_ERR_OUT_OF_MEMORY;
+        }
+        rmj_dbvt_remove(old_tree, b->bvh_proxy);
+        b->bvh_proxy = new_proxy;
+    }
+
+    b->type = type;
+    b->force_accum = rmj_v3(0.0f, 0.0f, 0.0f);
+    b->torque_accum = rmj_v3(0.0f, 0.0f, 0.0f);
+    if (new_dyn) {
+        if (dynamic_mass > 0.0f) b->base_mass = dynamic_mass;
+        b->mass = (b->base_mass > 0.0f) ? b->base_mass : 1.0f;
+        b->inv_mass = 1.0f / b->mass;
+        b->inv_inertia_local = compute_inv_inertia(b);
+    } else {
+        if (dynamic_mass > 0.0f) b->base_mass = dynamic_mass;
+        b->mass = 0.0f;
+        b->inv_mass = 0.0f;
+        b->inv_inertia_local = rmj_v3(0.0f, 0.0f, 0.0f);
+        if (type == RMJ_PHYS_BODY_STATIC) {
+            b->linear_vel = rmj_v3(0.0f, 0.0f, 0.0f);
+            b->angular_vel = rmj_v3(0.0f, 0.0f, 0.0f);
+        }
+    }
+    b->sleeping = false;
+    b->sleep_timer = 0.0f;
+    wake_overlapping_bodies(w, b->world_aabb, b->unbounded, body.handle.index);
+    return RMJ_OK;
+}
+
+rmj_result rmj_physics_body_set_filter(rmj_physics_world* w, rmj_phys_body_h body,
+                                       rmj_u32 layer, rmj_u32 mask) {
+    rmj_phys_body* b = get_body_mut(w, body);
+    if (!b) return RMJ_ERR_STALE_HANDLE;
+    b->layer = layer;
+    b->mask = mask;
+    b->sleeping = false;
+    b->sleep_timer = 0.0f;
+    wake_overlapping_bodies(w, b->world_aabb, b->unbounded, body.handle.index);
     return RMJ_OK;
 }
 
