@@ -245,6 +245,8 @@ add_library(rmj_animation ${RMJ_LIB_TYPE}
     src/animation/animation_layers.c
     src/animation/animation_ik.c
     src/animation/animation_root_motion.c
+    src/animation/animation_events.c
+    src/animation/animation_graph.c
 )
 add_library(ramanuj::animation ALIAS rmj_animation)
 list(APPEND RMJ_EXPORT_TARGETS rmj_animation)
@@ -406,6 +408,13 @@ add_executable(rmj_headless_server tools/rmj_headless_server.c)
 target_link_libraries(rmj_headless_server PRIVATE ramanuj::editor rmj_internal_flags)
 if(UNIX AND NOT APPLE)
     target_link_libraries(rmj_headless_server PRIVATE m)
+endif()
+
+# Reproducible T2.3 animation CPU benchmark (zero Qt/Vulkan)
+add_executable(rmj_anim_bench tools/rmj_anim_bench.c)
+target_link_libraries(rmj_anim_bench PRIVATE ramanuj::animation ramanuj::jobs rmj_internal_flags)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_anim_bench PRIVATE m)
 endif()
 
 # Optional thin Qt6 Editor shell (ADR-006; zero OpenGL/Vulkan, zero private headers)
@@ -599,6 +608,14 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_animation_ragdoll PRIVATE m)
     endif()
     add_test(NAME animation_ragdoll.unit COMMAND rmj_test_animation_ragdoll)
+
+    add_executable(rmj_test_animation_exit_demo tests/test_animation_exit_demo.c)
+    target_link_libraries(rmj_test_animation_exit_demo PRIVATE
+        ramanuj::anim_physics ramanuj::assets ramanuj::serialize ramanuj::jobs rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_animation_exit_demo PRIVATE m)
+    endif()
+    add_test(NAME animation_exit_demo.unit COMMAND rmj_test_animation_exit_demo)
 
     add_executable(rmj_test_physics tests/test_physics.c)
     target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime rmj_internal_flags)

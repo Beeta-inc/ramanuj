@@ -241,6 +241,9 @@ static int test_ragdoll_full_lifecycle(void) {
     ASSERT_TRUE(rmj_v3_approx_eq(up_check, rmj_v3(0.0f, 1.0f, 0.0f), 1e-3f)); /* Upright! */
     ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_type(pw, bodies[0], &bt)));
     ASSERT_TRUE(bt == RMJ_PHYS_BODY_KINEMATIC);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(pw, bodies[0], &st)));
+    ASSERT_TRUE(rmj_v3_approx_eq(st.linear_velocity, rmj_v3(0.0f, 0.0f, 0.0f), 1e-6f));
+    ASSERT_TRUE(rmj_v3_approx_eq(st.angular_velocity, rmj_v3(0.0f, 0.0f, 0.0f), 1e-6f));
 
     /* Recovery frame 0 (dt=0, alpha=0): ZERO single-frame world pop! */
     rmj_anim_pose rec_pose;
