@@ -176,6 +176,26 @@ static int test_look_at_fabrik_and_multi_effector(rmj_skeleton_registry* sreg) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_ik_solve_multi_effector(&pose, sreg, sk, efs, 2U, true)));
     ASSERT_TRUE(pose.globals_valid && pose.skin_valid);
 
+    /* Partial-weight look_at with preserve_up must rotate cleanly by exactly 45 deg (half of 90 deg) */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_anim_pose_reset_to_bind(&pose, sreg, sk)));
+    ld.target_pos = rmj_v3(10.0f, 0.0f, 0.0f);
+    ld.max_angle_rad = 0.0f;
+    ld.weight = 0.5f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ik_solve_look_at(&pose, sreg, sk, &ld)));
+    fwd = rmj_v3_norm(rmj_mat4_transform_dir(pose.global_matrices[0], rmj_v3(0.0f, 0.0f, -1.0f)));
+    ASSERT_TRUE(rmj_approx_eqf(rmj_v3_dot(fwd, rmj_v3(0.0f, 0.0f, -1.0f)), cosf(45.0f * RMJ_DEG2RAD), 1e-3f));
+
+    /* Collinear straight-chain FABRIK target (0, 2.0, 0) on length-4.0 chain along +Y */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_anim_pose_reset_to_bind(&pose, sreg, sk)));
+    fbd.target_pos = rmj_v3(0.0f, 2.0f, 0.0f);
+    fbd.max_iterations = 64U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ik_solve_fabrik(&pose, sreg, sk, &fbd)));
+    ASSERT_TRUE(rmj_v3_dist(mpos(pose.global_matrices[4]), fbd.target_pos) < 5e-3f);
+    for (rmj_u32 i = 0U; i < 4U; ++i) {
+        ASSERT_TRUE(rmj_approx_eqf(rmj_v3_dist(mpos(pose.global_matrices[i + 1U]),
+                                               mpos(pose.global_matrices[i])), 1.0f, 1e-3f));
+    }
+
     rmj_anim_pose_destroy(&pose);
     ASSERT_TRUE(rmj_result_is_ok(rmj_skeleton_destroy(sreg, sk)));
     return 0;

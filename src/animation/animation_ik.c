@@ -139,7 +139,7 @@ rmj_result rmj_ik_solve_two_bone(rmj_anim_pose* pose,
     if (raw_d < 1e-5f) return RMJ_OK;
     rmj_vec3 dir_t = rmj_v3_scale(to_target, 1.0f / raw_d);
 
-    rmj_f32 min_d = fabsf(l1 - l2) + 1e-4f;
+    rmj_f32 min_d = fabsf(l1 - l2) + 1e-4f * (l1 + l2);
     rmj_f32 max_d = (l1 + l2) * max_ext;
     if (min_d > max_d) min_d = max_d;
     rmj_f32 d = clampf(raw_d, min_d, max_d);
@@ -224,10 +224,11 @@ rmj_result rmj_ik_solve_look_at(rmj_anim_pose* pose,
         clamped_fwd = rmj_v3_norm(rmj_quat_rotate_v3(q_clamp, cur_fwd));
     }
 
+    rmj_quat orig_local = rmj_quat_norm(pose->local_transforms[desc->bone].rot);
     rmj_quat q_delta = quat_from_to_unit(cur_fwd, clamped_fwd);
-    apply_model_delta_to_bone(pose, skel_reg, skel, desc->bone, q_delta, w);
+    apply_model_delta_to_bone(pose, skel_reg, skel, desc->bone, q_delta, 1.0f);
 
-    /* Optional roll-free up alignment around clamped_fwd */
+    /* Optional roll-free up alignment around clamped_fwd at full weight before final SLERP */
     if (desc->preserve_up && rmj_v3_len_sq(desc->local_up) > 1e-8f) {
         r = rmj_anim_pose_eval(pose, skel_reg, skel, false);
         if (!rmj_result_is_ok(r)) return r;
@@ -239,8 +240,12 @@ rmj_result rmj_ik_solve_look_at(rmj_anim_pose* pose,
         rmj_vec3 cur_up_proj = rmj_v3_sub(cur_up, rmj_v3_scale(clamped_fwd, rmj_v3_dot(cur_up, clamped_fwd)));
         if (rmj_v3_len_sq(tgt_up_proj) > 1e-6f && rmj_v3_len_sq(cur_up_proj) > 1e-6f) {
             rmj_quat q_twist = quat_from_to_unit(rmj_v3_norm(cur_up_proj), rmj_v3_norm(tgt_up_proj));
-            apply_model_delta_to_bone(pose, skel_reg, skel, desc->bone, q_twist, w);
+            apply_model_delta_to_bone(pose, skel_reg, skel, desc->bone, q_twist, 1.0f);
         }
+    }
+    if (w < 1.0f - 1e-6f) {
+        pose->local_transforms[desc->bone].rot = rmj_quat_slerp(
+            orig_local, pose->local_transforms[desc->bone].rot, w);
     }
     return rmj_anim_pose_eval(pose, skel_reg, skel, false);
 }
@@ -368,6 +373,31 @@ rmj_result rmj_ik_solve_fabrik(rmj_anim_pose* pose,
     } else {
         rmj_f32 tol = (desc->tolerance == 0.0f) ? 1e-3f : desc->tolerance;
         rmj_u32 iters = (desc->max_iterations == 0U) ? 16U : desc->max_iterations;
+
+        /* Break collinear trap when a reachable target sits straight along a straight chain */
+        if (n >= 3U && to_tgt_len < total_len - tol) {
+            rmj_vec3 axis = (to_tgt_len > 1e-5f)
+                ? rmj_v3_scale(rmj_v3_sub(desc->target_pos, root_origin), 1.0f / to_tgt_len)
+                : rmj_v3_norm_fallback(rmj_v3_sub(pos[1], root_origin), rmj_v3(0.0f, 1.0f, 0.0f));
+            bool all_collinear = true;
+            for (rmj_u32 i = 1U; i < n; ++i) {
+                rmj_vec3 rel = rmj_v3_sub(pos[i], root_origin);
+                rmj_vec3 perp = rmj_v3_sub(rel, rmj_v3_scale(axis, rmj_v3_dot(rel, axis)));
+                if (rmj_v3_len_sq(perp) > 1e-6f * total_len * total_len) {
+                    all_collinear = false;
+                    break;
+                }
+            }
+            if (all_collinear) {
+                rmj_vec3 ref = (fabsf(axis.x) < 0.9f) ? rmj_v3(1.0f, 0.0f, 0.0f) : rmj_v3(0.0f, 0.0f, 1.0f);
+                rmj_vec3 side = rmj_v3_norm(rmj_v3_cross(axis, ref));
+                for (rmj_u32 i = 1U; i + 1U < n; ++i) {
+                    rmj_f32 sign = (i & 1U) ? 1.0f : -1.0f;
+                    pos[i] = rmj_v3_add(pos[i], rmj_v3_scale(side, sign * 0.05f * total_len));
+                }
+            }
+        }
+
         for (rmj_u32 it = 0U; it < iters; ++it) {
             if (rmj_v3_dist(pos[n - 1U], desc->target_pos) <= tol) break;
             /* Backward reaching: pull tip to target */

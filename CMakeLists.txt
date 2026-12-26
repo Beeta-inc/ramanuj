@@ -244,6 +244,7 @@ add_library(rmj_animation ${RMJ_LIB_TYPE}
     src/animation/blend_space.c
     src/animation/animation_layers.c
     src/animation/animation_ik.c
+    src/animation/animation_root_motion.c
 )
 add_library(ramanuj::animation ALIAS rmj_animation)
 list(APPEND RMJ_EXPORT_TARGETS rmj_animation)
@@ -561,6 +562,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_animation_ik PRIVATE m)
     endif()
     add_test(NAME animation_ik.unit COMMAND rmj_test_animation_ik)
+
+    add_executable(rmj_test_animation_root_motion tests/test_animation_root_motion.c)
+    target_link_libraries(rmj_test_animation_root_motion PRIVATE ramanuj::animation rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_animation_root_motion PRIVATE m)
+    endif()
+    add_test(NAME animation_root_motion.unit COMMAND rmj_test_animation_root_motion)
 
     add_executable(rmj_test_physics tests/test_physics.c)
     target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime rmj_internal_flags)
