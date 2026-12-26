@@ -233,6 +233,29 @@ set_target_properties(rmj_world PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Animation Pipeline v1 (T2.3-A+, standalone pure C11, zero GPU/Qt/OS headers)
+add_library(rmj_animation ${RMJ_LIB_TYPE}
+    src/animation/skeleton.c
+    src/animation/animation_pose.c
+)
+add_library(ramanuj::animation ALIAS rmj_animation)
+list(APPEND RMJ_EXPORT_TARGETS rmj_animation)
+
+target_link_libraries(rmj_animation
+    PUBLIC
+        ramanuj::core
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_animation PRIVATE m)
+endif()
+set_target_properties(rmj_animation PROPERTIES
+    EXPORT_NAME animation
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Physics Service & native deterministic C11 backend (ADR-005)
 add_library(rmj_physics ${RMJ_LIB_TYPE}
     src/physics/bvh.c
@@ -489,6 +512,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_world_partition PRIVATE m)
     endif()
     add_test(NAME world.unit COMMAND rmj_test_world_partition)
+
+    add_executable(rmj_test_skeleton tests/test_skeleton.c)
+    target_link_libraries(rmj_test_skeleton PRIVATE ramanuj::animation ramanuj::jobs rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_skeleton PRIVATE m)
+    endif()
+    add_test(NAME animation_skeleton.unit COMMAND rmj_test_skeleton)
 
     add_executable(rmj_test_physics tests/test_physics.c)
     target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime rmj_internal_flags)
