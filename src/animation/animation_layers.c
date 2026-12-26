@@ -214,6 +214,18 @@ rmj_result rmj_anim_layer_stack_eval(rmj_anim_pose* out_pose,
         return eval_globals && skel_reg ? RMJ_ERR_STALE_HANDLE : RMJ_ERR_INVALID_ARG;
     }
     for (rmj_u32 i = 0U; i < layer_count; ++i) {
+        const rmj_anim_layer_desc* l = &layers[i];
+        if (!l->pose || !l->pose->local_transforms || !isfinite(l->weight) ||
+            (l->mode != RMJ_ANIM_LAYER_OVERRIDE && l->mode != RMJ_ANIM_LAYER_ADDITIVE) ||
+            l->pose->bone_count != out_pose->bone_count ||
+            (l->mask && (!l->mask->weights || l->mask->bone_count != out_pose->bone_count)) ||
+            (l->mode == RMJ_ANIM_LAYER_ADDITIVE &&
+             (!l->ref_pose || !l->ref_pose->local_transforms ||
+              l->ref_pose->bone_count != out_pose->bone_count))) {
+            return RMJ_ERR_INVALID_ARG;
+        }
+    }
+    for (rmj_u32 i = 0U; i < layer_count; ++i) {
         rmj_result r = rmj_anim_layer_apply(out_pose, &layers[i]);
         if (!rmj_result_is_ok(r)) return r;
     }
