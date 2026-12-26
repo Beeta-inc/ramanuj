@@ -314,6 +314,30 @@ set_target_properties(rmj_anim_physics PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# AI, Navigation & Crowd Simulation LOD (T2.4, standalone pure C11, zero GPU/Qt/OS/ECS/physics headers)
+add_library(rmj_ai ${RMJ_LIB_TYPE}
+    src/ai/navmesh.c
+    src/ai/ai_core.c
+    src/ai/crowd.c
+)
+add_library(ramanuj::ai ALIAS rmj_ai)
+list(APPEND RMJ_EXPORT_TARGETS rmj_ai)
+
+target_link_libraries(rmj_ai
+    PUBLIC
+        ramanuj::core
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_ai PRIVATE m)
+endif()
+set_target_properties(rmj_ai PROPERTIES
+    EXPORT_NAME ai
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Optional Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
 if(RMJ_BUILD_RENDERER)
     find_package(Vulkan REQUIRED)
@@ -616,6 +640,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_animation_exit_demo PRIVATE m)
     endif()
     add_test(NAME animation_exit_demo.unit COMMAND rmj_test_animation_exit_demo)
+
+    add_executable(rmj_test_ai tests/test_ai.c)
+    target_link_libraries(rmj_test_ai PRIVATE ramanuj::ai rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_ai PRIVATE m)
+    endif()
+    add_test(NAME ai.unit COMMAND rmj_test_ai)
 
     add_executable(rmj_test_physics tests/test_physics.c)
     target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime rmj_internal_flags)
