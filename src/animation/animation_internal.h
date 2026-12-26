@@ -1,0 +1,37 @@
+#ifndef RAMANUJ_ANIMATION_INTERNAL_H
+#define RAMANUJ_ANIMATION_INTERNAL_H
+
+#include "ramanuj/animation/animation_clip.h"
+
+typedef struct rmj_anim_channel_data {
+    rmj_u32         target_bone;
+    rmj_anim_interp interp;
+    rmj_vec3_key*   pos_keys;
+    rmj_u32         pos_count;
+    rmj_quat_key*   rot_keys;
+    rmj_u32         rot_count;
+    rmj_vec3_key*   scale_keys;
+    rmj_u32         scale_count;
+} rmj_anim_channel_data;
+
+typedef struct rmj_anim_clip_data {
+    bool                   active;
+    rmj_anim_clip_h        handle;
+    char*                  name;
+    rmj_usize              name_bytes;
+    rmj_f32                duration;
+    rmj_anim_channel_data* channels;
+    rmj_u32                channel_count;
+} rmj_anim_clip_data;
+
+struct rmj_anim_clip_registry {
+    const rmj_allocator* alloc;
+    rmj_u32              max_clips;
+    rmj_handle_pool      handles;
+    rmj_anim_clip_data*  slots;
+};
+
+const rmj_anim_clip_data* rmj_anim_clip_get_data(const rmj_anim_clip_registry* reg,
+                                                 rmj_anim_clip_h clip);
+
+#endif /* RAMANUJ_ANIMATION_INTERNAL_H */

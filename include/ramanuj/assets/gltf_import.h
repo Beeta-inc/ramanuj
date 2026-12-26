@@ -8,28 +8,95 @@ extern "C" {
 #endif
 
 /*
- * Zero-dependency glTF 2.0 Binary (.glb) Importer (v1: first mesh primitive).
+ * Zero-dependency glTF 2.0 Binary (.glb) Importer.
  *
- * Decodes mesh primitive attributes (POSITION, NORMAL, TANGENT, TEXCOORD_0/1,
- * COLOR_0, JOINTS_0, WEIGHTS_0, indices U8/U16/U32), PBR metallic-roughness
- * material factors, and (when built with libpng) embedded PNG images referenced
- * by baseColorTexture, metallicRoughnessTexture, normalTexture, and
- * emissiveTexture directly into caller-owned CPU payloads.
+ * Decodes:
+ *  - First mesh primitive attributes (POSITION, NORMAL, TANGENT, TEXCOORD_0/1,
+ *    COLOR_0, JOINTS_0, WEIGHTS_0, indices U8/U16/U32)
+ *  - PBR metallic-roughness material factors and (with libpng) embedded PNGs
+ *  - Node hierarchies (TRS or column-major matrix), skins (joint lists, derived
+ *    parent indices within each skin, MAT4 inverseBindMatrices), and animations
+ *    (STEP / LINEAR translation, rotation, scale; CUBICSPLINE rejected loudly)
+ *
+ * All outputs are caller-owned pure CPU payloads with zero dependency on Vulkan,
+ * Qt, or rmj_animation. Meshless skin/animation-only GLBs are accepted.
+ * Note: joint local_bind_pose is taken directly from each joint node's own
+ * TRS/matrix; intermediate non-joint ancestor transforms are not baked.
  * Strict bounds checks reject truncated/malformed/oversized GLB inputs safely.
  */
 
+#define RMJ_GLTF_NAME_CAP 128U
+
+typedef enum rmj_gltf_anim_interp {
+    RMJ_GLTF_ANIM_INTERP_STEP = 0,
+    RMJ_GLTF_ANIM_INTERP_LINEAR = 1
+} rmj_gltf_anim_interp;
+
+typedef enum rmj_gltf_anim_path {
+    RMJ_GLTF_ANIM_PATH_TRANSLATION = 0,
+    RMJ_GLTF_ANIM_PATH_ROTATION = 1,
+    RMJ_GLTF_ANIM_PATH_SCALE = 2
+} rmj_gltf_anim_path;
+
+typedef struct rmj_gltf_vec3_key {
+    rmj_f32  time;
+    rmj_vec3 value;
+} rmj_gltf_vec3_key;
+
+typedef struct rmj_gltf_quat_key {
+    rmj_f32  time;
+    rmj_quat value;
+} rmj_gltf_quat_key;
+
+typedef struct rmj_gltf_joint_payload {
+    char          name[RMJ_GLTF_NAME_CAP];
+    rmj_i32       node_index;          /* Original glTF node index */
+    rmj_u32       parent_index;        /* Index within joints[] or UINT32_MAX for root(s) */
+    rmj_transform local_bind_pose;     /* Local bind TRS (decomposed from matrix if present) */
+    bool          has_inverse_bind;
+    rmj_mat4      inverse_bind_matrix; /* Column-major IBM if provided */
+} rmj_gltf_joint_payload;
+
+typedef struct rmj_gltf_skin_payload {
+    char                    name[RMJ_GLTF_NAME_CAP];
+    rmj_gltf_joint_payload* joints;
+    rmj_u32                 joint_count;
+} rmj_gltf_skin_payload;
+
+typedef struct rmj_gltf_anim_channel_payload {
+    rmj_i32              target_node;  /* Original glTF node index */
+    rmj_u32              target_joint; /* Index in skins[0].joints[] if mapped, else UINT32_MAX */
+    rmj_gltf_anim_path   path;
+    rmj_gltf_anim_interp interp;
+    rmj_gltf_vec3_key*   vec3_keys;    /* Populated for TRANSLATION or SCALE */
+    rmj_gltf_quat_key*   quat_keys;    /* Populated for ROTATION */
+    rmj_u32              key_count;
+} rmj_gltf_anim_channel_payload;
+
+typedef struct rmj_gltf_anim_clip_payload {
+    char                           name[RMJ_GLTF_NAME_CAP];
+    rmj_f32                        duration;
+    rmj_gltf_anim_channel_payload* channels;
+    rmj_u32                        channel_count;
+} rmj_gltf_anim_clip_payload;
+
 typedef struct rmj_gltf_import_result {
-    rmj_mesh_payload     mesh;
-    rmj_material_payload material;
-    bool                 has_material;
-    rmj_texture_payload  albedo_tex;
-    bool                 has_albedo_tex;
-    rmj_texture_payload  normal_tex;
-    bool                 has_normal_tex;
-    rmj_texture_payload  mr_tex;
-    bool                 has_mr_tex;
-    rmj_texture_payload  emissive_tex;
-    bool                 has_emissive_tex;
+    rmj_mesh_payload            mesh;
+    bool                        has_mesh;
+    rmj_material_payload        material;
+    bool                        has_material;
+    rmj_texture_payload         albedo_tex;
+    bool                        has_albedo_tex;
+    rmj_texture_payload         normal_tex;
+    bool                        has_normal_tex;
+    rmj_texture_payload         mr_tex;
+    bool                        has_mr_tex;
+    rmj_texture_payload         emissive_tex;
+    bool                        has_emissive_tex;
+    rmj_gltf_skin_payload*      skins;
+    rmj_u32                     skin_count;
+    rmj_gltf_anim_clip_payload* animations;
+    rmj_u32                     animation_count;
 } rmj_gltf_import_result;
 
 RMJ_API rmj_result rmj_gltf_import_glb_memory(
