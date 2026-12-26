@@ -240,6 +240,7 @@ add_library(rmj_animation ${RMJ_LIB_TYPE}
     src/animation/animation_clip.c
     src/animation/animation_sampling.c
     src/animation/animation_instance.c
+    src/animation/animation_state.c
 )
 add_library(ramanuj::animation ALIAS rmj_animation)
 list(APPEND RMJ_EXPORT_TARGETS rmj_animation)
@@ -529,6 +530,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_animation PRIVATE m)
     endif()
     add_test(NAME animation.unit COMMAND rmj_test_animation)
+
+    add_executable(rmj_test_animation_state tests/test_animation_state.c)
+    target_link_libraries(rmj_test_animation_state PRIVATE ramanuj::animation ramanuj::jobs rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_animation_state PRIVATE m)
+    endif()
+    add_test(NAME animation_state.unit COMMAND rmj_test_animation_state)
 
     add_executable(rmj_test_physics tests/test_physics.c)
     target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime rmj_internal_flags)
