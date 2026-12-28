@@ -1,0 +1,164 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct VfxParticle {
+    vec4 pos_age;       // xyz = world position, w = age (sec)
+    vec4 vel_life;      // xyz = world velocity, w = lifetime (sec; <= 0 = dead)
+    vec4 color;         // linear RGBA
+    vec4 size_rot_seed; // x = size, y = rot rad, z = spin rad/s, w = seed [0..1)
+};
+
+layout(std430, set = 0, binding = 0) buffer ParticleBuffer {
+    VfxParticle particles[];
+};
+
+layout(std430, set = 0, binding = 1) buffer SpawnCounterBuffer {
+    uint spawn_remaining;
+    uint alive_count;
+};
+
+layout(std140, set = 0, binding = 2) uniform SimUBO {
+    vec4 emitter_pos_dt;
+    vec4 gravity_drag;
+    vec4 shape_ext_type;
+    vec4 vel_base_spread;
+    vec4 life_noise;
+    vec4 size_plane;
+    vec4 color_start;
+    vec4 color_mid;
+    vec4 color_end;
+    vec4 misc_flags;
+    vec4 cone_params;
+} u;
+
+layout(push_constant) uniform Push {
+    uint spawn_budget;
+    uint frame_seed;
+    uint particle_cap;
+    uint flags; // bit 0 = reset_all
+} pc;
+
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint s) {
+    s = pcg_hash(s);
+    return float(s >> 8u) * (1.0 / 16777216.0);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.particle_cap) return;
+
+    VfxParticle p = particles[idx];
+    if ((pc.flags & 1u) != 0u) {
+        p.pos_age = vec4(0.0);
+        p.vel_life = vec4(0.0);
+        p.color = vec4(0.0);
+        p.size_rot_seed = vec4(0.0);
+        particles[idx] = p;
+        return;
+    }
+
+    float dt = u.emitter_pos_dt.w;
+    if (p.vel_life.w <= 0.0) {
+        if (pc.spawn_budget > 0u) {
+            // Host clamps particle_cap <= 1048576 so pre-decrement wrap cannot enter [1..spawn_budget].
+            uint ticket = atomicAdd(spawn_remaining, 0xFFFFFFFFu);
+            if (ticket > 0u && ticket <= pc.spawn_budget) {
+                uint rng = pcg_hash(idx ^ (pc.frame_seed * 2654435761u) ^ 0x9E3779B9u);
+                vec3 r3 = vec3(rand01(rng), rand01(rng), rand01(rng)) * 2.0 - 1.0;
+                vec3 off = vec3(0.0);
+                vec3 rv = vec3(rand01(rng), rand01(rng), rand01(rng)) * 2.0 - 1.0;
+                vec3 vel = u.vel_base_spread.xyz + rv * u.vel_base_spread.w;
+
+                uint shape = uint(u.shape_ext_type.w + 0.5);
+                if (shape == 1u) {
+                    float l = length(r3);
+                    if (l > 1e-4) off = (r3 / l) * (max(u.shape_ext_type.x, 0.0) * rand01(rng));
+                } else if (shape == 2u) {
+                    off = r3 * u.shape_ext_type.xyz;
+                } else if (shape == 3u) {
+                    vec3 axis = u.shape_ext_type.xyz;
+                    float al = length(axis);
+                    vec3 n = (al > 1e-4) ? (axis / al) : vec3(0.0, 1.0, 0.0);
+                    vec3 ref = (abs(n.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+                    vec3 t = normalize(cross(ref, n));
+                    vec3 b = cross(n, t);
+                    float phi = rand01(rng) * 6.2831853;
+                    float cos_max = cos(clamp(u.cone_params.x, 0.0, 3.14159265));
+                    float cos_th = mix(cos_max, 1.0, rand01(rng));
+                    float sin_th = sqrt(max(0.0, 1.0 - cos_th * cos_th));
+                    vec3 dir = t * (cos(phi) * sin_th) + b * (sin(phi) * sin_th) + n * cos_th;
+                    float base_spd = length(u.vel_base_spread.xyz);
+                    if (base_spd > 1e-4 || u.vel_base_spread.w != 0.0) {
+                        float spd = max(0.0, base_spd + rv.x * u.vel_base_spread.w);
+                        vel = dir * spd;
+                    }
+                }
+
+                float life = mix(u.life_noise.x, u.life_noise.y, rand01(rng));
+                float seed01 = rand01(rng);
+
+                p.pos_age = vec4(u.emitter_pos_dt.xyz + off, 0.0);
+                p.vel_life = vec4(vel, max(life, 1e-3));
+                p.color = u.color_start;
+                p.size_rot_seed = vec4(u.size_plane.x, seed01 * 6.2831853, u.misc_flags.y, seed01);
+                atomicAdd(alive_count, 1u);
+            }
+        }
+        particles[idx] = p;
+        return;
+    }
+
+    if (dt <= 0.0) {
+        atomicAdd(alive_count, 1u);
+        return;
+    }
+
+    p.pos_age.w += dt;
+    if (p.pos_age.w >= p.vel_life.w) {
+        p.vel_life.w = 0.0;
+        particles[idx] = p;
+        return;
+    }
+
+    vec3 pos = p.pos_age.xyz;
+    vec3 vel = p.vel_life.xyz + u.gravity_drag.xyz * dt;
+    float noise_amp = u.life_noise.z;
+    if (noise_amp != 0.0) {
+        float ph = (p.pos_age.w + p.size_rot_seed.w * 17.3) * u.life_noise.w;
+        vel.x += sin(ph + pos.z * 0.5) * noise_amp * dt;
+        vel.y += cos(ph * 1.3 + pos.x * 0.5) * noise_amp * dt;
+        vel.z += sin(ph * 0.9 + pos.y * 0.5) * noise_amp * dt;
+    }
+    float damp = max(0.0, 1.0 - u.gravity_drag.w * dt);
+    vel *= damp;
+    pos += vel * dt;
+
+    if (u.misc_flags.z > 0.5 && pos.y < u.size_plane.z) {
+        if (u.misc_flags.w > 0.5) {
+            p.vel_life.w = 0.0;
+            particles[idx] = p;
+            return;
+        }
+        pos.y = u.size_plane.z;
+        if (vel.y < 0.0) vel.y = -vel.y * u.size_plane.w;
+    }
+
+    float tn = clamp(p.pos_age.w / p.vel_life.w, 0.0, 1.0);
+    p.pos_age = vec4(pos, p.pos_age.w);
+    p.vel_life = vec4(vel, p.vel_life.w);
+    p.color = (tn < 0.5)
+        ? mix(u.color_start, u.color_mid, tn * 2.0)
+        : mix(u.color_mid, u.color_end, (tn - 0.5) * 2.0);
+    p.size_rot_seed.x = mix(u.size_plane.x, u.size_plane.y, tn);
+    p.size_rot_seed.y += p.size_rot_seed.z * dt;
+
+    atomicAdd(alive_count, 1u);
+    particles[idx] = p;
+}

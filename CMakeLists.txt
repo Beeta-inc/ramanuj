@@ -362,6 +362,28 @@ set_target_properties(rmj_ai_runtime PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# GPU-Ready Compute VFX System (T2.5, standalone pure C11, zero Vulkan/Qt/OS/ECS/physics headers)
+add_library(rmj_vfx ${RMJ_LIB_TYPE}
+    src/vfx/vfx.c
+)
+add_library(ramanuj::vfx ALIAS rmj_vfx)
+list(APPEND RMJ_EXPORT_TARGETS rmj_vfx)
+
+target_link_libraries(rmj_vfx
+    PUBLIC
+        ramanuj::core
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_vfx PRIVATE m)
+endif()
+set_target_properties(rmj_vfx PROPERTIES
+    EXPORT_NAME vfx
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Optional Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
 if(RMJ_BUILD_RENDERER)
     find_package(Vulkan REQUIRED)
@@ -371,6 +393,7 @@ if(RMJ_BUILD_RENDERER)
         src/render/vulkan/vk_alloc.c
         src/render/vulkan/vk_backend.c
         src/render/vulkan/vk_pipeline.c
+        src/render/vulkan/vk_vfx.c
     )
     add_library(ramanuj::render ALIAS rmj_render)
     list(APPEND RMJ_EXPORT_TARGETS rmj_render)
@@ -380,6 +403,7 @@ if(RMJ_BUILD_RENDERER)
             ramanuj::core
             ramanuj::ecs
             ramanuj::assets
+            ramanuj::vfx
         PRIVATE
             $<BUILD_INTERFACE:rmj_internal_flags>
             Vulkan::Vulkan
@@ -401,7 +425,7 @@ if(RMJ_BUILD_RENDERER)
         set(RMJ_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
         file(MAKE_DIRECTORY "${RMJ_SPV_DIR}")
         set(RMJ_SPV_OUTPUTS "")
-        foreach(SH pbr.vert pbr.frag shadow.vert)
+        foreach(SH pbr.vert pbr.frag shadow.vert vfx_sim.comp)
             set(OUT_SPV "${RMJ_SPV_DIR}/${SH}.spv")
             if(RMJ_SPIRV_VAL)
                 add_custom_command(
@@ -707,6 +731,13 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME editor.exit_proof COMMAND rmj_test_editor_exit_proof)
 
+    add_executable(rmj_test_vfx tests/test_vfx.c)
+    target_link_libraries(rmj_test_vfx PRIVATE ramanuj::vfx rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_vfx PRIVATE m)
+    endif()
+    add_test(NAME vfx.unit COMMAND rmj_test_vfx)
+
     if(RMJ_BUILD_RENDERER)
         add_executable(rmj_test_render tests/test_render.c)
         target_link_libraries(rmj_test_render PRIVATE ramanuj::render rmj_internal_flags)
@@ -726,6 +757,26 @@ if(BUILD_TESTING)
             set_tests_properties(render.unit PROPERTIES
                 ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1"
             )
+        endif()
+
+        if(RMJ_GLSLANG)
+            add_executable(rmj_test_vfx_gpu tests/test_vfx_gpu.c)
+            target_link_libraries(rmj_test_vfx_gpu PRIVATE ramanuj::render rmj_internal_flags)
+            if(UNIX AND NOT APPLE)
+                target_link_libraries(rmj_test_vfx_gpu PRIVATE m)
+            endif()
+            target_compile_definitions(rmj_test_vfx_gpu PRIVATE RMJ_SHADER_SPV_DIR="${RMJ_SPV_DIR}")
+            add_dependencies(rmj_test_vfx_gpu rmj_shaders)
+            add_test(NAME vfx_gpu.unit COMMAND rmj_test_vfx_gpu)
+            if(RMJ_SANITIZE_ASAN)
+                set_tests_properties(vfx_gpu.unit PROPERTIES
+                    ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"
+                )
+            else()
+                set_tests_properties(vfx_gpu.unit PROPERTIES
+                    ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1"
+                )
+            endif()
         endif()
     endif()
 endif()
