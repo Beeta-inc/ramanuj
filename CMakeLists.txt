@@ -405,6 +405,28 @@ set_target_properties(rmj_module PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Spatial Audio Engine & Deterministic Software Mixer (T2.7, pure C11, zero OS/ALSA/Vulkan/Qt headers)
+add_library(rmj_audio ${RMJ_LIB_TYPE}
+    src/audio/audio.c
+)
+add_library(ramanuj::audio ALIAS rmj_audio)
+list(APPEND RMJ_EXPORT_TARGETS rmj_audio)
+
+target_link_libraries(rmj_audio
+    PUBLIC
+        ramanuj::core
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_audio PRIVATE m)
+endif()
+set_target_properties(rmj_audio PROPERTIES
+    EXPORT_NAME audio
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Optional Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
 if(RMJ_BUILD_RENDERER)
     find_package(Vulkan REQUIRED)
@@ -794,6 +816,13 @@ if(BUILD_TESTING)
         RMJ_MOD_STAGING_DIR="${CMAKE_CURRENT_BINARY_DIR}/mod_staging"
     )
     add_test(NAME module_hotreload.unit COMMAND rmj_test_module_hotreload)
+
+    add_executable(rmj_test_audio tests/test_audio.c)
+    target_link_libraries(rmj_test_audio PRIVATE ramanuj::audio rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_audio PRIVATE m)
+    endif()
+    add_test(NAME audio.unit COMMAND rmj_test_audio)
 
     if(RMJ_BUILD_RENDERER)
         add_executable(rmj_test_render tests/test_render.c)

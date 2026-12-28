@@ -10,7 +10,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 |---|---|---|---|
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
 | **Track 1** | Foundation Runtime (`v0.1`) | 11 / 11 | Complete |
-| **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 6 / 7 | In Progress |
+| **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 7 / 7 | Complete |
 | **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | Pending |
 
 ---
@@ -118,7 +118,12 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
     - Pure-C11 `rmj_module` (`ramanuj::module`: `include/ramanuj/module/module_hotreload.h`, `src/module/module_hotreload.c`, zero OS/Qt/Vulkan headers, zero bare allocations) — versioned C ABI (`RMJ_GAMEPLAY_MODULE_ABI_VERSION`, `struct_size`, `rmj_gameplay_module_get_abi`), shadow-copy `.so` staging (`rmj_platform_read_file_all` + `rmj_platform_write_file_atomic`) guaranteeing fresh `dlopen` images and zero `ETXTBSY`, job fence drain/cancel (cleared post-drain so stale fences never leak across reloads) + optional `drain_fn`, automatic tracked system & `rmj_reflect_unregister_module` teardown, binary state migration (`save_state -> on_unload -> on_load -> restore_state`), duplicate `module_id` & system name rejection, and full rollback to previous working `.so` on any reload/validation/migration error.
     - Real compiled shared-library fixtures (`tests/fixtures/gameplay_mod_{v1,v2,bad}.c`) + `tests/test_module_hotreload.c` (`module_hotreload.unit`).
   - Gate: `module_hotreload.unit` passes on all 6 presets (`headless` **23/23**; `dev`, `clang`, `asan`, `tsan`, `release` **25/25** each) with 0 warnings/leaks/UB/races, empty `mod_staging` after unload, `NO_BARE_ALLOC`, and `NO_LAYER_LEAK` (real `v1 -> v2` `.so` swap, `counter=3 -> 23` state migration, `ModTestComp` reflection schema `v1 -> v2` upgrade, job fence drain before `dlclose`, ABI mismatch `999 != 1` rejection, full rollback on `restore_state` failure preserving `v2`, stale handle rejection). *(Honest limits tracked in `ENG-021`: automatic filesystem watching/recompilation trigger, reflection-driven automatic ECS component-blob remigration across struct layout changes, and multi-module dependency graphs remain deferred.)*
-- [ ] **T2.7 — Spatial Audio System** (3D voices, mixer buses, asset streaming)
+- [x] **T2.7 — Spatial Audio System** (`08`, `02`; ongoing hardening tracked in [`docs/ENGINEERING_ISSUES.md`](ENGINEERING_ISSUES.md))
+  - Deliverables:
+    - Pure-C11 `rmj_audio` (`ramanuj::audio`: `include/ramanuj/audio/audio.h`, `src/audio/audio.c`, zero OS/ALSA/PipeWire/Vulkan/Qt/ECS/physics/animation headers, zero bare allocations, zero hardcoded sound/bus names, zero per-block heap allocations).
+    - Features: resident PCM float32 clips (`mono`/`stereo`, linear resampling) AND callback-backed streaming sources (`rmj_audio_stream_create` w/ chunk buffer & EOF auto-release); ref-counted clip destroy guard; up to `16` hierarchical mixer buses w/ cycle rejection, gain, mute, and persistent stereo feedback reverb tail; generation-checked 2D/3D voices w/ priority virtualization (`max_active_voices`), `NONE`/`LINEAR`/`INVERSE`/`EXPONENTIAL` distance attenuation, equal-power stereo panning, physics-exact Doppler pitch shift, 1-pole low-pass occlusion filter, `FULL`/`REDUCED`/`VIRTUAL` quality tiers, and optional hardware sink callback (`output_fn`).
+    - Tests: `tests/test_audio.c` (`audio.unit`).
+  - Gate: `audio.unit` passes on all 6 presets (`headless` **24/24**; `dev`, `clang`, `asan`, `tsan`, `release` **26/26** each) with 0 warnings/leaks/UB/races, `NO_BARE_ALLOC`, and `NO_LAYER_LEAK` (3D pan, attenuation models, bus cycle reject + mute folding, priority virtualization, occlusion LPF, reverb tail persistence, streaming EOF auto-stop, ref-counted clip guard, stale handle rejection). *(Honest limits tracked in `ENG-022`: live PipeWire/ALSA device sink backend, WAV/OGG/FLAC file decoders, HRTF binaural filtering, and raycast-driven occlusion remain deferred.)*
 
 ---
 
