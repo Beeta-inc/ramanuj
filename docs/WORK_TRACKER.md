@@ -11,7 +11,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
 | **Track 1** | Foundation Runtime (`v0.1`) | 11 / 11 | Complete |
 | **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 7 / 7 | Complete |
-| **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 1 / 3 | In Progress |
+| **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 2 / 3 | In Progress |
 
 ---
 
@@ -136,7 +136,17 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
     - Qt6 Timeline Editor Panel (`editor/SequencerPanel.{hpp,cpp}`, docked cleanly inside `editor/MainWindow.{hpp,cpp}`) — zero private/Vulkan/ECS leaks; transport controls (Play/Pause/Stop/Loop/Rate/Duration/Zoom/Time), all-8-type track authoring, custom-painted adaptive time ruler + color-coded lanes + draggable diamond keyframes + red playhead scrubber, selected-key inspector, `.rseq` Save/Load, and Bind/Sample/Apply Pose against selected Outliner entity.
     - Tests (`TEST SUITE ONLY`): `tests/test_sequencer.c` (`sequencer.unit`), `tests/test_seq_binder.c` (`seq_binder.unit`).
   - Gate: passes all 6 presets (`headless` **26/26**; `dev`, `clang`, `asan`, `tsan`, `release` **28/28** each) with 0 warnings/leaks/UB/races, `NO_BARE_ALLOC`, `NO_LAYER_LEAK`, and `QT_QPA_PLATFORM=offscreen ./build/release/rmj_editor_app --smoke-test` exit 0. *(Remaining polish in `ENG-023`: Bezier tangent curve graph editor, timeline authoring Undo/Redo stack, direct viewport camera-cut preview override, and rendered cutscene exit demo.)*
-- [ ] **T3.2 — Digital Human Pipeline** (DCC/MetaHuman-compatible rigged imports, FACS blendshapes, subsurface skin, hair strands/cards, secondary cloth/hair physics)
+- [x] **T3.2 — Digital Human Pipeline** (`08`, `09`, `02`; GPU compositing & DCC importers tracked in `ENG-024`)
+  - Deliverables:
+    - Pure-C11 `rmj_human` (`ramanuj::human`: `include/ramanuj/human/digital_human.h`, `src/human/digital_human.c`, zero Vulkan/Qt/OS/ECS/physics/sequencer headers, zero bare allocations, zero per-frame eval allocations, zero hardcoded rigs/names/meshes/FACS presets).
+    - **Sparse Morph Targets / Blendshapes (`rmj_morph_bank`)**: atomic `<stdatomic.h>` ref-counted immutable asset, O(1) FNV-1a name lookup, duplicate-name rejection, sparse & dense-to-sparse auto-compression builder, zero-alloc thread-safe evaluation with optional normal renormalization & Gram-Schmidt tangent orthogonalization.
+    - **FACS Action Unit / Expression Rig (`rmj_facs_rig`)**: arbitrary AU-to-target mappings, bilinear corrective combos (`au_a * au_b -> target * scale`), configurable weight clamps, and `rmj_facs_apply_channel_override()` bridging directly from T3.1 `RMJ_SEQ_TRACK_FACIAL`.
+    - **Cross-Rig Skeleton Retargeting (`rmj_retarget_map`)**: bind-pose global rotation delta compensation (handles differing T-pose/A-pose & rotated joint axes), auto/explicit root height-ratio scaling, **const-safe single-pass O(B) topological evaluation** (stack fallback when `globals_valid == false`, zero `const` casts).
+    - **Secondary Cloth & Hair PBD/Verlet Solver (`rmj_secondary_sim`)**: pinned anchors, structural/shear/bend distance constraints, sphere & capsule body colliders + ground plane, gravity + gusting wind, damping, `max_speed` anti-explosion clamp, substeps/iterations, and safe `teleport()` shifting.
+    - **Groom Hair Strands & GPU-Aligned Material Params**: `rmj_groom_asset` strand curve validator/memory reporter, Beer-Lambert `rmj_hair_melanin_to_rgb()`, `std140`-verified `rmj_skin_material_params` (`64B`), `rmj_hair_material_params` (`48B`), and `rmj_eye_material_params` validators.
+    - **Validated GLSL 460 Shaders**: `shaders/skin_sss.frag` (curvature-weighted RGB dermis wrap SSS + dual-lobe GGX specular + thickness backlight translucency + 3×3 PCF CSM + ACES) and `shaders/hair_marschner.frag` (`R`/`TT`/`TRT` anisotropic lobes + melanin absorption + alpha coverage cutout), compiled & validated by `glslangValidator` + `spirv-val`.
+    - Tests (`TEST SUITE ONLY`): `tests/test_digital_human.c` (`digital_human.unit`).
+  - Gate: passes all 6 presets (`headless` **27/27**; `dev`, `clang`, `asan`, `tsan`, `release` **29/29** each) with 0 warnings/leaks/UB/races, `NO_BARE_ALLOC`, and `NO_LAYER_LEAK`. *(Remaining in `ENG-024`: GPU skin SSS & hair draw-pass compositing in `vk_pipeline.c`, GPU compute morph/skinning dispatch, strand tessellation shader, eye refraction shader, MetaHuman `.dna`/USD importer, facial rig editor UI.)*
 - [ ] **T3.3 — GPU-Driven Rendering & Scalability** (meshlets, visibility buffer / virtualized geometry, scalable GI + optional HW ray tracing, volumetrics, water/atmosphere — benchmarked on high-end GPU hardware)
 
 ---

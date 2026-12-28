@@ -474,6 +474,29 @@ set_target_properties(rmj_seq_binder PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Digital Human Pipeline (T3.2, pure C11, zero Vulkan/Qt/OS/ECS/physics headers)
+add_library(rmj_human ${RMJ_LIB_TYPE}
+    src/human/digital_human.c
+)
+add_library(ramanuj::human ALIAS rmj_human)
+list(APPEND RMJ_EXPORT_TARGETS rmj_human)
+
+target_link_libraries(rmj_human
+    PUBLIC
+        ramanuj::core
+        ramanuj::animation
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_human PRIVATE m)
+endif()
+set_target_properties(rmj_human PROPERTIES
+    EXPORT_NAME human
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Optional Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
 if(RMJ_BUILD_RENDERER)
     find_package(Vulkan REQUIRED)
@@ -515,7 +538,7 @@ if(RMJ_BUILD_RENDERER)
         set(RMJ_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
         file(MAKE_DIRECTORY "${RMJ_SPV_DIR}")
         set(RMJ_SPV_OUTPUTS "")
-        foreach(SH pbr.vert pbr.frag shadow.vert vfx_sim.comp)
+        foreach(SH pbr.vert pbr.frag shadow.vert vfx_sim.comp skin_sss.frag hair_marschner.frag)
             set(OUT_SPV "${RMJ_SPV_DIR}/${SH}.spv")
             if(RMJ_SPIRV_VAL)
                 add_custom_command(
@@ -886,6 +909,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_seq_binder PRIVATE m)
     endif()
     add_test(NAME seq_binder.unit COMMAND rmj_test_seq_binder)
+
+    add_executable(rmj_test_digital_human tests/test_digital_human.c)
+    target_link_libraries(rmj_test_digital_human PRIVATE ramanuj::human rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_digital_human PRIVATE m)
+    endif()
+    add_test(NAME digital_human.unit COMMAND rmj_test_digital_human)
 
     if(RMJ_BUILD_RENDERER)
         add_executable(rmj_test_render tests/test_render.c)
