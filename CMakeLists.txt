@@ -427,6 +427,29 @@ set_target_properties(rmj_audio PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Sequencer / Cutscene Timeline Runtime (T3.1, pure C11, zero Vulkan/Qt/OS/ECS/physics headers)
+add_library(rmj_sequencer ${RMJ_LIB_TYPE}
+    src/sequencer/sequencer.c
+)
+add_library(ramanuj::sequencer ALIAS rmj_sequencer)
+list(APPEND RMJ_EXPORT_TARGETS rmj_sequencer)
+
+target_link_libraries(rmj_sequencer
+    PUBLIC
+        ramanuj::core
+        ramanuj::serialize
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_sequencer PRIVATE m)
+endif()
+set_target_properties(rmj_sequencer PROPERTIES
+    EXPORT_NAME sequencer
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Optional Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
 if(RMJ_BUILD_RENDERER)
     find_package(Vulkan REQUIRED)
@@ -823,6 +846,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_audio PRIVATE m)
     endif()
     add_test(NAME audio.unit COMMAND rmj_test_audio)
+
+    add_executable(rmj_test_sequencer tests/test_sequencer.c)
+    target_link_libraries(rmj_test_sequencer PRIVATE ramanuj::sequencer rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_sequencer PRIVATE m)
+    endif()
+    add_test(NAME sequencer.unit COMMAND rmj_test_sequencer)
 
     if(RMJ_BUILD_RENDERER)
         add_executable(rmj_test_render tests/test_render.c)
