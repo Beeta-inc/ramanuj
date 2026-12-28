@@ -3,7 +3,9 @@
 #include "ramanuj/ai/navmesh.h"
 #include "ramanuj/core/alloc.h"
 #include "ramanuj/core/log.h"
+#include "ramanuj/jobs/jobs.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -726,14 +728,15 @@ static void test_ai_deep_edge_cases(void) {
     rmj_ai_perception_destroy(perc);
 
     /* 5. Shared Behavior Tree: SELECTOR, SUCCEEDER, REPEAT(3) with 2 independent instances */
-    rmj_ai_bt_node_desc sn[4] = {
+    rmj_ai_bt_node_desc sn[5] = {
         { RMJ_AI_BT_SELECTOR,  { 1, 2 }, 2, 0, 0, 0, 0 },
         { RMJ_AI_BT_CONDITION, { 0 },    0, 99, 0, 0, 0 }, /* Always false */
         { RMJ_AI_BT_REPEAT,    { 3 },    1, 0, 3, 0, 0 },
-        { RMJ_AI_BT_SUCCEEDER, { 1 },    1, 0, 0, 0, 0 }  /* Turns false -> SUCCESS */
+        { RMJ_AI_BT_SUCCEEDER, { 4 },    1, 0, 0, 0, 0 },  /* Turns false -> SUCCESS */
+        { RMJ_AI_BT_CONDITION, { 0 },    0, 99, 0, 0, 0 }  /* Dedicated leaf (no shared DAG node) */
     };
     rmj_ai_bt_desc sbd = RMJ_DESC_INIT(rmj_ai_bt_desc);
-    sbd.nodes = sn; sbd.node_count = 4; sbd.root_index = 0;
+    sbd.nodes = sn; sbd.node_count = 5; sbd.root_index = 0;
     rmj_ai_bt_tree* stree = NULL;
     CHECK_OK(rmj_ai_bt_create(&sbd, &stree));
     rmj_ai_bt_instance *bi_a = NULL, *bi_b = NULL;
@@ -756,6 +759,375 @@ static void test_ai_deep_edge_cases(void) {
     rmj_ai_bt_destroy(stree);
 }
 
+/* ==================== 4. Hardening: P1 Indexed Heap, P2 BT, Parallel MT Crowd, NPC ==================== */
+
+static rmj_u32 lcg_next(rmj_u32* state) {
+    *state = (*state * 1664525U) + 1013904223U;
+    return *state;
+}
+
+static rmj_f32 lcg_f01(rmj_u32* state) {
+    return (rmj_f32)(lcg_next(state) >> 8) * (1.0f / 16777216.0f);
+}
+
+static rmj_f32 ref_dijkstra_grid(rmj_u32 side, const rmj_f32* area_cost,
+                                 const rmj_nav_link_desc* links, rmj_u32 link_count,
+                                 rmj_u32 sp, rmj_u32 ep) {
+    rmj_u32 pc = side * side;
+    rmj_f32 dist[64];
+    bool vis[64];
+    for (rmj_u32 i = 0U; i < pc; ++i) { dist[i] = FLT_MAX; vis[i] = false; }
+    dist[sp] = 0.0f;
+    for (rmj_u32 step = 0U; step < pc; ++step) {
+        rmj_u32 cur = UINT32_MAX;
+        rmj_f32 best = FLT_MAX;
+        for (rmj_u32 i = 0U; i < pc; ++i) {
+            if (!vis[i] && dist[i] < best) { best = dist[i]; cur = i; }
+        }
+        if (cur == UINT32_MAX || cur == ep) break;
+        vis[cur] = true;
+        rmj_u32 cx = cur % side, cz = cur / side;
+        const rmj_i32 dx[4] = { -1, 1, 0, 0 };
+        const rmj_i32 dz[4] = { 0, 0, -1, 1 };
+        for (int k = 0; k < 4; ++k) {
+            rmj_i32 nx = (rmj_i32)cx + dx[k];
+            rmj_i32 nz = (rmj_i32)cz + dz[k];
+            if (nx < 0 || nz < 0 || nx >= (rmj_i32)side || nz >= (rmj_i32)side) continue;
+            rmj_u32 nb = (rmj_u32)nz * side + (rmj_u32)nx;
+            rmj_f32 edge_d = 4.0f;
+            rmj_f32 ng = dist[cur] + edge_d * area_cost[nb];
+            if (ng < dist[nb]) dist[nb] = ng;
+        }
+        for (rmj_u32 li = 0U; li < link_count; ++li) {
+            rmj_u32 lp0 = (rmj_u32)(links[li].start_pos.z / 4.0f) * side + (rmj_u32)(links[li].start_pos.x / 4.0f);
+            rmj_u32 lp1 = (rmj_u32)(links[li].end_pos.z / 4.0f) * side + (rmj_u32)(links[li].end_pos.x / 4.0f);
+            rmj_u32 nb = UINT32_MAX;
+            if (lp0 == cur) nb = lp1;
+            else if (links[li].bidirectional && lp1 == cur) nb = lp0;
+            if (nb != UINT32_MAX) {
+                rmj_f32 ng = dist[cur] + links[li].cost;
+                if (ng < dist[nb]) dist[nb] = ng;
+            }
+        }
+    }
+    return dist[ep];
+}
+
+static void test_p1_indexed_heap_dijkstra_parity(void) {
+    /* 1. Randomized 6x6 weighted grids + cheap/expensive off-mesh links vs exact Dijkstra */
+    const rmj_u32 side = 6U;
+    const rmj_u32 vc = (side + 1U) * (side + 1U);
+    const rmj_u32 pc = side * side;
+    rmj_vec3 verts[49];
+    rmj_u32 idx[36 * 4];
+    rmj_nav_poly_desc polys[36];
+    rmj_f32 costs[36];
+    for (rmj_u32 z = 0U; z <= side; ++z) {
+        for (rmj_u32 x = 0U; x <= side; ++x) {
+            verts[z * (side + 1U) + x] = rmj_v3((rmj_f32)x * 4.0f, 0.0f, (rmj_f32)z * 4.0f);
+        }
+    }
+    for (rmj_u32 z = 0U; z < side; ++z) {
+        for (rmj_u32 x = 0U; x < side; ++x) {
+            rmj_u32 pi = z * side + x;
+            rmj_u32* q = &idx[pi * 4U];
+            q[0] = z * (side + 1U) + x;
+            q[1] = z * (side + 1U) + x + 1U;
+            q[2] = (z + 1U) * (side + 1U) + x + 1U;
+            q[3] = (z + 1U) * (side + 1U) + x;
+            polys[pi] = (rmj_nav_poly_desc){ q, 4U, 1U, 1.0f };
+        }
+    }
+
+    rmj_u32 rng = 0xC0FFEE42U;
+    for (rmj_u32 trial = 0U; trial < 40U; ++trial) {
+        for (rmj_u32 i = 0U; i < pc; ++i) {
+            costs[i] = 0.05f + lcg_f01(&rng) * 15.0f;
+            polys[i].area_cost = costs[i];
+        }
+        rmj_nav_link_desc links[6];
+        for (rmj_u32 li = 0U; li < 6U; ++li) {
+            rmj_u32 p0 = lcg_next(&rng) % pc;
+            rmj_u32 p1 = lcg_next(&rng) % pc;
+            if (p1 == p0) p1 = (p0 + 1U) % pc;
+            links[li].start_pos = rmj_v3((rmj_f32)(p0 % side) * 4.0f + 2.0f, 0.0f, (rmj_f32)(p0 / side) * 4.0f + 2.0f);
+            links[li].end_pos   = rmj_v3((rmj_f32)(p1 % side) * 4.0f + 2.0f, 0.0f, (rmj_f32)(p1 / side) * 4.0f + 2.0f);
+            links[li].radius = 0.5f;
+            links[li].cost = 0.1f + lcg_f01(&rng) * 12.0f;
+            links[li].area_flags = 1U;
+            links[li].user_tag = li + 1U;
+            links[li].bidirectional = (lcg_next(&rng) & 1U) != 0U;
+        }
+        rmj_navmesh_desc nd = RMJ_DESC_INIT(rmj_navmesh_desc);
+        nd.vertices = verts; nd.vertex_count = vc;
+        nd.polys = polys; nd.poly_count = pc;
+        nd.links = links; nd.link_count = 6U;
+        rmj_navmesh* nav = NULL;
+        CHECK_OK(rmj_navmesh_create(&nd, &nav));
+
+        for (rmj_u32 q = 0U; q < 5U; ++q) {
+            rmj_u32 sp = lcg_next(&rng) % pc;
+            rmj_u32 ep = lcg_next(&rng) % pc;
+            rmj_vec3 s_pos = rmj_v3((rmj_f32)(sp % side) * 4.0f + 2.0f, 0.0f, (rmj_f32)(sp / side) * 4.0f + 2.0f);
+            rmj_vec3 e_pos = rmj_v3((rmj_f32)(ep % side) * 4.0f + 2.0f, 0.0f, (rmj_f32)(ep / side) * 4.0f + 2.0f);
+            rmj_f32 astar_cost = -1.0f;
+            rmj_u32 wcnt = 0U;
+            rmj_result r = rmj_navmesh_find_path(nav, s_pos, e_pos, NULL, NULL, 0U, &wcnt, &astar_cost);
+            CHECK_OK(r);
+            rmj_f32 dijk = ref_dijkstra_grid(side, costs, links, 6U, sp, ep);
+            CHECK(fabsf(astar_cost - dijk) < 1e-2f);
+        }
+        rmj_navmesh_destroy(nav);
+    }
+
+    /* 2. Large 24x24 (576-poly) graph with repeated relaxations & out-of-bounds coord rejection */
+    const rmj_u32 lside = 24U;
+    const rmj_u32 lvc = (lside + 1U) * (lside + 1U);
+    const rmj_u32 lpc = lside * lside;
+    const rmj_allocator* a = rmj_memory_default_allocator();
+    rmj_vec3* lv = (rmj_vec3*)rmj_alloc_aligned(a, sizeof(rmj_vec3) * lvc, _Alignof(rmj_vec3), RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
+    rmj_u32* lidx = (rmj_u32*)rmj_alloc_aligned(a, sizeof(rmj_u32) * lpc * 4U, _Alignof(rmj_u32), RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
+    rmj_nav_poly_desc* lp = (rmj_nav_poly_desc*)rmj_alloc_aligned(a, sizeof(rmj_nav_poly_desc) * lpc, _Alignof(rmj_nav_poly_desc), RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
+    CHECK(lv && lidx && lp);
+    if (lv && lidx && lp) {
+        for (rmj_u32 z = 0U; z <= lside; ++z) {
+            for (rmj_u32 x = 0U; x <= lside; ++x) {
+                lv[z * (lside + 1U) + x] = rmj_v3((rmj_f32)x * 4.0f, 0.0f, (rmj_f32)z * 4.0f);
+            }
+        }
+        for (rmj_u32 z = 0U; z < lside; ++z) {
+            for (rmj_u32 x = 0U; x < lside; ++x) {
+                rmj_u32 pi = z * lside + x;
+                rmj_u32* q = &lidx[pi * 4U];
+                q[0] = z * (lside + 1U) + x;
+                q[1] = z * (lside + 1U) + x + 1U;
+                q[2] = (z + 1U) * (lside + 1U) + x + 1U;
+                q[3] = (z + 1U) * (lside + 1U) + x;
+                lp[pi] = (rmj_nav_poly_desc){ q, 4U, 1U, 0.2f + lcg_f01(&rng) * 20.0f };
+            }
+        }
+        rmj_navmesh_desc lnd = RMJ_DESC_INIT(rmj_navmesh_desc);
+        lnd.vertices = lv; lnd.vertex_count = lvc; lnd.polys = lp; lnd.poly_count = lpc;
+        rmj_navmesh* lnav = NULL;
+        CHECK_OK(rmj_navmesh_create(&lnd, &lnav));
+        rmj_nav_waypoint lwps[64];
+        rmj_u32 lc = 0U;
+        rmj_f32 lcost = 0.0f;
+        rmj_result lr = rmj_navmesh_find_path(lnav, rmj_v3(2, 0, 2), rmj_v3(94, 0, 94), NULL, lwps, 64, &lc, &lcost);
+        CHECK(rmj_result_is_ok(lr) || lr == RMJ_ERR_CAPACITY);
+        CHECK(lcost > 0.0f);
+        /* Reject absurd finite coordinates safely */
+        CHECK(rmj_navmesh_find_path(lnav, rmj_v3(RMJ_NAV_MAX_WORLD_COORD * 2.0f, 0, 0), rmj_v3(2, 0, 2),
+                                    NULL, lwps, 64, &lc, NULL) == RMJ_ERR_INVALID_ARG);
+        rmj_nav_ray_hit rh;
+        CHECK(rmj_navmesh_raycast(lnav, rmj_v3(0, 0, RMJ_NAV_MAX_WORLD_COORD * 2.0f), rmj_v3(2, 0, 2),
+                                  NULL, &rh) == RMJ_ERR_INVALID_ARG);
+        rmj_navmesh_destroy(lnav);
+    }
+    if (lv)   rmj_free_aligned(a, lv,   sizeof(rmj_vec3) * lvc, RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
+    if (lidx) rmj_free_aligned(a, lidx, sizeof(rmj_u32) * lpc * 4U, RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
+    if (lp)   rmj_free_aligned(a, lp,   sizeof(rmj_nav_poly_desc) * lpc, RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
+}
+
+static bool bt_always_true(void* ud, rmj_ai_blackboard* bb, rmj_u32 tag) {
+    (void)ud; (void)bb; (void)tag; return true;
+}
+
+static void test_p2_bt_hardening(void) {
+    /* 1. Reject shared-node DAG (multi-parent) */
+    rmj_ai_bt_node_desc dag[3] = {
+        { RMJ_AI_BT_SEQUENCE,  { 1, 2 }, 2, 0, 0, 0, 0 },
+        { RMJ_AI_BT_INVERTER,  { 2 },    1, 0, 0, 0, 0 },
+        { RMJ_AI_BT_CONDITION, { 0 },    0, 1, 0, 0, 0 } /* Shared by node 0 and node 1 */
+    };
+    rmj_ai_bt_desc dd = RMJ_DESC_INIT(rmj_ai_bt_desc);
+    dd.nodes = dag; dd.node_count = 3U; dd.root_index = 0U;
+    rmj_ai_bt_tree* t = NULL;
+    CHECK(rmj_ai_bt_create(&dd, &t) == RMJ_ERR_INVALID_ARG);
+
+    /* 2. Depth == RMJ_AI_BT_MAX_DEPTH succeeds (iterative tick!); depth == MAX+1 fails */
+    rmj_ai_bt_node_desc deep[RMJ_AI_BT_MAX_DEPTH + 1U];
+    for (rmj_u32 i = 0U; i < RMJ_AI_BT_MAX_DEPTH - 1U; ++i) {
+        deep[i] = (rmj_ai_bt_node_desc){ RMJ_AI_BT_SUCCEEDER, { i + 1U }, 1U, 0U, 0U, 0U, 0U };
+    }
+    deep[RMJ_AI_BT_MAX_DEPTH - 1U] = (rmj_ai_bt_node_desc){ RMJ_AI_BT_CONDITION, { 0 }, 0U, 1U, 0U, 0U, 0U };
+    rmj_ai_bt_desc dp_ok = RMJ_DESC_INIT(rmj_ai_bt_desc);
+    dp_ok.nodes = deep; dp_ok.node_count = RMJ_AI_BT_MAX_DEPTH; dp_ok.root_index = 0U;
+    CHECK_OK(rmj_ai_bt_create(&dp_ok, &t));
+
+    /* 3. Tree destroyed BEFORE instance: atomic ref-counting keeps tree alive cleanly! */
+    rmj_ai_bt_instance* inst = NULL;
+    CHECK_OK(rmj_ai_bt_instance_create(t, NULL, &inst));
+    rmj_ai_bt_destroy(t); /* Caller drops handle while inst is still alive */
+    t = NULL;
+    rmj_ai_bt_callbacks cbs = { bt_always_true, NULL, NULL };
+    rmj_ai_bt_status st = RMJ_AI_BT_FAILURE;
+    CHECK_OK(rmj_ai_bt_tick(inst, NULL, &cbs, 0.016f, &st));
+    CHECK(st == RMJ_AI_BT_SUCCESS);
+    rmj_ai_bt_instance_destroy(inst);
+
+    /* Depth MAX + 1 rejected */
+    deep[RMJ_AI_BT_MAX_DEPTH - 1U] = (rmj_ai_bt_node_desc){ RMJ_AI_BT_SUCCEEDER, { RMJ_AI_BT_MAX_DEPTH }, 1U, 0U, 0U, 0U, 0U };
+    deep[RMJ_AI_BT_MAX_DEPTH]      = (rmj_ai_bt_node_desc){ RMJ_AI_BT_CONDITION, { 0 }, 0U, 1U, 0U, 0U, 0U };
+    rmj_ai_bt_desc dp_bad = RMJ_DESC_INIT(rmj_ai_bt_desc);
+    dp_bad.nodes = deep; dp_bad.node_count = RMJ_AI_BT_MAX_DEPTH + 1U; dp_bad.root_index = 0U;
+    CHECK(rmj_ai_bt_create(&dp_bad, &t) == RMJ_ERR_INVALID_ARG);
+}
+
+typedef struct reent_ctx {
+    rmj_crowd*        crowd;
+    rmj_crowd_agent_h self;
+    bool              checked;
+    rmj_result        add_r, rem_r, clr_r, lod_r, upd_r;
+} reent_ctx;
+
+static void reent_cb(void* ud, rmj_crowd_agent_h agent, rmj_ai_lod lod, rmj_f32 dt) {
+    (void)agent; (void)lod; (void)dt;
+    reent_ctx* rc = (reent_ctx*)ud;
+    if (rc->checked) return;
+    rc->checked = true;
+    rmj_crowd_agent_desc ad = { 0 };
+    rmj_crowd_agent_h tmp = RMJ_CROWD_AGENT_INVALID;
+    rc->add_r = rmj_crowd_agent_add(rc->crowd, &ad, &tmp);
+    rc->rem_r = rmj_crowd_agent_remove(rc->crowd, rc->self);
+    rc->clr_r = rmj_crowd_agent_clear_goal(rc->crowd, rc->self);
+    rc->lod_r = rmj_crowd_agent_set_lod_override(rc->crowd, rc->self, RMJ_AI_LOD_MACRO, true);
+    rc->upd_r = rmj_crowd_update(rc->crowd, NULL, 0U, 0.016f);
+}
+
+typedef struct jobs_bridge_ctx {
+    rmj_job_system* js;
+} jobs_bridge_ctx;
+
+typedef struct jobs_range_ctx {
+    rmj_crowd_range_fn fn;
+    void*              ud;
+} jobs_range_ctx;
+
+static void test_range_tramp(rmj_u32 s, rmj_u32 e, void* ud, rmj_u32 wi) {
+    jobs_range_ctx* c = (jobs_range_ctx*)ud;
+    c->fn(s, e, c->ud, wi);
+}
+
+static rmj_result test_jobs_par_for(void* ctx, rmj_u32 count, rmj_u32 batch_size,
+                                    rmj_crowd_range_fn fn, void* ud) {
+    jobs_bridge_ctx* jc = (jobs_bridge_ctx*)ctx;
+    rmj_job_fence fence = RMJ_JOB_FENCE_INVALID;
+    rmj_result r = rmj_job_fence_create(jc->js, &fence);
+    if (!rmj_result_is_ok(r)) return r;
+    jobs_range_ctx rc = { fn, ud };
+    r = rmj_job_dispatch_range(jc->js, count, batch_size, test_range_tramp, &rc,
+                               RMJ_JOB_FENCE_INVALID, fence, false);
+    if (rmj_result_is_ok(r)) r = rmj_job_wait(jc->js, fence);
+    (void)rmj_job_fence_release(jc->js, fence);
+    return r;
+}
+
+static void test_crowd_hardening_and_parallel_determinism(void) {
+    /* 1. Re-entrancy guard & coord bounds */
+    reent_ctx rc = { 0 };
+    rmj_crowd_desc rd = RMJ_DESC_INIT(rmj_crowd_desc);
+    rd.max_agents = 8U; rd.max_avoid_neighbors = 32U;
+    rd.decision_fn = reent_cb; rd.decision_user_data = &rc;
+    CHECK_OK(rmj_crowd_create(&rd, &rc.crowd));
+    rmj_crowd_agent_desc bad_ad = { 0 };
+    bad_ad.position = rmj_v3(RMJ_NAV_MAX_WORLD_COORD * 2.0f, 0, 0);
+    rmj_crowd_agent_h h = RMJ_CROWD_AGENT_INVALID;
+    CHECK(rmj_crowd_agent_add(rc.crowd, &bad_ad, &h) == RMJ_ERR_INVALID_ARG);
+    rmj_crowd_agent_desc ad = { 0 };
+    CHECK_OK(rmj_crowd_agent_add(rc.crowd, &ad, &rc.self));
+    CHECK_OK(rmj_crowd_update(rc.crowd, NULL, 0U, 0.05f));
+    CHECK(rc.checked);
+    CHECK(rc.add_r == RMJ_ERR_INVALID_STATE && rc.rem_r == RMJ_ERR_INVALID_STATE &&
+          rc.clr_r == RMJ_ERR_INVALID_STATE && rc.lod_r == RMJ_ERR_INVALID_STATE &&
+          rc.upd_r == RMJ_ERR_INVALID_STATE);
+    rmj_crowd_destroy(rc.crowd);
+
+    /* 2. Thin-wall parallel corridor overlap safety: Corridor A z=[0..2], Corridor B z=[2.1..4.1] */
+    rmj_vec3 pv[] = {
+        { 0, 0, 0 }, { 10, 0, 0 }, { 10, 0, 2.0f }, { 0, 0, 2.0f },
+        { 0, 0, 2.1f }, { 10, 0, 2.1f }, { 10, 0, 4.1f }, { 0, 0, 4.1f }
+    };
+    rmj_u32 pi0[] = { 0, 1, 2, 3 }, pi1[] = { 4, 5, 6, 7 };
+    rmj_nav_poly_desc pp[] = { { pi0, 4, 1U, 1.0f }, { pi1, 4, 1U, 1.0f } };
+    rmj_navmesh_desc pnd = RMJ_DESC_INIT(rmj_navmesh_desc);
+    pnd.vertices = pv; pnd.vertex_count = 8; pnd.polys = pp; pnd.poly_count = 2;
+    rmj_navmesh* pnav = NULL;
+    CHECK_OK(rmj_navmesh_create(&pnd, &pnav));
+    rmj_crowd_desc wcd = RMJ_DESC_INIT(rmj_crowd_desc);
+    wcd.navmesh = pnav; wcd.max_agents = 8U;
+    rmj_crowd* wc = NULL;
+    CHECK_OK(rmj_crowd_create(&wcd, &wc));
+    rmj_crowd_agent_h wa[8];
+    for (rmj_u32 i = 0U; i < 8U; ++i) {
+        rmj_crowd_agent_desc wad = { 0 };
+        wad.position = rmj_v3(5.0f, 0.0f, 1.0f + (rmj_f32)(i % 2U) * 0.05f);
+        wad.radius = 0.45f; wad.max_speed = 2.0f;
+        CHECK_OK(rmj_crowd_agent_add(wc, &wad, &wa[i]));
+    }
+    for (int step = 0; step < 30; ++step) CHECK_OK(rmj_crowd_update(wc, NULL, 0U, 1.0f / 30.0f));
+    for (rmj_u32 i = 0U; i < 8U; ++i) {
+        rmj_crowd_agent_state s;
+        CHECK_OK(rmj_crowd_agent_get_state(wc, wa[i], &s));
+        CHECK(s.position.z <= 2.01f && s.position.z >= -0.01f); /* Never crosses thin wall into Corridor B! */
+    }
+    rmj_crowd_destroy(wc);
+    rmj_navmesh_destroy(pnav);
+
+    /* 3. Multi-threaded bit-exact determinism: 256 agents, single-thread vs 4-worker rmj_job_system */
+    rmj_vec3 ov[] = { { -40, 0, -40 }, { 40, 0, -40 }, { 40, 0, 40 }, { -40, 0, 40 } };
+    rmj_u32 oi[] = { 0, 1, 2, 3 };
+    rmj_nav_poly_desc op = { oi, 4, 1U, 1.0f };
+    rmj_navmesh_desc ond = RMJ_DESC_INIT(rmj_navmesh_desc);
+    ond.vertices = ov; ond.vertex_count = 4; ond.polys = &op; ond.poly_count = 1;
+    rmj_navmesh* onav = NULL;
+    CHECK_OK(rmj_navmesh_create(&ond, &onav));
+
+    rmj_crowd_desc mcd = RMJ_DESC_INIT(rmj_crowd_desc);
+    mcd.navmesh = onav; mcd.max_agents = 256U; mcd.max_avoid_neighbors = 24U; mcd.spatial_cell_size = 4.0f;
+    rmj_crowd *c_st = NULL, *c_mt = NULL;
+    CHECK_OK(rmj_crowd_create(&mcd, &c_st));
+    CHECK_OK(rmj_crowd_create(&mcd, &c_mt));
+
+    rmj_crowd_agent_h h_st[256], h_mt[256];
+    for (rmj_u32 i = 0U; i < 256U; ++i) {
+        rmj_u32 gx = i % 16U, gz = i / 16U;
+        rmj_crowd_agent_desc mad = { 0 };
+        mad.position = rmj_v3(-22.0f + (rmj_f32)gx * 2.8f, 0.0f, -22.0f + (rmj_f32)gz * 2.8f);
+        mad.radius = 0.4f; mad.max_speed = 3.5f; mad.neighbor_dist = 6.0f;
+        CHECK_OK(rmj_crowd_agent_add(c_st, &mad, &h_st[i]));
+        CHECK_OK(rmj_crowd_agent_add(c_mt, &mad, &h_mt[i]));
+        rmj_vec3 goal = rmj_v3(-mad.position.x, 0.0f, -mad.position.z);
+        CHECK_OK(rmj_crowd_agent_set_goal(c_st, h_st[i], goal));
+        CHECK_OK(rmj_crowd_agent_set_goal(c_mt, h_mt[i], goal));
+    }
+
+    rmj_job_system* js = NULL;
+    rmj_job_system_desc jsd = RMJ_DESC_INIT(rmj_job_system_desc);
+    jsd.worker_count = 3U; /* + main thread = 4 active threads */
+    CHECK_OK(rmj_job_system_create(&jsd, &js));
+    jobs_bridge_ctx jbc = { js };
+
+    for (int step = 0; step < 30; ++step) {
+        CHECK_OK(rmj_crowd_update(c_st, NULL, 0U, 1.0f / 30.0f));
+        CHECK_OK(rmj_crowd_update_parallel(c_mt, NULL, 0U, 1.0f / 30.0f, test_jobs_par_for, &jbc, 32U));
+    }
+
+    for (rmj_u32 i = 0U; i < 256U; ++i) {
+        rmj_crowd_agent_state s1, s2;
+        CHECK_OK(rmj_crowd_agent_get_state(c_st, h_st[i], &s1));
+        CHECK_OK(rmj_crowd_agent_get_state(c_mt, h_mt[i], &s2));
+        /* Bit-exact deterministic parity across single-threaded vs 4-worker parallel Jacobi */
+        CHECK(s1.position.x == s2.position.x && s1.position.y == s2.position.y && s1.position.z == s2.position.z);
+        CHECK(s1.velocity.x == s2.velocity.x && s1.velocity.z == s2.velocity.z);
+    }
+
+    rmj_job_system_destroy(js);
+    rmj_crowd_destroy(c_st);
+    rmj_crowd_destroy(c_mt);
+    rmj_navmesh_destroy(onav);
+}
+
 int main(void) {
     if (!rmj_result_is_ok(rmj_memory_init())) return 1;
     rmj_log_set_level(RMJ_LOG_WARN);
@@ -765,6 +1137,9 @@ int main(void) {
     test_ai_core();
     test_crowd_avoidance_and_lod();
     test_ai_deep_edge_cases();
+    test_p1_indexed_heap_dijkstra_parity();
+    test_p2_bt_hardening();
+    test_crowd_hardening_and_parallel_determinism();
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_u64 val_errs = rmj_memory_validation_errors();
@@ -776,6 +1151,6 @@ int main(void) {
         fprintf(stderr, "ai.unit FAILED (%d failures)\n", g_failures);
         return 1;
     }
-    printf("ai.unit PASSED (navmesh/A*/funnel/obstacles/links/raycast/BB/perception/BT/utility/crowd/LOD, 0 leaks)\n");
+    printf("ai.unit PASSED (P1 heap/Dijkstra, P2 BT iter/refcnt, crowd MT determinism/wall-safety, 0 leaks)\n");
     return 0;
 }

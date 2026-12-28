@@ -19,13 +19,17 @@ extern "C" {
  *  - Supports convex polygons (3..16 verts), automatic shared-edge adjacency,
  *    area capability bitmasks & traversal costs, off-mesh links (one-way or
  *    bidirectional), and live toggleable dynamic obstacle boxes/cylinders.
- *  - Exact A* polygon+link search with binary min-heap + funnel string-pulling.
+ *  - Expected O(P*V) edge-midpoint spatial-hash adjacency, XZ polygon grid lookup,
+ *    per-polygon off-mesh link CSR lists, and indexed binary min-heap A*
+ *    (strictly bounded to poly_count, decrease-key updates, deterministic ties)
+ *    with funnel string-pulling.
  *  - Generation-checked obstacle handles; zero bare heap allocations.
  */
 
 #define RMJ_NAVMESH_MAX_POLY_VERTS 16U
 #define RMJ_NAV_NO_POLY            UINT32_MAX
 #define RMJ_NAV_AREA_ALL           0xFFFFFFFFU
+#define RMJ_NAV_MAX_WORLD_COORD    1000000.0f
 
 typedef struct rmj_navmesh rmj_navmesh;
 typedef struct rmj_nav_obstacle_h { rmj_handle handle; } rmj_nav_obstacle_h;

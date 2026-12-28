@@ -10,6 +10,9 @@ typedef struct crowd_agent_slot {
     rmj_vec3             pos;
     rmj_vec3             vel;
     rmj_vec3             next_vel;
+    rmj_vec3             overlap_disp;
+    bool                 had_overlap;
+    rmj_u64              last_neighbor_checks;
     rmj_vec3             goal_pos;
     bool                 has_goal;
     bool                 at_goal;
@@ -46,10 +49,12 @@ struct rmj_crowd {
     const rmj_navmesh*    navmesh;
     rmj_u32               max_agents;
     rmj_u32               max_wp;
+    rmj_u32               max_avoid_neighbors;
     rmj_f32               cell_size;
     rmj_crowd_lod_config  lod;
     rmj_crowd_decision_fn decision_fn;
     void*                 decision_user_data;
+    bool                  in_update;
     rmj_handle_pool       handles;
     crowd_agent_slot*     agents;
     rmj_nav_waypoint*     wp_pool;     /* max_agents * max_wp contiguous storage */
@@ -60,6 +65,13 @@ struct rmj_crowd {
 
 static bool crowd_v3_finite(rmj_vec3 v) {
     return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
+}
+
+static bool crowd_v3_safe(rmj_vec3 v) {
+    return crowd_v3_finite(v) &&
+           fabsf(v.x) <= RMJ_NAV_MAX_WORLD_COORD &&
+           fabsf(v.y) <= RMJ_NAV_MAX_WORLD_COORD &&
+           fabsf(v.z) <= RMJ_NAV_MAX_WORLD_COORD;
 }
 
 static rmj_u32 crowd_next_pow2(rmj_u32 x) {
@@ -74,7 +86,10 @@ static rmj_u32 hash_cell(rmj_i32 cx, rmj_i32 cz, rmj_u32 mask) {
 }
 
 static rmj_i32 floor_cell(rmj_f32 x, rmj_f32 cell_size) {
-    return (rmj_i32)floorf(x / cell_size);
+    rmj_f64 q = floor((rmj_f64)x / (rmj_f64)cell_size);
+    if (q < -2147483600.0) return -2147483600;
+    if (q >  2147483600.0) return  2147483600;
+    return (rmj_i32)q;
 }
 
 static rmj_vec3 xz_clamp_len(rmj_vec3 v, rmj_f32 max_len) {
@@ -124,8 +139,14 @@ rmj_result rmj_crowd_create(const rmj_crowd_desc* desc, rmj_crowd** out_crowd) {
     }
     rmj_u32 max_a = desc->max_agents ? desc->max_agents : 256U;
     rmj_u32 max_w = desc->max_path_waypoints ? desc->max_path_waypoints : 32U;
+    rmj_u32 max_nb = desc->max_avoid_neighbors ? desc->max_avoid_neighbors : 16U;
+    if (max_nb < 4U) max_nb = 4U;
+    if (max_nb > RMJ_CROWD_MAX_AVOID_NEIGHBORS) max_nb = RMJ_CROWD_MAX_AVOID_NEIGHBORS;
     if (max_a > (1U << 20U) || max_w > 1024U) return RMJ_ERR_CAPACITY;
     rmj_u32 hcap = crowd_next_pow2(max_a * 2U);
+
+    rmj_f32 cell_sz = (desc->spatial_cell_size > 0.0f) ? desc->spatial_cell_size : 4.0f;
+    if (cell_sz < 0.1f) return RMJ_ERR_INVALID_ARG;
 
     rmj_crowd_lod_config lc = desc->lod;
     if (!isfinite(lc.dist_reduced) || lc.dist_reduced < 0.0f ||
@@ -163,7 +184,8 @@ rmj_result rmj_crowd_create(const rmj_crowd_desc* desc, rmj_crowd** out_crowd) {
     c->navmesh = desc->navmesh;
     c->max_agents = max_a;
     c->max_wp = max_w;
-    c->cell_size = (desc->spatial_cell_size > 0.0f) ? desc->spatial_cell_size : 4.0f;
+    c->max_avoid_neighbors = max_nb;
+    c->cell_size = cell_sz;
     c->lod = lc;
     c->decision_fn = desc->decision_fn;
     c->decision_user_data = desc->decision_user_data;
@@ -193,7 +215,8 @@ rmj_result rmj_crowd_create(const rmj_crowd_desc* desc, rmj_crowd** out_crowd) {
 }
 
 rmj_result rmj_crowd_agent_add(rmj_crowd* crowd, const rmj_crowd_agent_desc* desc, rmj_crowd_agent_h* out_agent) {
-    if (!crowd || !desc || !out_agent || !crowd_v3_finite(desc->position)) return RMJ_ERR_INVALID_ARG;
+    if (!crowd || !desc || !out_agent || !crowd_v3_safe(desc->position)) return RMJ_ERR_INVALID_ARG;
+    if (crowd->in_update) return RMJ_ERR_INVALID_STATE;
     if (!isfinite(desc->radius) || desc->radius < 0.0f ||
         !isfinite(desc->max_speed) || desc->max_speed < 0.0f ||
         !isfinite(desc->max_accel) || desc->max_accel < 0.0f ||
@@ -243,6 +266,8 @@ static rmj_result get_agent_mut(rmj_crowd* c, rmj_crowd_agent_h h, crowd_agent_s
 }
 
 rmj_result rmj_crowd_agent_remove(rmj_crowd* crowd, rmj_crowd_agent_h agent) {
+    if (!crowd) return RMJ_ERR_INVALID_ARG;
+    if (crowd->in_update) return RMJ_ERR_INVALID_STATE;
     crowd_agent_slot* s = NULL;
     rmj_result r = get_agent_mut(crowd, agent, &s);
     if (!rmj_result_is_ok(r)) return r;
@@ -250,13 +275,9 @@ rmj_result rmj_crowd_agent_remove(rmj_crowd* crowd, rmj_crowd_agent_h agent) {
     return rmj_handle_pool_free(&crowd->handles, agent.handle);
 }
 
-rmj_result rmj_crowd_agent_set_goal(rmj_crowd* crowd, rmj_crowd_agent_h agent, rmj_vec3 goal_pos) {
-    if (!crowd_v3_finite(goal_pos)) return RMJ_ERR_INVALID_ARG;
-    crowd_agent_slot* s = NULL;
-    rmj_result r = get_agent_mut(crowd, agent, &s);
-    if (!rmj_result_is_ok(r)) return r;
-
-    rmj_nav_waypoint* wps = agent_wps(crowd, agent.handle.index);
+static rmj_result set_agent_goal_internal(rmj_crowd* crowd, rmj_u32 idx, rmj_vec3 goal_pos) {
+    crowd_agent_slot* s = &crowd->agents[idx];
+    rmj_nav_waypoint* wps = agent_wps(crowd, idx);
     s->wp_count = 0U;
     s->wp_index = 0U;
     s->path_truncated = false;
@@ -272,7 +293,6 @@ rmj_result rmj_crowd_agent_set_goal(rmj_crowd* crowd, rmj_crowd_agent_h agent, r
         }
         if (count == 0U) return RMJ_ERR_NOT_FOUND;
         s->wp_count = count;
-        /* Skip start waypoint if agent already stands on it */
         s->wp_index = (count > 1U && !wps[0].is_offmesh_start &&
                        xz_len(rmj_v3_sub(wps[0].pos, s->pos)) < s->radius * 0.5f) ? 1U : 0U;
         s->goal_pos = (pr == RMJ_OK) ? wps[count - 1U].pos : goal_pos;
@@ -287,7 +307,17 @@ rmj_result rmj_crowd_agent_set_goal(rmj_crowd* crowd, rmj_crowd_agent_h agent, r
     return RMJ_OK;
 }
 
+rmj_result rmj_crowd_agent_set_goal(rmj_crowd* crowd, rmj_crowd_agent_h agent, rmj_vec3 goal_pos) {
+    if (!crowd_v3_safe(goal_pos)) return RMJ_ERR_INVALID_ARG;
+    crowd_agent_slot* s = NULL;
+    rmj_result r = get_agent_mut(crowd, agent, &s);
+    if (!rmj_result_is_ok(r)) return r;
+    return set_agent_goal_internal(crowd, agent.handle.index, goal_pos);
+}
+
 rmj_result rmj_crowd_agent_clear_goal(rmj_crowd* crowd, rmj_crowd_agent_h agent) {
+    if (!crowd) return RMJ_ERR_INVALID_ARG;
+    if (crowd->in_update) return RMJ_ERR_INVALID_STATE;
     crowd_agent_slot* s = NULL;
     rmj_result r = get_agent_mut(crowd, agent, &s);
     if (!rmj_result_is_ok(r)) return r;
@@ -312,7 +342,8 @@ rmj_result rmj_crowd_agent_set_traffic_yield(rmj_crowd* crowd, rmj_crowd_agent_h
 
 rmj_result rmj_crowd_agent_set_lod_override(rmj_crowd* crowd, rmj_crowd_agent_h agent,
                                             rmj_ai_lod lod, bool lock) {
-    if ((rmj_u32)lod >= RMJ_AI_LOD_COUNT) return RMJ_ERR_INVALID_ARG;
+    if (!crowd || (rmj_u32)lod >= RMJ_AI_LOD_COUNT) return RMJ_ERR_INVALID_ARG;
+    if (crowd->in_update) return RMJ_ERR_INVALID_STATE;
     crowd_agent_slot* s = NULL;
     rmj_result r = get_agent_mut(crowd, agent, &s);
     if (!rmj_result_is_ok(r)) return r;
@@ -351,14 +382,12 @@ static rmj_ai_lod eval_lod_with_hysteresis(const rmj_crowd_lod_config* cfg,
                                            rmj_ai_lod cur, rmj_f32 min_dist) {
     rmj_f32 h = cfg->hysteresis;
     rmj_ai_lod next = cur;
-    /* Promote away from anchors (upgrade distance thresholds) */
     while (next < RMJ_AI_LOD_DORMANT) {
         rmj_f32 thr = (next == RMJ_AI_LOD_FULL) ? cfg->dist_reduced :
                       (next == RMJ_AI_LOD_REDUCED) ? cfg->dist_macro : cfg->dist_dormant;
         if (min_dist > thr) next = (rmj_ai_lod)((rmj_u32)next + 1U);
         else break;
     }
-    /* Demote closer to anchors (requires hysteresis margin inside threshold) */
     while (next > RMJ_AI_LOD_FULL) {
         rmj_f32 thr = (next == RMJ_AI_LOD_DORMANT) ? cfg->dist_dormant :
                       (next == RMJ_AI_LOD_MACRO) ? cfg->dist_macro : cfg->dist_reduced;
@@ -417,7 +446,7 @@ static rmj_f32 time_to_collision_xz(rmj_vec3 rel_pos, rmj_vec3 rel_vel, rmj_f32 
     if (c <= 0.0f) return 0.0f;
     if (a < 1e-6f) return FLT_MAX;
     rmj_f32 b = rel_pos.x * rel_vel.x + rel_pos.z * rel_vel.z;
-    if (b >= 0.0f) return FLT_MAX; /* Moving apart */
+    if (b >= 0.0f) return FLT_MAX;
     rmj_f32 disc = b * b - a * c;
     if (disc < 0.0f) return FLT_MAX;
     rmj_f32 t = (-b - sqrtf(disc)) / a;
@@ -425,7 +454,8 @@ static rmj_f32 time_to_collision_xz(rmj_vec3 rel_pos, rmj_vec3 rel_vel, rmj_f32 
     return t;
 }
 
-static rmj_vec3 compute_avoidance_vel(rmj_crowd* c, rmj_u32 idx, rmj_vec3 v_pref, bool full_vo, rmj_u64* io_checks) {
+static rmj_vec3 compute_avoidance_vel(const rmj_crowd* c, rmj_u32 idx, rmj_vec3 v_pref,
+                                      bool full_vo, rmj_u64* out_checks) {
     const crowd_agent_slot* s = &c->agents[idx];
     rmj_f32 q_rad = s->neighbor_dist;
     rmj_i32 cx0 = floor_cell(s->pos.x - q_rad, c->cell_size);
@@ -433,11 +463,12 @@ static rmj_vec3 compute_avoidance_vel(rmj_crowd* c, rmj_u32 idx, rmj_vec3 v_pref
     rmj_i32 cz0 = floor_cell(s->pos.z - q_rad, c->cell_size);
     rmj_i32 cz1 = floor_cell(s->pos.z + q_rad, c->cell_size);
     rmj_u32 mask = c->hash_cap - 1U;
+    rmj_u32 max_nb = c->max_avoid_neighbors;
 
-    /* Collect up to 16 nearest relevant neighbors for fast deterministic VO sampling */
-    rmj_u32 nbs[16];
-    rmj_f32 nb_d2[16];
+    rmj_u32 nbs[RMJ_CROWD_MAX_AVOID_NEIGHBORS];
+    rmj_f32 nb_d2[RMJ_CROWD_MAX_AVOID_NEIGHBORS];
     rmj_u32 nb_cnt = 0U;
+    rmj_u64 checks = 0U;
     rmj_vec3 sep_force = rmj_v3(0.0f, 0.0f, 0.0f);
     rmj_f32 q_rad2 = q_rad * q_rad;
 
@@ -452,7 +483,7 @@ static rmj_vec3 compute_avoidance_vel(rmj_crowd* c, rmj_u32 idx, rmj_vec3 v_pref
                 rmj_f32 dz = s->pos.z - nb->pos.z;
                 rmj_f32 d2 = dx * dx + dz * dz;
                 if (d2 > q_rad2) continue;
-                (*io_checks)++;
+                checks++;
 
                 rmj_f32 sum_r = s->radius + nb->radius;
                 rmj_f32 sep_r = sum_r + 0.35f;
@@ -462,7 +493,6 @@ static rmj_vec3 compute_avoidance_vel(rmj_crowd* c, rmj_u32 idx, rmj_vec3 v_pref
                     if (d > 1e-4f) {
                         nx = dx / d; nz = dz / d;
                     } else {
-                        /* Deterministic tie-breaker for exact overlap */
                         rmj_f32 ang = (rmj_f32)((idx * 131U + ni * 17U) & 255U) * (RMJ_TAU / 256.0f);
                         nx = cosf(ang); nz = sinf(ang);
                     }
@@ -472,26 +502,30 @@ static rmj_vec3 compute_avoidance_vel(rmj_crowd* c, rmj_u32 idx, rmj_vec3 v_pref
                 }
 
                 if (full_vo) {
-                    if (nb_cnt < 16U) {
+                    if (nb_cnt < max_nb) {
                         nbs[nb_cnt] = ni; nb_d2[nb_cnt] = d2; nb_cnt++;
                     } else {
                         rmj_u32 worst = 0U;
-                        for (rmj_u32 k = 1U; k < 16U; ++k) {
-                            if (nb_d2[k] > nb_d2[worst]) worst = k;
+                        for (rmj_u32 k = 1U; k < max_nb; ++k) {
+                            if (nb_d2[k] > nb_d2[worst] || (nb_d2[k] == nb_d2[worst] && nbs[k] > nbs[worst])) {
+                                worst = k;
+                            }
                         }
-                        if (d2 < nb_d2[worst]) { nbs[worst] = ni; nb_d2[worst] = d2; }
+                        if (d2 < nb_d2[worst] || (d2 == nb_d2[worst] && ni < nbs[worst])) {
+                            nbs[worst] = ni; nb_d2[worst] = d2;
+                        }
                     }
                 }
             }
         }
     }
+    *out_checks = checks;
 
     rmj_vec3 desired = xz_clamp_len(rmj_v3_add(v_pref, sep_force), s->max_speed * s->traffic_yield);
     if (!full_vo || nb_cnt == 0U || xz_len(v_pref) < 1e-3f) {
         return desired;
     }
 
-    /* Evaluate candidate velocities (preferred + angled steering rings) via VO time-to-collision */
     rmj_f32 pref_ang = atan2f(v_pref.z, v_pref.x);
     rmj_f32 base_spd = xz_len(v_pref);
     rmj_f32 best_cost = FLT_MAX;
@@ -508,7 +542,6 @@ static rmj_vec3 compute_avoidance_vel(rmj_crowd* c, rmj_u32 idx, rmj_vec3 v_pref
         for (rmj_u32 ai = 0U; ai < n_ang; ++ai) {
             rmj_f32 ang = pref_ang + k_angles[ai];
             rmj_vec3 cand = rmj_v3(cosf(ang) * spd, 0.0f, sinf(ang) * spd);
-            /* Slight bias favoring right-hand passing prevents symmetric head-on deadlock */
             rmj_f32 goal_err = xz_len(rmj_v3_sub(cand, desired));
             rmj_f32 side_bias = (k_angles[ai] > 0.0f) ? 0.0f : 0.02f;
             rmj_f32 min_ttc = FLT_MAX;
@@ -531,78 +564,50 @@ static rmj_vec3 compute_avoidance_vel(rmj_crowd* c, rmj_u32 idx, rmj_vec3 v_pref
     return best_v;
 }
 
-rmj_result rmj_crowd_update(rmj_crowd* crowd, const rmj_crowd_lod_anchor* anchors,
-                            rmj_u32 anchor_count, rmj_f32 dt) {
-    if (!crowd || !isfinite(dt) || dt < 0.0f) return RMJ_ERR_INVALID_ARG;
-    if (anchor_count > 0U && !anchors) return RMJ_ERR_INVALID_ARG;
-    for (rmj_u32 i = 0U; i < anchor_count; ++i) {
-        if (!crowd_v3_finite(anchors[i].position)) return RMJ_ERR_INVALID_ARG;
+typedef struct crowd_task_ctx {
+    rmj_crowd* crowd;
+    rmj_f32    dt;
+} crowd_task_ctx;
+
+static rmj_result run_range(rmj_crowd* crowd, rmj_crowd_parallel_for_fn par_fn, void* par_ctx,
+                            rmj_u32 batch_size, rmj_crowd_range_fn fn, void* task_ctx) {
+    rmj_u32 count = crowd->max_agents;
+    if (count == 0U) return RMJ_OK;
+    if (par_fn) {
+        rmj_u32 bsz = batch_size ? batch_size : 32U;
+        return par_fn(par_ctx, count, bsz, fn, task_ctx);
     }
+    fn(0U, count, task_ctx, 0U);
+    return RMJ_OK;
+}
 
-    memset(&crowd->stats.count_by_lod, 0, sizeof(crowd->stats.count_by_lod));
-    crowd->stats.live_agents = 0U;
-    crowd->stats.neighbor_checks = 0U;
-    crowd->stats.decision_callbacks_invoked = 0U;
-    crowd->stats.offmesh_active_count = 0U;
-
-    /* 1. Update LOD tiers with multi-anchor hysteresis & rebuild O(N) spatial hash */
+static void rebuild_spatial_hash(rmj_crowd* crowd) {
     for (rmj_u32 i = 0U; i < crowd->hash_cap; ++i) crowd->hash_heads[i] = UINT32_MAX;
     rmj_u32 mask = crowd->hash_cap - 1U;
-
     for (rmj_u32 i = 0U; i < crowd->max_agents; ++i) {
         crowd_agent_slot* s = &crowd->agents[i];
-        if (!s->active) continue;
-        crowd->stats.live_agents++;
-
-        if (!s->lod_locked) {
-            if (anchor_count == 0U) {
-                s->lod = RMJ_AI_LOD_FULL;
-            } else {
-                rmj_f32 min_d = FLT_MAX;
-                for (rmj_u32 ai = 0U; ai < anchor_count; ++ai) {
-                    rmj_f32 d = rmj_v3_dist(s->pos, anchors[ai].position);
-                    if (d < min_d) min_d = d;
-                }
-                s->lod = eval_lod_with_hysteresis(&crowd->lod, s->lod, min_d);
-            }
-        }
-        crowd->stats.count_by_lod[s->lod]++;
-        if (s->lod == RMJ_AI_LOD_DORMANT) {
-            s->vel = rmj_v3(0.0f, 0.0f, 0.0f);
-            s->next_vel = rmj_v3(0.0f, 0.0f, 0.0f);
+        if (!s->active || s->offmesh_active || (s->lod != RMJ_AI_LOD_FULL && s->lod != RMJ_AI_LOD_REDUCED)) {
             continue;
         }
-        if (s->offmesh_active) crowd->stats.offmesh_active_count++;
-
-        if (s->lod == RMJ_AI_LOD_FULL || s->lod == RMJ_AI_LOD_REDUCED) {
-            s->cell_x = floor_cell(s->pos.x, crowd->cell_size);
-            s->cell_z = floor_cell(s->pos.z, crowd->cell_size);
-            rmj_u32 bi = hash_cell(s->cell_x, s->cell_z, mask);
-            s->spatial_next = crowd->hash_heads[bi];
-            crowd->hash_heads[bi] = i;
-        }
+        s->cell_x = floor_cell(s->pos.x, crowd->cell_size);
+        s->cell_z = floor_cell(s->pos.z, crowd->cell_size);
+        rmj_u32 bi = hash_cell(s->cell_x, s->cell_z, mask);
+        s->spatial_next = crowd->hash_heads[bi];
+        crowd->hash_heads[bi] = i;
     }
+}
 
-    if (dt == 0.0f) return RMJ_OK;
+/* Phase 2: Read-only neighbor/navmesh steering & MACRO progression (disjoint per agent) */
+static void crowd_steer_range(rmj_u32 start, rmj_u32 end, void* ud, rmj_u32 worker_index) {
+    (void)worker_index;
+    crowd_task_ctx* ctx = (crowd_task_ctx*)ud;
+    rmj_crowd* crowd = ctx->crowd;
+    rmj_f32 dt = ctx->dt;
 
-    /* 2. Compute new velocities symmetrically & invoke LOD-throttled AI decision callbacks */
-    for (rmj_u32 i = 0U; i < crowd->max_agents; ++i) {
+    for (rmj_u32 i = start; i < end; ++i) {
         crowd_agent_slot* s = &crowd->agents[i];
+        s->last_neighbor_checks = 0U;
         if (!s->active || s->lod == RMJ_AI_LOD_DORMANT) continue;
-
-        if (crowd->decision_fn) {
-            if (s->lod == RMJ_AI_LOD_FULL) {
-                crowd->decision_fn(crowd->decision_user_data, s->handle, s->lod, dt);
-                crowd->stats.decision_callbacks_invoked++;
-            } else if (s->lod == RMJ_AI_LOD_REDUCED) {
-                s->decision_accum += dt;
-                if (s->decision_accum >= crowd->lod.reduced_decision_interval) {
-                    crowd->decision_fn(crowd->decision_user_data, s->handle, s->lod, s->decision_accum);
-                    s->decision_accum = 0.0f;
-                    crowd->stats.decision_callbacks_invoked++;
-                }
-            }
-        }
 
         if (s->offmesh_active) {
             s->next_vel = rmj_v3(0.0f, 0.0f, 0.0f);
@@ -610,7 +615,7 @@ rmj_result rmj_crowd_update(rmj_crowd* crowd, const rmj_crowd_lod_anchor* anchor
         }
 
         if (s->has_goal && s->path_truncated && s->wp_index >= s->wp_count && crowd->navmesh) {
-            (void)rmj_crowd_agent_set_goal(crowd, s->handle, s->goal_pos);
+            (void)set_agent_goal_internal(crowd, i, s->goal_pos);
         }
 
         if (s->lod == RMJ_AI_LOD_MACRO) {
@@ -646,7 +651,7 @@ rmj_result rmj_crowd_update(rmj_crowd* crowd, const rmj_crowd_lod_anchor* anchor
                     if (s->wp_index >= s->wp_count) {
                         if (s->path_truncated && crowd->navmesh && macro_replans < 2U) {
                             macro_replans++;
-                            if (!rmj_result_is_ok(rmj_crowd_agent_set_goal(crowd, s->handle, s->goal_pos))) {
+                            if (!rmj_result_is_ok(set_agent_goal_internal(crowd, i, s->goal_pos))) {
                                 s->at_goal = true;
                             }
                         } else {
@@ -669,7 +674,7 @@ rmj_result rmj_crowd_update(rmj_crowd* crowd, const rmj_crowd_lod_anchor* anchor
         rmj_vec3 v_pref = compute_preferred_vel(crowd, i);
         if (s->at_goal && s->path_truncated && crowd->navmesh) {
             s->at_goal = false;
-            if (rmj_result_is_ok(rmj_crowd_agent_set_goal(crowd, s->handle, s->goal_pos))) {
+            if (rmj_result_is_ok(set_agent_goal_internal(crowd, i, s->goal_pos))) {
                 v_pref = compute_preferred_vel(crowd, i);
             } else {
                 s->at_goal = true;
@@ -680,15 +685,22 @@ rmj_result rmj_crowd_update(rmj_crowd* crowd, const rmj_crowd_lod_anchor* anchor
             continue;
         }
         rmj_vec3 target_vel = compute_avoidance_vel(crowd, i, v_pref, s->lod == RMJ_AI_LOD_FULL,
-                                                    &crowd->stats.neighbor_checks);
+                                                    &s->last_neighbor_checks);
         rmj_vec3 dv = rmj_v3_sub(target_vel, s->vel);
         rmj_f32 max_dv = s->max_accel * dt;
         dv = xz_clamp_len(dv, max_dv);
         s->next_vel = xz_clamp_len(rmj_v3_add(s->vel, dv), s->max_speed);
     }
+}
 
-    /* 3. Integrate FULL / REDUCED agents with off-mesh traversal and navmesh clamping */
-    for (rmj_u32 i = 0U; i < crowd->max_agents; ++i) {
+/* Phase 3: Integration + off-mesh + navmesh raycast wall-slide (disjoint per agent) */
+static void crowd_integrate_range(rmj_u32 start, rmj_u32 end, void* ud, rmj_u32 worker_index) {
+    (void)worker_index;
+    crowd_task_ctx* ctx = (crowd_task_ctx*)ud;
+    rmj_crowd* crowd = ctx->crowd;
+    rmj_f32 dt = ctx->dt;
+
+    for (rmj_u32 i = start; i < end; ++i) {
         crowd_agent_slot* s = &crowd->agents[i];
         if (!s->active || s->lod == RMJ_AI_LOD_DORMANT || s->lod == RMJ_AI_LOD_MACRO) continue;
 
@@ -724,83 +736,229 @@ rmj_result rmj_crowd_update(rmj_crowd* crowd, const rmj_crowd_lod_anchor* anchor
             rmj_u32 poly = RMJ_NAV_NO_POLY;
             rmj_vec3 clamped;
             if (rmj_result_is_ok(rmj_navmesh_find_nearest_poly(crowd->navmesh, cand_pos,
-                                                               rmj_v3(s->radius + 1.0f, 3.0f, s->radius + 1.0f),
+                                                               rmj_v3(s->radius + 0.5f, 2.0f, s->radius + 0.5f),
                                                                &s->nav_filter, &poly, &clamped))) {
                 cand_pos = clamped;
             }
         }
         s->pos = cand_pos;
     }
+}
 
-    /* 4. Rebuild spatial hash on post-integration positions & resolve symmetric overlaps (early-exit relaxation) */
-    for (rmj_u32 iter = 0U; iter < 8U; ++iter) {
-        for (rmj_u32 i = 0U; i < crowd->hash_cap; ++i) crowd->hash_heads[i] = UINT32_MAX;
-        for (rmj_u32 i = 0U; i < crowd->max_agents; ++i) {
-            crowd_agent_slot* s = &crowd->agents[i];
-            if (!s->active || s->offmesh_active || (s->lod != RMJ_AI_LOD_FULL && s->lod != RMJ_AI_LOD_REDUCED)) {
-                continue;
-            }
-            s->cell_x = floor_cell(s->pos.x, crowd->cell_size);
-            s->cell_z = floor_cell(s->pos.z, crowd->cell_size);
-            rmj_u32 bi = hash_cell(s->cell_x, s->cell_z, mask);
-            s->spatial_next = crowd->hash_heads[bi];
-            crowd->hash_heads[bi] = i;
+/* Phase 4A: Deterministic Jacobi overlap displacement calculation (read-only neighbor positions) */
+static void crowd_overlap_calc_range(rmj_u32 start, rmj_u32 end, void* ud, rmj_u32 worker_index) {
+    (void)worker_index;
+    crowd_task_ctx* ctx = (crowd_task_ctx*)ud;
+    rmj_crowd* crowd = ctx->crowd;
+    rmj_u32 mask = crowd->hash_cap - 1U;
+
+    for (rmj_u32 i = start; i < end; ++i) {
+        crowd_agent_slot* s = &crowd->agents[i];
+        s->overlap_disp = rmj_v3(0.0f, 0.0f, 0.0f);
+        s->had_overlap = false;
+        if (!s->active || s->offmesh_active || (s->lod != RMJ_AI_LOD_FULL && s->lod != RMJ_AI_LOD_REDUCED)) {
+            continue;
         }
-
-        bool any_overlap = false;
-        for (rmj_u32 i = 0U; i < crowd->max_agents; ++i) {
-            crowd_agent_slot* s = &crowd->agents[i];
-            if (!s->active || s->offmesh_active || (s->lod != RMJ_AI_LOD_FULL && s->lod != RMJ_AI_LOD_REDUCED)) {
-                continue;
-            }
-            rmj_f32 qr = s->radius * 2.5f + 1.0f;
-            rmj_i32 cx0 = floor_cell(s->pos.x - qr, crowd->cell_size);
-            rmj_i32 cx1 = floor_cell(s->pos.x + qr, crowd->cell_size);
-            rmj_i32 cz0 = floor_cell(s->pos.z - qr, crowd->cell_size);
-            rmj_i32 cz1 = floor_cell(s->pos.z + qr, crowd->cell_size);
-            for (rmj_i32 cz = cz0; cz <= cz1; ++cz) {
-                for (rmj_i32 cx = cx0; cx <= cx1; ++cx) {
-                    rmj_u32 bi = hash_cell(cx, cz, mask);
-                    for (rmj_u32 ni = crowd->hash_heads[bi]; ni != UINT32_MAX; ni = crowd->agents[ni].spatial_next) {
-                        if (ni <= i) continue;
-                        crowd_agent_slot* b = &crowd->agents[ni];
-                        if (b->offmesh_active || b->cell_x != cx || b->cell_z != cz) continue;
-                        rmj_f32 dx = b->pos.x - s->pos.x;
-                        rmj_f32 dz = b->pos.z - s->pos.z;
-                        rmj_f32 min_d = s->radius + b->radius;
-                        rmj_f32 d2 = dx * dx + dz * dz;
-                        if (d2 >= min_d * min_d - 1e-6f) continue;
-                        any_overlap = true;
-                        rmj_f32 d = sqrtf(d2);
-                        rmj_f32 nx = (d > 1e-4f) ? (dx / d) : 1.0f;
-                        rmj_f32 nz = (d > 1e-4f) ? (dz / d) : 0.0f;
-                        rmj_f32 half_pen = (min_d - d) * 0.5f;
-                        s->pos.x -= nx * half_pen; s->pos.z -= nz * half_pen;
-                        b->pos.x += nx * half_pen; b->pos.z += nz * half_pen;
+        rmj_f32 qr = s->radius * 2.5f + 1.0f;
+        rmj_i32 cx0 = floor_cell(s->pos.x - qr, crowd->cell_size);
+        rmj_i32 cx1 = floor_cell(s->pos.x + qr, crowd->cell_size);
+        rmj_i32 cz0 = floor_cell(s->pos.z - qr, crowd->cell_size);
+        rmj_i32 cz1 = floor_cell(s->pos.z + qr, crowd->cell_size);
+        rmj_f32 dx_acc = 0.0f, dz_acc = 0.0f;
+        for (rmj_i32 cz = cz0; cz <= cz1; ++cz) {
+            for (rmj_i32 cx = cx0; cx <= cx1; ++cx) {
+                rmj_u32 bi = hash_cell(cx, cz, mask);
+                for (rmj_u32 ni = crowd->hash_heads[bi]; ni != UINT32_MAX; ni = crowd->agents[ni].spatial_next) {
+                    if (ni == i) continue;
+                    const crowd_agent_slot* b = &crowd->agents[ni];
+                    if (b->offmesh_active || b->cell_x != cx || b->cell_z != cz) continue;
+                    rmj_f32 dx = s->pos.x - b->pos.x;
+                    rmj_f32 dz = s->pos.z - b->pos.z;
+                    rmj_f32 min_d = s->radius + b->radius;
+                    rmj_f32 d2 = dx * dx + dz * dz;
+                    if (d2 >= min_d * min_d - 1e-6f) continue;
+                    s->had_overlap = true;
+                    rmj_f32 d = sqrtf(d2);
+                    rmj_f32 nx, nz;
+                    if (d > 1e-4f) {
+                        nx = dx / d; nz = dz / d;
+                    } else {
+                        /* Antisymmetric deterministic tie-breaker for exact coincident centers */
+                        rmj_f32 sign = (i < ni) ? -1.0f : 1.0f;
+                        nx = sign; nz = 0.0f;
                     }
+                    rmj_f32 half_pen = (min_d - d) * 0.5f;
+                    dx_acc += nx * half_pen;
+                    dz_acc += nz * half_pen;
                 }
             }
         }
-        if (!any_overlap) break;
+        /* Clamp total Jacobi step per pass to avoid overshoot spikes in extreme crushes */
+        s->overlap_disp = xz_clamp_len(rmj_v3(dx_acc, 0.0f, dz_acc), s->radius * 1.25f);
+    }
+}
+
+/* Phase 4B: Navigation-safe overlap commit via raycast so overlaps never push through walls */
+static void crowd_overlap_commit_range(rmj_u32 start, rmj_u32 end, void* ud, rmj_u32 worker_index) {
+    (void)worker_index;
+    crowd_task_ctx* ctx = (crowd_task_ctx*)ud;
+    rmj_crowd* crowd = ctx->crowd;
+
+    for (rmj_u32 i = start; i < end; ++i) {
+        crowd_agent_slot* s = &crowd->agents[i];
+        if (!s->active || !s->had_overlap || s->offmesh_active ||
+            (s->lod != RMJ_AI_LOD_FULL && s->lod != RMJ_AI_LOD_REDUCED)) {
+            continue;
+        }
+        rmj_vec3 disp = s->overlap_disp;
+        if (disp.x * disp.x + disp.z * disp.z < 1e-10f) continue;
+        rmj_vec3 cand = rmj_v3(s->pos.x + disp.x, s->pos.y, s->pos.z + disp.z);
+        if (crowd->navmesh) {
+            rmj_nav_ray_hit hit;
+            if (rmj_result_is_ok(rmj_navmesh_raycast(crowd->navmesh, s->pos, cand, &s->nav_filter, &hit)) &&
+                hit.hit) {
+                /* Stop cleanly on the interior side of the wall; never tunnel to parallel corridors */
+                cand = rmj_v3(hit.point.x + hit.normal.x * 0.01f, hit.point.y, hit.point.z + hit.normal.z * 0.01f);
+            } else {
+                rmj_u32 poly = RMJ_NAV_NO_POLY;
+                rmj_vec3 clamped;
+                if (rmj_result_is_ok(rmj_navmesh_find_nearest_poly(crowd->navmesh, cand,
+                                                                   rmj_v3(0.35f, 1.5f, 0.35f),
+                                                                   &s->nav_filter, &poly, &clamped))) {
+                    cand = clamped;
+                } else {
+                    cand = s->pos;
+                }
+            }
+        }
+        s->pos = cand;
+    }
+}
+
+rmj_result rmj_crowd_update_parallel(rmj_crowd* crowd,
+                                     const rmj_crowd_lod_anchor* anchors,
+                                     rmj_u32 anchor_count,
+                                     rmj_f32 dt,
+                                     rmj_crowd_parallel_for_fn par_fn,
+                                     void* par_ctx,
+                                     rmj_u32 batch_size) {
+    if (!crowd || !isfinite(dt) || dt < 0.0f) return RMJ_ERR_INVALID_ARG;
+    if (crowd->in_update) return RMJ_ERR_INVALID_STATE;
+    if (anchor_count > 0U && !anchors) return RMJ_ERR_INVALID_ARG;
+    for (rmj_u32 i = 0U; i < anchor_count; ++i) {
+        if (!crowd_v3_safe(anchors[i].position)) return RMJ_ERR_INVALID_ARG;
     }
 
-    if (crowd->navmesh) {
+    crowd->in_update = true;
+    memset(&crowd->stats.count_by_lod, 0, sizeof(crowd->stats.count_by_lod));
+    crowd->stats.live_agents = 0U;
+    crowd->stats.neighbor_checks = 0U;
+    crowd->stats.decision_callbacks_invoked = 0U;
+    crowd->stats.offmesh_active_count = 0U;
+
+    /* 1. Update LOD tiers with multi-anchor hysteresis */
+    for (rmj_u32 i = 0U; i < crowd->max_agents; ++i) {
+        crowd_agent_slot* s = &crowd->agents[i];
+        if (!s->active) continue;
+        crowd->stats.live_agents++;
+
+        if (!s->lod_locked) {
+            if (anchor_count == 0U) {
+                s->lod = RMJ_AI_LOD_FULL;
+            } else {
+                rmj_f32 min_d = FLT_MAX;
+                for (rmj_u32 ai = 0U; ai < anchor_count; ++ai) {
+                    rmj_f32 d = rmj_v3_dist(s->pos, anchors[ai].position);
+                    if (d < min_d) min_d = d;
+                }
+                s->lod = eval_lod_with_hysteresis(&crowd->lod, s->lod, min_d);
+            }
+        }
+        crowd->stats.count_by_lod[s->lod]++;
+        if (s->lod == RMJ_AI_LOD_DORMANT) {
+            s->vel = rmj_v3(0.0f, 0.0f, 0.0f);
+            s->next_vel = rmj_v3(0.0f, 0.0f, 0.0f);
+            continue;
+        }
+        if (s->offmesh_active) crowd->stats.offmesh_active_count++;
+    }
+
+    if (dt == 0.0f) {
+        rebuild_spatial_hash(crowd);
+        crowd->in_update = false;
+        return RMJ_OK;
+    }
+
+    /* 1.5 Invoke decision_fn sequentially on caller thread so user callbacks stay safe */
+    if (crowd->decision_fn) {
         for (rmj_u32 i = 0U; i < crowd->max_agents; ++i) {
             crowd_agent_slot* s = &crowd->agents[i];
-            if (!s->active || s->offmesh_active || (s->lod != RMJ_AI_LOD_FULL && s->lod != RMJ_AI_LOD_REDUCED)) {
-                continue;
-            }
-            rmj_u32 poly = RMJ_NAV_NO_POLY;
-            rmj_vec3 clamped;
-            if (rmj_result_is_ok(rmj_navmesh_find_nearest_poly(crowd->navmesh, s->pos,
-                                                               rmj_v3(s->radius + 1.0f, 3.0f, s->radius + 1.0f),
-                                                               &s->nav_filter, &poly, &clamped))) {
-                s->pos = clamped;
+            if (!s->active || s->lod == RMJ_AI_LOD_DORMANT) continue;
+            if (s->lod == RMJ_AI_LOD_FULL) {
+                crowd->decision_fn(crowd->decision_user_data, s->handle, s->lod, dt);
+                crowd->stats.decision_callbacks_invoked++;
+            } else if (s->lod == RMJ_AI_LOD_REDUCED) {
+                s->decision_accum += dt;
+                if (s->decision_accum >= crowd->lod.reduced_decision_interval) {
+                    crowd->decision_fn(crowd->decision_user_data, s->handle, s->lod, s->decision_accum);
+                    s->decision_accum = 0.0f;
+                    crowd->stats.decision_callbacks_invoked++;
+                }
             }
         }
     }
 
+    /* Build read-only spatial hash after callbacks (in case goals updated) */
+    rebuild_spatial_hash(crowd);
+
+    crowd_task_ctx tctx = { crowd, dt };
+
+    /* 2. Parallel symmetric steering & MACRO updates */
+    rmj_result r = run_range(crowd, par_fn, par_ctx, batch_size, crowd_steer_range, &tctx);
+    if (!rmj_result_is_ok(r)) {
+        crowd->in_update = false;
+        return r;
+    }
+    rmj_u64 total_checks = 0U;
+    for (rmj_u32 i = 0U; i < crowd->max_agents; ++i) {
+        total_checks += crowd->agents[i].last_neighbor_checks;
+    }
+    crowd->stats.neighbor_checks = total_checks;
+
+    /* 3. Parallel integration + off-mesh + navmesh raycast wall-slide */
+    r = run_range(crowd, par_fn, par_ctx, batch_size, crowd_integrate_range, &tctx);
+    if (!rmj_result_is_ok(r)) {
+        crowd->in_update = false;
+        return r;
+    }
+
+    /* 4. Parallel deterministic Jacobi overlap relaxation with raycast wall safety */
+    for (rmj_u32 iter = 0U; iter < 8U; ++iter) {
+        rebuild_spatial_hash(crowd);
+        r = run_range(crowd, par_fn, par_ctx, batch_size, crowd_overlap_calc_range, &tctx);
+        if (!rmj_result_is_ok(r)) {
+            crowd->in_update = false;
+            return r;
+        }
+        bool any_overlap = false;
+        for (rmj_u32 i = 0U; i < crowd->max_agents; ++i) {
+            if (crowd->agents[i].had_overlap) { any_overlap = true; break; }
+        }
+        if (!any_overlap) break;
+        r = run_range(crowd, par_fn, par_ctx, batch_size, crowd_overlap_commit_range, &tctx);
+        if (!rmj_result_is_ok(r)) {
+            crowd->in_update = false;
+            return r;
+        }
+    }
+
+    crowd->in_update = false;
     return RMJ_OK;
+}
+
+rmj_result rmj_crowd_update(rmj_crowd* crowd, const rmj_crowd_lod_anchor* anchors,
+                            rmj_u32 anchor_count, rmj_f32 dt) {
+    return rmj_crowd_update_parallel(crowd, anchors, anchor_count, dt, NULL, NULL, 0U);
 }
 
 void rmj_crowd_get_stats(const rmj_crowd* crowd, rmj_crowd_stats* out_stats) {

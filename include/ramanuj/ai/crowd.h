@@ -46,21 +46,32 @@ typedef struct rmj_crowd_lod_anchor {
     rmj_vec3 position;
 } rmj_crowd_lod_anchor;
 
+#define RMJ_CROWD_MAX_AVOID_NEIGHBORS 64U
+
 typedef void (*rmj_crowd_decision_fn)(void* user_data,
                                       rmj_crowd_agent_h agent,
                                       rmj_ai_lod lod,
                                       rmj_f32 dt);
 
+/* Generic parallel-for callback so callers can plug in ramanuj::jobs without coupling ramanuj::ai. */
+typedef void (*rmj_crowd_range_fn)(rmj_u32 start, rmj_u32 end, void* user_data, rmj_u32 worker_index);
+typedef rmj_result (*rmj_crowd_parallel_for_fn)(void* ctx,
+                                                rmj_u32 count,
+                                                rmj_u32 batch_size,
+                                                rmj_crowd_range_fn fn,
+                                                void* user_data);
+
 typedef struct rmj_crowd_desc {
     rmj_u32              struct_size;
     rmj_u32              version;
-    const rmj_allocator* alloc;             /* NULL uses default allocator */
-    const rmj_navmesh*   navmesh;           /* Optional; NULL runs free-plane crowd sim */
-    rmj_u32              max_agents;        /* 0 defaults to 256 */
-    rmj_u32              max_path_waypoints;/* 0 defaults to 32 */
-    rmj_f32              spatial_cell_size; /* 0 defaults to 4.0f */
+    const rmj_allocator* alloc;              /* NULL uses default allocator */
+    const rmj_navmesh*   navmesh;            /* Optional; NULL runs free-plane crowd sim */
+    rmj_u32              max_agents;         /* 0 defaults to 256 */
+    rmj_u32              max_path_waypoints; /* 0 defaults to 32 */
+    rmj_u32              max_avoid_neighbors;/* 0 defaults to 16; clamped [4..RMJ_CROWD_MAX_AVOID_NEIGHBORS] */
+    rmj_f32              spatial_cell_size;  /* 0 defaults to 4.0f */
     rmj_crowd_lod_config lod;
-    rmj_crowd_decision_fn decision_fn;      /* Optional per-agent AI hook respecting LOD rate */
+    rmj_crowd_decision_fn decision_fn;       /* Optional sequential per-agent AI hook respecting LOD rate */
     void*                decision_user_data;
 } rmj_crowd_desc;
 
@@ -106,12 +117,14 @@ typedef struct rmj_crowd_stats {
 RMJ_API rmj_result rmj_crowd_create(const rmj_crowd_desc* desc, rmj_crowd** out_crowd);
 RMJ_API void       rmj_crowd_destroy(rmj_crowd* crowd);
 
+/* Not allowed inside decision_fn callback (returns RMJ_ERR_INVALID_STATE). */
 RMJ_API rmj_result rmj_crowd_agent_add(rmj_crowd* crowd,
                                        const rmj_crowd_agent_desc* desc,
                                        rmj_crowd_agent_h* out_agent);
 RMJ_API rmj_result rmj_crowd_agent_remove(rmj_crowd* crowd, rmj_crowd_agent_h agent);
 
-/* Sets destination; plans A*+funnel path if a navmesh is attached, else moves directly. */
+/* Sets destination; plans A*+funnel path if a navmesh is attached, else moves directly.
+ * Safe to invoke from decision_fn on the current agent. */
 RMJ_API rmj_result rmj_crowd_agent_set_goal(rmj_crowd* crowd,
                                             rmj_crowd_agent_h agent,
                                             rmj_vec3 goal_pos);
@@ -133,13 +146,29 @@ RMJ_API rmj_result rmj_crowd_agent_get_state(const rmj_crowd* crowd,
                                              rmj_crowd_agent_state* out_state);
 
 /*
- * Advances crowd simulation by dt seconds using the supplied LOD anchors.
+ * Advances crowd simulation deterministically by dt seconds (Jacobi order-independent steering
+ * and overlap relaxation with raycast wall-safety).
  * If anchor_count == 0, all non-locked agents remain at RMJ_AI_LOD_FULL.
+ * Inside decision_fn, agent_add/remove/clear_goal/set_lod_override and nested updates return RMJ_ERR_INVALID_STATE.
  */
 RMJ_API rmj_result rmj_crowd_update(rmj_crowd* crowd,
                                     const rmj_crowd_lod_anchor* anchors,
                                     rmj_u32 anchor_count,
                                     rmj_f32 dt);
+
+/*
+ * Multi-threaded deterministic variant using caller-supplied par_fn (e.g. rmj_job_dispatch_range).
+ * Parallelizes steering, integration, and Jacobi overlap resolution across disjoint agent ranges
+ * while keeping decision_fn sequential on the calling thread for safety. Bit-identical to
+ * rmj_crowd_update() for any worker count. Passing par_fn == NULL runs single-threaded.
+ */
+RMJ_API rmj_result rmj_crowd_update_parallel(rmj_crowd* crowd,
+                                             const rmj_crowd_lod_anchor* anchors,
+                                             rmj_u32 anchor_count,
+                                             rmj_f32 dt,
+                                             rmj_crowd_parallel_for_fn par_fn,
+                                             void* par_ctx,
+                                             rmj_u32 batch_size);
 
 RMJ_API void rmj_crowd_get_stats(const rmj_crowd* crowd, rmj_crowd_stats* out_stats);
 

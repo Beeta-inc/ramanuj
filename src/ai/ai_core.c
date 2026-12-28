@@ -1,6 +1,7 @@
 #include "ramanuj/ai/ai_core.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 
 static bool bb_v3_finite(rmj_vec3 v) {
@@ -508,6 +509,7 @@ struct rmj_ai_bt_tree {
     rmj_ai_bt_node_desc* nodes;
     rmj_u32              node_count;
     rmj_u32              root_index;
+    _Atomic rmj_u32      ref_count;
 };
 
 typedef struct bt_node_state {
@@ -523,14 +525,54 @@ struct rmj_ai_bt_instance {
     rmj_u32               node_count;
 };
 
-static bool bt_check_cycle(const rmj_ai_bt_node_desc* nodes, rmj_u32 idx, rmj_u8* color) {
-    if (color[idx] == 1U) return false;
-    if (color[idx] == 2U) return true;
-    color[idx] = 1U;
-    for (rmj_u32 i = 0U; i < nodes[idx].child_count; ++i) {
-        if (!bt_check_cycle(nodes, nodes[idx].children[i], color)) return false;
+static void bt_tree_free_raw(rmj_ai_bt_tree* tree) {
+    if (!tree) return;
+    const rmj_allocator* a = tree->alloc;
+    if (tree->nodes) {
+        rmj_free_aligned(a, tree->nodes, sizeof(rmj_ai_bt_node_desc) * (rmj_usize)tree->node_count,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_AI);
     }
-    color[idx] = 2U;
+    rmj_free_aligned(a, tree, sizeof(*tree), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AI);
+}
+
+static void bt_tree_release(rmj_ai_bt_tree* tree) {
+    if (!tree) return;
+    rmj_u32 prev = atomic_fetch_sub_explicit(&tree->ref_count, 1U, memory_order_acq_rel);
+    if (prev == 1U) {
+        bt_tree_free_raw(tree);
+    }
+}
+
+typedef struct bt_val_frame {
+    rmj_u32 node_idx;
+    rmj_u32 next_child;
+} bt_val_frame;
+
+static bool bt_validate_iterative(const rmj_ai_bt_node_desc* nodes, rmj_u32 node_count,
+                                  rmj_u32 start_idx, rmj_u8* color, bool enforce_max_depth,
+                                  bt_val_frame* stack, rmj_u32 stack_cap) {
+    (void)node_count;
+    rmj_u32 sp = 0U;
+    color[start_idx] = 1U;
+    stack[sp++] = (bt_val_frame){ start_idx, 0U };
+    if (enforce_max_depth && sp > RMJ_AI_BT_MAX_DEPTH) return false;
+
+    while (sp > 0U) {
+        bt_val_frame* f = &stack[sp - 1U];
+        const rmj_ai_bt_node_desc* n = &nodes[f->node_idx];
+        if (f->next_child < n->child_count) {
+            rmj_u32 child = n->children[f->next_child++];
+            if (color[child] == 1U) return false; /* Cycle */
+            if (color[child] == 2U) continue;
+            if (sp >= stack_cap) return false;
+            if (enforce_max_depth && (sp + 1U) > RMJ_AI_BT_MAX_DEPTH) return false;
+            color[child] = 1U;
+            stack[sp++] = (bt_val_frame){ child, 0U };
+        } else {
+            color[f->node_idx] = 2U;
+            sp--;
+        }
+    }
     return true;
 }
 
@@ -540,44 +582,75 @@ rmj_result rmj_ai_bt_create(const rmj_ai_bt_desc* desc, rmj_ai_bt_tree** out_tre
         return RMJ_ERR_INVALID_ARG;
     }
     *out_tree = NULL;
+    if (desc->node_count > RMJ_AI_BT_MAX_NODES) return RMJ_ERR_CAPACITY;
 
-    for (rmj_u32 i = 0U; i < desc->node_count; ++i) {
+    const rmj_allocator* a = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
+    rmj_u8* parent_seen = (rmj_u8*)rmj_alloc_aligned(a, (rmj_usize)desc->node_count, _Alignof(rmj_u8),
+                                                     RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+    rmj_u8* color = (rmj_u8*)rmj_alloc_aligned(a, (rmj_usize)desc->node_count, _Alignof(rmj_u8),
+                                               RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+    bt_val_frame* vstack = (bt_val_frame*)rmj_alloc_aligned(
+        a, sizeof(bt_val_frame) * (rmj_usize)desc->node_count,
+        _Alignof(bt_val_frame), RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+    if (!parent_seen || !color || !vstack) {
+        if (parent_seen) rmj_free_aligned(a, parent_seen, (rmj_usize)desc->node_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+        if (color)       rmj_free_aligned(a, color,       (rmj_usize)desc->node_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+        if (vstack)      rmj_free_aligned(a, vstack,      sizeof(bt_val_frame) * (rmj_usize)desc->node_count,
+                                          RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    memset(parent_seen, 0, (rmj_usize)desc->node_count);
+    memset(color, 0, (rmj_usize)desc->node_count);
+
+    bool valid = true;
+    for (rmj_u32 i = 0U; i < desc->node_count && valid; ++i) {
         const rmj_ai_bt_node_desc* n = &desc->nodes[i];
-        if (n->child_count > RMJ_AI_BT_MAX_CHILDREN) return RMJ_ERR_INVALID_ARG;
+        if (n->child_count > RMJ_AI_BT_MAX_CHILDREN) { valid = false; break; }
         switch (n->type) {
             case RMJ_AI_BT_SEQUENCE:
             case RMJ_AI_BT_SELECTOR:
             case RMJ_AI_BT_PARALLEL:
-                if (n->child_count == 0U) return RMJ_ERR_INVALID_ARG;
+                if (n->child_count == 0U) valid = false;
                 break;
             case RMJ_AI_BT_INVERTER:
             case RMJ_AI_BT_SUCCEEDER:
             case RMJ_AI_BT_REPEAT:
-                if (n->child_count != 1U) return RMJ_ERR_INVALID_ARG;
+                if (n->child_count != 1U) valid = false;
                 break;
             case RMJ_AI_BT_CONDITION:
             case RMJ_AI_BT_ACTION:
-                if (n->child_count != 0U) return RMJ_ERR_INVALID_ARG;
+                if (n->child_count != 0U) valid = false;
                 break;
             default:
-                return RMJ_ERR_INVALID_ARG;
+                valid = false;
+                break;
         }
-        for (rmj_u32 c = 0U; c < n->child_count; ++c) {
-            if (n->children[c] >= desc->node_count) return RMJ_ERR_INVALID_ARG;
+        for (rmj_u32 c = 0U; c < n->child_count && valid; ++c) {
+            rmj_u32 ch = n->children[c];
+            if (ch >= desc->node_count || ch == desc->root_index || parent_seen[ch] != 0U) {
+                valid = false; /* Out-of-range, root back-edge, or shared DAG node (multi-parent) */
+                break;
+            }
+            parent_seen[ch] = 1U;
         }
     }
 
-    const rmj_allocator* a = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
-    rmj_u8* color = (rmj_u8*)rmj_alloc_aligned(a, (rmj_usize)desc->node_count, _Alignof(rmj_u8),
-                                               RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
-    if (!color) return RMJ_ERR_OUT_OF_MEMORY;
-    memset(color, 0, (rmj_usize)desc->node_count);
-    bool acyclic = true;
-    for (rmj_u32 i = 0U; i < desc->node_count && acyclic; ++i) {
-        if (color[i] == 0U) acyclic = bt_check_cycle(desc->nodes, i, color);
+    if (valid) {
+        /* Validate depth & acyclicity starting from root_index first */
+        valid = bt_validate_iterative(desc->nodes, desc->node_count, desc->root_index,
+                                      color, true, vstack, desc->node_count);
     }
-    rmj_free_aligned(a, color, (rmj_usize)desc->node_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
-    if (!acyclic) return RMJ_ERR_INVALID_ARG;
+    for (rmj_u32 i = 0U; i < desc->node_count && valid; ++i) {
+        if (color[i] == 0U) {
+            valid = bt_validate_iterative(desc->nodes, desc->node_count, i,
+                                          color, false, vstack, desc->node_count);
+        }
+    }
+    rmj_free_aligned(a, parent_seen, (rmj_usize)desc->node_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+    rmj_free_aligned(a, color,       (rmj_usize)desc->node_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+    rmj_free_aligned(a, vstack,      sizeof(bt_val_frame) * (rmj_usize)desc->node_count,
+                     RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+    if (!valid) return RMJ_ERR_INVALID_ARG;
 
     rmj_usize nb = 0U;
     if (!rmj_mul_size_checked((rmj_usize)desc->node_count, sizeof(rmj_ai_bt_node_desc), &nb)) {
@@ -590,10 +663,11 @@ rmj_result rmj_ai_bt_create(const rmj_ai_bt_desc* desc, rmj_ai_bt_tree** out_tre
     t->alloc = a;
     t->node_count = desc->node_count;
     t->root_index = desc->root_index;
+    atomic_init(&t->ref_count, 1U);
     t->nodes = (rmj_ai_bt_node_desc*)rmj_alloc_aligned(a, nb, _Alignof(rmj_ai_bt_node_desc),
                                                        RMJ_ALLOC_PERSISTENT, RMJ_MEM_AI);
     if (!t->nodes) {
-        rmj_ai_bt_destroy(t);
+        bt_tree_free_raw(t);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
     memcpy(t->nodes, desc->nodes, nb);
@@ -602,13 +676,7 @@ rmj_result rmj_ai_bt_create(const rmj_ai_bt_desc* desc, rmj_ai_bt_tree** out_tre
 }
 
 void rmj_ai_bt_destroy(rmj_ai_bt_tree* tree) {
-    if (!tree) return;
-    const rmj_allocator* a = tree->alloc;
-    if (tree->nodes) {
-        rmj_free_aligned(a, tree->nodes, sizeof(rmj_ai_bt_node_desc) * (rmj_usize)tree->node_count,
-                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_AI);
-    }
-    rmj_free_aligned(a, tree, sizeof(*tree), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AI);
+    bt_tree_release(tree);
 }
 
 rmj_result rmj_ai_bt_instance_create(const rmj_ai_bt_tree* tree,
@@ -626,7 +694,6 @@ rmj_result rmj_ai_bt_instance_create(const rmj_ai_bt_tree* tree,
     if (!inst) return RMJ_ERR_OUT_OF_MEMORY;
     memset(inst, 0, sizeof(*inst));
     inst->alloc = a;
-    inst->tree = tree;
     inst->node_count = tree->node_count;
     inst->states = (bt_node_state*)rmj_alloc_aligned(a, sb, _Alignof(bt_node_state),
                                                      RMJ_ALLOC_PERSISTENT, RMJ_MEM_AI);
@@ -634,6 +701,9 @@ rmj_result rmj_ai_bt_instance_create(const rmj_ai_bt_tree* tree,
         rmj_ai_bt_instance_destroy(inst);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
+    /* Retain shared immutable tree reference so destroying tree before instance is safe */
+    atomic_fetch_add_explicit(&((rmj_ai_bt_tree*)(uintptr_t)tree)->ref_count, 1U, memory_order_relaxed);
+    inst->tree = tree;
     rmj_ai_bt_instance_reset(inst);
     *out_inst = inst;
     return RMJ_OK;
@@ -642,11 +712,13 @@ rmj_result rmj_ai_bt_instance_create(const rmj_ai_bt_tree* tree,
 void rmj_ai_bt_instance_destroy(rmj_ai_bt_instance* inst) {
     if (!inst) return;
     const rmj_allocator* a = inst->alloc;
+    rmj_ai_bt_tree* tree = (rmj_ai_bt_tree*)(uintptr_t)inst->tree;
     if (inst->states) {
         rmj_free_aligned(a, inst->states, sizeof(bt_node_state) * (rmj_usize)inst->node_count,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_AI);
     }
     rmj_free_aligned(a, inst, sizeof(*inst), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AI);
+    if (tree) bt_tree_release(tree);
 }
 
 void rmj_ai_bt_instance_reset(rmj_ai_bt_instance* inst) {
@@ -659,104 +731,259 @@ rmj_usize rmj_ai_bt_instance_memory_bytes(const rmj_ai_bt_instance* inst) {
     return sizeof(*inst) + sizeof(bt_node_state) * (rmj_usize)inst->node_count;
 }
 
-static void bt_reset_subtree(rmj_ai_bt_instance* inst, rmj_u32 idx) {
-    const rmj_ai_bt_node_desc* n = &inst->tree->nodes[idx];
-    inst->states[idx] = (bt_node_state){ 0U, 0U, 0U };
-    for (rmj_u32 i = 0U; i < n->child_count; ++i) {
-        bt_reset_subtree(inst, n->children[i]);
+static void bt_reset_subtree_iter(rmj_ai_bt_instance* inst, rmj_u32 root_idx) {
+    rmj_u32 stack_idx[RMJ_AI_BT_MAX_DEPTH + 1U];
+    rmj_u32 stack_cur[RMJ_AI_BT_MAX_DEPTH + 1U];
+    rmj_u32 sp = 0U;
+    inst->states[root_idx] = (bt_node_state){ 0U, 0U, 0U };
+    stack_idx[sp] = root_idx;
+    stack_cur[sp] = 0U;
+    sp++;
+    while (sp > 0U) {
+        rmj_u32 idx = stack_idx[sp - 1U];
+        const rmj_ai_bt_node_desc* n = &inst->tree->nodes[idx];
+        if (stack_cur[sp - 1U] < n->child_count) {
+            rmj_u32 child = n->children[stack_cur[sp - 1U]++];
+            inst->states[child] = (bt_node_state){ 0U, 0U, 0U };
+            if (sp <= RMJ_AI_BT_MAX_DEPTH) {
+                stack_idx[sp] = child;
+                stack_cur[sp] = 0U;
+                sp++;
+            }
+        } else {
+            sp--;
+        }
     }
 }
 
-static rmj_ai_bt_status bt_eval_node(rmj_ai_bt_instance* inst, rmj_u32 idx,
-                                     rmj_ai_blackboard* bb, const rmj_ai_bt_callbacks* cbs, rmj_f32 dt) {
-    const rmj_ai_bt_node_desc* n = &inst->tree->nodes[idx];
-    bt_node_state* st = &inst->states[idx];
+typedef struct bt_eval_frame {
+    rmj_u32 node_idx;
+    rmj_u32 cursor;
+    rmj_u8  entered;
+    rmj_u8  par_succ;
+    rmj_u8  par_fail;
+} bt_eval_frame;
 
-    switch (n->type) {
-        case RMJ_AI_BT_SEQUENCE: {
-            for (rmj_u32 i = st->running_child; i < n->child_count; ++i) {
-                rmj_ai_bt_status r = bt_eval_node(inst, n->children[i], bb, cbs, dt);
-                if (r == RMJ_AI_BT_RUNNING) { st->running_child = i; return RMJ_AI_BT_RUNNING; }
-                if (r == RMJ_AI_BT_FAILURE) { st->running_child = 0U; return RMJ_AI_BT_FAILURE; }
+static rmj_ai_bt_status bt_eval_iterative(rmj_ai_bt_instance* inst, rmj_u32 root_idx,
+                                          rmj_ai_blackboard* bb, const rmj_ai_bt_callbacks* cbs,
+                                          rmj_f32 dt) {
+    bt_eval_frame stack[RMJ_AI_BT_MAX_DEPTH + 1U];
+    rmj_u32 sp = 0U;
+    stack[sp++] = (bt_eval_frame){ root_idx, 0U, 0U, 0U, 0U };
+    bool has_result = false;
+    rmj_ai_bt_status last_res = RMJ_AI_BT_FAILURE;
+
+    while (sp > 0U) {
+        bt_eval_frame* f = &stack[sp - 1U];
+        const rmj_ai_bt_node_desc* n = &inst->tree->nodes[f->node_idx];
+        bt_node_state* st = &inst->states[f->node_idx];
+
+        if (!f->entered) {
+            f->entered = 1U;
+            switch (n->type) {
+                case RMJ_AI_BT_SEQUENCE:
+                case RMJ_AI_BT_SELECTOR:
+                    f->cursor = st->running_child;
+                    if (f->cursor >= n->child_count) {
+                        st->running_child = 0U;
+                        last_res = (n->type == RMJ_AI_BT_SEQUENCE) ? RMJ_AI_BT_SUCCESS : RMJ_AI_BT_FAILURE;
+                        has_result = true;
+                        sp--;
+                        continue;
+                    }
+                    if (sp > RMJ_AI_BT_MAX_DEPTH) {
+                        last_res = RMJ_AI_BT_FAILURE; has_result = true; sp--; continue;
+                    }
+                    stack[sp++] = (bt_eval_frame){ n->children[f->cursor], 0U, 0U, 0U, 0U };
+                    continue;
+
+                case RMJ_AI_BT_PARALLEL:
+                    f->cursor = 0U;
+                    f->par_succ = 0U;
+                    f->par_fail = 0U;
+                    while (f->cursor < n->child_count) {
+                        rmj_u32 shift = f->cursor * 2U;
+                        rmj_u32 prev = (st->child_status_mask >> shift) & 3U;
+                        if (prev == 1U) { f->par_succ++; f->cursor++; continue; }
+                        if (prev == 2U) { f->par_fail++; f->cursor++; continue; }
+                        break;
+                    }
+                    if (f->cursor < n->child_count) {
+                        if (sp > RMJ_AI_BT_MAX_DEPTH) {
+                            last_res = RMJ_AI_BT_FAILURE; has_result = true; sp--; continue;
+                        }
+                        stack[sp++] = (bt_eval_frame){ n->children[f->cursor], 0U, 0U, 0U, 0U };
+                        continue;
+                    }
+                    /* All children already resolved */
+                    has_result = true;
+                    break;
+
+                case RMJ_AI_BT_INVERTER:
+                case RMJ_AI_BT_SUCCEEDER:
+                case RMJ_AI_BT_REPEAT:
+                    if (sp > RMJ_AI_BT_MAX_DEPTH) {
+                        last_res = RMJ_AI_BT_FAILURE; has_result = true; sp--; continue;
+                    }
+                    stack[sp++] = (bt_eval_frame){ n->children[0], 0U, 0U, 0U, 0U };
+                    continue;
+
+                case RMJ_AI_BT_CONDITION:
+                    last_res = (cbs && cbs->cond_fn && cbs->cond_fn(cbs->user_data, bb, n->leaf_tag))
+                        ? RMJ_AI_BT_SUCCESS : RMJ_AI_BT_FAILURE;
+                    has_result = true;
+                    sp--;
+                    continue;
+
+                case RMJ_AI_BT_ACTION:
+                    last_res = (cbs && cbs->action_fn)
+                        ? cbs->action_fn(cbs->user_data, bb, n->leaf_tag, dt)
+                        : RMJ_AI_BT_FAILURE;
+                    has_result = true;
+                    sp--;
+                    continue;
+
+                default:
+                    last_res = RMJ_AI_BT_FAILURE;
+                    has_result = true;
+                    sp--;
+                    continue;
             }
-            st->running_child = 0U;
-            return RMJ_AI_BT_SUCCESS;
         }
-        case RMJ_AI_BT_SELECTOR: {
-            for (rmj_u32 i = st->running_child; i < n->child_count; ++i) {
-                rmj_ai_bt_status r = bt_eval_node(inst, n->children[i], bb, cbs, dt);
-                if (r == RMJ_AI_BT_RUNNING) { st->running_child = i; return RMJ_AI_BT_RUNNING; }
-                if (r == RMJ_AI_BT_SUCCESS) { st->running_child = 0U; return RMJ_AI_BT_SUCCESS; }
-            }
-            st->running_child = 0U;
-            return RMJ_AI_BT_FAILURE;
+
+        if (!has_result) {
+            last_res = RMJ_AI_BT_FAILURE;
+            sp--;
+            has_result = true;
+            continue;
         }
-        case RMJ_AI_BT_PARALLEL: {
-            rmj_u32 succ = 0U, fail = 0U;
-            for (rmj_u32 i = 0U; i < n->child_count; ++i) {
-                rmj_u32 shift = i * 2U;
-                rmj_u32 prev = (st->child_status_mask >> shift) & 3U;
-                rmj_ai_bt_status r;
-                if (prev == 1U) {
-                    r = RMJ_AI_BT_SUCCESS;
-                } else if (prev == 2U) {
-                    r = RMJ_AI_BT_FAILURE;
+        rmj_ai_bt_status r = last_res;
+        has_result = false;
+
+        switch (n->type) {
+            case RMJ_AI_BT_SEQUENCE:
+                if (r == RMJ_AI_BT_RUNNING) {
+                    st->running_child = f->cursor;
+                    last_res = RMJ_AI_BT_RUNNING; has_result = true; sp--;
+                } else if (r == RMJ_AI_BT_FAILURE) {
+                    st->running_child = 0U;
+                    last_res = RMJ_AI_BT_FAILURE; has_result = true; sp--;
                 } else {
-                    r = bt_eval_node(inst, n->children[i], bb, cbs, dt);
-                    if (r == RMJ_AI_BT_SUCCESS) st->child_status_mask |= (1U << shift);
-                    else if (r == RMJ_AI_BT_FAILURE) st->child_status_mask |= (2U << shift);
+                    f->cursor++;
+                    if (f->cursor < n->child_count) {
+                        if (sp > RMJ_AI_BT_MAX_DEPTH) {
+                            last_res = RMJ_AI_BT_FAILURE; has_result = true; sp--;
+                        } else {
+                            stack[sp++] = (bt_eval_frame){ n->children[f->cursor], 0U, 0U, 0U, 0U };
+                        }
+                    } else {
+                        st->running_child = 0U;
+                        last_res = RMJ_AI_BT_SUCCESS; has_result = true; sp--;
+                    }
                 }
-                if (r == RMJ_AI_BT_SUCCESS) succ++;
-                else if (r == RMJ_AI_BT_FAILURE) fail++;
+                break;
+
+            case RMJ_AI_BT_SELECTOR:
+                if (r == RMJ_AI_BT_RUNNING) {
+                    st->running_child = f->cursor;
+                    last_res = RMJ_AI_BT_RUNNING; has_result = true; sp--;
+                } else if (r == RMJ_AI_BT_SUCCESS) {
+                    st->running_child = 0U;
+                    last_res = RMJ_AI_BT_SUCCESS; has_result = true; sp--;
+                } else {
+                    f->cursor++;
+                    if (f->cursor < n->child_count) {
+                        if (sp > RMJ_AI_BT_MAX_DEPTH) {
+                            last_res = RMJ_AI_BT_FAILURE; has_result = true; sp--;
+                        } else {
+                            stack[sp++] = (bt_eval_frame){ n->children[f->cursor], 0U, 0U, 0U, 0U };
+                        }
+                    } else {
+                        st->running_child = 0U;
+                        last_res = RMJ_AI_BT_FAILURE; has_result = true; sp--;
+                    }
+                }
+                break;
+
+            case RMJ_AI_BT_PARALLEL: {
+                if (f->cursor < n->child_count) {
+                    rmj_u32 shift = f->cursor * 2U;
+                    if (r == RMJ_AI_BT_SUCCESS) {
+                        st->child_status_mask |= (1U << shift);
+                        f->par_succ++;
+                    } else if (r == RMJ_AI_BT_FAILURE) {
+                        st->child_status_mask |= (2U << shift);
+                        f->par_fail++;
+                    }
+                    f->cursor++;
+                }
+                while (f->cursor < n->child_count) {
+                    rmj_u32 shift = f->cursor * 2U;
+                    rmj_u32 prev = (st->child_status_mask >> shift) & 3U;
+                    if (prev == 1U) { f->par_succ++; f->cursor++; continue; }
+                    if (prev == 2U) { f->par_fail++; f->cursor++; continue; }
+                    break;
+                }
+                if (f->cursor < n->child_count) {
+                    if (sp > RMJ_AI_BT_MAX_DEPTH) {
+                        last_res = RMJ_AI_BT_FAILURE; has_result = true; sp--;
+                    } else {
+                        stack[sp++] = (bt_eval_frame){ n->children[f->cursor], 0U, 0U, 0U, 0U };
+                    }
+                } else {
+                    bool done_fail = (n->failure_policy == RMJ_AI_BT_PAR_REQUIRE_ONE && f->par_fail > 0U) ||
+                                     (n->failure_policy == RMJ_AI_BT_PAR_REQUIRE_ALL && f->par_fail == n->child_count);
+                    bool done_succ = (n->success_policy == RMJ_AI_BT_PAR_REQUIRE_ONE && f->par_succ > 0U) ||
+                                     (n->success_policy == RMJ_AI_BT_PAR_REQUIRE_ALL && f->par_succ == n->child_count);
+                    if (done_fail || done_succ) {
+                        bt_reset_subtree_iter(inst, f->node_idx);
+                        last_res = done_fail ? RMJ_AI_BT_FAILURE : RMJ_AI_BT_SUCCESS;
+                    } else if ((rmj_u32)f->par_succ + (rmj_u32)f->par_fail == n->child_count) {
+                        bt_reset_subtree_iter(inst, f->node_idx);
+                        last_res = RMJ_AI_BT_FAILURE;
+                    } else {
+                        last_res = RMJ_AI_BT_RUNNING;
+                    }
+                    has_result = true;
+                    sp--;
+                }
+                break;
             }
-            bool done_fail = (n->failure_policy == RMJ_AI_BT_PAR_REQUIRE_ONE && fail > 0U) ||
-                             (n->failure_policy == RMJ_AI_BT_PAR_REQUIRE_ALL && fail == n->child_count);
-            bool done_succ = (n->success_policy == RMJ_AI_BT_PAR_REQUIRE_ONE && succ > 0U) ||
-                             (n->success_policy == RMJ_AI_BT_PAR_REQUIRE_ALL && succ == n->child_count);
-            if (done_fail || done_succ) {
-                bt_reset_subtree(inst, idx);
-                return done_fail ? RMJ_AI_BT_FAILURE : RMJ_AI_BT_SUCCESS;
-            }
-            if (succ + fail == n->child_count) {
-                bt_reset_subtree(inst, idx);
-                return RMJ_AI_BT_FAILURE;
-            }
-            return RMJ_AI_BT_RUNNING;
-        }
-        case RMJ_AI_BT_INVERTER: {
-            rmj_ai_bt_status r = bt_eval_node(inst, n->children[0], bb, cbs, dt);
-            if (r == RMJ_AI_BT_SUCCESS) return RMJ_AI_BT_FAILURE;
-            if (r == RMJ_AI_BT_FAILURE) return RMJ_AI_BT_SUCCESS;
-            return RMJ_AI_BT_RUNNING;
-        }
-        case RMJ_AI_BT_SUCCEEDER: {
-            rmj_ai_bt_status r = bt_eval_node(inst, n->children[0], bb, cbs, dt);
-            return (r == RMJ_AI_BT_RUNNING) ? RMJ_AI_BT_RUNNING : RMJ_AI_BT_SUCCESS;
-        }
-        case RMJ_AI_BT_REPEAT: {
-            rmj_ai_bt_status r = bt_eval_node(inst, n->children[0], bb, cbs, dt);
-            if (r == RMJ_AI_BT_RUNNING) return RMJ_AI_BT_RUNNING;
-            if (r == RMJ_AI_BT_FAILURE) { st->repeat_done = 0U; return RMJ_AI_BT_FAILURE; }
-            if (n->repeat_count > 0U) {
-                st->repeat_done++;
-                if (st->repeat_done >= n->repeat_count) {
+
+            case RMJ_AI_BT_INVERTER:
+                if (r == RMJ_AI_BT_SUCCESS) last_res = RMJ_AI_BT_FAILURE;
+                else if (r == RMJ_AI_BT_FAILURE) last_res = RMJ_AI_BT_SUCCESS;
+                else last_res = RMJ_AI_BT_RUNNING;
+                has_result = true; sp--;
+                break;
+
+            case RMJ_AI_BT_SUCCEEDER:
+                last_res = (r == RMJ_AI_BT_RUNNING) ? RMJ_AI_BT_RUNNING : RMJ_AI_BT_SUCCESS;
+                has_result = true; sp--;
+                break;
+
+            case RMJ_AI_BT_REPEAT:
+                if (r == RMJ_AI_BT_RUNNING) {
+                    last_res = RMJ_AI_BT_RUNNING;
+                } else if (r == RMJ_AI_BT_FAILURE) {
                     st->repeat_done = 0U;
-                    return RMJ_AI_BT_SUCCESS;
+                    last_res = RMJ_AI_BT_FAILURE;
+                } else if (n->repeat_count > 0U && ++st->repeat_done >= n->repeat_count) {
+                    st->repeat_done = 0U;
+                    last_res = RMJ_AI_BT_SUCCESS;
+                } else {
+                    last_res = RMJ_AI_BT_RUNNING;
                 }
-            }
-            return RMJ_AI_BT_RUNNING;
+                has_result = true; sp--;
+                break;
+
+            default:
+                last_res = RMJ_AI_BT_FAILURE;
+                has_result = true; sp--;
+                break;
         }
-        case RMJ_AI_BT_CONDITION: {
-            if (!cbs || !cbs->cond_fn) return RMJ_AI_BT_FAILURE;
-            return cbs->cond_fn(cbs->user_data, bb, n->leaf_tag) ? RMJ_AI_BT_SUCCESS : RMJ_AI_BT_FAILURE;
-        }
-        case RMJ_AI_BT_ACTION: {
-            if (!cbs || !cbs->action_fn) return RMJ_AI_BT_FAILURE;
-            return cbs->action_fn(cbs->user_data, bb, n->leaf_tag, dt);
-        }
-        default:
-            return RMJ_AI_BT_FAILURE;
     }
+    return last_res;
 }
 
 rmj_result rmj_ai_bt_tick(rmj_ai_bt_instance* inst,
@@ -765,7 +992,7 @@ rmj_result rmj_ai_bt_tick(rmj_ai_bt_instance* inst,
                           rmj_f32 dt,
                           rmj_ai_bt_status* out_status) {
     if (!inst || !out_status || !isfinite(dt) || dt < 0.0f) return RMJ_ERR_INVALID_ARG;
-    *out_status = bt_eval_node(inst, inst->tree->root_index, bb, cbs, dt);
+    *out_status = bt_eval_iterative(inst, inst->tree->root_index, bb, cbs, dt);
     return RMJ_OK;
 }
 

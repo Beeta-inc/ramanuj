@@ -22,6 +22,8 @@ extern "C" {
 
 #define RMJ_AI_BB_NAME_MAX     48U
 #define RMJ_AI_BT_MAX_CHILDREN 16U
+#define RMJ_AI_BT_MAX_NODES    4096U
+#define RMJ_AI_BT_MAX_DEPTH    64U
 #define RMJ_AI_UTILITY_MAX_ACT 64U
 
 /* ==================== Typed Named Blackboard ==================== */
@@ -193,6 +195,14 @@ typedef struct rmj_ai_bt_callbacks {
     void*               user_data;
 } rmj_ai_bt_callbacks;
 
+/*
+ * Compiles an immutable shared Behavior Tree asset.
+ * Enforces strict single-parent tree topology (no cycles or shared DAG nodes),
+ * node_count <= RMJ_AI_BT_MAX_NODES, and depth <= RMJ_AI_BT_MAX_DEPTH.
+ * Trees are internally reference-counted: instances retain a reference so calling
+ * rmj_ai_bt_destroy() before destroying existing instances is safe (do not call
+ * rmj_ai_bt_instance_create() after rmj_ai_bt_destroy()).
+ */
 RMJ_API rmj_result rmj_ai_bt_create(const rmj_ai_bt_desc* desc, rmj_ai_bt_tree** out_tree);
 RMJ_API void       rmj_ai_bt_destroy(rmj_ai_bt_tree* tree);
 
