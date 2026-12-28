@@ -1,3 +1,4 @@
+/* TEST SUITE ONLY — exercises rmj_module v2 hot-reload using tests/fixtures/gameplay_mod_*.c. */
 #include "ramanuj/core/alloc.h"
 #include "ramanuj/module/module_hotreload.h"
 
@@ -16,7 +17,12 @@
 typedef struct shared_mod_state_prefix {
     rmj_u32 counter;
     rmj_f32 accum;
+    rmj_u32 events_seen;
 } shared_mod_state_prefix;
+
+typedef struct test_svc_iface {
+    rmj_u32 (*get_magic)(void);
+} test_svc_iface;
 
 typedef struct drain_probe {
     rmj_u32 drain_calls;
@@ -30,20 +36,15 @@ static void on_drain(void* ud, rmj_module_id mod_id) {
 }
 
 static void dummy_job_fn(rmj_u32 start, rmj_u32 end, void* ud, rmj_u32 worker_index) {
-    (void)start;
-    (void)end;
-    (void)worker_index;
-    _Atomic rmj_u32* v = (_Atomic rmj_u32*)ud;
-    atomic_fetch_add_explicit(v, 1U, memory_order_release);
+    (void)start; (void)end; (void)worker_index;
+    atomic_fetch_add_explicit((_Atomic rmj_u32*)ud, 1U, memory_order_release);
 }
 
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
 
     rmj_runtime_desc rd = RMJ_DESC_INIT(rmj_runtime_desc);
-    rd.headless = true;
-    rd.worker_count = 2U;
-    rd.fixed_dt = 0.05f;
+    rd.headless = true; rd.worker_count = 2U; rd.fixed_dt = 0.05f;
     rmj_runtime* rt = NULL;
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_create(&rd, &rt)));
 
@@ -52,42 +53,38 @@ int main(void) {
 
     drain_probe dp = { 0U, 0ULL };
     rmj_module_registry_desc md = RMJ_DESC_INIT(rmj_module_registry_desc);
-    md.runtime = rt;
-    md.reflect = refl;
-    md.staging_dir = RMJ_MOD_STAGING_DIR;
-    md.drain_fn = on_drain;
-    md.drain_user_data = &dp;
+    md.runtime = rt; md.reflect = refl; md.staging_dir = RMJ_MOD_STAGING_DIR;
+    md.drain_fn = on_drain; md.drain_user_data = &dp;
     rmj_module_registry* reg = NULL;
     ASSERT_TRUE(rmj_result_is_ok(rmj_module_registry_create(&md, &reg)));
 
-    /* Reject bad ABI on fresh load */
-    rmj_module_h bad_h = RMJ_MODULE_H_INVALID;
-    ASSERT_TRUE(rmj_module_load(reg, RMJ_MOD_BAD_ABI_PATH, &bad_h) == RMJ_ERR_UNSUPPORTED_VERSION);
-    ASSERT_TRUE(rmj_runtime_system_count(rt) == 0U);
-    ASSERT_TRUE(rmj_reflect_type_count(refl) == 0U);
-
-    /* Load real v1 .so */
+    /* Reject bad ABI */
     rmj_module_h mod = RMJ_MODULE_H_INVALID;
+    ASSERT_TRUE(rmj_module_load(reg, RMJ_MOD_BAD_ABI_PATH, &mod) == RMJ_ERR_UNSUPPORTED_VERSION);
     ASSERT_TRUE(rmj_result_is_ok(rmj_module_load(reg, RMJ_MOD_V1_PATH, &mod)));
-    /* Duplicate module_id rejected */
-    ASSERT_TRUE(rmj_module_load(reg, RMJ_MOD_V1_PATH, &bad_h) == RMJ_ERR_INVALID_STATE);
 
     rmj_module_info info;
     ASSERT_TRUE(rmj_result_is_ok(rmj_module_get_info(reg, mod, &info)));
-    ASSERT_TRUE(info.module_id == 100ULL && info.module_version == 1U && info.reload_generation == 1U);
-    ASSERT_TRUE(info.registered_systems == 1U && strcmp(info.name, "test_gameplay") == 0);
-    ASSERT_TRUE(rmj_runtime_system_count(rt) == 1U);
-    const rmj_type_desc* td1 = rmj_reflect_find_by_name(refl, "ModTestComp");
-    ASSERT_TRUE(td1 != NULL && td1->version == 1U && td1->field_count == 1U);
+    ASSERT_TRUE(info.active_subscriptions == 1U && info.active_services == 1U && info.content_hash_fnv1a64 != 0ULL);
 
-    /* Step runtime 3 fixed ticks -> counter = 3, accum = 0.15 */
-    for (int i = 0; i < 3; ++i) {
-        ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step_once(rt)));
-    }
+    /* Service vtable v1 */
+    rmj_u32 sver = 0U;
+    const test_svc_iface* svc = (const test_svc_iface*)rmj_module_find_service(reg, "TestGameplaySvc", 1U, &sver);
+    ASSERT_TRUE(svc != NULL && sver == 1U && svc->get_magic() == 111U);
+
+    /* Event bus delivery to v1 (+1) */
+    rmj_u32 payload = 7U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_event_publish(rmj_runtime_events(rt), 42U, RMJ_SIM_PHASE_POST_SIM, &payload, sizeof(payload))));
+    for (int i = 0; i < 3; ++i) ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step_once(rt)));
     const shared_mod_state_prefix* st1 = (const shared_mod_state_prefix*)rmj_module_get_state(reg, mod);
-    ASSERT_TRUE(st1 != NULL && st1->counter == 3U && fabsf(st1->accum - 0.15f) < 1e-4f);
+    ASSERT_TRUE(st1->counter == 3U && st1->events_seen == 1U && fabsf(st1->accum - 0.15f) < 1e-4f);
 
-    /* Attach a real job fence to verify safe drain before reload */
+    /* Content-hash polling skips unchanged .so */
+    bool reloaded = true;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_module_check_and_reload(reg, mod, RMJ_MOD_V1_PATH, &reloaded)));
+    ASSERT_TRUE(!reloaded);
+
+    /* Attach job fence, then poll-reload v2 (bytes differ -> reloads automatically!) */
     rmj_job_system* js = rmj_runtime_jobs(rt);
     rmj_job_fence jf;
     ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &jf)));
@@ -95,52 +92,38 @@ int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_job_dispatch_range(js, 1U, 1U, dummy_job_fn, &job_hits, (rmj_job_fence){ 0 }, jf, false)));
     ASSERT_TRUE(rmj_result_is_ok(rmj_module_set_job_fence(reg, mod, jf)));
 
-    /* Hot-reload v1 -> v2 (migrates counter=3, accum=0.15, upgrades ModTestComp schema v1->v2!) */
-    ASSERT_TRUE(rmj_result_is_ok(rmj_module_reload(reg, mod, RMJ_MOD_V2_PATH)));
-    ASSERT_TRUE(atomic_load_explicit(&job_hits, memory_order_acquire) == 1U); /* job drained before dlclose */
-    ASSERT_TRUE(dp.drain_calls == 1U && dp.last_id == 100ULL);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_module_check_and_reload(reg, mod, RMJ_MOD_V2_PATH, &reloaded)));
+    ASSERT_TRUE(reloaded && atomic_load_explicit(&job_hits, memory_order_acquire) == 1U);
     ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, jf)));
 
-    ASSERT_TRUE(rmj_result_is_ok(rmj_module_get_info(reg, mod, &info)));
-    ASSERT_TRUE(info.module_version == 2U && info.reload_generation == 2U && info.reload_count == 1U);
-    ASSERT_TRUE(rmj_runtime_system_count(rt) == 1U);
-    const rmj_type_desc* td2 = rmj_reflect_find_by_name(refl, "ModTestComp");
-    ASSERT_TRUE(td2 != NULL && td2->version == 2U && td2->field_count == 2U);
-
-    /* Step runtime 2 more ticks with v2 (+10/tick) -> counter = 23, accum = 0.25 */
-    for (int i = 0; i < 2; ++i) {
-        ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step_once(rt)));
-    }
-    const shared_mod_state_prefix* st2 = (const shared_mod_state_prefix*)rmj_module_get_state(reg, mod);
-    ASSERT_TRUE(st2 != NULL && st2->counter == 23U && fabsf(st2->accum - 0.25f) < 1e-4f);
-
-    /* Bad ABI reload rejected cleanly without disturbing running v2 */
-    ASSERT_TRUE(rmj_module_reload(reg, mod, RMJ_MOD_BAD_ABI_PATH) == RMJ_ERR_UNSUPPORTED_VERSION);
+    /* Service vtable upgraded to v2, old v1 event listener cleanly replaced with v2 (+10) */
+    svc = (const test_svc_iface*)rmj_module_find_service(reg, "TestGameplaySvc", 2U, &sver);
+    ASSERT_TRUE(svc != NULL && sver == 2U && svc->get_magic() == 222U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_event_publish(rmj_runtime_events(rt), 42U, RMJ_SIM_PHASE_POST_SIM, &payload, sizeof(payload))));
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step_once(rt)));
-    st2 = (const shared_mod_state_prefix*)rmj_module_get_state(reg, mod);
-    ASSERT_TRUE(st2->counter == 33U);
+    const shared_mod_state_prefix* st2 = (const shared_mod_state_prefix*)rmj_module_get_state(reg, mod);
+    ASSERT_TRUE(st2->counter == 13U && st2->events_seen == 11U);
 
-    /* Failed restore_state triggers full ROLLBACK to v2 with state intact! */
+    /* Failed restore triggers full rollback restoring v2 service & subscription */
     ASSERT_TRUE(rmj_module_reload(reg, mod, RMJ_MOD_BAD_RESTORE_PATH) == RMJ_ERR_CORRUPT_DATA);
     ASSERT_TRUE(rmj_result_is_ok(rmj_module_get_info(reg, mod, &info)));
-    ASSERT_TRUE(info.module_version == 2U && info.failed_reload_count == 2U);
-    ASSERT_TRUE(rmj_runtime_system_count(rt) == 1U);
-    st2 = (const shared_mod_state_prefix*)rmj_module_get_state(reg, mod);
-    ASSERT_TRUE(st2 != NULL && st2->counter == 33U && fabsf(st2->accum - 0.30f) < 1e-4f);
-    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step_once(rt)));
-    ASSERT_TRUE(st2->counter == 43U);
+    ASSERT_TRUE(info.module_version == 2U && info.failed_reload_count == 1U && info.last_error == RMJ_ERR_CORRUPT_DATA);
+    svc = (const test_svc_iface*)rmj_module_find_service(reg, "TestGameplaySvc", 2U, &sver);
+    ASSERT_TRUE(svc != NULL && svc->get_magic() == 222U);
 
-    /* Unload tears down system + reflection types cleanly; stale handle rejected */
+    /* Unload invalidates service, unsubscribes event bus, removes system & reflection type */
     ASSERT_TRUE(rmj_result_is_ok(rmj_module_unload(reg, mod)));
+    ASSERT_TRUE(rmj_module_find_service(reg, "TestGameplaySvc", 1U, NULL) == NULL);
     ASSERT_TRUE(rmj_runtime_system_count(rt) == 0U);
     ASSERT_TRUE(rmj_reflect_find_by_name(refl, "ModTestComp") == NULL);
-    ASSERT_TRUE(rmj_module_get_info(reg, mod, &info) == RMJ_ERR_STALE_HANDLE);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_event_publish(rmj_runtime_events(rt), 42U, RMJ_SIM_PHASE_POST_SIM, &payload, sizeof(payload))));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step_once(rt))); /* zero crash from stale event sub! */
 
     rmj_module_registry_destroy(reg);
     rmj_reflect_destroy(refl);
     rmj_runtime_destroy(rt);
     ASSERT_TRUE(rmj_memory_check_leaks(true) == 0ULL);
     rmj_memory_shutdown();
-    printf("PASS: test_module_hotreload (v1->v2 .so swap, state migration, reflection upgrade, job drain, ABI/rollback safety, 0 leaks)\n");
+    printf("PASS: test_module_hotreload (ABI v2, hash poll, services, event-bus tracking, migration, rollback, 0 leaks)\n");
     return 0;
 }

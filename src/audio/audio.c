@@ -1,11 +1,36 @@
 #include "ramanuj/audio/audio.h"
 
 #include <math.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <string.h>
 
 #define RMJ_AUDIO_STREAM_BUF_FRAMES 256U
-#define RMJ_AUDIO_REVERB_DELAY_L    1559U
-#define RMJ_AUDIO_REVERB_DELAY_R    1613U
+#define RMJ_AUDIO_ITD_MAX_FRAMES    64U  /* ~1.33 ms @ 48 kHz */
+#define RMJ_AUDIO_PRE_DELAY_MAX     4800U /* 100 ms @ 48 kHz */
+#define RMJ_AUDIO_NUM_COMBS         4U
+#define RMJ_AUDIO_NUM_ALLPASS       2U
+
+/* Freeverb-inspired mutually-prime comb/all-pass lengths (scaled to sample_rate) */
+static const rmj_u32 k_comb_len_48k[RMJ_AUDIO_NUM_COMBS]    = { 1213U, 1327U, 1459U, 1601U };
+static const rmj_u32 k_allpass_len_48k[RMJ_AUDIO_NUM_ALLPASS] = { 241U, 587U };
+static const rmj_u32 k_stereo_spread_48k = 23U;
+
+typedef struct biquad_state {
+    rmj_f32 b0, b1, b2, a1, a2;
+    rmj_f32 z1_l, z2_l, z1_r, z2_r;
+    bool    active;
+} biquad_state;
+
+typedef struct freeverb_channel {
+    rmj_f32* comb_buf[RMJ_AUDIO_NUM_COMBS];
+    rmj_u32  comb_len[RMJ_AUDIO_NUM_COMBS];
+    rmj_u32  comb_pos[RMJ_AUDIO_NUM_COMBS];
+    rmj_f32  comb_lp[RMJ_AUDIO_NUM_COMBS];
+    rmj_f32* ap_buf[RMJ_AUDIO_NUM_ALLPASS];
+    rmj_u32  ap_len[RMJ_AUDIO_NUM_ALLPASS];
+    rmj_u32  ap_pos[RMJ_AUDIO_NUM_ALLPASS];
+} freeverb_channel;
 
 typedef struct audio_clip_slot {
     bool                          active;
@@ -14,7 +39,7 @@ typedef struct audio_clip_slot {
     rmj_u32                       sample_rate;
     rmj_u32                       channels;
     rmj_u32                       frame_count;
-    rmj_f32*                      pcm; /* Resident clip samples (interleaved) */
+    rmj_f32*                      pcm;
     rmj_audio_stream_read_fn      stream_read;
     rmj_audio_stream_seek_zero_fn stream_seek_zero;
     void*                         stream_ud;
@@ -22,17 +47,22 @@ typedef struct audio_clip_slot {
 } audio_clip_slot;
 
 typedef struct audio_bus_state {
-    rmj_u32  parent_bus;
-    rmj_f32  gain;
-    rmj_f32  reverb_mix;
-    rmj_f32  reverb_decay;
-    bool     muted;
-    rmj_f32* rev_buf_l;
-    rmj_f32* rev_buf_r;
-    rmj_u32  rev_cursor_l;
-    rmj_u32  rev_cursor_r;
-    rmj_f32* scratch_dry; /* 2 * max_block_frames */
-    rmj_f32* scratch_wet; /* 2 * max_block_frames */
+    rmj_u32          parent_bus;
+    rmj_f32          gain;
+    rmj_f32          reverb_mix;
+    rmj_f32          reverb_decay;
+    rmj_f32          reverb_damping;
+    rmj_f32          reverb_pre_delay_ms;
+    bool             muted;
+    biquad_state     eq;
+    rmj_f32*         pre_delay_l;
+    rmj_f32*         pre_delay_r;
+    rmj_u32          pre_delay_pos;
+    rmj_u32          pre_delay_cap;
+    freeverb_channel rev_l;
+    freeverb_channel rev_r;
+    rmj_f32*         scratch_dry;
+    rmj_f32*         scratch_wet;
 } audio_bus_state;
 
 typedef struct audio_voice_slot {
@@ -40,6 +70,7 @@ typedef struct audio_voice_slot {
     bool                        paused;
     bool                        virtualized;
     bool                        stream_eof;
+    bool                        has_ramped_once;
     rmj_handle                  handle;
     rmj_u32                     clip_index;
     rmj_u32                     bus_id;
@@ -50,6 +81,10 @@ typedef struct audio_voice_slot {
     rmj_f32                     priority;
     rmj_vec3                    position;
     rmj_vec3                    velocity;
+    rmj_vec3                    forward;
+    rmj_f32                     cone_inner_rad;
+    rmj_f32                     cone_outer_rad;
+    rmj_f32                     cone_outer_gain;
     rmj_audio_attenuation_model atten_model;
     rmj_f32                     min_distance;
     rmj_f32                     max_distance;
@@ -58,14 +93,39 @@ typedef struct audio_voice_slot {
     rmj_f32                     reverb_send;
     rmj_f32                     doppler_scale;
     rmj_audio_quality_tier      quality_tier;
+    rmj_u32                     delay_remaining;
+    rmj_f32                     env_gain;
+    rmj_f32                     fade_in_step;
+    rmj_f32                     fade_out_step;
+    bool                        fading_out;
+    rmj_f32                     cur_gl;
+    rmj_f32                     cur_gr;
     rmj_f64                     cursor_frame;
-    rmj_f32                     lp_l;
-    rmj_f32                     lp_r;
-    /* Small per-voice ring/chunk buffer for streaming sources */
+    biquad_state                occ_lp;
+    biquad_state                voice_eq;
+    rmj_f32                     itd_buf_l[RMJ_AUDIO_ITD_MAX_FRAMES];
+    rmj_f32                     itd_buf_r[RMJ_AUDIO_ITD_MAX_FRAMES];
+    rmj_u32                     itd_pos;
     rmj_f32                     stream_buf[RMJ_AUDIO_STREAM_BUF_FRAMES * 2U];
     rmj_u32                     stream_buf_pos;
     rmj_u32                     stream_buf_len;
 } audio_voice_slot;
+
+typedef enum audio_cmd_type {
+    ACMD_SET_GAIN    = 0,
+    ACMD_SET_SPATIAL = 1,
+    ACMD_STOP        = 2,
+    ACMD_SET_PAUSED  = 3
+} audio_cmd_type;
+
+typedef struct audio_cmd {
+    audio_cmd_type    type;
+    rmj_audio_voice_h voice;
+    rmj_f32           gain_or_occ;
+    rmj_vec3          pos;
+    rmj_vec3          vel;
+    bool              paused;
+} audio_cmd;
 
 typedef struct voice_rank_item {
     rmj_u32 slot_idx;
@@ -73,34 +133,187 @@ typedef struct voice_rank_item {
 } voice_rank_item;
 
 struct rmj_audio_engine {
-    const rmj_allocator* alloc;
-    rmj_u32              sample_rate;
-    rmj_u32              max_clips;
-    rmj_u32              max_voices;
-    rmj_u32              max_active_voices;
-    rmj_u32              max_block_frames;
-    rmj_audio_output_fn  output_fn;
-    void*                output_user_data;
+    const rmj_allocator*       alloc;
+    rmj_u32                    sample_rate;
+    rmj_u32                    max_clips;
+    rmj_u32                    max_voices;
+    rmj_u32                    max_active_voices;
+    rmj_u32                    max_block_frames;
+    rmj_u32                    rng_state;
+    rmj_audio_output_fn        output_fn;
+    void*                      output_user_data;
 
-    rmj_audio_listener   listener;
-    rmj_vec3             listener_right;
+    rmj_audio_listener         listener;
+    rmj_vec3                   listener_right;
 
-    rmj_handle_pool      clip_handles;
-    audio_clip_slot*     clips;
-    rmj_handle_pool      voice_handles;
-    audio_voice_slot*    voices;
-    voice_rank_item*     rank_scratch;
-    rmj_f32*             mix_out_scratch;
+    rmj_audio_limiter_desc     limiter;
+    rmj_f32                    limiter_env;
+    rmj_audio_reverb_zone_desc zones[RMJ_AUDIO_MAX_REVERB_ZONES];
+    biquad_state               zone_lp;
 
-    audio_bus_state      buses[RMJ_AUDIO_MAX_BUSES];
-    rmj_u32              bus_topo_order[RMJ_AUDIO_MAX_BUSES];
-    rmj_audio_stats      stats;
+    rmj_handle_pool            clip_handles;
+    audio_clip_slot*           clips;
+    rmj_handle_pool            voice_handles;
+    audio_voice_slot*          voices;
+    voice_rank_item*           rank_scratch;
+    rmj_f32*                   mix_out_scratch;
+
+    audio_bus_state            buses[RMJ_AUDIO_MAX_BUSES];
+    rmj_u32                    bus_topo_order[RMJ_AUDIO_MAX_BUSES];
+
+    /* Lock-free SPSC command ring */
+    audio_cmd                  cmd_ring[RMJ_AUDIO_CMD_RING_CAP];
+    _Atomic rmj_u32            cmd_head;
+    _Atomic rmj_u32            cmd_tail;
+    _Atomic rmj_u32            cmd_dropped;
+
+    rmj_audio_stats            stats;
 };
 
 static bool v3_finite(rmj_vec3 v) { return isfinite(v.x) && isfinite(v.y) && isfinite(v.z); }
+static rmj_f32 db_to_lin(rmj_f32 db) { return powf(10.0f, db * 0.05f); }
+static rmj_u32 rng_u32(rmj_u32* s) {
+    *s = (*s * 747796405U) + 2891336453U;
+    rmj_u32 w = ((*s >> ((*s >> 28U) + 4U)) ^ *s) * 277803737U;
+    return (w >> 22U) ^ w;
+}
+static rmj_f32 rng_f01(rmj_u32* s) { return (rmj_f32)(rng_u32(s) >> 8) * (1.0f / 16777216.0f); }
+
+static void biquad_configure(biquad_state* bq, const rmj_audio_biquad_desc* d, rmj_u32 sr) {
+    if (!d || d->type == RMJ_AUDIO_BIQUAD_BYPASS || !isfinite(d->freq_hz) || d->freq_hz <= 0.0f) {
+        bq->active = false;
+        bq->b0 = 1.0f; bq->b1 = bq->b2 = bq->a1 = bq->a2 = 0.0f;
+        return;
+    }
+    rmj_f32 max_f = (rmj_f32)sr * 0.47f;
+    rmj_f32 fc = (d->freq_hz < 20.0f) ? 20.0f : ((d->freq_hz > max_f) ? max_f : d->freq_hz);
+    rmj_f32 q = (isfinite(d->q) && d->q >= 0.1f) ? d->q : 0.70710678f;
+    if (q > 20.0f) q = 20.0f;
+    rmj_f32 gdb = isfinite(d->gain_db) ? d->gain_db : 0.0f;
+    if (gdb < -24.0f) gdb = -24.0f;
+    if (gdb > 24.0f) gdb = 24.0f;
+
+    rmj_f32 w0 = RMJ_TAU * fc / (rmj_f32)sr;
+    rmj_f32 cw = cosf(w0), sw = sinf(w0);
+    rmj_f32 alpha = sw / (2.0f * q);
+    rmj_f32 A = powf(10.0f, gdb * 0.025f);
+    rmj_f32 b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a0 = 1.0f, a1 = 0.0f, a2 = 0.0f;
+
+    switch (d->type) {
+        case RMJ_AUDIO_BIQUAD_LOWPASS:
+            b0 = (1.0f - cw) * 0.5f; b1 = 1.0f - cw; b2 = b0;
+            a0 = 1.0f + alpha; a1 = -2.0f * cw; a2 = 1.0f - alpha;
+            break;
+        case RMJ_AUDIO_BIQUAD_HIGHPASS:
+            b0 = (1.0f + cw) * 0.5f; b1 = -(1.0f + cw); b2 = b0;
+            a0 = 1.0f + alpha; a1 = -2.0f * cw; a2 = 1.0f - alpha;
+            break;
+        case RMJ_AUDIO_BIQUAD_BANDPASS:
+            b0 = alpha; b1 = 0.0f; b2 = -alpha;
+            a0 = 1.0f + alpha; a1 = -2.0f * cw; a2 = 1.0f - alpha;
+            break;
+        case RMJ_AUDIO_BIQUAD_PEAKING:
+            b0 = 1.0f + alpha * A; b1 = -2.0f * cw; b2 = 1.0f - alpha * A;
+            a0 = 1.0f + alpha / A; a1 = -2.0f * cw; a2 = 1.0f - alpha / A;
+            break;
+        case RMJ_AUDIO_BIQUAD_LOWSHELF: {
+            rmj_f32 sa = 2.0f * sqrtf(A) * alpha;
+            b0 = A * ((A + 1.0f) - (A - 1.0f) * cw + sa);
+            b1 = 2.0f * A * ((A - 1.0f) - (A + 1.0f) * cw);
+            b2 = A * ((A + 1.0f) - (A - 1.0f) * cw - sa);
+            a0 = (A + 1.0f) + (A - 1.0f) * cw + sa;
+            a1 = -2.0f * ((A - 1.0f) + (A + 1.0f) * cw);
+            a2 = (A + 1.0f) + (A - 1.0f) * cw - sa;
+            break;
+        }
+        case RMJ_AUDIO_BIQUAD_HIGHSHELF: {
+            rmj_f32 sa = 2.0f * sqrtf(A) * alpha;
+            b0 = A * ((A + 1.0f) + (A - 1.0f) * cw + sa);
+            b1 = -2.0f * A * ((A - 1.0f) + (A + 1.0f) * cw);
+            b2 = A * ((A + 1.0f) + (A - 1.0f) * cw - sa);
+            a0 = (A + 1.0f) - (A - 1.0f) * cw + sa;
+            a1 = 2.0f * ((A - 1.0f) - (A + 1.0f) * cw);
+            a2 = (A + 1.0f) - (A - 1.0f) * cw - sa;
+            break;
+        }
+        default:
+            bq->active = false;
+            return;
+    }
+    rmj_f32 inv = 1.0f / a0;
+    bq->b0 = b0 * inv; bq->b1 = b1 * inv; bq->b2 = b2 * inv;
+    bq->a1 = a1 * inv; bq->a2 = a2 * inv;
+    bq->active = true;
+}
+
+static inline void biquad_process_stereo(biquad_state* bq, rmj_f32* l, rmj_f32* r) {
+    if (!bq->active) return;
+    rmj_f32 xl = *l, xr = *r;
+    rmj_f32 yl = bq->b0 * xl + bq->z1_l;
+    bq->z1_l = bq->b1 * xl - bq->a1 * yl + bq->z2_l;
+    bq->z2_l = bq->b2 * xl - bq->a2 * yl;
+    rmj_f32 yr = bq->b0 * xr + bq->z1_r;
+    bq->z1_r = bq->b1 * xr - bq->a1 * yr + bq->z2_r;
+    bq->z2_r = bq->b2 * xr - bq->a2 * yr;
+    if (fabsf(bq->z1_l) < 1e-20f) bq->z1_l = 0.0f;
+    if (fabsf(bq->z2_l) < 1e-20f) bq->z2_l = 0.0f;
+    if (fabsf(bq->z1_r) < 1e-20f) bq->z1_r = 0.0f;
+    if (fabsf(bq->z2_r) < 1e-20f) bq->z2_r = 0.0f;
+    *l = yl; *r = yr;
+}
+
+static rmj_f32 freeverb_tick(freeverb_channel* ch, rmj_f32 inp, rmj_f32 feedback, rmj_f32 damp) {
+    rmj_f32 out = 0.0f;
+    rmj_f32 damp_inv = 1.0f - damp;
+    for (rmj_u32 c = 0U; c < RMJ_AUDIO_NUM_COMBS; ++c) {
+        rmj_f32 y = ch->comb_buf[c][ch->comb_pos[c]];
+        ch->comb_lp[c] = y * damp_inv + ch->comb_lp[c] * damp;
+        ch->comb_buf[c][ch->comb_pos[c]] = inp + ch->comb_lp[c] * feedback;
+        ch->comb_pos[c] = (ch->comb_pos[c] + 1U) % ch->comb_len[c];
+        out += y;
+    }
+    out *= (1.0f / (rmj_f32)RMJ_AUDIO_NUM_COMBS);
+    for (rmj_u32 a = 0U; a < RMJ_AUDIO_NUM_ALLPASS; ++a) {
+        rmj_f32 buf_out = ch->ap_buf[a][ch->ap_pos[a]];
+        rmj_f32 y = -out + buf_out;
+        ch->ap_buf[a][ch->ap_pos[a]] = out + buf_out * 0.5f;
+        ch->ap_pos[a] = (ch->ap_pos[a] + 1U) % ch->ap_len[a];
+        out = y;
+    }
+    return out;
+}
+
+static void freeverb_free(const rmj_allocator* a, freeverb_channel* ch) {
+    for (rmj_u32 c = 0U; c < RMJ_AUDIO_NUM_COMBS; ++c) {
+        if (ch->comb_buf[c]) rmj_free_aligned(a, ch->comb_buf[c], sizeof(rmj_f32) * ch->comb_len[c], RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+    }
+    for (rmj_u32 ap = 0U; ap < RMJ_AUDIO_NUM_ALLPASS; ++ap) {
+        if (ch->ap_buf[ap]) rmj_free_aligned(a, ch->ap_buf[ap], sizeof(rmj_f32) * ch->ap_len[ap], RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+    }
+}
+
+static bool freeverb_init(const rmj_allocator* a, freeverb_channel* ch, rmj_u32 sr, rmj_u32 spread) {
+    rmj_f64 scale = (rmj_f64)sr / 48000.0;
+    for (rmj_u32 c = 0U; c < RMJ_AUDIO_NUM_COMBS; ++c) {
+        rmj_u32 len = (rmj_u32)((rmj_f64)(k_comb_len_48k[c] + spread) * scale);
+        if (len < 16U) len = 16U;
+        ch->comb_len[c] = len;
+        ch->comb_buf[c] = (rmj_f32*)rmj_alloc_aligned(a, sizeof(rmj_f32) * len, _Alignof(rmj_f32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+        if (!ch->comb_buf[c]) return false;
+        memset(ch->comb_buf[c], 0, sizeof(rmj_f32) * len);
+    }
+    for (rmj_u32 ap = 0U; ap < RMJ_AUDIO_NUM_ALLPASS; ++ap) {
+        rmj_u32 len = (rmj_u32)((rmj_f64)(k_allpass_len_48k[ap] + spread) * scale);
+        if (len < 8U) len = 8U;
+        ch->ap_len[ap] = len;
+        ch->ap_buf[ap] = (rmj_f32*)rmj_alloc_aligned(a, sizeof(rmj_f32) * len, _Alignof(rmj_f32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+        if (!ch->ap_buf[ap]) return false;
+        memset(ch->ap_buf[ap], 0, sizeof(rmj_f32) * len);
+    }
+    return true;
+}
 
 static void rebuild_bus_topo(rmj_audio_engine* eng) {
-    /* Leaf-to-root order (higher depth first, master 0 last) so child buses mix into parents */
     rmj_u32 depth[RMJ_AUDIO_MAX_BUSES] = { 0 };
     for (rmj_u32 b = 1U; b < RMJ_AUDIO_MAX_BUSES; ++b) {
         rmj_u32 d = 0U, cur = b;
@@ -118,49 +331,121 @@ static void rebuild_bus_topo(rmj_audio_engine* eng) {
     }
 }
 
-rmj_f32 rmj_audio_compute_attenuation(rmj_audio_attenuation_model model,
-                                      rmj_f32 distance,
-                                      rmj_f32 min_distance,
-                                      rmj_f32 max_distance,
-                                      rmj_f32 rolloff) {
+static rmj_u16 rd_u16_le(const rmj_u8* p) { return (rmj_u16)((rmj_u32)p[0] | ((rmj_u32)p[1] << 8)); }
+static rmj_u32 rd_u32_le(const rmj_u8* p) {
+    return (rmj_u32)p[0] | ((rmj_u32)p[1] << 8) | ((rmj_u32)p[2] << 16) | ((rmj_u32)p[3] << 24);
+}
+
+rmj_result rmj_audio_decode_wav(const rmj_allocator* alloc, const rmj_u8* wav, rmj_usize wav_size,
+                                rmj_f32** out_pcm, rmj_u32* out_frames, rmj_u32* out_sr, rmj_u32* out_ch) {
+    if (!wav || wav_size < 44U || !out_pcm || !out_frames || !out_sr || !out_ch) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    *out_pcm = NULL; *out_frames = 0U; *out_sr = 0U; *out_ch = 0U;
+    if (memcmp(wav, "RIFF", 4) != 0 || memcmp(wav + 8, "WAVE", 4) != 0) return RMJ_ERR_CORRUPT_DATA;
+
+    bool have_fmt = false, have_data = false;
+    rmj_u16 fmt_tag = 0U, channels = 0U, bits = 0U;
+    rmj_u32 sample_rate = 0U;
+    const rmj_u8* data_ptr = NULL;
+    rmj_u32 data_sz = 0U;
+
+    rmj_usize pos = 12U;
+    while (pos + 8U <= wav_size) {
+        const rmj_u8* ch_id = wav + pos;
+        rmj_u32 ch_sz = rd_u32_le(wav + pos + 4U);
+        pos += 8U;
+        if (ch_sz > wav_size - pos) return RMJ_ERR_CORRUPT_DATA;
+        if (memcmp(ch_id, "fmt ", 4) == 0 && ch_sz >= 16U) {
+            fmt_tag = rd_u16_le(wav + pos);
+            channels = rd_u16_le(wav + pos + 2U);
+            sample_rate = rd_u32_le(wav + pos + 4U);
+            bits = rd_u16_le(wav + pos + 14U);
+            have_fmt = true;
+        } else if (memcmp(ch_id, "data", 4) == 0) {
+            data_ptr = wav + pos;
+            data_sz = ch_sz;
+            have_data = true;
+        }
+        pos += ch_sz + (ch_sz & 1U);
+    }
+    if (!have_fmt || !have_data || (channels != 1U && channels != 2U) || sample_rate < 8000U || sample_rate > 192000U) {
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+    bool is_float = (fmt_tag == 3U && bits == 32U);
+    bool is_pcm = (fmt_tag == 1U && (bits == 8U || bits == 16U || bits == 24U || bits == 32U));
+    if (!is_float && !is_pcm) return RMJ_ERR_UNSUPPORTED_VERSION;
+
+    rmj_u32 bps = bits / 8U;
+    rmj_u32 frame_bytes = bps * channels;
+    rmj_u32 frames = data_sz / frame_bytes;
+    if (frames == 0U) return RMJ_ERR_CORRUPT_DATA;
+
+    const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
+    rmj_usize total_samples = (rmj_usize)frames * (rmj_usize)channels;
+    rmj_f32* pcm = (rmj_f32*)rmj_alloc_aligned(a, total_samples * sizeof(rmj_f32),
+                                               _Alignof(rmj_f32), RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
+    if (!pcm) return RMJ_ERR_OUT_OF_MEMORY;
+
+    for (rmj_usize i = 0U; i < total_samples; ++i) {
+        const rmj_u8* sp = data_ptr + i * bps;
+        if (is_float) {
+            rmj_f32 fv = 0.0f; memcpy(&fv, sp, 4U);
+            pcm[i] = isfinite(fv) ? fv : 0.0f;
+        } else if (bits == 8U) {
+            pcm[i] = ((rmj_f32)sp[0] - 128.0f) * (1.0f / 128.0f);
+        } else if (bits == 16U) {
+            int16_t s16 = (int16_t)rd_u16_le(sp);
+            pcm[i] = (rmj_f32)s16 * (1.0f / 32768.0f);
+        } else if (bits == 24U) {
+            int32_t s24 = (int32_t)((rmj_u32)sp[0] | ((rmj_u32)sp[1] << 8) | ((rmj_u32)sp[2] << 16));
+            if (s24 & 0x00800000) s24 |= (int32_t)0xFF000000U;
+            pcm[i] = (rmj_f32)s24 * (1.0f / 8388608.0f);
+        } else {
+            int32_t s32 = (int32_t)rd_u32_le(sp);
+            pcm[i] = (rmj_f32)((rmj_f64)s32 / 2147483648.0);
+        }
+    }
+
+    *out_pcm = pcm; *out_frames = frames; *out_sr = sample_rate; *out_ch = channels;
+    return RMJ_OK;
+}
+
+rmj_f32 rmj_audio_compute_attenuation(rmj_audio_attenuation_model model, rmj_f32 distance,
+                                      rmj_f32 min_distance, rmj_f32 max_distance, rmj_f32 rolloff) {
     if (!isfinite(distance) || distance < 0.0f) distance = 0.0f;
     if (!isfinite(min_distance) || min_distance < 0.0f) min_distance = 0.0f;
     if (!isfinite(max_distance) || max_distance < min_distance) max_distance = min_distance + 1.0f;
     if (!isfinite(rolloff) || rolloff < 0.0f) rolloff = 1.0f;
-    if (model == RMJ_AUDIO_ATTEN_NONE) return 1.0f;
-    if (distance <= min_distance) return 1.0f;
-
+    if (model == RMJ_AUDIO_ATTEN_NONE || distance <= min_distance) return 1.0f;
     switch (model) {
         case RMJ_AUDIO_ATTEN_LINEAR: {
             rmj_f32 span = max_distance - min_distance;
             if (span <= 1e-6f) return 0.0f;
             rmj_f32 g = 1.0f - rolloff * ((distance - min_distance) / span);
-            return (g < 0.0f) ? 0.0f : ((g > 1.0f) ? 1.0f : g);
+            return fmaxf(0.0f, fminf(1.0f, g));
         }
         case RMJ_AUDIO_ATTEN_INVERSE: {
-            rmj_f32 d = (distance > max_distance) ? max_distance : distance;
-            rmj_f32 denom = min_distance + rolloff * (d - min_distance);
-            if (denom <= 1e-6f) return 1.0f;
-            rmj_f32 ref = (min_distance > 1e-6f) ? min_distance : 1.0f;
-            rmj_f32 g = ref / denom;
-            return (g > 1.0f) ? 1.0f : g;
+            rmj_f32 d = fminf(distance, max_distance);
+            rmj_f32 ref = fmaxf(min_distance, 1e-3f);
+            rmj_f32 denom = ref + rolloff * (d - ref);
+            return (denom <= 1e-6f) ? 1.0f : fminf(1.0f, ref / denom);
         }
         case RMJ_AUDIO_ATTEN_EXPONENTIAL: {
-            rmj_f32 ref = (min_distance > 1e-6f) ? min_distance : 1.0f;
-            rmj_f32 d = (distance > max_distance) ? max_distance : distance;
+            rmj_f32 ref = fmaxf(min_distance, 1e-3f);
+            rmj_f32 d = fminf(distance, max_distance);
             rmj_f32 g = powf(d / ref, -rolloff);
-            if (!isfinite(g)) return 0.0f;
-            return (g > 1.0f) ? 1.0f : g;
+            return isfinite(g) ? fminf(1.0f, g) : 0.0f;
         }
-        default:
-            return 1.0f;
+        default: return 1.0f;
     }
 }
 
 static void free_clip_pcm(rmj_audio_engine* eng, audio_clip_slot* c) {
     if (c->pcm && c->frame_count > 0U && c->channels > 0U) {
-        rmj_usize bytes = (rmj_usize)c->frame_count * (rmj_usize)c->channels * sizeof(rmj_f32);
-        rmj_free_aligned(eng->alloc, c->pcm, bytes, RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
+        rmj_free_aligned(eng->alloc, c->pcm,
+                         (rmj_usize)c->frame_count * (rmj_usize)c->channels * sizeof(rmj_f32),
+                         RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
         c->pcm = NULL;
     }
     c->frame_count = 0U;
@@ -173,38 +458,19 @@ void rmj_audio_destroy(rmj_audio_engine* eng) {
         for (rmj_u32 i = 0U; i < eng->max_clips; ++i) {
             if (eng->clips[i].active) free_clip_pcm(eng, &eng->clips[i]);
         }
-        rmj_free_aligned(a, eng->clips, sizeof(audio_clip_slot) * (rmj_usize)eng->max_clips,
-                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+        rmj_free_aligned(a, eng->clips, sizeof(audio_clip_slot) * (rmj_usize)eng->max_clips, RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
     }
-    if (eng->voices) {
-        rmj_free_aligned(a, eng->voices, sizeof(audio_voice_slot) * (rmj_usize)eng->max_voices,
-                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
-    }
-    if (eng->rank_scratch) {
-        rmj_free_aligned(a, eng->rank_scratch, sizeof(voice_rank_item) * (rmj_usize)eng->max_voices,
-                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
-    }
-    if (eng->mix_out_scratch) {
-        rmj_free_aligned(a, eng->mix_out_scratch, sizeof(rmj_f32) * 2U * (rmj_usize)eng->max_block_frames,
-                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
-    }
+    if (eng->voices) rmj_free_aligned(a, eng->voices, sizeof(audio_voice_slot) * (rmj_usize)eng->max_voices, RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+    if (eng->rank_scratch) rmj_free_aligned(a, eng->rank_scratch, sizeof(voice_rank_item) * (rmj_usize)eng->max_voices, RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+    if (eng->mix_out_scratch) rmj_free_aligned(a, eng->mix_out_scratch, sizeof(rmj_f32) * 2U * (rmj_usize)eng->max_block_frames, RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
     for (rmj_u32 b = 0U; b < RMJ_AUDIO_MAX_BUSES; ++b) {
-        if (eng->buses[b].rev_buf_l) {
-            rmj_free_aligned(a, eng->buses[b].rev_buf_l, sizeof(rmj_f32) * RMJ_AUDIO_REVERB_DELAY_L,
-                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
-        }
-        if (eng->buses[b].rev_buf_r) {
-            rmj_free_aligned(a, eng->buses[b].rev_buf_r, sizeof(rmj_f32) * RMJ_AUDIO_REVERB_DELAY_R,
-                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
-        }
-        if (eng->buses[b].scratch_dry) {
-            rmj_free_aligned(a, eng->buses[b].scratch_dry, sizeof(rmj_f32) * 2U * (rmj_usize)eng->max_block_frames,
-                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
-        }
-        if (eng->buses[b].scratch_wet) {
-            rmj_free_aligned(a, eng->buses[b].scratch_wet, sizeof(rmj_f32) * 2U * (rmj_usize)eng->max_block_frames,
-                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
-        }
+        audio_bus_state* bs = &eng->buses[b];
+        freeverb_free(a, &bs->rev_l);
+        freeverb_free(a, &bs->rev_r);
+        if (bs->pre_delay_l) rmj_free_aligned(a, bs->pre_delay_l, sizeof(rmj_f32) * bs->pre_delay_cap, RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+        if (bs->pre_delay_r) rmj_free_aligned(a, bs->pre_delay_r, sizeof(rmj_f32) * bs->pre_delay_cap, RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+        if (bs->scratch_dry) rmj_free_aligned(a, bs->scratch_dry, sizeof(rmj_f32) * 2U * (rmj_usize)eng->max_block_frames, RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+        if (bs->scratch_wet) rmj_free_aligned(a, bs->scratch_wet, sizeof(rmj_f32) * 2U * (rmj_usize)eng->max_block_frames, RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
     }
     rmj_handle_pool_destroy(&eng->clip_handles);
     rmj_handle_pool_destroy(&eng->voice_handles);
@@ -212,154 +478,141 @@ void rmj_audio_destroy(rmj_audio_engine* eng) {
 }
 
 rmj_result rmj_audio_create(const rmj_audio_engine_desc* desc, rmj_audio_engine** out_eng) {
-    if (!desc || !out_eng || desc->struct_size < sizeof(rmj_audio_engine_desc)) {
-        return RMJ_ERR_INVALID_ARG;
-    }
+    if (!desc || !out_eng || desc->struct_size < sizeof(rmj_audio_engine_desc)) return RMJ_ERR_INVALID_ARG;
     *out_eng = NULL;
     rmj_u32 sr = desc->sample_rate ? desc->sample_rate : 48000U;
     rmj_u32 mc = desc->max_clips ? desc->max_clips : 128U;
-    rmj_u32 mv = desc->max_voices ? desc->max_voices : 128U;
-    rmj_u32 ma = desc->max_active_voices ? desc->max_active_voices : 32U;
+    rmj_u32 mv = desc->max_voices ? desc->max_voices : 256U;
+    rmj_u32 ma = desc->max_active_voices ? desc->max_active_voices : 48U;
     rmj_u32 mb = desc->max_block_frames ? desc->max_block_frames : 1024U;
-    if (sr < 8000U || sr > 192000U || mc > 65536U || mv > 65536U || mb > 65536U) {
-        return RMJ_ERR_INVALID_ARG;
-    }
+    if (sr < 8000U || sr > 192000U || mc > 65536U || mv > 65536U || mb > 65536U) return RMJ_ERR_INVALID_ARG;
     if (ma > mv) ma = mv;
 
     const rmj_allocator* a = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
-    rmj_audio_engine* eng = (rmj_audio_engine*)rmj_alloc_aligned(
-        a, sizeof(*eng), _Alignof(rmj_audio_engine), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+    rmj_audio_engine* eng = (rmj_audio_engine*)rmj_alloc_aligned(a, sizeof(*eng), _Alignof(rmj_audio_engine), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
     if (!eng) return RMJ_ERR_OUT_OF_MEMORY;
     memset(eng, 0, sizeof(*eng));
-    eng->alloc = a;
-    eng->sample_rate = sr;
-    eng->max_clips = mc;
-    eng->max_voices = mv;
-    eng->max_active_voices = ma;
-    eng->max_block_frames = mb;
-    eng->output_fn = desc->output_fn;
-    eng->output_user_data = desc->output_user_data;
-
-    eng->listener.position = rmj_v3(0.0f, 0.0f, 0.0f);
+    eng->alloc = a; eng->sample_rate = sr; eng->max_clips = mc; eng->max_voices = mv;
+    eng->max_active_voices = ma; eng->max_block_frames = mb;
+    eng->rng_state = desc->seed ? desc->seed : 0xA511E9B3U;
+    eng->output_fn = desc->output_fn; eng->output_user_data = desc->output_user_data;
     eng->listener.forward = rmj_v3(0.0f, 0.0f, -1.0f);
     eng->listener.up = rmj_v3(0.0f, 1.0f, 0.0f);
-    eng->listener.velocity = rmj_v3(0.0f, 0.0f, 0.0f);
     eng->listener_right = rmj_v3(1.0f, 0.0f, 0.0f);
+    eng->limiter = (rmj_audio_limiter_desc){ true, -1.0f, 8.0f, 2.0f, 60.0f, 0.0f };
+    eng->limiter_env = 1.0f;
+    atomic_init(&eng->cmd_head, 0U);
+    atomic_init(&eng->cmd_tail, 0U);
+    atomic_init(&eng->cmd_dropped, 0U);
 
-    rmj_usize cb = 0U, vb = 0U, rb = 0U, ob = 0U;
-    if (!rmj_mul_size_checked((rmj_usize)mc, sizeof(audio_clip_slot), &cb) ||
-        !rmj_mul_size_checked((rmj_usize)mv, sizeof(audio_voice_slot), &vb) ||
-        !rmj_mul_size_checked((rmj_usize)mv, sizeof(voice_rank_item), &rb) ||
-        !rmj_mul_size_checked((rmj_usize)mb * 2U, sizeof(rmj_f32), &ob)) {
-        rmj_audio_destroy(eng);
-        return RMJ_ERR_CAPACITY;
-    }
-
+    rmj_usize cb = sizeof(audio_clip_slot) * (rmj_usize)mc;
+    rmj_usize vb = sizeof(audio_voice_slot) * (rmj_usize)mv;
+    rmj_usize rb = sizeof(voice_rank_item) * (rmj_usize)mv;
+    rmj_usize ob = sizeof(rmj_f32) * 2U * (rmj_usize)mb;
     eng->clips = (audio_clip_slot*)rmj_alloc_aligned(a, cb, _Alignof(audio_clip_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
     eng->voices = (audio_voice_slot*)rmj_alloc_aligned(a, vb, _Alignof(audio_voice_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
     eng->rank_scratch = (voice_rank_item*)rmj_alloc_aligned(a, rb, _Alignof(voice_rank_item), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
     eng->mix_out_scratch = (rmj_f32*)rmj_alloc_aligned(a, ob, _Alignof(rmj_f32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
     if (!eng->clips || !eng->voices || !eng->rank_scratch || !eng->mix_out_scratch) {
-        rmj_audio_destroy(eng);
-        return RMJ_ERR_OUT_OF_MEMORY;
+        rmj_audio_destroy(eng); return RMJ_ERR_OUT_OF_MEMORY;
     }
-    memset(eng->clips, 0, cb);
-    memset(eng->voices, 0, vb);
-    memset(eng->rank_scratch, 0, rb);
-    memset(eng->mix_out_scratch, 0, ob);
+    memset(eng->clips, 0, cb); memset(eng->voices, 0, vb);
+    memset(eng->rank_scratch, 0, rb); memset(eng->mix_out_scratch, 0, ob);
 
+    rmj_u32 pd_cap = (rmj_u32)((rmj_f64)sr * 0.105) + 16U;
     for (rmj_u32 b = 0U; b < RMJ_AUDIO_MAX_BUSES; ++b) {
         audio_bus_state* bs = &eng->buses[b];
-        bs->parent_bus = RMJ_AUDIO_MASTER_BUS;
-        bs->gain = 1.0f;
-        bs->reverb_mix = 0.0f;
-        bs->reverb_decay = 0.45f;
-        bs->muted = false;
-        bs->rev_buf_l = (rmj_f32*)rmj_alloc_aligned(a, sizeof(rmj_f32) * RMJ_AUDIO_REVERB_DELAY_L, _Alignof(rmj_f32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
-        bs->rev_buf_r = (rmj_f32*)rmj_alloc_aligned(a, sizeof(rmj_f32) * RMJ_AUDIO_REVERB_DELAY_R, _Alignof(rmj_f32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+        bs->gain = 1.0f; bs->reverb_decay = 0.5f; bs->reverb_damping = 0.25f;
+        bs->pre_delay_cap = pd_cap;
+        bs->pre_delay_l = (rmj_f32*)rmj_alloc_aligned(a, sizeof(rmj_f32) * pd_cap, _Alignof(rmj_f32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
+        bs->pre_delay_r = (rmj_f32*)rmj_alloc_aligned(a, sizeof(rmj_f32) * pd_cap, _Alignof(rmj_f32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
         bs->scratch_dry = (rmj_f32*)rmj_alloc_aligned(a, ob, _Alignof(rmj_f32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
         bs->scratch_wet = (rmj_f32*)rmj_alloc_aligned(a, ob, _Alignof(rmj_f32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_AUDIO);
-        if (!bs->rev_buf_l || !bs->rev_buf_r || !bs->scratch_dry || !bs->scratch_wet) {
-            rmj_audio_destroy(eng);
-            return RMJ_ERR_OUT_OF_MEMORY;
+        if (!bs->pre_delay_l || !bs->pre_delay_r || !bs->scratch_dry || !bs->scratch_wet ||
+            !freeverb_init(a, &bs->rev_l, sr, 0U) || !freeverb_init(a, &bs->rev_r, sr, k_stereo_spread_48k)) {
+            rmj_audio_destroy(eng); return RMJ_ERR_OUT_OF_MEMORY;
         }
-        memset(bs->rev_buf_l, 0, sizeof(rmj_f32) * RMJ_AUDIO_REVERB_DELAY_L);
-        memset(bs->rev_buf_r, 0, sizeof(rmj_f32) * RMJ_AUDIO_REVERB_DELAY_R);
-        memset(bs->scratch_dry, 0, ob);
-        memset(bs->scratch_wet, 0, ob);
+        memset(bs->pre_delay_l, 0, sizeof(rmj_f32) * pd_cap);
+        memset(bs->pre_delay_r, 0, sizeof(rmj_f32) * pd_cap);
+        memset(bs->scratch_dry, 0, ob); memset(bs->scratch_wet, 0, ob);
     }
     rebuild_bus_topo(eng);
 
     rmj_handle_pool_desc hpd = RMJ_DESC_INIT(rmj_handle_pool_desc);
     hpd.alloc = a; hpd.initial_capacity = mc; hpd.tag = RMJ_MEM_AUDIO;
-    rmj_result hr = rmj_handle_pool_init(&eng->clip_handles, &hpd);
-    if (!rmj_result_is_ok(hr)) { rmj_audio_destroy(eng); return hr; }
+    if (!rmj_result_is_ok(rmj_handle_pool_init(&eng->clip_handles, &hpd))) { rmj_audio_destroy(eng); return RMJ_ERR_OUT_OF_MEMORY; }
     hpd.initial_capacity = mv;
-    hr = rmj_handle_pool_init(&eng->voice_handles, &hpd);
-    if (!rmj_result_is_ok(hr)) { rmj_audio_destroy(eng); return hr; }
-
+    if (!rmj_result_is_ok(rmj_handle_pool_init(&eng->voice_handles, &hpd))) { rmj_audio_destroy(eng); return RMJ_ERR_OUT_OF_MEMORY; }
     *out_eng = eng;
     return RMJ_OK;
 }
 
-rmj_result rmj_audio_set_listener(rmj_audio_engine* eng, const rmj_audio_listener* listener) {
-    if (!eng || !listener || !v3_finite(listener->position) || !v3_finite(listener->forward) ||
-        !v3_finite(listener->up) || !v3_finite(listener->velocity)) {
-        return RMJ_ERR_INVALID_ARG;
-    }
-    if (rmj_v3_len_sq(listener->forward) < 1e-8f || rmj_v3_len_sq(listener->up) < 1e-8f) {
-        return RMJ_ERR_INVALID_ARG;
-    }
-    rmj_vec3 fwd = rmj_v3_norm(listener->forward);
-    rmj_vec3 right = rmj_v3_cross(fwd, rmj_v3_norm(listener->up));
+rmj_result rmj_audio_set_listener(rmj_audio_engine* eng, const rmj_audio_listener* l) {
+    if (!eng || !l || !v3_finite(l->position) || !v3_finite(l->forward) || !v3_finite(l->up) || !v3_finite(l->velocity)) return RMJ_ERR_INVALID_ARG;
+    if (rmj_v3_len_sq(l->forward) < 1e-8f || rmj_v3_len_sq(l->up) < 1e-8f) return RMJ_ERR_INVALID_ARG;
+    rmj_vec3 fwd = rmj_v3_norm(l->forward);
+    rmj_vec3 right = rmj_v3_cross(fwd, rmj_v3_norm(l->up));
     if (rmj_v3_len_sq(right) < 1e-8f) return RMJ_ERR_INVALID_ARG;
-    eng->listener = *listener;
-    eng->listener.forward = fwd;
-    eng->listener_right = rmj_v3_norm(right);
+    eng->listener = *l; eng->listener.forward = fwd; eng->listener_right = rmj_v3_norm(right);
     return RMJ_OK;
 }
 
-rmj_result rmj_audio_configure_bus(rmj_audio_engine* eng, rmj_u32 bus_id, const rmj_audio_bus_desc* desc) {
-    if (!eng || !desc || bus_id >= RMJ_AUDIO_MAX_BUSES ||
-        !isfinite(desc->gain) || desc->gain < 0.0f ||
-        !isfinite(desc->reverb_mix) || desc->reverb_mix < 0.0f || desc->reverb_mix > 1.0f ||
-        !isfinite(desc->reverb_decay) || desc->reverb_decay < 0.0f || desc->reverb_decay > 0.95f) {
+rmj_result rmj_audio_configure_bus(rmj_audio_engine* eng, rmj_u32 bus_id, const rmj_audio_bus_desc* d) {
+    if (!eng || !d || bus_id >= RMJ_AUDIO_MAX_BUSES ||
+        !isfinite(d->gain) || d->gain < 0.0f ||
+        !isfinite(d->reverb_mix) || d->reverb_mix < 0.0f || d->reverb_mix > 1.0f ||
+        !isfinite(d->reverb_decay) || d->reverb_decay < 0.0f || d->reverb_decay > 0.96f ||
+        !isfinite(d->reverb_damping) || d->reverb_damping < 0.0f || d->reverb_damping > 0.95f ||
+        !isfinite(d->reverb_pre_delay_ms) || d->reverb_pre_delay_ms < 0.0f || d->reverb_pre_delay_ms > 100.0f) {
         return RMJ_ERR_INVALID_ARG;
     }
-    rmj_u32 parent = (bus_id == RMJ_AUDIO_MASTER_BUS) ? RMJ_AUDIO_MASTER_BUS : desc->parent_bus;
+    rmj_u32 parent = (bus_id == RMJ_AUDIO_MASTER_BUS) ? RMJ_AUDIO_MASTER_BUS : d->parent_bus;
     if (parent >= RMJ_AUDIO_MAX_BUSES) return RMJ_ERR_INVALID_ARG;
     if (bus_id != RMJ_AUDIO_MASTER_BUS) {
         if (parent == bus_id) return RMJ_ERR_INVALID_ARG;
         rmj_u32 cur = parent;
-        for (rmj_u32 steps = 0U; steps < RMJ_AUDIO_MAX_BUSES; ++steps) {
-            if (cur == bus_id) return RMJ_ERR_INVALID_ARG; /* cycle */
+        for (rmj_u32 s = 0U; s < RMJ_AUDIO_MAX_BUSES; ++s) {
+            if (cur == bus_id) return RMJ_ERR_INVALID_ARG;
             if (cur == RMJ_AUDIO_MASTER_BUS) break;
             cur = eng->buses[cur].parent_bus;
         }
     }
     audio_bus_state* bs = &eng->buses[bus_id];
-    bs->parent_bus = parent;
-    bs->gain = desc->gain;
-    bs->reverb_mix = desc->reverb_mix;
-    bs->reverb_decay = desc->reverb_decay;
-    bs->muted = desc->muted;
+    bs->parent_bus = parent; bs->gain = d->gain; bs->reverb_mix = d->reverb_mix;
+    bs->reverb_decay = d->reverb_decay; bs->reverb_damping = d->reverb_damping;
+    bs->reverb_pre_delay_ms = d->reverb_pre_delay_ms; bs->muted = d->muted;
+    biquad_configure(&bs->eq, &d->eq, eng->sample_rate);
     rebuild_bus_topo(eng);
     return RMJ_OK;
 }
 
-rmj_result rmj_audio_clip_create(rmj_audio_engine* eng, const rmj_audio_clip_desc* desc, rmj_audio_clip_h* out_clip) {
-    if (!eng || !desc || !out_clip || desc->struct_size < sizeof(rmj_audio_clip_desc) ||
-        !desc->pcm_interleaved || desc->frame_count == 0U || desc->sample_rate == 0U ||
-        (desc->channels != 1U && desc->channels != 2U)) {
+rmj_result rmj_audio_set_master_limiter(rmj_audio_engine* eng, const rmj_audio_limiter_desc* d) {
+    if (!eng || !d || !isfinite(d->threshold_db) || !isfinite(d->ratio) || d->ratio < 1.0f ||
+        !isfinite(d->attack_ms) || d->attack_ms <= 0.0f || !isfinite(d->release_ms) || d->release_ms <= 0.0f ||
+        !isfinite(d->makeup_db)) return RMJ_ERR_INVALID_ARG;
+    eng->limiter = *d;
+    return RMJ_OK;
+}
+
+rmj_result rmj_audio_set_reverb_zone(rmj_audio_engine* eng, rmj_u32 idx, const rmj_audio_reverb_zone_desc* d) {
+    if (!eng || !d || idx >= RMJ_AUDIO_MAX_REVERB_ZONES || !v3_finite(d->center) ||
+        !isfinite(d->inner_radius) || d->inner_radius < 0.0f ||
+        !isfinite(d->outer_radius) || d->outer_radius < d->inner_radius ||
+        !isfinite(d->reverb_mix) || d->reverb_mix < 0.0f || d->reverb_mix > 1.0f ||
+        !isfinite(d->reverb_decay) || d->reverb_decay < 0.0f || d->reverb_decay > 0.96f ||
+        !isfinite(d->reverb_damping) || d->reverb_damping < 0.0f || d->reverb_damping > 0.95f) {
         return RMJ_ERR_INVALID_ARG;
     }
-    *out_clip = RMJ_AUDIO_CLIP_INVALID;
-    rmj_usize samples = 0U, bytes = 0U;
-    if (!rmj_mul_size_checked((rmj_usize)desc->frame_count, (rmj_usize)desc->channels, &samples) ||
-        !rmj_mul_size_checked(samples, sizeof(rmj_f32), &bytes)) {
-        return RMJ_ERR_CAPACITY;
-    }
+    eng->zones[idx] = *d;
+    return RMJ_OK;
+}
 
+rmj_result rmj_audio_clip_create(rmj_audio_engine* eng, const rmj_audio_clip_desc* d, rmj_audio_clip_h* out_clip) {
+    if (!eng || !d || !out_clip || d->struct_size < sizeof(rmj_audio_clip_desc) ||
+        !d->pcm_interleaved || d->frame_count == 0U || d->sample_rate == 0U ||
+        (d->channels != 1U && d->channels != 2U)) return RMJ_ERR_INVALID_ARG;
+    *out_clip = RMJ_AUDIO_CLIP_INVALID;
+    rmj_usize bytes = (rmj_usize)d->frame_count * (rmj_usize)d->channels * sizeof(rmj_f32);
     rmj_handle h;
     rmj_result r = rmj_handle_pool_alloc(&eng->clip_handles, &h);
     if (!rmj_result_is_ok(r) || h.index >= eng->max_clips) {
@@ -367,30 +620,19 @@ rmj_result rmj_audio_clip_create(rmj_audio_engine* eng, const rmj_audio_clip_des
         return rmj_result_is_ok(r) ? RMJ_ERR_CAPACITY : r;
     }
     rmj_f32* pcm = (rmj_f32*)rmj_alloc_aligned(eng->alloc, bytes, _Alignof(rmj_f32), RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
-    if (!pcm) {
-        (void)rmj_handle_pool_free(&eng->clip_handles, h);
-        return RMJ_ERR_OUT_OF_MEMORY;
-    }
-    memcpy(pcm, desc->pcm_interleaved, bytes);
-
+    if (!pcm) { (void)rmj_handle_pool_free(&eng->clip_handles, h); return RMJ_ERR_OUT_OF_MEMORY; }
+    memcpy(pcm, d->pcm_interleaved, bytes);
     audio_clip_slot* c = &eng->clips[h.index];
     memset(c, 0, sizeof(*c));
-    c->active = true;
-    c->is_stream = false;
-    c->handle = h;
-    c->sample_rate = desc->sample_rate;
-    c->channels = desc->channels;
-    c->frame_count = desc->frame_count;
-    c->pcm = pcm;
+    c->active = true; c->handle = h; c->sample_rate = d->sample_rate;
+    c->channels = d->channels; c->frame_count = d->frame_count; c->pcm = pcm;
     out_clip->handle = h;
     return RMJ_OK;
 }
 
-rmj_result rmj_audio_stream_create(rmj_audio_engine* eng, const rmj_audio_stream_desc* desc, rmj_audio_clip_h* out_clip) {
-    if (!eng || !desc || !out_clip || desc->struct_size < sizeof(rmj_audio_stream_desc) ||
-        !desc->read_fn || desc->sample_rate == 0U || (desc->channels != 1U && desc->channels != 2U)) {
-        return RMJ_ERR_INVALID_ARG;
-    }
+rmj_result rmj_audio_stream_create(rmj_audio_engine* eng, const rmj_audio_stream_desc* d, rmj_audio_clip_h* out_clip) {
+    if (!eng || !d || !out_clip || d->struct_size < sizeof(rmj_audio_stream_desc) ||
+        !d->read_fn || d->sample_rate == 0U || (d->channels != 1U && d->channels != 2U)) return RMJ_ERR_INVALID_ARG;
     *out_clip = RMJ_AUDIO_CLIP_INVALID;
     rmj_handle h;
     rmj_result r = rmj_handle_pool_alloc(&eng->clip_handles, &h);
@@ -400,14 +642,9 @@ rmj_result rmj_audio_stream_create(rmj_audio_engine* eng, const rmj_audio_stream
     }
     audio_clip_slot* c = &eng->clips[h.index];
     memset(c, 0, sizeof(*c));
-    c->active = true;
-    c->is_stream = true;
-    c->handle = h;
-    c->sample_rate = desc->sample_rate;
-    c->channels = desc->channels;
-    c->stream_read = desc->read_fn;
-    c->stream_seek_zero = desc->seek_zero_fn;
-    c->stream_ud = desc->user_data;
+    c->active = true; c->is_stream = true; c->handle = h;
+    c->sample_rate = d->sample_rate; c->channels = d->channels;
+    c->stream_read = d->read_fn; c->stream_seek_zero = d->seek_zero_fn; c->stream_ud = d->user_data;
     out_clip->handle = h;
     return RMJ_OK;
 }
@@ -418,8 +655,7 @@ rmj_result rmj_audio_clip_destroy(rmj_audio_engine* eng, rmj_audio_clip_h clip) 
     if (!rmj_result_is_ok(vr)) return vr;
     audio_clip_slot* c = &eng->clips[clip.handle.index];
     if (c->ref_count > 0U) return RMJ_ERR_INVALID_STATE;
-    free_clip_pcm(eng, c);
-    c->active = false;
+    free_clip_pcm(eng, c); c->active = false;
     return rmj_handle_pool_free(&eng->clip_handles, clip.handle);
 }
 
@@ -432,25 +668,18 @@ static void voice_release(rmj_audio_engine* eng, audio_voice_slot* v) {
     (void)rmj_handle_pool_free(&eng->voice_handles, v->handle);
 }
 
-rmj_result rmj_audio_voice_play(rmj_audio_engine* eng, const rmj_audio_voice_desc* desc, rmj_audio_voice_h* out_voice) {
-    if (!eng || !desc || !out_voice || desc->struct_size < sizeof(rmj_audio_voice_desc) ||
-        desc->bus_id >= RMJ_AUDIO_MAX_BUSES ||
-        (rmj_u32)desc->atten_model > RMJ_AUDIO_ATTEN_EXPONENTIAL ||
-        (rmj_u32)desc->quality_tier > RMJ_AUDIO_QUALITY_VIRTUAL ||
-        !isfinite(desc->gain) || desc->gain < 0.0f ||
-        !isfinite(desc->pitch) || desc->pitch < 0.0f ||
-        !isfinite(desc->priority) ||
-        !v3_finite(desc->position) || !v3_finite(desc->velocity) ||
-        !isfinite(desc->min_distance) || desc->min_distance < 0.0f ||
-        !isfinite(desc->max_distance) || desc->max_distance < 0.0f ||
-        !isfinite(desc->rolloff) || desc->rolloff < 0.0f ||
-        !isfinite(desc->occlusion) || desc->occlusion < 0.0f || desc->occlusion > 1.0f ||
-        !isfinite(desc->reverb_send) || desc->reverb_send < 0.0f || desc->reverb_send > 1.0f ||
-        !isfinite(desc->doppler_scale) || desc->doppler_scale < 0.0f || desc->doppler_scale > 4.0f) {
-        return RMJ_ERR_INVALID_ARG;
-    }
+rmj_result rmj_audio_voice_play(rmj_audio_engine* eng, const rmj_audio_voice_desc* d, rmj_audio_voice_h* out_voice) {
+    if (!eng || !d || !out_voice || d->struct_size < sizeof(rmj_audio_voice_desc) ||
+        d->bus_id >= RMJ_AUDIO_MAX_BUSES || (rmj_u32)d->atten_model > RMJ_AUDIO_ATTEN_EXPONENTIAL ||
+        (rmj_u32)d->quality_tier > RMJ_AUDIO_QUALITY_VIRTUAL || !isfinite(d->gain) || d->gain < 0.0f ||
+        !isfinite(d->pitch) || d->pitch < 0.0f || !isfinite(d->priority) ||
+        !v3_finite(d->position) || !v3_finite(d->velocity) || !v3_finite(d->forward) ||
+        !isfinite(d->occlusion) || d->occlusion < 0.0f || d->occlusion > 1.0f ||
+        !isfinite(d->reverb_send) || d->reverb_send < 0.0f || d->reverb_send > 1.0f ||
+        !isfinite(d->doppler_scale) || d->doppler_scale < 0.0f || d->doppler_scale > 4.0f ||
+        !isfinite(d->fade_in_sec) || d->fade_in_sec < 0.0f) return RMJ_ERR_INVALID_ARG;
     *out_voice = RMJ_AUDIO_VOICE_INVALID;
-    rmj_result cr = rmj_handle_pool_validate(&eng->clip_handles, desc->clip.handle);
+    rmj_result cr = rmj_handle_pool_validate(&eng->clip_handles, d->clip.handle);
     if (!rmj_result_is_ok(cr)) return cr;
 
     rmj_handle h;
@@ -459,34 +688,63 @@ rmj_result rmj_audio_voice_play(rmj_audio_engine* eng, const rmj_audio_voice_des
         if (rmj_result_is_ok(r)) (void)rmj_handle_pool_free(&eng->voice_handles, h);
         return rmj_result_is_ok(r) ? RMJ_ERR_CAPACITY : r;
     }
-
-    audio_clip_slot* c = &eng->clips[desc->clip.handle.index];
+    audio_clip_slot* c = &eng->clips[d->clip.handle.index];
     c->ref_count++;
     if (c->is_stream && c->stream_seek_zero) c->stream_seek_zero(c->stream_ud);
 
     audio_voice_slot* v = &eng->voices[h.index];
     memset(v, 0, sizeof(*v));
-    v->active = true;
-    v->handle = h;
-    v->clip_index = desc->clip.handle.index;
-    v->bus_id = desc->bus_id;
-    v->spatial_3d = desc->spatial_3d;
-    v->looping = desc->looping;
-    v->gain = desc->gain;
-    v->pitch = (desc->pitch > 0.0f) ? desc->pitch : 1.0f;
-    v->priority = desc->priority;
-    v->position = desc->position;
-    v->velocity = desc->velocity;
-    v->atten_model = desc->atten_model;
-    v->min_distance = desc->min_distance;
-    v->max_distance = (desc->max_distance > desc->min_distance) ? desc->max_distance : (desc->min_distance + 1.0f);
-    v->rolloff = (desc->rolloff > 0.0f) ? desc->rolloff : 1.0f;
-    v->occlusion = desc->occlusion;
-    v->reverb_send = desc->reverb_send;
-    v->doppler_scale = desc->doppler_scale;
-    v->quality_tier = desc->quality_tier;
+    v->active = true; v->handle = h; v->clip_index = d->clip.handle.index;
+    v->bus_id = d->bus_id; v->spatial_3d = d->spatial_3d; v->looping = d->looping;
+    v->gain = d->gain; v->pitch = (d->pitch > 0.0f) ? d->pitch : 1.0f;
+    v->priority = d->priority; v->position = d->position; v->velocity = d->velocity;
+    v->forward = (rmj_v3_len_sq(d->forward) > 1e-6f) ? rmj_v3_norm(d->forward) : rmj_v3(0.0f, 0.0f, 0.0f);
+    v->cone_inner_rad = d->cone_inner_rad;
+    v->cone_outer_rad = (d->cone_outer_rad > d->cone_inner_rad) ? d->cone_outer_rad : d->cone_inner_rad;
+    v->cone_outer_gain = fmaxf(0.0f, fminf(1.0f, d->cone_outer_gain));
+    v->atten_model = d->atten_model; v->min_distance = d->min_distance;
+    v->max_distance = (d->max_distance > d->min_distance) ? d->max_distance : (d->min_distance + 1.0f);
+    v->rolloff = (d->rolloff > 0.0f) ? d->rolloff : 1.0f;
+    v->occlusion = d->occlusion; v->reverb_send = d->reverb_send; v->doppler_scale = d->doppler_scale;
+    v->quality_tier = d->quality_tier;
+    v->delay_remaining = d->delay_frames;
+    if (d->fade_in_sec > 1e-4f) {
+        v->env_gain = 0.0f;
+        v->fade_in_step = 1.0f / (d->fade_in_sec * (rmj_f32)eng->sample_rate);
+    } else {
+        v->env_gain = 1.0f;
+    }
+    biquad_configure(&v->voice_eq, &d->voice_eq, eng->sample_rate);
     out_voice->handle = h;
     return RMJ_OK;
+}
+
+rmj_result rmj_audio_cue_play(rmj_audio_engine* eng, const rmj_audio_cue_desc* cue,
+                              const rmj_audio_voice_desc* base_desc, rmj_audio_voice_h* out_voice) {
+    if (!eng || !cue || !base_desc || !out_voice || cue->clip_count == 0U || cue->clip_count > RMJ_AUDIO_MAX_CUE_CLIPS) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    rmj_f32 total_w = 0.0f;
+    for (rmj_u32 i = 0U; i < cue->clip_count; ++i) {
+        if (!isfinite(cue->weights[i]) || cue->weights[i] < 0.0f) return RMJ_ERR_INVALID_ARG;
+        total_w += (cue->weights[i] > 0.0f) ? cue->weights[i] : 1.0f;
+    }
+    rmj_f32 pick = rng_f01(&eng->rng_state) * total_w;
+    rmj_u32 chosen = 0U;
+    rmj_f32 acc = 0.0f;
+    for (rmj_u32 i = 0U; i < cue->clip_count; ++i) {
+        acc += (cue->weights[i] > 0.0f) ? cue->weights[i] : 1.0f;
+        if (pick <= acc) { chosen = i; break; }
+    }
+    rmj_audio_voice_desc vd = *base_desc;
+    vd.clip = cue->clips[chosen];
+    rmj_f32 pmin = (cue->pitch_min > 0.0f) ? cue->pitch_min : 1.0f;
+    rmj_f32 pmax = (cue->pitch_max >= pmin) ? cue->pitch_max : pmin;
+    rmj_f32 gmin = (cue->gain_min > 0.0f) ? cue->gain_min : 1.0f;
+    rmj_f32 gmax = (cue->gain_max >= gmin) ? cue->gain_max : gmin;
+    vd.pitch = (vd.pitch > 0.0f ? vd.pitch : 1.0f) * (pmin + (pmax - pmin) * rng_f01(&eng->rng_state));
+    vd.gain *= (gmin + (gmax - gmin) * rng_f01(&eng->rng_state));
+    return rmj_audio_voice_play(eng, &vd, out_voice);
 }
 
 rmj_result rmj_audio_voice_stop(rmj_audio_engine* eng, rmj_audio_voice_h voice) {
@@ -494,6 +752,17 @@ rmj_result rmj_audio_voice_stop(rmj_audio_engine* eng, rmj_audio_voice_h voice) 
     rmj_result vr = rmj_handle_pool_validate(&eng->voice_handles, voice.handle);
     if (!rmj_result_is_ok(vr)) return vr;
     voice_release(eng, &eng->voices[voice.handle.index]);
+    return RMJ_OK;
+}
+
+rmj_result rmj_audio_voice_fade_out(rmj_audio_engine* eng, rmj_audio_voice_h voice, rmj_f32 fade_sec) {
+    if (!eng || !isfinite(fade_sec) || fade_sec < 0.0f) return RMJ_ERR_INVALID_ARG;
+    rmj_result vr = rmj_handle_pool_validate(&eng->voice_handles, voice.handle);
+    if (!rmj_result_is_ok(vr)) return vr;
+    audio_voice_slot* v = &eng->voices[voice.handle.index];
+    if (fade_sec <= 1e-4f) { voice_release(eng, v); return RMJ_OK; }
+    v->fading_out = true;
+    v->fade_out_step = 1.0f / (fade_sec * (rmj_f32)eng->sample_rate);
     return RMJ_OK;
 }
 
@@ -506,17 +775,12 @@ rmj_result rmj_audio_voice_set_paused(rmj_audio_engine* eng, rmj_audio_voice_h v
 }
 
 rmj_result rmj_audio_voice_set_spatial(rmj_audio_engine* eng, rmj_audio_voice_h voice,
-                                       rmj_vec3 position, rmj_vec3 velocity, rmj_f32 occlusion) {
-    if (!eng || !v3_finite(position) || !v3_finite(velocity) ||
-        !isfinite(occlusion) || occlusion < 0.0f || occlusion > 1.0f) {
-        return RMJ_ERR_INVALID_ARG;
-    }
+                                       rmj_vec3 pos, rmj_vec3 vel, rmj_f32 occ) {
+    if (!eng || !v3_finite(pos) || !v3_finite(vel) || !isfinite(occ) || occ < 0.0f || occ > 1.0f) return RMJ_ERR_INVALID_ARG;
     rmj_result vr = rmj_handle_pool_validate(&eng->voice_handles, voice.handle);
     if (!rmj_result_is_ok(vr)) return vr;
     audio_voice_slot* v = &eng->voices[voice.handle.index];
-    v->position = position;
-    v->velocity = velocity;
-    v->occlusion = occlusion;
+    v->position = pos; v->velocity = vel; v->occlusion = occ;
     return RMJ_OK;
 }
 
@@ -537,69 +801,127 @@ rmj_result rmj_audio_voice_set_quality(rmj_audio_engine* eng, rmj_audio_voice_h 
 }
 
 bool rmj_audio_voice_is_playing(const rmj_audio_engine* eng, rmj_audio_voice_h voice) {
-    if (!eng) return false;
-    return rmj_result_is_ok(rmj_handle_pool_validate(&eng->voice_handles, voice.handle));
+    return eng && rmj_result_is_ok(rmj_handle_pool_validate(&eng->voice_handles, voice.handle));
 }
-
 bool rmj_audio_voice_is_virtual(const rmj_audio_engine* eng, rmj_audio_voice_h voice) {
     if (!eng || !rmj_result_is_ok(rmj_handle_pool_validate(&eng->voice_handles, voice.handle))) return false;
     return eng->voices[voice.handle.index].virtualized;
 }
 
+static rmj_result cmd_push(rmj_audio_engine* eng, const audio_cmd* c) {
+    rmj_u32 head = atomic_load_explicit(&eng->cmd_head, memory_order_relaxed);
+    rmj_u32 tail = atomic_load_explicit(&eng->cmd_tail, memory_order_acquire);
+    if (head - tail >= RMJ_AUDIO_CMD_RING_CAP) {
+        atomic_fetch_add_explicit(&eng->cmd_dropped, 1U, memory_order_relaxed);
+        return RMJ_ERR_CAPACITY;
+    }
+    eng->cmd_ring[head & (RMJ_AUDIO_CMD_RING_CAP - 1U)] = *c;
+    atomic_store_explicit(&eng->cmd_head, head + 1U, memory_order_release);
+    return RMJ_OK;
+}
+
+rmj_result rmj_audio_cmd_set_gain(rmj_audio_engine* eng, rmj_audio_voice_h v, rmj_f32 gain) {
+    if (!eng || !isfinite(gain) || gain < 0.0f) return RMJ_ERR_INVALID_ARG;
+    return cmd_push(eng, &(audio_cmd){ .type = ACMD_SET_GAIN, .voice = v, .gain_or_occ = gain });
+}
+rmj_result rmj_audio_cmd_set_spatial(rmj_audio_engine* eng, rmj_audio_voice_h v, rmj_vec3 p, rmj_vec3 vel, rmj_f32 occ) {
+    if (!eng || !v3_finite(p) || !v3_finite(vel) || !isfinite(occ) || occ < 0.0f || occ > 1.0f) return RMJ_ERR_INVALID_ARG;
+    return cmd_push(eng, &(audio_cmd){ .type = ACMD_SET_SPATIAL, .voice = v, .pos = p, .vel = vel, .gain_or_occ = occ });
+}
+rmj_result rmj_audio_cmd_stop(rmj_audio_engine* eng, rmj_audio_voice_h v) {
+    if (!eng) return RMJ_ERR_INVALID_ARG;
+    return cmd_push(eng, &(audio_cmd){ .type = ACMD_STOP, .voice = v });
+}
+rmj_result rmj_audio_cmd_set_paused(rmj_audio_engine* eng, rmj_audio_voice_h v, bool paused) {
+    if (!eng) return RMJ_ERR_INVALID_ARG;
+    return cmd_push(eng, &(audio_cmd){ .type = ACMD_SET_PAUSED, .voice = v, .paused = paused });
+}
+
+static void drain_cmds(rmj_audio_engine* eng) {
+    rmj_u32 tail = atomic_load_explicit(&eng->cmd_tail, memory_order_relaxed);
+    rmj_u32 head = atomic_load_explicit(&eng->cmd_head, memory_order_acquire);
+    while (tail != head) {
+        const audio_cmd* c = &eng->cmd_ring[tail & (RMJ_AUDIO_CMD_RING_CAP - 1U)];
+        if (c->type == ACMD_SET_GAIN)         (void)rmj_audio_voice_set_gain(eng, c->voice, c->gain_or_occ);
+        else if (c->type == ACMD_SET_SPATIAL) (void)rmj_audio_voice_set_spatial(eng, c->voice, c->pos, c->vel, c->gain_or_occ);
+        else if (c->type == ACMD_STOP)        (void)rmj_audio_voice_stop(eng, c->voice);
+        else if (c->type == ACMD_SET_PAUSED)  (void)rmj_audio_voice_set_paused(eng, c->voice, c->paused);
+        tail++;
+    }
+    atomic_store_explicit(&eng->cmd_tail, tail, memory_order_release);
+}
+
+static inline rmj_f32 hermite4(rmj_f32 y0, rmj_f32 y1, rmj_f32 y2, rmj_f32 y3, rmj_f32 t) {
+    rmj_f32 c0 = y1;
+    rmj_f32 c1 = 0.5f * (y2 - y0);
+    rmj_f32 c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+    rmj_f32 c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+    return ((c3 * t + c2) * t + c1) * t + c0;
+}
+
+static inline rmj_u32 wrap_or_clamp_idx(rmj_i64 idx, rmj_u32 count, bool looping) {
+    if (looping) {
+        rmj_i64 m = idx % (rmj_i64)count;
+        if (m < 0) m += (rmj_i64)count;
+        return (rmj_u32)m;
+    }
+    if (idx < 0) return 0U;
+    if (idx >= (rmj_i64)count) return count - 1U;
+    return (rmj_u32)idx;
+}
+
 static bool sample_resident_clip(const audio_clip_slot* c, rmj_f64 frame_pos, bool looping,
-                                 rmj_f32* out_l, rmj_f32* out_r) {
+                                 bool cubic, rmj_f32* out_l, rmj_f32* out_r) {
     if (c->frame_count == 0U) { *out_l = *out_r = 0.0f; return false; }
     rmj_f64 fc = (rmj_f64)c->frame_count;
     if (looping) {
         frame_pos = fmod(frame_pos, fc);
         if (frame_pos < 0.0) frame_pos += fc;
     } else if (frame_pos >= fc) {
-        *out_l = *out_r = 0.0f;
-        return false;
+        *out_l = *out_r = 0.0f; return false;
     }
-    rmj_u32 i0 = (rmj_u32)frame_pos;
-    if (i0 >= c->frame_count) i0 = c->frame_count - 1U;
-    rmj_u32 i1 = i0 + 1U;
-    if (i1 >= c->frame_count) i1 = looping ? 0U : i0;
-    rmj_f32 t = (rmj_f32)(frame_pos - (rmj_f64)i0);
+    rmj_i64 i1 = (rmj_i64)frame_pos;
+    rmj_f32 t = (rmj_f32)(frame_pos - (rmj_f64)i1);
+    if (!cubic || c->frame_count < 4U) {
+        rmj_u32 a = wrap_or_clamp_idx(i1, c->frame_count, looping);
+        rmj_u32 b = wrap_or_clamp_idx(i1 + 1, c->frame_count, looping);
+        if (c->channels == 1U) *out_l = *out_r = c->pcm[a] + (c->pcm[b] - c->pcm[a]) * t;
+        else {
+            *out_l = c->pcm[a * 2U] + (c->pcm[b * 2U] - c->pcm[a * 2U]) * t;
+            *out_r = c->pcm[a * 2U + 1U] + (c->pcm[b * 2U + 1U] - c->pcm[a * 2U + 1U]) * t;
+        }
+        return true;
+    }
+    rmj_u32 p0 = wrap_or_clamp_idx(i1 - 1, c->frame_count, looping);
+    rmj_u32 p1 = wrap_or_clamp_idx(i1,     c->frame_count, looping);
+    rmj_u32 p2 = wrap_or_clamp_idx(i1 + 1, c->frame_count, looping);
+    rmj_u32 p3 = wrap_or_clamp_idx(i1 + 2, c->frame_count, looping);
     if (c->channels == 1U) {
-        rmj_f32 s = c->pcm[i0] + (c->pcm[i1] - c->pcm[i0]) * t;
-        *out_l = *out_r = s;
+        *out_l = *out_r = hermite4(c->pcm[p0], c->pcm[p1], c->pcm[p2], c->pcm[p3], t);
     } else {
-        rmj_f32 l0 = c->pcm[i0 * 2U], r0 = c->pcm[i0 * 2U + 1U];
-        rmj_f32 l1 = c->pcm[i1 * 2U], r1 = c->pcm[i1 * 2U + 1U];
-        *out_l = l0 + (l1 - l0) * t;
-        *out_r = r0 + (r1 - r0) * t;
+        *out_l = hermite4(c->pcm[p0 * 2U], c->pcm[p1 * 2U], c->pcm[p2 * 2U], c->pcm[p3 * 2U], t);
+        *out_r = hermite4(c->pcm[p0 * 2U + 1U], c->pcm[p1 * 2U + 1U], c->pcm[p2 * 2U + 1U], c->pcm[p3 * 2U + 1U], t);
     }
     return true;
 }
 
-static bool sample_stream_voice(audio_voice_slot* v, const audio_clip_slot* c,
-                                rmj_f32* out_l, rmj_f32* out_r) {
+static bool sample_stream_voice(audio_voice_slot* v, const audio_clip_slot* c, rmj_f32* out_l, rmj_f32* out_r) {
     if (v->stream_buf_pos >= v->stream_buf_len) {
         if (v->stream_eof && !v->looping) return false;
         bool eof = false;
-        rmj_u32 got = c->stream_read(c->stream_ud, v->stream_buf, RMJ_AUDIO_STREAM_BUF_FRAMES,
-                                     c->channels, v->looping, &eof);
-        v->stream_buf_pos = 0U;
-        v->stream_buf_len = got;
-        v->stream_eof = eof;
+        rmj_u32 got = c->stream_read(c->stream_ud, v->stream_buf, RMJ_AUDIO_STREAM_BUF_FRAMES, c->channels, v->looping, &eof);
+        v->stream_buf_pos = 0U; v->stream_buf_len = got; v->stream_eof = eof;
         if (got == 0U) return false;
     }
     rmj_u32 p = v->stream_buf_pos++;
-    if (c->channels == 1U) {
-        *out_l = *out_r = v->stream_buf[p];
-    } else {
-        *out_l = v->stream_buf[p * 2U];
-        *out_r = v->stream_buf[p * 2U + 1U];
-    }
+    if (c->channels == 1U) *out_l = *out_r = v->stream_buf[p];
+    else { *out_l = v->stream_buf[p * 2U]; *out_r = v->stream_buf[p * 2U + 1U]; }
     return true;
 }
 
 rmj_result rmj_audio_mix_block(rmj_audio_engine* eng, rmj_u32 frame_count, rmj_f32* out_stereo_interleaved) {
-    if (!eng || frame_count == 0U || frame_count > eng->max_block_frames) {
-        return RMJ_ERR_INVALID_ARG;
-    }
+    if (!eng || frame_count == 0U || frame_count > eng->max_block_frames) return RMJ_ERR_INVALID_ARG;
+    drain_cmds(eng);
 
     rmj_usize floats = (rmj_usize)frame_count * 2U;
     for (rmj_u32 b = 0U; b < RMJ_AUDIO_MAX_BUSES; ++b) {
@@ -607,53 +929,58 @@ rmj_result rmj_audio_mix_block(rmj_audio_engine* eng, rmj_u32 frame_count, rmj_f
         memset(eng->buses[b].scratch_wet, 0, sizeof(rmj_f32) * floats);
     }
 
-    /* 1) Score live unpaused voices to enforce max_active_voices priority virtualization */
-    rmj_u32 rank_n = 0U;
-    rmj_u32 live_clips = 0U, live_voices = 0U, streaming_n = 0U;
-    for (rmj_u32 i = 0U; i < eng->max_clips; ++i) {
-        if (eng->clips[i].active) live_clips++;
+    /* Evaluate winning spatial Reverb Zone for listener position */
+    rmj_f32 z_mix = 0.0f, z_dec = 0.0f, z_damp = 0.0f, z_lp = 0.0f;
+    rmj_f32 z_w = 0.0f;
+    for (rmj_u32 zi = 0U; zi < RMJ_AUDIO_MAX_REVERB_ZONES; ++zi) {
+        const rmj_audio_reverb_zone_desc* z = &eng->zones[zi];
+        if (!z->active) continue;
+        rmj_f32 dist = rmj_v3_dist(eng->listener.position, z->center);
+        if (dist >= z->outer_radius && z->outer_radius > z->inner_radius) continue;
+        rmj_f32 w = 1.0f;
+        if (dist > z->inner_radius && z->outer_radius > z->inner_radius) {
+            w = 1.0f - (dist - z->inner_radius) / (z->outer_radius - z->inner_radius);
+        } else if (dist > z->outer_radius) continue;
+        if (w > z_w) { z_w = w; z_mix = z->reverb_mix * w; z_dec = z->reverb_decay; z_damp = z->reverb_damping; z_lp = z->lowpass_hz; }
     }
+    if (z_lp > 0.0f) {
+        rmj_audio_biquad_desc zd = { RMJ_AUDIO_BIQUAD_LOWPASS, z_lp, 0.7071f, 0.0f };
+        biquad_configure(&eng->zone_lp, &zd, eng->sample_rate);
+    } else {
+        eng->zone_lp.active = false;
+    }
+
+    /* Score & virtualize voices */
+    rmj_u32 rank_n = 0U, live_clips = 0U, live_voices = 0U, streaming_n = 0U;
+    for (rmj_u32 i = 0U; i < eng->max_clips; ++i) if (eng->clips[i].active) live_clips++;
     for (rmj_u32 i = 0U; i < eng->max_voices; ++i) {
         audio_voice_slot* v = &eng->voices[i];
         if (!v->active) continue;
         live_voices++;
         if (eng->clips[v->clip_index].is_stream) streaming_n++;
         if (v->paused) continue;
-        rmj_f32 att = 1.0f;
-        if (v->spatial_3d) {
-            rmj_f32 dist = rmj_v3_dist(v->position, eng->listener.position);
-            att = rmj_audio_compute_attenuation(v->atten_model, dist, v->min_distance, v->max_distance, v->rolloff);
-        }
-        rmj_f32 score = v->priority + v->gain * att;
-        if (v->quality_tier == RMJ_AUDIO_QUALITY_VIRTUAL) score = -1e9f;
-        eng->rank_scratch[rank_n].slot_idx = i;
-        eng->rank_scratch[rank_n].score = score;
-        rank_n++;
+        rmj_f32 att = v->spatial_3d ? rmj_audio_compute_attenuation(
+            v->atten_model, rmj_v3_dist(v->position, eng->listener.position),
+            v->min_distance, v->max_distance, v->rolloff) : 1.0f;
+        rmj_f32 score = (v->quality_tier == RMJ_AUDIO_QUALITY_VIRTUAL) ? -1e9f : (v->priority + v->gain * att);
+        eng->rank_scratch[rank_n++] = (voice_rank_item){ i, score };
         v->virtualized = true;
     }
-
-    /* Partial selection sort for top max_active_voices (zero alloc, deterministic tie-break) */
     rmj_u32 active_cap = (rank_n < eng->max_active_voices) ? rank_n : eng->max_active_voices;
     for (rmj_u32 i = 0U; i < active_cap; ++i) {
         rmj_u32 best = i;
         for (rmj_u32 j = i + 1U; j < rank_n; ++j) {
             if (eng->rank_scratch[j].score > eng->rank_scratch[best].score ||
                 (eng->rank_scratch[j].score == eng->rank_scratch[best].score &&
-                 eng->rank_scratch[j].slot_idx < eng->rank_scratch[best].slot_idx)) {
-                best = j;
-            }
+                 eng->rank_scratch[j].slot_idx < eng->rank_scratch[best].slot_idx)) best = j;
         }
-        if (best != i) {
-            voice_rank_item tmp = eng->rank_scratch[i];
-            eng->rank_scratch[i] = eng->rank_scratch[best];
-            eng->rank_scratch[best] = tmp;
-        }
+        if (best != i) { voice_rank_item tmp = eng->rank_scratch[i]; eng->rank_scratch[i] = eng->rank_scratch[best]; eng->rank_scratch[best] = tmp; }
         audio_voice_slot* v = &eng->voices[eng->rank_scratch[i].slot_idx];
         if (v->quality_tier != RMJ_AUDIO_QUALITY_VIRTUAL) v->virtualized = false;
     }
 
-    /* 2) Mix active voices (advance virtual voices silently so timing stays coherent) */
     rmj_u32 active_mixed = 0U, virtual_n = 0U;
+    rmj_f32 inv_blk = 1.0f / (rmj_f32)frame_count;
     for (rmj_u32 i = 0U; i < eng->max_voices; ++i) {
         audio_voice_slot* v = &eng->voices[i];
         if (!v->active || v->paused) continue;
@@ -664,63 +991,109 @@ rmj_result rmj_audio_mix_block(rmj_audio_engine* eng, rmj_u32 frame_count, rmj_f
             virtual_n++;
             if (!c->is_stream && c->frame_count > 0U) {
                 v->cursor_frame += base_step * (rmj_f64)frame_count;
-                if (!v->looping && v->cursor_frame >= (rmj_f64)c->frame_count) {
-                    voice_release(eng, v);
-                } else if (v->looping) {
-                    v->cursor_frame = fmod(v->cursor_frame, (rmj_f64)c->frame_count);
-                }
+                if (!v->looping && v->cursor_frame >= (rmj_f64)c->frame_count) voice_release(eng, v);
+                else if (v->looping) v->cursor_frame = fmod(v->cursor_frame, (rmj_f64)c->frame_count);
             }
             continue;
         }
 
         active_mixed++;
-        rmj_f32 att = 1.0f, pan_l = 0.70710678f, pan_r = 0.70710678f;
-        rmj_f32 doppler = 1.0f;
+        bool full = (v->quality_tier == RMJ_AUDIO_QUALITY_FULL);
+        rmj_f32 att = 1.0f, pan_l = 0.70710678f, pan_r = 0.70710678f, doppler = 1.0f, cone_g = 1.0f;
+        rmj_f32 dist = 0.0f;
+        rmj_u32 itd_delay_l = 0U, itd_delay_r = 0U;
+
         if (v->spatial_3d) {
             rmj_vec3 to_src = rmj_v3_sub(v->position, eng->listener.position);
-            rmj_f32 dist = rmj_v3_len(to_src);
+            dist = rmj_v3_len(to_src);
             att = rmj_audio_compute_attenuation(v->atten_model, dist, v->min_distance, v->max_distance, v->rolloff);
             if (dist > 1e-4f) {
                 rmj_vec3 dir = rmj_v3_scale(to_src, 1.0f / dist);
-                rmj_f32 side = rmj_v3_dot(dir, eng->listener_right);
-                if (side < -1.0f) side = -1.0f;
-                if (side > 1.0f) side = 1.0f;
-                rmj_f32 ang = (side + 1.0f) * (RMJ_HALF_PI * 0.5f); /* [0..pi/2] equal-power */
-                pan_l = cosf(ang);
-                pan_r = sinf(ang);
+                rmj_f32 side = fmaxf(-1.0f, fminf(1.0f, rmj_v3_dot(dir, eng->listener_right)));
+                rmj_f32 ang = (side + 1.0f) * (RMJ_HALF_PI * 0.5f);
+                pan_l = cosf(ang); pan_r = sinf(ang);
 
-                if (v->quality_tier == RMJ_AUDIO_QUALITY_FULL && v->doppler_scale > 0.0f) {
-                    rmj_f32 vl = rmj_v3_dot(eng->listener.velocity, dir) * v->doppler_scale;
-                    rmj_f32 vs = rmj_v3_dot(v->velocity, dir) * v->doppler_scale;
-                    rmj_f32 denom = RMJ_AUDIO_SPEED_OF_SOUND + vs;
-                    if (denom < 10.0f) denom = 10.0f;
-                    doppler = (RMJ_AUDIO_SPEED_OF_SOUND + vl) / denom;
-                    if (doppler < 0.25f) doppler = 0.25f;
-                    if (doppler > 4.0f) doppler = 4.0f;
+                if (full) {
+                    /* Acoustic ITD Haas ear-to-ear micro-delay (max ~0.65 ms @ 48kHz) */
+                    rmj_u32 itd = (rmj_u32)(fabsf(side) * 0.00065f * (rmj_f32)eng->sample_rate);
+                    if (itd >= RMJ_AUDIO_ITD_MAX_FRAMES) itd = RMJ_AUDIO_ITD_MAX_FRAMES - 1U;
+                    if (side > 0.0f) itd_delay_l = itd; else itd_delay_r = itd;
+
+                    /* Directional emission cone */
+                    if (rmj_v3_len_sq(v->forward) > 1e-6f && v->cone_outer_rad > 0.0f) {
+                        rmj_f32 d_ang = acosf(fmaxf(-1.0f, fminf(1.0f, rmj_v3_dot(v->forward, rmj_v3_neg(dir)))));
+                        if (d_ang > v->cone_inner_rad) {
+                            if (d_ang >= v->cone_outer_rad) cone_g = v->cone_outer_gain;
+                            else {
+                                rmj_f32 t = (d_ang - v->cone_inner_rad) / fmaxf(v->cone_outer_rad - v->cone_inner_rad, 1e-5f);
+                                cone_g = 1.0f + (v->cone_outer_gain - 1.0f) * t;
+                            }
+                        }
+                    }
+
+                    if (v->doppler_scale > 0.0f) {
+                        rmj_f32 vl = rmj_v3_dot(eng->listener.velocity, dir) * v->doppler_scale;
+                        rmj_f32 vs = rmj_v3_dot(v->velocity, dir) * v->doppler_scale;
+                        rmj_f32 denom = fmaxf(10.0f, RMJ_AUDIO_SPEED_OF_SOUND + vs);
+                        doppler = fmaxf(0.25f, fminf(4.0f, (RMJ_AUDIO_SPEED_OF_SOUND + vl) / denom));
+                    }
                 }
             }
         }
-        rmj_f32 gl = v->gain * att * pan_l * (v->spatial_3d ? 1.41421356f : 1.0f);
-        rmj_f32 gr = v->gain * att * pan_r * (v->spatial_3d ? 1.41421356f : 1.0f);
-        rmj_f32 lp_alpha = (v->quality_tier == RMJ_AUDIO_QUALITY_FULL)
-            ? (1.0f - v->occlusion * 0.85f) : 1.0f;
-        rmj_f32 rev_send = (v->quality_tier == RMJ_AUDIO_QUALITY_FULL) ? v->reverb_send : 0.0f;
 
+        rmj_f32 tgt_gl = v->gain * att * cone_g * pan_l * (v->spatial_3d ? 1.41421356f : 1.0f);
+        rmj_f32 tgt_gr = v->gain * att * cone_g * pan_r * (v->spatial_3d ? 1.41421356f : 1.0f);
+        if (!v->has_ramped_once) { v->cur_gl = tgt_gl; v->cur_gr = tgt_gr; v->has_ramped_once = true; }
+        rmj_f32 d_gl = (tgt_gl - v->cur_gl) * inv_blk;
+        rmj_f32 d_gr = (tgt_gr - v->cur_gr) * inv_blk;
+
+        /* Occlusion + distance air-absorption biquad low-pass */
+        if (full && (v->occlusion > 0.001f || (v->spatial_3d && dist > 15.0f))) {
+            rmj_f32 occ_hz = 20000.0f * powf(0.03f, v->occlusion);
+            rmj_f32 air_hz = 20000.0f / (1.0f + fmaxf(0.0f, dist - 15.0f) * 0.025f);
+            rmj_audio_biquad_desc lpd = { RMJ_AUDIO_BIQUAD_LOWPASS, fminf(occ_hz, air_hz), 0.7071f, 0.0f };
+            biquad_configure(&v->occ_lp, &lpd, eng->sample_rate);
+        } else {
+            v->occ_lp.active = false;
+        }
+
+        rmj_f32 rev_send = full ? fmaxf(v->reverb_send, z_mix > 0.0f ? 0.5f * z_w : 0.0f) : 0.0f;
         audio_bus_state* bs = &eng->buses[v->bus_id];
         bool ended = false;
         rmj_f64 step = base_step * (rmj_f64)doppler;
+
         for (rmj_u32 f = 0U; f < frame_count; ++f) {
+            if (v->delay_remaining > 0U) { v->delay_remaining--; continue; }
+
             rmj_f32 sl = 0.0f, sr = 0.0f;
-            bool ok = c->is_stream
-                ? sample_stream_voice(v, c, &sl, &sr)
-                : sample_resident_clip(c, v->cursor_frame, v->looping, &sl, &sr);
+            bool ok = c->is_stream ? sample_stream_voice(v, c, &sl, &sr)
+                                   : sample_resident_clip(c, v->cursor_frame, v->looping, full, &sl, &sr);
             if (!ok) { ended = true; break; }
             if (!c->is_stream) v->cursor_frame += step;
 
-            v->lp_l += (sl - v->lp_l) * lp_alpha;
-            v->lp_r += (sr - v->lp_r) * lp_alpha;
-            rmj_f32 ol = v->lp_l * gl;
-            rmj_f32 or_ = v->lp_r * gr;
+            biquad_process_stereo(&v->voice_eq, &sl, &sr);
+            biquad_process_stereo(&v->occ_lp, &sl, &sr);
+
+            /* Envelope (fade-in / fade-out) */
+            if (v->fading_out) {
+                v->env_gain -= v->fade_out_step;
+                if (v->env_gain <= 0.0f) { v->env_gain = 0.0f; ended = true; break; }
+            } else if (v->env_gain < 1.0f && v->fade_in_step > 0.0f) {
+                v->env_gain = fminf(1.0f, v->env_gain + v->fade_in_step);
+            }
+
+            v->cur_gl += d_gl; v->cur_gr += d_gr;
+            rmj_f32 ol = sl * v->cur_gl * v->env_gain;
+            rmj_f32 or_ = sr * v->cur_gr * v->env_gain;
+
+            if (full && (itd_delay_l > 0U || itd_delay_r > 0U)) {
+                v->itd_buf_l[v->itd_pos] = ol;
+                v->itd_buf_r[v->itd_pos] = or_;
+                ol  = v->itd_buf_l[(v->itd_pos + RMJ_AUDIO_ITD_MAX_FRAMES - itd_delay_l) & (RMJ_AUDIO_ITD_MAX_FRAMES - 1U)];
+                or_ = v->itd_buf_r[(v->itd_pos + RMJ_AUDIO_ITD_MAX_FRAMES - itd_delay_r) & (RMJ_AUDIO_ITD_MAX_FRAMES - 1U)];
+                v->itd_pos = (v->itd_pos + 1U) & (RMJ_AUDIO_ITD_MAX_FRAMES - 1U);
+            }
+
             bs->scratch_dry[f * 2U] += ol;
             bs->scratch_dry[f * 2U + 1U] += or_;
             if (rev_send > 0.0f) {
@@ -731,34 +1104,42 @@ rmj_result rmj_audio_mix_block(rmj_audio_engine* eng, rmj_u32 frame_count, rmj_f
         if (ended) voice_release(eng, v);
     }
 
-    /* 3) Bus topology fold leaf -> root with stereo reverb tail */
+    /* Bus leaf->root fold with Biquad EQ + Pre-Delayed Freeverb Stereo Reverb */
     for (rmj_u32 idx = 0U; idx < RMJ_AUDIO_MAX_BUSES; ++idx) {
         rmj_u32 b = eng->bus_topo_order[idx];
         audio_bus_state* bs = &eng->buses[b];
-        if (bs->muted) {
-            memset(bs->scratch_dry, 0, sizeof(rmj_f32) * floats);
-            continue;
-        }
-        rmj_f32 gain = bs->gain;
+        if (bs->muted) { memset(bs->scratch_dry, 0, sizeof(rmj_f32) * floats); continue; }
+
         rmj_f32 rmix = bs->reverb_mix;
         rmj_f32 rdec = bs->reverb_decay;
+        rmj_f32 rdmp = bs->reverb_damping;
+        if (b == RMJ_AUDIO_MASTER_BUS && z_mix > rmix) {
+            rmix = z_mix; rdec = z_dec; rdmp = z_damp;
+        }
+        rmj_u32 pd_frames = (rmj_u32)((bs->reverb_pre_delay_ms * 0.001f) * (rmj_f32)eng->sample_rate);
+        if (pd_frames >= bs->pre_delay_cap) pd_frames = bs->pre_delay_cap - 1U;
+
         for (rmj_u32 f = 0U; f < frame_count; ++f) {
             rmj_f32 dl = bs->scratch_dry[f * 2U];
             rmj_f32 dr = bs->scratch_dry[f * 2U + 1U];
+            biquad_process_stereo(&bs->eq, &dl, &dr);
+            if (b == RMJ_AUDIO_MASTER_BUS && eng->zone_lp.active) {
+                biquad_process_stereo(&eng->zone_lp, &dl, &dr);
+            }
             if (rmix > 0.0f) {
-                rmj_f32 wl = bs->rev_buf_l[bs->rev_cursor_l];
-                rmj_f32 wr = bs->rev_buf_r[bs->rev_cursor_r];
-                bs->rev_buf_l[bs->rev_cursor_l] = bs->scratch_wet[f * 2U] + wr * rdec;
-                bs->rev_buf_r[bs->rev_cursor_r] = bs->scratch_wet[f * 2U + 1U] + wl * rdec;
-                bs->rev_cursor_l = (bs->rev_cursor_l + 1U) % RMJ_AUDIO_REVERB_DELAY_L;
-                bs->rev_cursor_r = (bs->rev_cursor_r + 1U) % RMJ_AUDIO_REVERB_DELAY_R;
+                rmj_f32 in_l = bs->scratch_wet[f * 2U] + dl * ((b == RMJ_AUDIO_MASTER_BUS && z_mix > 0.0f) ? 0.5f : 0.0f);
+                rmj_f32 in_r = bs->scratch_wet[f * 2U + 1U] + dr * ((b == RMJ_AUDIO_MASTER_BUS && z_mix > 0.0f) ? 0.5f : 0.0f);
+                bs->pre_delay_l[bs->pre_delay_pos] = in_l;
+                bs->pre_delay_r[bs->pre_delay_pos] = in_r;
+                rmj_u32 ridx = (bs->pre_delay_pos + bs->pre_delay_cap - pd_frames) % bs->pre_delay_cap;
+                rmj_f32 wl = freeverb_tick(&bs->rev_l, bs->pre_delay_l[ridx], rdec, rdmp);
+                rmj_f32 wr = freeverb_tick(&bs->rev_r, bs->pre_delay_r[ridx], rdec, rdmp);
+                bs->pre_delay_pos = (bs->pre_delay_pos + 1U) % bs->pre_delay_cap;
                 dl += wl * rmix;
                 dr += wr * rmix;
             }
-            dl *= gain;
-            dr *= gain;
-            bs->scratch_dry[f * 2U] = dl;
-            bs->scratch_dry[f * 2U + 1U] = dr;
+            bs->scratch_dry[f * 2U] = dl * bs->gain;
+            bs->scratch_dry[f * 2U + 1U] = dr * bs->gain;
         }
         if (b != RMJ_AUDIO_MASTER_BUS) {
             audio_bus_state* p = &eng->buses[bs->parent_bus];
@@ -766,39 +1147,48 @@ rmj_result rmj_audio_mix_block(rmj_audio_engine* eng, rmj_u32 frame_count, rmj_f
         }
     }
 
-    /* 4) Master clamp + optional sink push */
+    /* Master Stereo Soft-Knee Compressor/Limiter + tanh safety ceiling */
     const rmj_f32* master = eng->buses[RMJ_AUDIO_MASTER_BUS].scratch_dry;
-    rmj_f32 peak = 0.0f;
-    for (rmj_u32 s = 0U; s < floats; ++s) {
-        rmj_f32 x = master[s];
-        if (x > 1.0f) x = 1.0f;
-        if (x < -1.0f) x = -1.0f;
-        eng->mix_out_scratch[s] = x;
-        rmj_f32 ax = fabsf(x);
-        if (ax > peak) peak = ax;
+    rmj_f32 thresh = db_to_lin(eng->limiter.threshold_db);
+    rmj_f32 makeup = db_to_lin(eng->limiter.makeup_db);
+    rmj_f32 att_c = expf(-1.0f / fmaxf(1.0f, eng->limiter.attack_ms * 0.001f * (rmj_f32)eng->sample_rate));
+    rmj_f32 rel_c = expf(-1.0f / fmaxf(1.0f, eng->limiter.release_ms * 0.001f * (rmj_f32)eng->sample_rate));
+    rmj_f32 peak = 0.0f, last_lg = 1.0f;
+    for (rmj_u32 f = 0U; f < frame_count; ++f) {
+        rmj_f32 l = master[f * 2U], r = master[f * 2U + 1U];
+        if (eng->limiter.enabled) {
+            rmj_f32 lvl = fmaxf(fabsf(l), fabsf(r));
+            rmj_f32 tgt_g = 1.0f;
+            if (lvl > thresh && thresh > 1e-5f) {
+                rmj_f32 over = lvl / thresh;
+                tgt_g = powf(over, (1.0f / eng->limiter.ratio) - 1.0f);
+            }
+            rmj_f32 c = (tgt_g < eng->limiter_env) ? att_c : rel_c;
+            eng->limiter_env = eng->limiter_env * c + tgt_g * (1.0f - c);
+            last_lg = eng->limiter_env;
+            l *= eng->limiter_env * makeup;
+            r *= eng->limiter_env * makeup;
+        }
+        l = tanhf(l); r = tanhf(r);
+        eng->mix_out_scratch[f * 2U] = l;
+        eng->mix_out_scratch[f * 2U + 1U] = r;
+        peak = fmaxf(peak, fmaxf(fabsf(l), fabsf(r)));
     }
-    if (out_stereo_interleaved) {
-        memcpy(out_stereo_interleaved, eng->mix_out_scratch, sizeof(rmj_f32) * floats);
-    }
-    if (eng->output_fn) {
-        eng->output_fn(eng->output_user_data, eng->mix_out_scratch, frame_count, eng->sample_rate);
-    }
+    if (out_stereo_interleaved) memcpy(out_stereo_interleaved, eng->mix_out_scratch, sizeof(rmj_f32) * floats);
+    if (eng->output_fn) eng->output_fn(eng->output_user_data, eng->mix_out_scratch, frame_count, eng->sample_rate);
 
     eng->stats.live_clips = live_clips;
     eng->stats.live_voices = live_voices;
     eng->stats.active_mixed_voices = active_mixed;
     eng->stats.virtualized_voices = virtual_n;
     eng->stats.streaming_voices = streaming_n;
+    eng->stats.cmd_dropped = atomic_load_explicit(&eng->cmd_dropped, memory_order_relaxed);
     eng->stats.total_frames_mixed += frame_count;
     eng->stats.last_peak_abs = peak;
-    eng->stats.memory_bytes = sizeof(*eng) +
-        sizeof(audio_clip_slot) * (rmj_usize)eng->max_clips +
-        sizeof(audio_voice_slot) * (rmj_usize)eng->max_voices +
-        sizeof(voice_rank_item) * (rmj_usize)eng->max_voices +
-        sizeof(rmj_f32) * (rmj_usize)eng->max_block_frames * 2U +
-        (rmj_usize)RMJ_AUDIO_MAX_BUSES * (
-            sizeof(rmj_f32) * (RMJ_AUDIO_REVERB_DELAY_L + RMJ_AUDIO_REVERB_DELAY_R) +
-            sizeof(rmj_f32) * (rmj_usize)eng->max_block_frames * 4U);
+    eng->stats.last_limiter_gain = last_lg;
+    eng->stats.active_zone_reverb_mix = z_mix;
+    eng->stats.memory_bytes = sizeof(*eng) + sizeof(audio_clip_slot) * (rmj_usize)eng->max_clips +
+        sizeof(audio_voice_slot) * (rmj_usize)eng->max_voices;
     return RMJ_OK;
 }
 
