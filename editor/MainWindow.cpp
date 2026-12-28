@@ -1,4 +1,5 @@
 #include "MainWindow.hpp"
+#include "SequencerPanel.hpp"
 #include "ViewportWidget.hpp"
 
 #include <QAction>
@@ -93,7 +94,7 @@ void MainWindow::buildUi() {
     insDock->setWidget(insScroll);
     addDockWidget(Qt::RightDockWidgetArea, insDock);
 
-    /* Bottom Dock: Content Browser & Output Log */
+    /* Bottom Dock: Content Browser, Sequencer & Output Log */
     auto* botDock = new QDockWidget("Content Browser", this);
     auto* botW = new QWidget(botDock);
     auto* botL = new QVBoxLayout(botW);
@@ -105,12 +106,26 @@ void MainWindow::buildUi() {
     botDock->setWidget(botW);
     addDockWidget(Qt::BottomDockWidgetArea, botDock);
 
+    auto* seqDock = new QDockWidget("Sequencer", this);
+    m_sequencer = new SequencerPanel(
+        m_ed,
+        [this]() { return m_selected; },
+        [this](const QString& line) { appendLogLine(line); },
+        seqDock);
+    seqDock->setWidget(m_sequencer);
+    addDockWidget(Qt::BottomDockWidgetArea, seqDock);
+    connect(m_sequencer, &SequencerPanel::poseApplied, this, &MainWindow::refreshAll);
+
     auto* logDock = new QDockWidget("Output Log", this);
     m_log = new QPlainTextEdit(logDock);
     m_log->setReadOnly(true);
     m_log->setMaximumBlockCount(500);
     logDock->setWidget(m_log);
     addDockWidget(Qt::BottomDockWidgetArea, logDock);
+
+    tabifyDockWidget(botDock, seqDock);
+    tabifyDockWidget(seqDock, logDock);
+    seqDock->raise();
 }
 
 void MainWindow::appendLogLine(const QString& line) {

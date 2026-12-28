@@ -450,6 +450,30 @@ set_target_properties(rmj_sequencer PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Sequencer Live Runtime Binder & Mutable Authoring Model (T3.1)
+add_library(rmj_seq_binder ${RMJ_LIB_TYPE}
+    src/sequencer/seq_binder.c
+)
+add_library(ramanuj::seq_binder ALIAS rmj_seq_binder)
+list(APPEND RMJ_EXPORT_TARGETS rmj_seq_binder)
+
+target_link_libraries(rmj_seq_binder
+    PUBLIC
+        ramanuj::sequencer
+        ramanuj::ecs
+        ramanuj::jobs
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_seq_binder PRIVATE m)
+endif()
+set_target_properties(rmj_seq_binder PROPERTIES
+    EXPORT_NAME seq_binder
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Optional Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
 if(RMJ_BUILD_RENDERER)
     find_package(Vulkan REQUIRED)
@@ -572,6 +596,8 @@ if(RMJ_BUILD_EDITOR)
             editor/main.cpp
             editor/MainWindow.hpp
             editor/MainWindow.cpp
+            editor/SequencerPanel.hpp
+            editor/SequencerPanel.cpp
             editor/ViewportWidget.hpp
             editor/ViewportWidget.cpp
         )
@@ -581,7 +607,7 @@ if(RMJ_BUILD_EDITOR)
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
         )
-        target_link_libraries(rmj_editor_app PRIVATE ramanuj::editor Qt6::Widgets)
+        target_link_libraries(rmj_editor_app PRIVATE ramanuj::editor ramanuj::seq_binder Qt6::Widgets)
         if(RMJ_BUILD_RENDERER)
             target_link_libraries(rmj_editor_app PRIVATE ramanuj::render)
             target_compile_definitions(rmj_editor_app PRIVATE RMJ_EDITOR_HAS_VULKAN=1)
@@ -853,6 +879,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_sequencer PRIVATE m)
     endif()
     add_test(NAME sequencer.unit COMMAND rmj_test_sequencer)
+
+    add_executable(rmj_test_seq_binder tests/test_seq_binder.c)
+    target_link_libraries(rmj_test_seq_binder PRIVATE ramanuj::seq_binder rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_seq_binder PRIVATE m)
+    endif()
+    add_test(NAME seq_binder.unit COMMAND rmj_test_seq_binder)
 
     if(RMJ_BUILD_RENDERER)
         add_executable(rmj_test_render tests/test_render.c)

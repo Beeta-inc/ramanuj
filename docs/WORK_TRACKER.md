@@ -11,7 +11,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
 | **Track 1** | Foundation Runtime (`v0.1`) | 11 / 11 | Complete |
 | **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 7 / 7 | Complete |
-| **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | In Progress |
+| **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 1 / 3 | In Progress |
 
 ---
 
@@ -129,12 +129,13 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 
 ## Track 3 — Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`)
 
-- [~] **T3.1 — Sequencer / Cutscene Editor** (`08`, `10`, `11`; runtime complete, visual editor timeline UI & live binder tracked in `ENG-023`)
-  - Deliverables (Runtime complete):
-    - Pure-C11 `rmj_sequencer` (`ramanuj::sequencer`: `include/ramanuj/sequencer/sequencer.h`, `src/sequencer/sequencer.c`, zero Vulkan/Qt/OS/ECS/physics/audio-device headers, zero bare allocations, zero per-frame eval allocations).
-    - Features: atomic `<stdatomic.h>` ref-counted immutable `rmj_seq_asset` separated from per-playback `rmj_seq_player`; all 8 track types (`CAMERA_RIG` w/ FOV/focus/aperture, `CAMERA_CUT`, `TRANSFORM`, `ANIMATION`, `FACIAL` FACS/morph weights, `AUDIO`, `VFX`, `EVENT`); `STEP`/`LINEAR`/`CUBIC` Catmull-Rom + shortest-arc SLERP evaluation; stateless `evaluate_at(t)` scrubbing; crossing-accurate forward/reverse/loop-wrap trigger collection (`seek` suppresses spurious fires); portable field-by-field `RSEQ` v1 CRC-32 binary codec (`rmj_seq_asset_save_binary`/`load_binary`).
-    - Tests: `tests/test_sequencer.c` (`sequencer.unit`).
-  - Gate (Runtime): `sequencer.unit` passes on all 6 presets (`headless` **25/25**; `dev`, `clang`, `asan`, `tsan`, `release` **27/27** each) with 0 warnings/leaks/UB/races, `NO_BARE_ALLOC`, and `NO_LAYER_LEAK`. *(Remaining for `[x]`: Qt6 keyframe/timeline editor UI and live ECS/Animation/Audio/VFX cutscene binder.)*
+- [x] **T3.1 — Sequencer / Cutscene Editor** (`08`, `10`, `11`; ongoing polish tracked in `ENG-023`)
+  - Deliverables:
+    - Pure-C11 `rmj_sequencer` (`ramanuj::sequencer`: `include/ramanuj/sequencer/sequencer.h`, `src/sequencer/sequencer.c`, zero Vulkan/Qt/OS/ECS/physics/audio-device headers, zero bare allocations, zero per-frame eval allocations) — atomic `<stdatomic.h>` ref-counted immutable `rmj_seq_asset` separated from per-playback `rmj_seq_player`; all 8 track types (`CAMERA_RIG` w/ FOV/focus/aperture, `CAMERA_CUT`, `TRANSFORM`, `ANIMATION`, `FACIAL` FACS/morph weights, `AUDIO`, `VFX`, `EVENT`); `STEP`/`LINEAR`/`CUBIC` Catmull-Rom + shortest-arc SLERP evaluation; stateless `evaluate_at(t)` scrubbing; crossing-accurate forward/reverse/loop-wrap trigger collection (`seek` suppresses spurious fires); portable field-by-field `RSEQ` v1 CRC-32 binary codec (`rmj_seq_asset_save_binary`/`load_binary`).
+    - Live binder & mutable authoring library `rmj_seq_binder` (`ramanuj::seq_binder`: `include/ramanuj/sequencer/seq_binder.h`, `src/sequencer/seq_binder.c`) — mutable track/keyframe CRUD (`rmj_seq_authoring` auto-sorted insert, `move_key`, `bake`, single-pass validated `save_file`/`load_file` `.rseq` w/ trailing-byte & bake verification) and `rmj_seq_binder` routing live playback to ECS transforms, `rmj_event_bus` (`RMJ_SEQ_EVENT_TYPE_CUSTOM`), camera rig/cut, animation, facial FACS, audio, and VFX callbacks (stale-entity safe; scrub suppresses triggers).
+    - Qt6 Timeline Editor Panel (`editor/SequencerPanel.{hpp,cpp}`, docked cleanly inside `editor/MainWindow.{hpp,cpp}`) — zero private/Vulkan/ECS leaks; transport controls (Play/Pause/Stop/Loop/Rate/Duration/Zoom/Time), all-8-type track authoring, custom-painted adaptive time ruler + color-coded lanes + draggable diamond keyframes + red playhead scrubber, selected-key inspector, `.rseq` Save/Load, and Bind/Sample/Apply Pose against selected Outliner entity.
+    - Tests (`TEST SUITE ONLY`): `tests/test_sequencer.c` (`sequencer.unit`), `tests/test_seq_binder.c` (`seq_binder.unit`).
+  - Gate: passes all 6 presets (`headless` **26/26**; `dev`, `clang`, `asan`, `tsan`, `release` **28/28** each) with 0 warnings/leaks/UB/races, `NO_BARE_ALLOC`, `NO_LAYER_LEAK`, and `QT_QPA_PLATFORM=offscreen ./build/release/rmj_editor_app --smoke-test` exit 0. *(Remaining polish in `ENG-023`: Bezier tangent curve graph editor, timeline authoring Undo/Redo stack, direct viewport camera-cut preview override, and rendered cutscene exit demo.)*
 - [ ] **T3.2 — Digital Human Pipeline** (DCC/MetaHuman-compatible rigged imports, FACS blendshapes, subsurface skin, hair strands/cards, secondary cloth/hair physics)
 - [ ] **T3.3 — GPU-Driven Rendering & Scalability** (meshlets, visibility buffer / virtualized geometry, scalable GI + optional HW ray tracing, volumetrics, water/atmosphere — benchmarked on high-end GPU hardware)
 

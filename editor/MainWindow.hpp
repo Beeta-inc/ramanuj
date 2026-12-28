@@ -8,6 +8,7 @@ class QTimer;
 class QTreeWidget;
 class QVBoxLayout;
 class QWidget;
+class SequencerPanel;
 class ViewportWidget;
 
 extern "C" {
@@ -54,6 +55,7 @@ private:
     rmj_entity_uuid m_selected = RMJ_ENTITY_UUID_INVALID;
 
     ViewportWidget* m_viewport = nullptr;
+    SequencerPanel* m_sequencer = nullptr;
     QTreeWidget*    m_outliner = nullptr;
     QListWidget*    m_assets = nullptr;
     QWidget*        m_inspectorRoot = nullptr;
