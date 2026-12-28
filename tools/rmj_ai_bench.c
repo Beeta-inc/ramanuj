@@ -127,10 +127,13 @@ static void bench_crowd_config(const rmj_navmesh* nav, rmj_u32 agent_count,
         jctx.js = js;
     }
 
+    rmj_u32 bsz = (agent_count + workers * 2U - 1U) / (workers * 2U);
+    if (bsz < 32U) bsz = 32U;
+    if (bsz > 256U) bsz = 256U;
     rmj_u64 t0 = rmj_platform_time_ns();
     for (rmj_u32 it = 0U; it < iters; ++it) {
         rmj_result r = (workers > 1U)
-            ? rmj_crowd_update_parallel(crowd, NULL, 0U, 1.0f / 60.0f, jobs_parallel_for, &jctx, 32U)
+            ? rmj_crowd_update_parallel(crowd, NULL, 0U, 1.0f / 60.0f, jobs_parallel_for, &jctx, bsz)
             : rmj_crowd_update(crowd, NULL, 0U, 1.0f / 60.0f);
         if (!rmj_result_is_ok(r)) abort();
     }

@@ -338,6 +338,30 @@ set_target_properties(rmj_ai PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Autonomous NPC Runtime Bridge (keeps ramanuj::ai and ramanuj::animation strictly pure)
+add_library(rmj_ai_runtime ${RMJ_LIB_TYPE}
+    src/ai_runtime/ai_runtime.c
+)
+add_library(ramanuj::ai_runtime ALIAS rmj_ai_runtime)
+list(APPEND RMJ_EXPORT_TARGETS rmj_ai_runtime)
+
+target_link_libraries(rmj_ai_runtime
+    PUBLIC
+        ramanuj::ai
+        ramanuj::animation
+        ramanuj::jobs
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_ai_runtime PRIVATE m)
+endif()
+set_target_properties(rmj_ai_runtime PROPERTIES
+    EXPORT_NAME ai_runtime
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Optional Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
 if(RMJ_BUILD_RENDERER)
     find_package(Vulkan REQUIRED)
@@ -654,6 +678,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_ai PRIVATE m)
     endif()
     add_test(NAME ai.unit COMMAND rmj_test_ai)
+
+    add_executable(rmj_test_ai_runtime tests/test_ai_runtime.c)
+    target_link_libraries(rmj_test_ai_runtime PRIVATE ramanuj::ai_runtime rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_ai_runtime PRIVATE m)
+    endif()
+    add_test(NAME ai_runtime.unit COMMAND rmj_test_ai_runtime)
 
     add_executable(rmj_test_physics tests/test_physics.c)
     target_link_libraries(rmj_test_physics PRIVATE ramanuj::physics ramanuj::runtime rmj_internal_flags)
