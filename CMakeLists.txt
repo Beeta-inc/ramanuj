@@ -384,6 +384,27 @@ set_target_properties(rmj_vfx PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Native Gameplay Module (.so) Hot-Reload Registry (T2.6, pure C11, zero OS/Qt/Vulkan headers)
+add_library(rmj_module ${RMJ_LIB_TYPE}
+    src/module/module_hotreload.c
+)
+add_library(ramanuj::module ALIAS rmj_module)
+list(APPEND RMJ_EXPORT_TARGETS rmj_module)
+
+target_link_libraries(rmj_module
+    PUBLIC
+        ramanuj::core
+        ramanuj::runtime
+        ramanuj::serialize
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+set_target_properties(rmj_module PROPERTIES
+    EXPORT_NAME module
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Optional Renderer module: rmj_render (Vulkan headers strictly isolated in src/render/vulkan/)
 if(RMJ_BUILD_RENDERER)
     find_package(Vulkan REQUIRED)
@@ -737,6 +758,42 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_vfx PRIVATE m)
     endif()
     add_test(NAME vfx.unit COMMAND rmj_test_vfx)
+
+    add_library(rmj_test_mod_v1 MODULE tests/fixtures/gameplay_mod_v1.c)
+    target_include_directories(rmj_test_mod_v1 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(rmj_test_mod_v1 PRIVATE rmj_internal_flags)
+    set_target_properties(rmj_test_mod_v1 PROPERTIES C_VISIBILITY_PRESET hidden)
+
+    add_library(rmj_test_mod_v2 MODULE tests/fixtures/gameplay_mod_v2.c)
+    target_include_directories(rmj_test_mod_v2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(rmj_test_mod_v2 PRIVATE rmj_internal_flags)
+    set_target_properties(rmj_test_mod_v2 PROPERTIES C_VISIBILITY_PRESET hidden)
+
+    add_library(rmj_test_mod_bad_abi MODULE tests/fixtures/gameplay_mod_bad.c)
+    target_include_directories(rmj_test_mod_bad_abi PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_definitions(rmj_test_mod_bad_abi PRIVATE RMJ_MOD_BAD_ABI=1)
+    target_link_libraries(rmj_test_mod_bad_abi PRIVATE rmj_internal_flags)
+    set_target_properties(rmj_test_mod_bad_abi PROPERTIES C_VISIBILITY_PRESET hidden)
+
+    add_library(rmj_test_mod_bad_restore MODULE tests/fixtures/gameplay_mod_bad.c)
+    target_include_directories(rmj_test_mod_bad_restore PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(rmj_test_mod_bad_restore PRIVATE rmj_internal_flags)
+    set_target_properties(rmj_test_mod_bad_restore PROPERTIES C_VISIBILITY_PRESET hidden)
+
+    add_executable(rmj_test_module_hotreload tests/test_module_hotreload.c)
+    target_link_libraries(rmj_test_module_hotreload PRIVATE ramanuj::module rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_module_hotreload PRIVATE m)
+    endif()
+    add_dependencies(rmj_test_module_hotreload rmj_test_mod_v1 rmj_test_mod_v2 rmj_test_mod_bad_abi rmj_test_mod_bad_restore)
+    target_compile_definitions(rmj_test_module_hotreload PRIVATE
+        RMJ_MOD_V1_PATH="$<TARGET_FILE:rmj_test_mod_v1>"
+        RMJ_MOD_V2_PATH="$<TARGET_FILE:rmj_test_mod_v2>"
+        RMJ_MOD_BAD_ABI_PATH="$<TARGET_FILE:rmj_test_mod_bad_abi>"
+        RMJ_MOD_BAD_RESTORE_PATH="$<TARGET_FILE:rmj_test_mod_bad_restore>"
+        RMJ_MOD_STAGING_DIR="${CMAKE_CURRENT_BINARY_DIR}/mod_staging"
+    )
+    add_test(NAME module_hotreload.unit COMMAND rmj_test_module_hotreload)
 
     if(RMJ_BUILD_RENDERER)
         add_executable(rmj_test_render tests/test_render.c)

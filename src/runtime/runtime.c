@@ -11,7 +11,7 @@ typedef struct rmj_system_entry {
     char name[RMJ_SYS_NAME_CAP];
     rmj_sim_phase phase;
     rmj_i32 priority;
-    rmj_u32 reg_order;
+    rmj_u64 reg_order;
     rmj_system_fn fn;
     rmj_system_ex_fn fn_ex;
     void* user_data;
@@ -36,6 +36,7 @@ struct rmj_runtime {
     rmj_system_entry* systems;
     rmj_u32 system_count;
     rmj_u32 max_systems;
+    rmj_u64 next_reg_order;
 
     /* Pre-sorted index lists per simulation phase (zero per-frame alloc, zero cap truncation) */
     rmj_u32* phase_order[RMJ_SIM_PHASE_COUNT];
@@ -261,7 +262,7 @@ rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system_desc* d
     }
     e->phase = desc->phase;
     e->priority = desc->priority;
-    e->reg_order = idx;
+    e->reg_order = rt->next_reg_order++;
     e->fn = desc->fn;
     e->fn_ex = desc->fn_ex;
     e->user_data = desc->user_data;
@@ -288,6 +289,47 @@ rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system_desc* d
         pos--;
     }
     order[pos] = idx;
+    return RMJ_OK;
+}
+
+rmj_result rmj_runtime_unregister_system(rmj_runtime* rt, const char* name) {
+    if (!rt || !name || !name[0]) return RMJ_ERR_INVALID_ARG;
+    if (rt->in_step) return RMJ_ERR_INVALID_STATE;
+
+    rmj_u32 found = rt->system_count;
+    for (rmj_u32 i = 0U; i < rt->system_count; ++i) {
+        if (strcmp(rt->systems[i].name, name) == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found == rt->system_count) return RMJ_ERR_NOT_FOUND;
+
+    for (rmj_u32 i = found + 1U; i < rt->system_count; ++i) {
+        rt->systems[i - 1U] = rt->systems[i];
+    }
+    rt->system_count--;
+    memset(&rt->systems[rt->system_count], 0, sizeof(rmj_system_entry));
+
+    /* Rebuild sorted phase_order arrays stably by (priority, reg_order) */
+    for (rmj_u32 p = 0U; p < (rmj_u32)RMJ_SIM_PHASE_COUNT; ++p) {
+        rt->phase_counts[p] = 0U;
+    }
+    for (rmj_u32 i = 0U; i < rt->system_count; ++i) {
+        rmj_system_entry* e = &rt->systems[i];
+        rmj_u32* order = rt->phase_order[e->phase];
+        rmj_u32 pos = rt->phase_counts[e->phase]++;
+        while (pos > 0U) {
+            rmj_u32 prev = order[pos - 1U];
+            if (rt->systems[prev].priority < e->priority ||
+                (rt->systems[prev].priority == e->priority && rt->systems[prev].reg_order <= e->reg_order)) {
+                break;
+            }
+            order[pos] = prev;
+            pos--;
+        }
+        order[pos] = i;
+    }
     return RMJ_OK;
 }
 

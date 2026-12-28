@@ -10,7 +10,7 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
 |---|---|---|---|
 | **Reset** | Archive legacy prototype, clean `main`, docs, CI | 4 / 4 | Complete |
 | **Track 1** | Foundation Runtime (`v0.1`) | 11 / 11 | Complete |
-| **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 5 / 7 | In Progress |
+| **Track 2** | Game Production Systems (`v0.3`–`v0.5`) | 6 / 7 | In Progress |
 | **Track 3** | Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`) | 0 / 3 | Pending |
 
 ---
@@ -112,7 +112,12 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
     - Tests: `tests/test_vfx.c` (`vfx.unit`) and `tests/test_vfx_gpu.c` (`vfx_gpu.unit`, `VK_LAYER_VALIDATE_SYNC=1`).
   - Gate: `vfx.unit` & `vfx_gpu.unit` pass on all 6 presets (`headless` **22/22**; `dev`, `clang`, `asan`, `tsan`, `release` **24/24** each) with 0 warnings/leaks/UB/races, **0 Vulkan SyncVal/validation errors**, `NO_BARE_ALLOC`, `NO_LAYER_LEAK`, `NO_HARDCODED_PRESETS`.
   - Release GPU Benchmark (`./build/release/rmj_test_vfx_gpu`, AMD Radeon RX 550 / RADV POLARIS12, validation enabled + sync fence per step): `65,536` compute particles = **`0.314 ms/step`** (`4,096` cone+bounce+kill+reset verified, 0 validation errors, 0 leaks). *(Honest limits tracked in `ENG-020`: indirect GPU billboard/ribbon/mesh draw pass integration into `vk_pipeline.c`, async multi-emitter frame-graph compute dispatch without per-step fence wait, depth-buffer/SDF GPU collisions, and emitter graph UI remain deferred.)*
-- [ ] **T2.6 — Native Gameplay Module Hot-Reload** (`.so` plugin loader via Module Registry + reflected components)
+- [x] **T2.6 — Native Gameplay Module Hot-Reload** (`02`, `07`, `10`; ongoing hardening tracked in [`docs/ENGINEERING_ISSUES.md`](ENGINEERING_ISSUES.md))
+  - Deliverables:
+    - Extended `rmj_runtime` (`include/ramanuj/runtime/runtime.h`, `src/runtime/runtime.c`) with `rmj_runtime_unregister_system` (stable `phase_order` rebuild) and monotonic 64-bit `next_reg_order` so repeated hot-reload register/unregister preserves deterministic priority tie-breaking.
+    - Pure-C11 `rmj_module` (`ramanuj::module`: `include/ramanuj/module/module_hotreload.h`, `src/module/module_hotreload.c`, zero OS/Qt/Vulkan headers, zero bare allocations) — versioned C ABI (`RMJ_GAMEPLAY_MODULE_ABI_VERSION`, `struct_size`, `rmj_gameplay_module_get_abi`), shadow-copy `.so` staging (`rmj_platform_read_file_all` + `rmj_platform_write_file_atomic`) guaranteeing fresh `dlopen` images and zero `ETXTBSY`, job fence drain/cancel (cleared post-drain so stale fences never leak across reloads) + optional `drain_fn`, automatic tracked system & `rmj_reflect_unregister_module` teardown, binary state migration (`save_state -> on_unload -> on_load -> restore_state`), duplicate `module_id` & system name rejection, and full rollback to previous working `.so` on any reload/validation/migration error.
+    - Real compiled shared-library fixtures (`tests/fixtures/gameplay_mod_{v1,v2,bad}.c`) + `tests/test_module_hotreload.c` (`module_hotreload.unit`).
+  - Gate: `module_hotreload.unit` passes on all 6 presets (`headless` **23/23**; `dev`, `clang`, `asan`, `tsan`, `release` **25/25** each) with 0 warnings/leaks/UB/races, empty `mod_staging` after unload, `NO_BARE_ALLOC`, and `NO_LAYER_LEAK` (real `v1 -> v2` `.so` swap, `counter=3 -> 23` state migration, `ModTestComp` reflection schema `v1 -> v2` upgrade, job fence drain before `dlclose`, ABI mismatch `999 != 1` rejection, full rollback on `restore_state` failure preserving `v2`, stale handle rejection). *(Honest limits tracked in `ENG-021`: automatic filesystem watching/recompilation trigger, reflection-driven automatic ECS component-blob remigration across struct layout changes, and multi-module dependency graphs remain deferred.)*
 - [ ] **T2.7 — Spatial Audio System** (3D voices, mixer buses, asset streaming)
 
 ---

@@ -82,8 +82,9 @@ typedef struct rmj_runtime_stats {
 RMJ_API rmj_result rmj_runtime_create(const rmj_runtime_desc* desc, rmj_runtime** out_rt);
 RMJ_API void       rmj_runtime_destroy(rmj_runtime* rt);
 
-/* Register a deterministic system into a declared simulation phase. */
+/* Register/unregister a deterministic system into/from a declared simulation phase. */
 RMJ_API rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system_desc* desc);
+RMJ_API rmj_result rmj_runtime_unregister_system(rmj_runtime* rt, const char* name);
 RMJ_API rmj_u32    rmj_runtime_system_count(const rmj_runtime* rt);
 /* Returns true if two registered systems share a write-read or write-write ECS component hazard. */
 RMJ_API bool       rmj_runtime_systems_conflict(const rmj_runtime* rt, rmj_u32 idx_a, rmj_u32 idx_b);
