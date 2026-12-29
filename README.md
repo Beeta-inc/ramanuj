@@ -2,7 +2,7 @@
 
 **Ramanuj** is a C11, Linux-first, Vulkan-first real-time game engine and developer toolkit built around strict modular architecture, data-driven pipelines, and hardware-scalable rendering.
 
-The full architectural specification lives in [`architecture/`](architecture/00_overview.md).
+The full architectural specification lives in [`architecture/`](architecture/00_overview.md), including the [Master Capability Architecture](architecture/15_master_capability_architecture.md) and [Capability Registry](architecture/16_capability_registry.md).
 The engineering plan and live work tracker live in [`docs/ENGINEERING_PLAN.md`](docs/ENGINEERING_PLAN.md) and [`docs/WORK_TRACKER.md`](docs/WORK_TRACKER.md).
 
 > **Note:** The previous prototype state was archived on branch `legacy-null` (commit `57f86d5`) and is kept only for reference and selective algorithm auditing per [`architecture/13_migration_plan.md`](architecture/13_migration_plan.md).
@@ -39,7 +39,7 @@ cmake --preset release && cmake --build --preset release -j6 && ctest --preset r
 ## Layout
 
 ```text
-architecture/       Authoritative architecture specs (00–14)
+architecture/       Authoritative architecture specs (00–16)
 docs/               Engineering plan & pure work tracker
 include/ramanuj/    Public C11 headers (opaque types, rmj_ API)
 src/                Private module implementations

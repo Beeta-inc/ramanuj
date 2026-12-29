@@ -51,3 +51,24 @@ These are baseline decisions, not claims that the integrations are already imple
 ## Scope discipline
 
 The first deliverable is a reliable foundation runtime and integrated demonstration. Virtualized geometry, advanced GI, digital humans, fluids and large-scale destruction are later programmes that depend on the foundation.
+
+## Document Index
+
+- `00_overview.md` — Architecture Overview
+- `01_architecture_principles.md` — Core Principles
+- `02_module_dependency_graph.md` — Module Dependency Graph
+- `03_public_c_api.md` — Public C API Conventions
+- `04_memory_and_ownership.md` — Memory & Ownership
+- `05_ecs_and_data_model.md` — ECS & Data Model
+- `06_job_system_and_threading.md` — Job System & Threading
+- `07_runtime_lifecycle.md` — Runtime Lifecycle
+- `08_simulation_architecture.md` — Simulation Architecture
+- `09_rendering_and_vulkan.md` — Rendering & Vulkan
+- `10_asset_and_serialization.md` — Asset & Serialization
+- `11_editor_architecture.md` — Editor Architecture
+- `12_testing_and_benchmarks.md` — Testing & Benchmarks
+- `13_migration_plan.md` — Migration Plan
+- `14_architecture_decisions.md` — Architecture Decision Records (ADRs)
+- [`15_master_capability_architecture.md`](15_master_capability_architecture.md) — Master Capability Architecture (MCA, Rev 0.1)
+- [`16_capability_registry.md`](16_capability_registry.md) — Capability Registry (CAP-001–CAP-028, Rev 0.1)
+
