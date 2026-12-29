@@ -3,7 +3,7 @@
 **Revision:** 0.2 — Codebase-audited against `main` (`checkpoint-t3.1-t3.2` / `940cf65` & `efbfc3c`)  
 **Audit date:** 29 December 2026  
 **Companion to:** [`MASTER_CAPABILITY_ARCHITECTURE.md`](MASTER_CAPABILITY_ARCHITECTURE.md)  
-**Detailed rendering spec:** [`T3_3_RENDERING_SPEC.md`](T3_3_RENDERING_SPEC.md)  
+**Detailed rendering spec:** [`T3_3_RENDERING_SPEC.md`](T3_3_RENDERING_SPEC.md) · [`T3_3_FINAL_DECISIONS.md`](T3_3_FINAL_DECISIONS.md)  
 **Purpose:** turn the long-term capability architecture into a truthful, codebase-verified engineering register linking every capability to exact CMake targets, public headers, `ENG-*` issues, tests, generalisation direction, and honest `M0`–`M5` maturity.
 
 > This registry does **not** replace [`WORK_TRACKER.md`](WORK_TRACKER.md) (verified milestone gates) or [`ENGINEERING_ISSUES.md`](ENGINEERING_ISSUES.md) (confirmed defects, limits, and hardening). *Never confuse a completed milestone with a completed `M5` engine capability.*

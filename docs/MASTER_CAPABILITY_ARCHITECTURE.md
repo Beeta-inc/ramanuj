@@ -819,48 +819,48 @@ A tracker milestone may be marked complete at the level defined by that mileston
 
 ## 9. Current `main` baseline assessment
 
-This section is based on the repository's current `main` documentation and engineering ledger inspected on 29 December 2026, including `README.md`, `docs/ENGINEERING_PLAN.md`, `docs/WORK_TRACKER.md` and `docs/ENGINEERING_ISSUES.md`. It is a documentation-based architecture assessment, not a fresh local build or independent benchmark run.
+This section reflects repository state on `main` at checkpoint **`checkpoint-t3.1-t3.2` (`940cf65`)** (29 December 2026), aligned with [`WORK_TRACKER.md`](WORK_TRACKER.md), [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md), and [`ENGINEERING_ISSUES.md`](ENGINEERING_ISSUES.md).
 
 ### 9.1 Strong existing foundation
 
-The repository already documents substantial implementation work:
+The repository already documents verified implementation work across 6 CMake presets (`headless` **28/28**; `dev`, `clang`, `asan`, `tsan`, `release` **32/32** each):
 - C11 core ABI, math, memory allocators, handles, logging and platform layer.
 - Job system, event bus, runtime lifecycle and fixed-step scheduler.
 - Sparse-set ECS, transforms, reflection, serialization and project/scene formats.
-- Asset manager and a real glTF/GLB import path.
+- Asset manager and glTF/GLB import path (incl. skins, animations, `CUBICSPLINE`, ancestor transform baking, **morph targets & `weights` channels, `.rmjmesh` v3**).
 - Native physics service with rigid bodies, joints, CCD, vehicles, character controller and destruction events.
-- Vulkan render graph, immutable render snapshots, PBR pipeline, cascaded shadows, GPU allocation and deferred resource retirement.
-- Qt6 editor shell using public C tooling APIs.
+- Vulkan render graph compiler, immutable render snapshots, PBR pipeline, cascaded shadows, GPU allocation, deferred resource retirement, and `caps.has_tessellation`.
+- Qt6 editor shell using public C tooling APIs (`Outliner`, `Content Browser`, `Inspector`, `Log`, `Viewport`, `SequencerPanel`, `FacialRigPanel`).
 - World partition and asynchronous sector streaming.
 - Animation skeleton/clip/state-machine/blend-space/layer/IK/root-motion/ragdoll/graph/event systems.
-- AI perception, blackboard, behaviour tree, utility AI, navigation, crowd LOD and an AI runtime bridge.
-- GPU compute VFX simulation and particle compaction.
-- Gameplay module ABI and hot-reload foundation.
+- AI perception, blackboard, behaviour tree, utility AI, navigation, parallel crowd LOD and `rmj_ai_runtime` autonomous bridge.
+- GPU compute VFX simulation and particle alive-index compaction.
+- Gameplay module ABI v2 and hot-reload foundation.
 - Spatial audio/DSP foundation.
-- Sequencer runtime, authoring binder and Qt timeline panel.
-- Digital-human CPU pipeline foundations, FACS/morph/retarget/secondary simulation APIs and skin/hair shaders.
+- **T3.1 Sequencer (14/14 complete, `M3`):** 8 track types, `BEZIER` tangents, `RSEQ` v2, overflow counters/`RMJ_ERR_CAPACITY`, `rmj_seq_runtime` bridge (anim/FACS/audio/VFX), `Bind Sel`, 64-snapshot Undo/Redo, `CurveEditorWidget`, `Preview Cam` override (`[SEQ CAM]`), `QElapsedTimer`, `cutscene_render.unit`.
+- **T3.2 Digital Human Pipeline (20/20 + 9/9 Final Integration Gate complete, `M3`):** bounded PBD pin/unpin, exact retarget identity & `>64` bones, FACS `isfinite()`, `.rmjmesh` v3 & glTF morphs/`weights`, `#usda 1.0` + DNA v2 header + DNA JSON importers, GPU vertex-CSR morph compute (`<1e-4` CPU parity), SSBO skinning, skin SSS, eye refraction, tessellated Marschner hair (`hair_tess=1`), `FacialRigPanel`, `digital_human_integration.unit`.
 
 These are meaningful foundations. They are not a reason to reduce the ambition of the engine.
 
-### 9.2 Confirmed integration gaps already recorded by the repository
+### 9.2 Confirmed remaining gaps & deferred limits
 
 | Area | Existing foundation | Remaining documented gap |
 |---|---|---|
-| World streaming | CPU/physics/AI/GPU sector domains and async loading | Terrain/heightfield payload integration, persistent sector-delta save/load, in-flight budget reservation. |
-| Physics | Native rigid-body solver, constraints, CCD, vehicles, ragdoll and destruction events | Coupled constraint solving/warm starting, stronger stress coverage and optional specialist backend evaluation. Runtime fracture/debris remains a consumer of events. |
-| Assets | glTF skins, animations and import pipeline | Multi-primitive scene import and morph-target weights; fuller interchange/cooked asset coverage. |
-| Renderer | Render graph, snapshots, PBR, CSM, Vulkan backend | Swapchain presentation, per-frame attachments, allocator/transfer hardening and T3.3 GPU-driven scalability programme. |
-| Editor | Qt shell, outliner, inspector, content browser and viewport | Transform gizmos, scene-driven lighting, additional texture import paths and deeper authoring studios. |
-| Navigation/AI | NavMesh, A*, perception, BT/utility AI, crowds and AI runtime | Geometry/heightfield NavMesh baking, dynamic tile rebuild, ECS adapter, reactive BT decorators and advanced ORCA. |
-| VFX | CPU authoring/runtime model, GPU compute simulation, alive-index compaction and indirect command generation | Graphics pass integration, async render-graph dispatch, depth/SDF collisions and emitter graph UI. |
-| Audio | WAV decode, DSP, buses, reverb zones, spatialisation and command ring | Live Linux device sink, OGG/FLAC, HRTF and physics occlusion bridge. |
-| Hot reload | Versioned module ABI, dependency tracking, rollback and state migration | OS file watcher, cross-size ECS pool migration and cascading dependent reload. |
-| Sequencer | Eight track types, evaluation, binder, authoring, timeline panel | Bezier editor, timeline Undo/Redo, viewport camera preview and rendered cutscene demonstration. |
-| Digital humans | Morph/FACS/retarget/secondary simulation APIs, groom data validation and shader prototypes | GPU skinning/morph path, Vulkan draw-pass integration, strand tessellation, eye refraction, `.dna`/USD import and facial rig UI. |
+| World streaming | CPU/physics/AI/GPU sector domains and async loading | Terrain/heightfield payload integration, persistent sector-delta save/load, in-flight budget reservation (`ENG-004`–`ENG-006`). |
+| Physics | Native rigid-body solver, constraints, CCD, vehicles, ragdoll and destruction events | Coupled constraint solving/warm starting, stress coverage, fault injection (`ENG-001`–`ENG-003`). Runtime fracture/debris remains a consumer of events. |
+| Assets | glTF skins, animations, `CUBICSPLINE`, ancestor bake, **morph targets & `weights` channels (`.rmjmesh` v3)** | Multi-primitive scene import (`ENG-010`), KTX2/BC/ASTC compression, meshlet/LOD cooking (`T3.3-B`/`C`), DDC cache, full USD/FBX. |
+| Renderer | Render graph compiler, snapshots, PBR, CSM, Vulkan backend, `vk_human` GPU passes | Swapchain presentation via SDL3 / Qt6 `QWindow`+`QVulkanInstance`, per-frame attachments, async queues, TLSF allocator, staging→VBO/IBO barriers, live render-graph execution (`T3.3-A`, `ENG-011`, `ENG-012`), plus `T3.3-B`–`T3.3-F`. |
+| Editor | Qt shell, Outliner, Inspector, Content Browser, Viewport, `SequencerPanel`, `FacialRigPanel` | Transform gizmos, scene-driven lighting, JPEG/KTX2 (`ENG-013`), native `QWindow`+`QVulkanInstance` viewport (`T3.3-A`), deeper authoring studios. |
+| Navigation/AI | NavMesh, indexed A*, perception, iterative BT/utility AI, parallel crowds and `rmj_ai_runtime` | Geometry/heightfield NavMesh baking, dynamic tile rebuild (`ENG-018`), ECS adapter, reactive BT decorators and advanced ORCA (`ENG-019`). |
+| VFX | CPU authoring/runtime model, GPU compute simulation, alive-index compaction and indirect command generation | Main-pass `vkCmdDrawIndirect` graphics integration (`T3.3-A`, `ENG-020`), async render-graph dispatch, depth/SDF collisions and emitter graph UI. |
+| Audio | WAV decode, DSP, buses, reverb zones, spatialisation and command ring | Live Linux device sink, OGG/FLAC, HRTF and physics occlusion bridge (`ENG-022`). |
+| Hot reload | Versioned module ABI v2, dependency tracking, rollback and state migration | OS `inotify` watcher, cross-size ECS pool migration and cascading dependent reload (`ENG-021`). |
+| Sequencer (`M3`) | T3.1 14/14 complete (`rmj_seq_runtime`, `RSEQ` v2, Undo/Redo, Bezier editor, camera preview, `cutscene_render.unit`) | Production workflow polish (`M4`): nested sub-sequences/shots, offline movie/render queue, take management, packaged-project sample. |
+| Digital humans (`M3`) | T3.2 20/20 + 9/9 gate complete (GPU morph/skinning, SSS/eye/tessellated hair, `.usda`/DNA v2/JSON, `FacialRigPanel`, `digital_human_integration.unit`) | Production limits (`ENG-024`): binary `.usdc` Crate and MetaHuman DNA gen `!= 2` return `RMJ_ERR_UNSUPPORTED_VERSION`; `rmj_vk_human_render_frame` expects distinct `rmj_vk_human_mesh*` per simultaneous draw; hero multi-10k-tri DCC sample remains for `M4`. |
 
 ### 9.3 Important assessment rule
 
-The work tracker marks T3.1 and T3.2 milestone deliverables as complete while the engineering ledger records the remaining integration/polish. Both statements can be true when the milestone completion definition is respected. The master architecture adds a separate maturity level so the remaining work stays visible without invalidating the useful work already completed.
+*Never confuse a completed milestone with a completed engine capability.* T3.1 and T3.2 passed their integration gates (`checkpoint-t3.1-t3.2` / `940cf65`, `M3` in [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md)), while remaining `M4`/`M5` gaps and format limits stay transparently tracked in [`ENGINEERING_ISSUES.md`](ENGINEERING_ISSUES.md).
 
 ### 9.4 What is not yet represented as a complete production programme
 
@@ -970,34 +970,36 @@ This scenario is the test of extensibility. Ramanuj should not need a core-engin
 
 ## 12. Immediate execution plan
 
-The next practical work should be performed in this order:
+Current progress and next practical steps:
 
-1. **Freeze this capability architecture as the target reference.** Keep it as a living document; changes require explicit architecture decisions rather than casual scope changes.
-2. **Create a subsystem capability registry.** For every capability, record owner, public API, module dependencies, maturity level, editor tool, tests, performance budget and known gaps.
-3. **Map every existing source module and issue to the registry.** Preserve current working code; do not rewrite modules merely to make the folder structure match the document.
-4. **Finish the T3.1/T3.2 integration gates.** The immediate user-requested priority remains the outstanding Sequencer and Digital Human work before moving to T3.3.
-5. **Build one complete cross-system sample project.** It should prove world streaming, a playable character, physics, AI, animation, VFX, audio, save/load and editor workflow together.
-6. **Then execute T3.3 as a GPU-driven rendering programme**, with geometry streaming, culling, virtualized representation, GI and volumetrics sequenced by dependencies.
-7. **Expand the simulation and developer studios in parallel only where their foundations and contracts are ready.**
+1. **Freeze this capability architecture as the target reference.** *(Done — rev 0.1 baseline adopted in `docs/MASTER_CAPABILITY_ARCHITECTURE.md`.)*
+2. **Create a subsystem capability registry.** *(Done — [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md).)*
+3. **Map every existing source module and issue to the registry.** *(Done — Rev 0.2 audits all 21 CMake targets, tools, and `ENG-001`–`ENG-024`.)*
+4. **Finish the T3.1/T3.2 integration gates.** *(Done — preserved at checkpoint tag `checkpoint-t3.1-t3.2` / `940cf65`, `CAP-015` and `CAP-016` at `M3`.)*
+5. **Lock T3.3 rendering specification and platform/GPU decisions.** *(Done — [`T3_3_RENDERING_SPEC.md`](T3_3_RENDERING_SPEC.md) and [`T3_3_FINAL_DECISIONS.md`](T3_3_FINAL_DECISIONS.md): SDL3 runtime adapter, Qt6 `QWindow`+`QVulkanInstance`, permanent offscreen path, Tier 1 RX 550 + Tier 2/3 RunPod validation.)*
+6. **Execute `T3.3-A` through `T3.3-F` as a staged GPU-driven rendering programme**, starting with `T3.3-A` (surface provider, SDL3 + Qt6 `QWindow`, swapchain, per-frame attachments, TLSF allocator, staging barriers, live Render Graph execution, indirect VFX graphics pass).
+7. **Deliver a complete cross-system sample project** proving world streaming, playable character, physics, AI, animation, VFX, audio, save/load, and editor workflow together, and expand simulation/developer-studio/networking/XR programmes in dependency order.
 
-The registry should eventually become the engineering source of truth. The master architecture defines what Ramanuj is intended to become; the work tracker records concrete verified tasks; the engineering issues ledger records defects and hardening; the capability registry links the two.
+The registry is the engineering source of truth for maturity. This master architecture defines what Ramanuj is intended to become; [`WORK_TRACKER.md`](WORK_TRACKER.md) records verified milestone tasks; [`ENGINEERING_ISSUES.md`](ENGINEERING_ISSUES.md) records defects, limits, and hardening; [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md) links them together.
 
 ---
 
-## 13. Proposed companion documents
+## 13. Companion documents
 
-The master architecture should be split into smaller maintained documents as implementation grows:
+Implemented / active companion documents:
+1. [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md) — audited feature inventory with owner, maturity (`M0`–`M5`), API, dependencies, `ENG-*` links, and evidence.
+2. [`T3_3_RENDERING_SPEC.md`](T3_3_RENDERING_SPEC.md) — detailed engineering specification for `T3.3-A` through `T3.3-F`.
+3. [`T3_3_FINAL_DECISIONS.md`](T3_3_FINAL_DECISIONS.md) — finalized SDL3, Qt6 `QWindow`+`QVulkanInstance`, offscreen retention, and RX 550/RunPod tier decisions.
 
-1. [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md) — complete feature inventory with owner, maturity, API, dependencies and evidence.
-2. `SYSTEM_CONTRACTS.md` — standard module contract template and cross-system data flow rules.
-3. `RENDERING_ROADMAP.md` — GPU-driven rendering, virtualized geometry, GI, volumetrics, water and hardware tiers.
-4. `SIMULATION_ROADMAP.md` — rigid/soft/fluid/cloth/hair/destruction/terrain/weather systems and fidelity levels.
-5. `DEVELOPER_STUDIO_ROADMAP.md` — graph framework and domain-specific editors.
-6. `CONTENT_PIPELINE_ROADMAP.md` — importers, DCC interchange, cooking, compression and asset validation.
-7. `NETWORKING_XR_ROADMAP.md` — later optional programmes.
-8. `PRODUCTION_QUALITY_GATES.md` — maturity criteria, benchmark rules and release evidence.
+Planned companion documents (split out as implementation grows):
+4. `SYSTEM_CONTRACTS.md` — standard module contract template and cross-system data flow rules.
+5. `SIMULATION_ROADMAP.md` — rigid/soft/fluid/cloth/hair/destruction/terrain/weather systems and fidelity levels.
+6. `DEVELOPER_STUDIO_ROADMAP.md` — graph framework and domain-specific editors.
+7. `CONTENT_PIPELINE_ROADMAP.md` — importers, DCC interchange, cooking, compression and asset validation.
+8. `NETWORKING_XR_ROADMAP.md` — later optional programmes.
+9. `PRODUCTION_QUALITY_GATES.md` — maturity criteria, benchmark rules and release evidence.
 
-These companion documents should reference this master architecture and must not redefine the core ownership or dependency rules independently.
+These companion documents reference this master architecture and must not redefine the core ownership or dependency rules independently.
 
 ---
 

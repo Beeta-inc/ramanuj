@@ -71,7 +71,7 @@ For high-risk, specialized low-level plumbing where industry-standard libraries 
 ### Track 3 — Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`)
 - Sequencer / Cutscene Editor (camera rigs, animation/facial/audio/VFX/event tracks) — preserved at checkpoint `checkpoint-t3.1-t3.2` (`940cf65`)
 - Digital Human Pipeline (real rigged DCC/MetaHuman-compatible imports, FACS blendshapes, subsurface skin shader, hair cards/strands, cloth/hair secondary physics) — preserved at checkpoint `checkpoint-t3.1-t3.2` (`940cf65`)
-- **T3.3 — GPU-Driven Rendering & Scalability** (detailed spec: [`T3_3_RENDERING_SPEC.md`](T3_3_RENDERING_SPEC.md); module audit: [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md)):
+- **T3.3 — GPU-Driven Rendering & Scalability** (spec: [`T3_3_RENDERING_SPEC.md`](T3_3_RENDERING_SPEC.md); decisions: [`T3_3_FINAL_DECISIONS.md`](T3_3_FINAL_DECISIONS.md); audit: [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md)):
   - **T3.3-A — Production Rendering Foundation:** Vulkan swapchain presentation, per-frame resources/attachments, GPU synchronisation, TLSF/barrier hardening, and VFX graphics draw integration (`ENG-011`, `ENG-012`, `ENG-020`)
   - **T3.3-B — GPU-Driven Rendering:** meshlets, indirect drawing, visibility & GPU culling
   - **T3.3-C — Virtualised Geometry:** cluster hierarchies, streaming, residency & fine-grained LOD
