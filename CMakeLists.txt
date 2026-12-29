@@ -533,6 +533,8 @@ if(RMJ_BUILD_RENDERER)
         src/render/vulkan/vk_alloc.c
         src/render/vulkan/vk_backend.c
         src/render/vulkan/vk_pipeline.c
+        src/render/vulkan/vk_render_graph.c
+        src/render/vulkan/vk_swapchain.c
         src/render/vulkan/vk_vfx.c
         src/render/vulkan/vk_human.c
     )
@@ -559,6 +561,33 @@ if(RMJ_BUILD_RENDERER)
         C_VISIBILITY_PRESET hidden
     )
 
+    # Optional SDL3 standalone runtime window/surface adapter (never linked into core/headless)
+    find_package(SDL3 QUIET)
+    if(SDL3_FOUND)
+        add_library(rmj_platform_sdl3 ${RMJ_LIB_TYPE}
+            src/platform/sdl3/sdl3_window.c
+        )
+        add_library(ramanuj::platform_sdl3 ALIAS rmj_platform_sdl3)
+        list(APPEND RMJ_EXPORT_TARGETS rmj_platform_sdl3)
+        target_link_libraries(rmj_platform_sdl3
+            PUBLIC
+                ramanuj::core
+                ramanuj::render
+            PRIVATE
+                $<BUILD_INTERFACE:rmj_internal_flags>
+                SDL3::SDL3
+                Vulkan::Vulkan
+        )
+        set_target_properties(rmj_platform_sdl3 PROPERTIES
+            EXPORT_NAME platform_sdl3
+            POSITION_INDEPENDENT_CODE ON
+            C_VISIBILITY_PRESET hidden
+        )
+        message(STATUS "SDL3 found: enabling optional rmj_platform_sdl3 adapter")
+    else()
+        message(STATUS "SDL3 not found: skipping optional rmj_platform_sdl3 adapter (install libsdl3-dev to enable)")
+    endif()
+
     # Optional SPIR-V shader compilation & validation
     find_program(RMJ_GLSLANG glslangValidator)
     find_program(RMJ_SPIRV_VAL spirv-val)
@@ -568,7 +597,7 @@ if(RMJ_BUILD_RENDERER)
         file(MAKE_DIRECTORY "${RMJ_SPV_DIR}")
         set(RMJ_SPV_OUTPUTS "")
         foreach(SH
-            pbr.vert pbr.frag shadow.vert vfx_sim.comp
+            pbr.vert pbr.frag shadow.vert vfx_sim.comp vfx_draw.vert vfx_draw.frag
             morph_eval.comp skinned_pbr.vert skinned_shadow.vert
             skin_sss.frag eye_refract.frag
             hair_strand.vert hair_strand.tesc hair_strand.tese hair_marschner.frag)
@@ -976,6 +1005,22 @@ if(BUILD_TESTING)
             )
         else()
             set_tests_properties(render.unit PROPERTIES
+                ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1"
+            )
+        endif()
+
+        add_executable(rmj_test_render_alloc tests/test_render_alloc.c)
+        target_link_libraries(rmj_test_render_alloc PRIVATE ramanuj::render Vulkan::Vulkan rmj_internal_flags)
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(rmj_test_render_alloc PRIVATE m)
+        endif()
+        add_test(NAME render_alloc.unit COMMAND rmj_test_render_alloc)
+        if(RMJ_SANITIZE_ASAN)
+            set_tests_properties(render_alloc.unit PROPERTIES
+                ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"
+            )
+        else()
+            set_tests_properties(render_alloc.unit PROPERTIES
                 ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1"
             )
         endif()

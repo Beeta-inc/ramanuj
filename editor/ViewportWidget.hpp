@@ -14,6 +14,12 @@ extern "C" {
 #endif
 }
 
+#ifdef RMJ_EDITOR_HAS_VULKAN
+class QVulkanInstance;
+class QWindow;
+struct QtSurfaceAdapterCtx;
+#endif
+
 class ViewportWidget : public QWidget {
     Q_OBJECT
 public:
@@ -26,7 +32,9 @@ public:
     void renderFrameNow();
 
 protected:
+    bool eventFilter(QObject* obj, QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
@@ -43,22 +51,29 @@ private:
     };
 
     bool ensureVulkan(int w, int h);
+    bool initNativeSwapchain(int w, int h);
     void shutdownVulkan();
     rmj_vk_mesh_h getOrUploadMesh(rmj_asset_id id, const rmj_mesh_payload* mp);
     rmj_vk_tex_h  getOrUploadTex(rmj_asset_id id, const rmj_asset_manager* amgr);
     bool renderWithVulkan(int w, int h, const rmj_mat4& viewProj, rmj_u32& outDraws);
 
-    rmj_vk_backend* m_vk = nullptr;
-    bool            m_vkTried = false;
-    bool            m_vkReady = false;
-    rmj_vk_caps     m_vkCaps{};
-    rmj_vk_mesh_h   m_floorMesh = RMJ_VK_MESH_H_INVALID;
-    rmj_vk_tex_h    m_floorTex = RMJ_VK_TEX_H_INVALID;
+    rmj_vk_backend*   m_vk = nullptr;
+    rmj_vk_swapchain* m_swapchain = nullptr;
+    QtSurfaceAdapterCtx* m_surfCtx = nullptr;
+    QVulkanInstance*  m_vkInst = nullptr;
+    QWindow*          m_vkWindow = nullptr;
+    QWidget*          m_vkContainer = nullptr;
+    bool              m_useSwapchain = false;
+    bool              m_vkTried = false;
+    bool              m_vkReady = false;
+    rmj_vk_caps       m_vkCaps{};
+    rmj_vk_mesh_h     m_floorMesh = RMJ_VK_MESH_H_INVALID;
+    rmj_vk_tex_h      m_floorTex = RMJ_VK_TEX_H_INVALID;
     rmj_render_snapshot m_snap{};
-    bool            m_snapReady = false;
+    bool              m_snapReady = false;
     std::unordered_map<uint64_t, CachedMesh> m_meshCache;
     std::unordered_map<uint64_t, CachedTex>  m_texCache;
-    QImage          m_frameImg;
+    QImage            m_frameImg;
 #endif
 
     rmj_editor*     m_ed = nullptr;

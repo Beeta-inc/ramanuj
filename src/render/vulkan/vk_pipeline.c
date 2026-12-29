@@ -1,4 +1,5 @@
 #include "vk_backend_internal.h"
+#include "vk_vfx_internal.h"
 #include "ramanuj/core/log.h"
 
 #include <math.h>
@@ -244,6 +245,15 @@ static rmj_result wait_frame_slot(rmj_vk_backend* vk, rmj_vk_frame_slot* slot) {
     return RMJ_OK;
 }
 
+rmj_result rmj_vk_pipeline_submit_cmd(rmj_vk_backend* vk, VkCommandBuffer cmd, VkFence fence,
+                                      bool wait_done, rmj_u64* out_signal_val) {
+    return submit_cmd(vk, cmd, fence, wait_done, out_signal_val);
+}
+
+rmj_result rmj_vk_pipeline_wait_slot(rmj_vk_backend* vk, rmj_vk_frame_slot* slot) {
+    return wait_frame_slot(vk, slot);
+}
+
 static void destroy_frame_readback(rmj_vk_backend* vk, rmj_vk_frame_slot* slot) {
     destroy_buffer(vk, &slot->readback_buf, &slot->readback_mem);
     slot->readback_bytes = 0U;
@@ -261,74 +271,76 @@ static rmj_result create_frame_readback(rmj_vk_backend* vk, rmj_vk_frame_slot* s
 
 static void destroy_offscreen_targets(rmj_vk_backend* vk) {
     rmj_vk_pipeline_state* p = &vk->pipe;
-    if (p->main_fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(vk->device, p->main_fb, NULL); p->main_fb = VK_NULL_HANDLE; }
-    if (p->color_view != VK_NULL_HANDLE) { vkDestroyImageView(vk->device, p->color_view, NULL); p->color_view = VK_NULL_HANDLE; }
-    destroy_image(vk, &p->color_img, &p->color_mem);
-    if (p->depth_view != VK_NULL_HANDLE) { vkDestroyImageView(vk->device, p->depth_view, NULL); p->depth_view = VK_NULL_HANDLE; }
-    destroy_image(vk, &p->depth_img, &p->depth_mem);
-    for (rmj_u32 f = 0U; f < vk->frames_in_flight; ++f) {
-        destroy_frame_readback(vk, &p->frames[f]);
+    for (rmj_u32 f = 0U; f < RMJ_VK_MAX_FRAMES; ++f) {
+        rmj_vk_frame_slot* fs = &p->frames[f];
+        if (fs->main_fb != VK_NULL_HANDLE) { vkDestroyFramebuffer(vk->device, fs->main_fb, NULL); fs->main_fb = VK_NULL_HANDLE; }
+        if (fs->color_view != VK_NULL_HANDLE) { vkDestroyImageView(vk->device, fs->color_view, NULL); fs->color_view = VK_NULL_HANDLE; }
+        destroy_image(vk, &fs->color_img, &fs->color_mem);
+        if (fs->depth_view != VK_NULL_HANDLE) { vkDestroyImageView(vk->device, fs->depth_view, NULL); fs->depth_view = VK_NULL_HANDLE; }
+        destroy_image(vk, &fs->depth_img, &fs->depth_mem);
+        destroy_frame_readback(vk, fs);
     }
 }
 
 static rmj_result create_offscreen_targets(rmj_vk_backend* vk, rmj_u32 w, rmj_u32 h) {
     rmj_vk_pipeline_state* p = &vk->pipe;
-    rmj_result r = create_image_2d(
-        vk, w, h, 1U, 1U, VK_FORMAT_R8G8B8A8_UNORM,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-        &p->color_img, &p->color_mem);
-    if (!rmj_result_is_ok(r)) return r;
-
-    r = create_image_2d(
-        vk, w, h, 1U, 1U, VK_FORMAT_D32_SFLOAT,
-        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-        &p->depth_img, &p->depth_mem);
-    if (!rmj_result_is_ok(r)) { destroy_offscreen_targets(vk); return r; }
-
-    VkImageViewCreateInfo ivci;
-    memset(&ivci, 0, sizeof(ivci));
-    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    ivci.image = p->color_img;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ivci.subresourceRange.levelCount = 1U;
-    ivci.subresourceRange.layerCount = 1U;
-    if (vkCreateImageView(vk->device, &ivci, NULL, &p->color_view) != VK_SUCCESS) {
-        destroy_offscreen_targets(vk);
-        return RMJ_ERR_INTERNAL;
-    }
-
-    ivci.image = p->depth_img;
-    ivci.format = VK_FORMAT_D32_SFLOAT;
-    ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (vkCreateImageView(vk->device, &ivci, NULL, &p->depth_view) != VK_SUCCESS) {
-        destroy_offscreen_targets(vk);
-        return RMJ_ERR_INTERNAL;
-    }
-
-    VkImageView atts[2] = { p->color_view, p->depth_view };
-    VkFramebufferCreateInfo fci;
-    memset(&fci, 0, sizeof(fci));
-    fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fci.renderPass = p->main_rp;
-    fci.attachmentCount = 2U;
-    fci.pAttachments = atts;
-    fci.width = w;
-    fci.height = h;
-    fci.layers = 1U;
-    if (vkCreateFramebuffer(vk->device, &fci, NULL, &p->main_fb) != VK_SUCCESS) {
-        destroy_offscreen_targets(vk);
-        return RMJ_ERR_INTERNAL;
-    }
-
     rmj_usize rb_bytes = 0U;
     if (!rmj_mul_size_checked((rmj_usize)w * 4U, (rmj_usize)h, &rb_bytes)) {
-        destroy_offscreen_targets(vk);
         return RMJ_ERR_CAPACITY;
     }
+
     for (rmj_u32 f = 0U; f < vk->frames_in_flight; ++f) {
-        r = create_frame_readback(vk, &p->frames[f], rb_bytes);
+        rmj_vk_frame_slot* fs = &p->frames[f];
+        rmj_result r = create_image_2d(
+            vk, w, h, 1U, 1U, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            &fs->color_img, &fs->color_mem);
+        if (!rmj_result_is_ok(r)) { destroy_offscreen_targets(vk); return r; }
+
+        r = create_image_2d(
+            vk, w, h, 1U, 1U, VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            &fs->depth_img, &fs->depth_mem);
+        if (!rmj_result_is_ok(r)) { destroy_offscreen_targets(vk); return r; }
+
+        VkImageViewCreateInfo ivci;
+        memset(&ivci, 0, sizeof(ivci));
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = fs->color_img;
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ivci.subresourceRange.levelCount = 1U;
+        ivci.subresourceRange.layerCount = 1U;
+        if (vkCreateImageView(vk->device, &ivci, NULL, &fs->color_view) != VK_SUCCESS) {
+            destroy_offscreen_targets(vk);
+            return RMJ_ERR_INTERNAL;
+        }
+
+        ivci.image = fs->depth_img;
+        ivci.format = VK_FORMAT_D32_SFLOAT;
+        ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (vkCreateImageView(vk->device, &ivci, NULL, &fs->depth_view) != VK_SUCCESS) {
+            destroy_offscreen_targets(vk);
+            return RMJ_ERR_INTERNAL;
+        }
+
+        VkImageView atts[2] = { fs->color_view, fs->depth_view };
+        VkFramebufferCreateInfo fci;
+        memset(&fci, 0, sizeof(fci));
+        fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fci.renderPass = p->main_rp;
+        fci.attachmentCount = 2U;
+        fci.pAttachments = atts;
+        fci.width = w;
+        fci.height = h;
+        fci.layers = 1U;
+        if (vkCreateFramebuffer(vk->device, &fci, NULL, &fs->main_fb) != VK_SUCCESS) {
+            destroy_offscreen_targets(vk);
+            return RMJ_ERR_INTERNAL;
+        }
+
+        r = create_frame_readback(vk, fs, rb_bytes);
         if (!rmj_result_is_ok(r)) { destroy_offscreen_targets(vk); return r; }
     }
     p->width = w;
@@ -662,9 +674,14 @@ void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk) {
                              sizeof(VkDescriptorSet) * (rmj_usize)fs->tex_desc_cap,
                              RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
         }
+        if (fs->vfx_desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(vk->device, fs->vfx_desc_pool, NULL);
+        if (fs->vfx_desc_sets) {
+            rmj_free_aligned(vk->alloc, fs->vfx_desc_sets,
+                             sizeof(VkDescriptorSet) * (rmj_usize)fs->vfx_desc_cap,
+                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        }
         destroy_buffer(vk, &fs->frame_ubo_buf, &fs->frame_ubo_mem);
         destroy_buffer(vk, &fs->mat_ubo_buf, &fs->mat_ubo_mem);
-        destroy_frame_readback(vk, fs);
         if (fs->submit_fence != VK_NULL_HANDLE) vkDestroyFence(vk->device, fs->submit_fence, NULL);
         if (fs->cmd_pool != VK_NULL_HANDLE) vkDestroyCommandPool(vk->device, fs->cmd_pool, NULL);
     }
@@ -676,6 +693,11 @@ void rmj_vk_pipeline_shutdown_internal(rmj_vk_backend* vk) {
     if (p->shadow_sampler != VK_NULL_HANDLE) vkDestroySampler(vk->device, p->shadow_sampler, NULL);
     if (p->shadow_array_view != VK_NULL_HANDLE) vkDestroyImageView(vk->device, p->shadow_array_view, NULL);
     destroy_image(vk, &p->shadow_img, &p->shadow_mem);
+
+    if (p->vfx_draw_pipe != VK_NULL_HANDLE) vkDestroyPipeline(vk->device, p->vfx_draw_pipe, NULL);
+    if (p->vfx_draw_layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(vk->device, p->vfx_draw_layout, NULL);
+    if (p->vfx_set1_layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(vk->device, p->vfx_set1_layout, NULL);
+    if (p->rg) rmj_rg_destroy(p->rg);
 
     if (p->pbr_pipe != VK_NULL_HANDLE) vkDestroyPipeline(vk->device, p->pbr_pipe, NULL);
     if (p->shadow_pipe != VK_NULL_HANDLE) vkDestroyPipeline(vk->device, p->shadow_pipe, NULL);
@@ -1248,6 +1270,7 @@ rmj_result rmj_vk_pipeline_init(rmj_vk_backend* vk, const rmj_vk_pipeline_desc* 
         if (!rmj_result_is_ok(submit_cmd(vk, cmd, p->upload_fence, true, NULL))) goto fail;
     }
 
+    if (!rmj_result_is_ok(rmj_rg_create(vk->alloc, &p->rg))) goto fail;
     p->ready = true;
     RMJ_LOGI("vulkan", "Offscreen PBR+CSM pipeline ready (%ux%u, shadow=%ux%ux4, frames_in_flight=%u, mat_stride=%llu)",
              p->width, p->height, p->shadow_res, p->shadow_res, vk->frames_in_flight, (unsigned long long)p->mat_stride);
@@ -1325,6 +1348,26 @@ rmj_result rmj_vk_upload_mesh(rmj_vk_backend* vk, const rmj_mesh_payload* mesh, 
     VkBufferCopy ic = { 0, 0, (VkDeviceSize)ib_sz };
     vkCmdCopyBuffer(cmd, stg_v, vbo, 1U, &vc);
     vkCmdCopyBuffer(cmd, stg_i, ibo, 1U, &ic);
+    VkBufferMemoryBarrier upload_bar[2];
+    memset(upload_bar, 0, sizeof(upload_bar));
+    upload_bar[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    upload_bar[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    upload_bar[0].dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+    upload_bar[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    upload_bar[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    upload_bar[0].buffer = vbo;
+    upload_bar[0].size = (VkDeviceSize)vb_sz;
+    upload_bar[1].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    upload_bar[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    upload_bar[1].dstAccessMask = VK_ACCESS_INDEX_READ_BIT;
+    upload_bar[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    upload_bar[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    upload_bar[1].buffer = ibo;
+    upload_bar[1].size = (VkDeviceSize)ib_sz;
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                         0U, 0U, NULL, 2U, upload_bar, 0U, NULL);
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) { r = RMJ_ERR_INTERNAL; goto cleanup; }
     r = submit_cmd(vk, cmd, vk->pipe.upload_fence, true, NULL);
     if (!rmj_result_is_ok(r)) goto cleanup;
@@ -1428,13 +1471,183 @@ static const rmj_vk_gpu_tex* resolve_tex_or_fallback(const rmj_vk_pipeline_state
     return &p->textures[fallback.handle.index];
 }
 
-rmj_result rmj_vk_render_offscreen_textured(
+static rmj_result ensure_slot_vfx_desc_pool(rmj_vk_backend* vk, rmj_vk_frame_slot* slot, rmj_u32 need_sets) {
+    rmj_vk_pipeline_state* p = &vk->pipe;
+    if (need_sets == 0U || need_sets <= slot->vfx_desc_cap) return RMJ_OK;
+
+    rmj_u32 ncap = slot->vfx_desc_cap ? slot->vfx_desc_cap : 8U;
+    while (ncap < need_sets) {
+        if (ncap > UINT32_MAX / 2U) return RMJ_ERR_CAPACITY;
+        ncap *= 2U;
+    }
+    VkDescriptorPoolSize psz = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, ncap * 2U };
+    VkDescriptorPoolCreateInfo dpci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = ncap, .poolSizeCount = 1U, .pPoolSizes = &psz
+    };
+    VkDescriptorPool npool = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(vk->device, &dpci, NULL, &npool) != VK_SUCCESS) return RMJ_ERR_INTERNAL;
+    rmj_usize set_bytes = sizeof(VkDescriptorSet) * (rmj_usize)ncap;
+    VkDescriptorSet* nsets = (VkDescriptorSet*)rmj_alloc_aligned(
+        vk->alloc, set_bytes, _Alignof(VkDescriptorSet), RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    VkDescriptorSetLayout* layouts = (VkDescriptorSetLayout*)rmj_alloc_aligned(
+        vk->alloc, sizeof(VkDescriptorSetLayout) * (rmj_usize)ncap,
+        _Alignof(VkDescriptorSetLayout), RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    if (!nsets || !layouts) {
+        if (nsets) rmj_free_aligned(vk->alloc, nsets, set_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        if (layouts) rmj_free_aligned(vk->alloc, layouts, sizeof(VkDescriptorSetLayout) * (rmj_usize)ncap, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+        vkDestroyDescriptorPool(vk->device, npool, NULL);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    for (rmj_u32 i = 0U; i < ncap; ++i) layouts[i] = p->vfx_set1_layout;
+    VkDescriptorSetAllocateInfo dsai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = npool, .descriptorSetCount = ncap, .pSetLayouts = layouts
+    };
+    VkResult vr = vkAllocateDescriptorSets(vk->device, &dsai, nsets);
+    rmj_free_aligned(vk->alloc, layouts, sizeof(VkDescriptorSetLayout) * (rmj_usize)ncap,
+                     RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    if (vr != VK_SUCCESS) {
+        rmj_free_aligned(vk->alloc, nsets, set_bytes, RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+        vkDestroyDescriptorPool(vk->device, npool, NULL);
+        return RMJ_ERR_INTERNAL;
+    }
+    if (slot->vfx_desc_pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(vk->device, slot->vfx_desc_pool, NULL);
+    if (slot->vfx_desc_sets) {
+        rmj_free_aligned(vk->alloc, slot->vfx_desc_sets,
+                         sizeof(VkDescriptorSet) * (rmj_usize)slot->vfx_desc_cap,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
+    }
+    slot->vfx_desc_pool = npool;
+    slot->vfx_desc_sets = nsets;
+    slot->vfx_desc_cap = ncap;
+    return RMJ_OK;
+}
+
+rmj_result rmj_vk_vfx_draw_init(rmj_vk_backend* vk, const rmj_vk_vfx_draw_desc* desc) {
+    if (!vk || !desc || desc->struct_size < sizeof(rmj_vk_vfx_draw_desc) ||
+        !desc->vert_spv || !desc->frag_spv) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    rmj_vk_pipeline_state* p = &vk->pipe;
+    if (!p->ready || p->main_rp == VK_NULL_HANDLE) return RMJ_ERR_INVALID_STATE;
+
+    if (p->vfx_draw_pipe != VK_NULL_HANDLE) { vkDestroyPipeline(vk->device, p->vfx_draw_pipe, NULL); p->vfx_draw_pipe = VK_NULL_HANDLE; }
+    if (p->vfx_draw_layout != VK_NULL_HANDLE) { vkDestroyPipelineLayout(vk->device, p->vfx_draw_layout, NULL); p->vfx_draw_layout = VK_NULL_HANDLE; }
+    if (p->vfx_set1_layout != VK_NULL_HANDLE) { vkDestroyDescriptorSetLayout(vk->device, p->vfx_set1_layout, NULL); p->vfx_set1_layout = VK_NULL_HANDLE; }
+    p->vfx_draw_ready = false;
+
+    VkDescriptorSetLayoutBinding b[2];
+    memset(b, 0, sizeof(b));
+    b[0].binding = 0U;
+    b[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    b[0].descriptorCount = 1U;
+    b[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    b[1] = b[0];
+    b[1].binding = 1U;
+    VkDescriptorSetLayoutCreateInfo dsl = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 2U, .pBindings = b
+    };
+    if (vkCreateDescriptorSetLayout(vk->device, &dsl, NULL, &p->vfx_set1_layout) != VK_SUCCESS) {
+        return RMJ_ERR_INTERNAL;
+    }
+
+    VkDescriptorSetLayout set_ls[2] = { p->set0_layout, p->vfx_set1_layout };
+    VkPipelineLayoutCreateInfo plci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 2U, .pSetLayouts = set_ls
+    };
+    if (vkCreatePipelineLayout(vk->device, &plci, NULL, &p->vfx_draw_layout) != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(vk->device, p->vfx_set1_layout, NULL);
+        p->vfx_set1_layout = VK_NULL_HANDLE;
+        return RMJ_ERR_INTERNAL;
+    }
+
+    VkShaderModule vmod = VK_NULL_HANDLE, fmod = VK_NULL_HANDLE;
+    if (!rmj_result_is_ok(create_shader_module(vk, desc->vert_spv, desc->vert_spv_size, &vmod)) ||
+        !rmj_result_is_ok(create_shader_module(vk, desc->frag_spv, desc->frag_spv_size, &fmod))) {
+        if (vmod != VK_NULL_HANDLE) vkDestroyShaderModule(vk->device, vmod, NULL);
+        if (fmod != VK_NULL_HANDLE) vkDestroyShaderModule(vk->device, fmod, NULL);
+        return RMJ_ERR_INTERNAL;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,   .module = vmod, .pName = "main" },
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fmod, .pName = "main" }
+    };
+    VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+    };
+    VkPipelineViewportStateCreateInfo vp = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1U, .scissorCount = 1U
+    };
+    VkPipelineRasterizationStateCreateInfo rs = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1.0f
+    };
+    VkPipelineMultisampleStateCreateInfo ms = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT
+    };
+    VkPipelineDepthStencilStateCreateInfo ds = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_FALSE,
+        .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL /* reverse-Z */
+    };
+    VkPipelineColorBlendAttachmentState cba = {
+        .blendEnable = VK_TRUE,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .colorBlendOp = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .alphaBlendOp = VK_BLEND_OP_ADD,
+        .colorWriteMask = 0xFU
+    };
+    VkPipelineColorBlendStateCreateInfo cb = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = 1U, .pAttachments = &cba
+    };
+    VkDynamicState dstates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 2U, .pDynamicStates = dstates
+    };
+    VkGraphicsPipelineCreateInfo gpci = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .stageCount = 2U, .pStages = stages,
+        .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp,
+        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
+        .pColorBlendState = &cb, .pDynamicState = &dyn,
+        .layout = p->vfx_draw_layout, .renderPass = p->main_rp
+    };
+    VkResult vr = vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1U, &gpci, NULL, &p->vfx_draw_pipe);
+    vkDestroyShaderModule(vk->device, vmod, NULL);
+    vkDestroyShaderModule(vk->device, fmod, NULL);
+    if (vr != VK_SUCCESS) return RMJ_ERR_INTERNAL;
+    p->vfx_draw_ready = true;
+    return RMJ_OK;
+}
+
+void rmj_vk_get_last_rg_stats(const rmj_vk_backend* vk, rmj_vk_rg_stats* out_stats) {
+    if (!out_stats) return;
+    if (!vk) { memset(out_stats, 0, sizeof(*out_stats)); return; }
+    *out_stats = vk->pipe.last_rg_stats;
+}
+
+rmj_result rmj_vk_render_offscreen_vfx(
     rmj_vk_backend* vk,
     const rmj_render_snapshot* snap,
     const rmj_vk_mesh_h* draw_meshes,
     const rmj_vk_material_ubo* draw_materials,
     const rmj_vk_material_textures* draw_textures,
     rmj_u32 draw_count,
+    const rmj_vk_vfx_draw_item* vfx_draws,
+    rmj_u32 vfx_count,
     rmj_vec3 sun_dir,
     rmj_f32 sun_intensity,
     rmj_vec3 sun_color,
@@ -1442,18 +1655,20 @@ rmj_result rmj_vk_render_offscreen_textured(
     rmj_u8* out_rgba8,
     rmj_usize out_rgba_bytes
 ) {
-    if (!vk || !snap || (draw_count > 0U && (!draw_meshes || !draw_materials || !snap->draws))) {
+    if (!vk || !snap || (draw_count > 0U && (!draw_meshes || !draw_materials || !snap->draws)) ||
+        (vfx_count > 0U && !vfx_draws)) {
         return RMJ_ERR_INVALID_ARG;
     }
-    if (!vk->pipe.ready || vk->pipe.main_fb == VK_NULL_HANDLE) return RMJ_ERR_INVALID_STATE;
-    if (draw_count > snap->draw_count) return RMJ_ERR_INVALID_ARG;
-
     rmj_vk_pipeline_state* p = &vk->pipe;
+    if (!p->ready) return RMJ_ERR_INVALID_STATE;
+    if (draw_count > snap->draw_count) return RMJ_ERR_INVALID_ARG;
+    if (vfx_count > 0U && !p->vfx_draw_ready) return RMJ_ERR_INVALID_STATE;
+
     rmj_u32 fidx = p->frame_cursor % vk->frames_in_flight;
     rmj_vk_frame_slot* slot = &p->frames[fidx];
+    if (slot->main_fb == VK_NULL_HANDLE) return RMJ_ERR_INVALID_STATE;
     if (out_rgba8 && out_rgba_bytes < (rmj_usize)slot->readback_bytes) return RMJ_ERR_INVALID_ARG;
 
-    /* Wait ONLY for this ring slot's previous execution (allows CPU to pipeline frames_in_flight ahead) */
     rmj_result r = wait_frame_slot(vk, slot);
     if (!rmj_result_is_ok(r)) return r;
     (void)rmj_vk_collect_retired(vk, rmj_vk_completed_timeline_value(vk));
@@ -1462,6 +1677,10 @@ rmj_result rmj_vk_render_offscreen_textured(
     if (!rmj_result_is_ok(r)) return r;
     if (draw_textures && draw_count > 0U) {
         r = ensure_slot_tex_desc_pool(vk, slot, draw_count);
+        if (!rmj_result_is_ok(r)) return r;
+    }
+    if (vfx_count > 0U) {
+        r = ensure_slot_vfx_desc_pool(vk, slot, vfx_count);
         if (!rmj_result_is_ok(r)) return r;
     }
 
@@ -1475,9 +1694,7 @@ rmj_result rmj_vk_render_offscreen_textured(
     fubo.sun_color_exposure = rmj_v4(sun_color.x, sun_color.y, sun_color.z, exposure > 0.0f ? exposure : 1.0f);
     rmj_u32 ccount = snap->cascade_count;
     if (ccount > RMJ_RENDER_MAX_CSM_CASCADES) ccount = RMJ_RENDER_MAX_CSM_CASCADES;
-    for (rmj_u32 c = 0U; c < ccount; ++c) {
-        fubo.csm_vp[c] = snap->cascades[c].light_vp;
-    }
+    for (rmj_u32 c = 0U; c < ccount; ++c) fubo.csm_vp[c] = snap->cascades[c].light_vp;
     fubo.csm_splits = rmj_v4(
         snap->cascades[0].split_depth, snap->cascades[1].split_depth,
         snap->cascades[2].split_depth, snap->cascades[3].split_depth);
@@ -1517,6 +1734,100 @@ rmj_result rmj_vk_render_offscreen_textured(
         }
     }
 
+    for (rmj_u32 v = 0U; v < vfx_count; ++v) {
+        if (!vfx_draws[v].sim) return RMJ_ERR_INVALID_ARG;
+        rmj_vk_vfx_gpu_buffers vb;
+        rmj_vk_vfx_get_gpu_buffers(vfx_draws[v].sim, &vb);
+        VkDescriptorBufferInfo bi[2] = {
+            { vb.particle_buf,  0, vb.particle_bytes },
+            { vb.alive_idx_buf, 0, vb.alive_idx_bytes }
+        };
+        VkWriteDescriptorSet vw[2];
+        memset(vw, 0, sizeof(vw));
+        for (uint32_t k = 0U; k < 2U; ++k) {
+            vw[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            vw[k].dstSet = slot->vfx_desc_sets[v];
+            vw[k].dstBinding = k;
+            vw[k].descriptorCount = 1U;
+            vw[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            vw[k].pBufferInfo = &bi[k];
+        }
+        vkUpdateDescriptorSets(vk->device, 2U, vw, 0U, NULL);
+    }
+
+    /* Compile live frame Render Graph (ShadowCSM -> VfxCompute -> MainPass -> Readback) */
+    rmj_rg_graph* g = p->rg;
+    rmj_rg_reset(g);
+    rmj_rg_image_desc d_sh  = { "ShadowCSM", p->shadow_res, p->shadow_res, 0U, false, true };
+    rmj_rg_image_desc d_col = { "ColorSlot", p->width, p->height, 0U, true, false };
+    rmj_rg_image_desc d_dep = { "DepthSlot", p->width, p->height, 0U, false, true };
+    rmj_rg_res_h r_sh = RMJ_RG_RES_INVALID, r_col = RMJ_RG_RES_INVALID, r_dep = RMJ_RG_RES_INVALID;
+    (void)rmj_rg_add_image(g, &d_sh, &r_sh);
+    (void)rmj_rg_add_image(g, &d_col, &r_col);
+    (void)rmj_rg_add_image(g, &d_dep, &r_dep);
+
+    rmj_rg_pass_h p_sh = RMJ_RG_PASS_INVALID, p_vfx_c = RMJ_RG_PASS_INVALID;
+    rmj_rg_pass_h p_main = RMJ_RG_PASS_INVALID, p_rb = RMJ_RG_PASS_INVALID;
+    if (ccount > 0U) {
+        (void)rmj_rg_add_pass(g, "ShadowCSM", NULL, NULL, &p_sh);
+        (void)rmj_rg_pass_write(g, p_sh, r_sh, RMJ_RG_USAGE_DEPTH_WRITE);
+    }
+    rmj_vk_rg_binding rg_binds[16];
+    rmj_u32 rg_bind_count = 0U;
+    if (vfx_count > 0U) {
+        (void)rmj_rg_add_pass(g, "VfxCompute", NULL, NULL, &p_vfx_c);
+        (void)rmj_rg_pass_set_queue(g, p_vfx_c, RMJ_RG_QUEUE_COMPUTE);
+    }
+    (void)rmj_rg_add_pass(g, "MainPass", NULL, NULL, &p_main);
+    if (ccount > 0U) (void)rmj_rg_pass_read(g, p_main, r_sh, RMJ_RG_USAGE_DEPTH_READ);
+    (void)rmj_rg_pass_write(g, p_main, r_col, RMJ_RG_USAGE_COLOR_WRITE);
+    (void)rmj_rg_pass_write(g, p_main, r_dep, RMJ_RG_USAGE_DEPTH_WRITE);
+
+    /* Track up to 4 VFX emitters with exact compute->storage/indirect RG buffer barriers */
+    rmj_u32 tracked_vfx = (vfx_count < 4U) ? vfx_count : 4U;
+    for (rmj_u32 v = 0U; v < tracked_vfx; ++v) {
+        rmj_vk_vfx_gpu_buffers vb;
+        rmj_vk_vfx_get_gpu_buffers(vfx_draws[v].sim, &vb);
+        rmj_rg_buffer_desc bd_p = { "VfxPart", (rmj_usize)vb.particle_bytes, true };
+        rmj_rg_buffer_desc bd_a = { "VfxIdx",  (rmj_usize)vb.alive_idx_bytes, true };
+        rmj_rg_buffer_desc bd_i = { "VfxInd",  sizeof(rmj_vfx_draw_indirect_cmd), true };
+        rmj_rg_res_h rp_h, ra_h, ri_h;
+        (void)rmj_rg_add_buffer(g, &bd_p, &rp_h);
+        (void)rmj_rg_add_buffer(g, &bd_a, &ra_h);
+        (void)rmj_rg_add_buffer(g, &bd_i, &ri_h);
+        (void)rmj_rg_pass_write(g, p_vfx_c, rp_h, RMJ_RG_USAGE_COMPUTE_WRITE);
+        (void)rmj_rg_pass_write(g, p_vfx_c, ra_h, RMJ_RG_USAGE_COMPUTE_WRITE);
+        (void)rmj_rg_pass_write(g, p_vfx_c, ri_h, RMJ_RG_USAGE_COMPUTE_WRITE);
+        (void)rmj_rg_pass_read(g, p_main, rp_h, RMJ_RG_USAGE_STORAGE_READ);
+        (void)rmj_rg_pass_read(g, p_main, ra_h, RMJ_RG_USAGE_STORAGE_READ);
+        (void)rmj_rg_pass_read(g, p_main, ri_h, RMJ_RG_USAGE_INDIRECT_ARGS);
+        if (rg_bind_count + 3U <= 16U) {
+            rg_binds[rg_bind_count++] = (rmj_vk_rg_binding){ rp_h, false, VK_NULL_HANDLE, 0U, 0U, 0U, vb.particle_buf,  vb.particle_bytes };
+            rg_binds[rg_bind_count++] = (rmj_vk_rg_binding){ ra_h, false, VK_NULL_HANDLE, 0U, 0U, 0U, vb.alive_idx_buf, vb.alive_idx_bytes };
+            rg_binds[rg_bind_count++] = (rmj_vk_rg_binding){ ri_h, false, VK_NULL_HANDLE, 0U, 0U, 0U, vb.indirect_buf,  sizeof(rmj_vfx_draw_indirect_cmd) };
+        }
+    }
+    if (out_rgba8) {
+        (void)rmj_rg_add_pass(g, "Readback", NULL, NULL, &p_rb);
+        (void)rmj_rg_pass_read(g, p_rb, r_col, RMJ_RG_USAGE_TRANSFER_SRC);
+        (void)rmj_rg_pin_pass(g, p_rb);
+    } else {
+        (void)rmj_rg_mark_output(g, r_col);
+    }
+    r = rmj_rg_compile(g);
+    if (!rmj_result_is_ok(r)) return r;
+
+    rmj_rg_stats rgst;
+    rmj_rg_get_stats(g, &rgst);
+    p->last_rg_stats = (rmj_vk_rg_stats){
+        .total_passes = rgst.total_passes,
+        .executed_passes = rgst.executed_passes,
+        .culled_passes = rgst.culled_passes,
+        .barrier_count = rgst.barrier_count,
+        .used_sync2 = vk->caps.has_sync2 && (vk->fn_cmd_pipeline_barrier2 != NULL),
+        .used_dynamic_rendering = false /* main_rp/shadow_rp shared with vk_human.c */
+    };
+
     VkCommandBuffer cmd = slot->cmd_buf;
     (void)vkResetCommandBuffer(cmd, 0U);
     VkCommandBufferBeginInfo cbi = {
@@ -1525,114 +1836,164 @@ rmj_result rmj_vk_render_offscreen_textured(
     };
     if (vkBeginCommandBuffer(cmd, &cbi) != VK_SUCCESS) return RMJ_ERR_INTERNAL;
 
-    /* Pass 1: CSM Shadow Maps */
-    VkViewport sh_vp = { 0.0f, 0.0f, (float)p->shadow_res, (float)p->shadow_res, 0.0f, 1.0f };
-    VkRect2D sh_sc = { { 0, 0 }, { p->shadow_res, p->shadow_res } };
-    VkClearValue sh_clr;
-    sh_clr.depthStencil.depth = 1.0f;
-    sh_clr.depthStencil.stencil = 0U;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->shadow_pipe);
-    vkCmdSetViewport(cmd, 0U, 1U, &sh_vp);
-    vkCmdSetScissor(cmd, 0U, 1U, &sh_sc);
-
-    for (rmj_u32 c = 0U; c < ccount; ++c) {
-        VkRenderPassBeginInfo rpbi = {
-            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-            .renderPass = p->shadow_rp,
-            .framebuffer = p->shadow_fbs[c],
-            .renderArea = sh_sc,
-            .clearValueCount = 1U, .pClearValues = &sh_clr
-        };
-        vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-        for (rmj_u32 i = 0U; i < draw_count; ++i) {
-            if (!snap->draws[i].casts_shadow) continue;
-            if (!rmj_result_is_ok(rmj_handle_pool_validate(&p->mesh_handles, draw_meshes[i].handle))) continue;
-            const rmj_vk_gpu_mesh* gm = &p->meshes[draw_meshes[i].handle.index];
-            if (!gm->active) continue;
-            rmj_mat4 light_mvp = rmj_mat4_mul(snap->cascades[c].light_vp, snap->draws[i].world);
-            VkDeviceSize off = 0;
-            vkCmdPushConstants(cmd, p->shadow_layout, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(light_mvp), &light_mvp);
-            vkCmdBindVertexBuffers(cmd, 0U, 1U, &gm->vbo, &off);
-            vkCmdBindIndexBuffer(cmd, gm->ibo, 0, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(cmd, gm->index_count, 1U, 0U, 0, 0U);
+    rmj_rg_pass_h order[16];
+    rmj_u32 ocount = rmj_rg_get_order(g, order, 16U);
+    for (rmj_u32 oi = 0U; oi < ocount; ++oi) {
+        rmj_rg_pass_h ph = order[oi];
+        /* Emit exact RG barriers for tracked VFX storage/indirect buffers (images handled by main_rp/shadow_rp) */
+        if (rg_bind_count > 0U && ph.index == p_main.index) {
+            rmj_vk_rg_emit_pass_barriers(vk, cmd, g, oi, rg_binds, rg_bind_count);
         }
-        vkCmdEndRenderPass(cmd);
-    }
 
-    /* Pass 2: Main Offscreen PBR Pass (reverse-Z depth, negative-height viewport) */
-    VkClearValue m_clr[2];
-    m_clr[0].color.float32[0] = 0.08f;
-    m_clr[0].color.float32[1] = 0.11f;
-    m_clr[0].color.float32[2] = 0.16f;
-    m_clr[0].color.float32[3] = 1.0f;
-    m_clr[1].depthStencil.depth = 0.0f;
-    m_clr[1].depthStencil.stencil = 0U;
+        if (ccount > 0U && ph.index == p_sh.index) {
+            VkViewport sh_vp = { 0.0f, 0.0f, (float)p->shadow_res, (float)p->shadow_res, 0.0f, 1.0f };
+            VkRect2D sh_sc = { { 0, 0 }, { p->shadow_res, p->shadow_res } };
+            VkClearValue sh_clr;
+            sh_clr.depthStencil.depth = 1.0f;
+            sh_clr.depthStencil.stencil = 0U;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->shadow_pipe);
+            vkCmdSetViewport(cmd, 0U, 1U, &sh_vp);
+            vkCmdSetScissor(cmd, 0U, 1U, &sh_sc);
+            for (rmj_u32 c = 0U; c < ccount; ++c) {
+                VkRenderPassBeginInfo rpbi = {
+                    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                    .renderPass = p->shadow_rp,
+                    .framebuffer = p->shadow_fbs[c],
+                    .renderArea = sh_sc,
+                    .clearValueCount = 1U, .pClearValues = &sh_clr
+                };
+                vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+                for (rmj_u32 i = 0U; i < draw_count; ++i) {
+                    if (!snap->draws[i].casts_shadow) continue;
+                    if (!rmj_result_is_ok(rmj_handle_pool_validate(&p->mesh_handles, draw_meshes[i].handle))) continue;
+                    const rmj_vk_gpu_mesh* gm = &p->meshes[draw_meshes[i].handle.index];
+                    if (!gm->active) continue;
+                    rmj_mat4 light_mvp = rmj_mat4_mul(snap->cascades[c].light_vp, snap->draws[i].world);
+                    VkDeviceSize off = 0;
+                    vkCmdPushConstants(cmd, p->shadow_layout, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(light_mvp), &light_mvp);
+                    vkCmdBindVertexBuffers(cmd, 0U, 1U, &gm->vbo, &off);
+                    vkCmdBindIndexBuffer(cmd, gm->ibo, 0, VK_INDEX_TYPE_UINT32);
+                    vkCmdDrawIndexed(cmd, gm->index_count, 1U, 0U, 0, 0U);
+                }
+                vkCmdEndRenderPass(cmd);
+            }
+        } else if (vfx_count > 0U && ph.index == p_vfx_c.index) {
+            for (rmj_u32 v = 0U; v < vfx_count; ++v) {
+                if (vfx_draws[v].sim_ubo) {
+                    r = rmj_vk_vfx_record_step_cmd(
+                        vfx_draws[v].sim, cmd, vfx_draws[v].sim_ubo,
+                        vfx_draws[v].spawn_budget, vfx_draws[v].frame_seed);
+                    if (!rmj_result_is_ok(r)) return r;
+                }
+                if (v >= tracked_vfx) {
+                    /* Extra emitters beyond RG bind array still get exact barrier */
+                    rmj_vk_vfx_gpu_buffers vb;
+                    rmj_vk_vfx_get_gpu_buffers(vfx_draws[v].sim, &vb);
+                    VkBufferMemoryBarrier bm[3];
+                    memset(bm, 0, sizeof(bm));
+                    bm[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                    bm[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    bm[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                    bm[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    bm[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    bm[0].buffer = vb.particle_buf; bm[0].size = vb.particle_bytes;
+                    bm[1] = bm[0]; bm[1].buffer = vb.alive_idx_buf; bm[1].size = vb.alive_idx_bytes;
+                    bm[2] = bm[0]; bm[2].dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                    bm[2].buffer = vb.indirect_buf; bm[2].size = sizeof(rmj_vfx_draw_indirect_cmd);
+                    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                         0U, 0U, NULL, 3U, bm, 0U, NULL);
+                }
+            }
+        } else if (ph.index == p_main.index) {
+            VkClearValue m_clr[2];
+            m_clr[0].color.float32[0] = 0.08f;
+            m_clr[0].color.float32[1] = 0.11f;
+            m_clr[0].color.float32[2] = 0.16f;
+            m_clr[0].color.float32[3] = 1.0f;
+            m_clr[1].depthStencil.depth = 0.0f;
+            m_clr[1].depthStencil.stencil = 0U;
 
-    VkRect2D m_sc = { { 0, 0 }, { p->width, p->height } };
-    VkRenderPassBeginInfo m_rpbi = {
-        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-        .renderPass = p->main_rp,
-        .framebuffer = p->main_fb,
-        .renderArea = m_sc,
-        .clearValueCount = 2U, .pClearValues = m_clr
-    };
-    vkCmdBeginRenderPass(cmd, &m_rpbi, VK_SUBPASS_CONTENTS_INLINE);
-    VkViewport m_vp = { 0.0f, (float)p->height, (float)p->width, -(float)p->height, 0.0f, 1.0f };
-    vkCmdSetViewport(cmd, 0U, 1U, &m_vp);
-    vkCmdSetScissor(cmd, 0U, 1U, &m_sc);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_pipe);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 0U, 1U, &slot->set0, 0U, NULL);
+            VkRect2D m_sc = { { 0, 0 }, { p->width, p->height } };
+            VkRenderPassBeginInfo m_rpbi = {
+                .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                .renderPass = p->main_rp,
+                .framebuffer = slot->main_fb,
+                .renderArea = m_sc,
+                .clearValueCount = 2U, .pClearValues = m_clr
+            };
+            vkCmdBeginRenderPass(cmd, &m_rpbi, VK_SUBPASS_CONTENTS_INLINE);
+            VkViewport m_vp = { 0.0f, (float)p->height, (float)p->width, -(float)p->height, 0.0f, 1.0f };
+            vkCmdSetViewport(cmd, 0U, 1U, &m_vp);
+            vkCmdSetScissor(cmd, 0U, 1U, &m_sc);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_pipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 0U, 1U, &slot->set0, 0U, NULL);
 
-    for (rmj_u32 i = 0U; i < draw_count; ++i) {
-        if (!rmj_result_is_ok(rmj_handle_pool_validate(&p->mesh_handles, draw_meshes[i].handle))) continue;
-        const rmj_vk_gpu_mesh* gm = &p->meshes[draw_meshes[i].handle.index];
-        if (!gm->active) continue;
-        uint32_t dyn_off = (uint32_t)((VkDeviceSize)i * p->mat_stride);
-        rmj_vk_object_pc pc = {
-            .world = snap->draws[i].world,
-            .normal_mat = snap->draws[i].normal_mat
-        };
-        VkDescriptorSet s2 = p->set2_default;
-        if (draw_textures) {
-            bool any_custom = false;
-            (void)resolve_tex_or_fallback(p, draw_textures[i].albedo,   p->default_white_srgb,   &any_custom);
-            (void)resolve_tex_or_fallback(p, draw_textures[i].normal,   p->default_normal_unorm, &any_custom);
-            (void)resolve_tex_or_fallback(p, draw_textures[i].mr,       p->default_white_unorm,  &any_custom);
-            (void)resolve_tex_or_fallback(p, draw_textures[i].emissive, p->default_white_srgb,   &any_custom);
-            if (any_custom) s2 = slot->tex_desc_sets[i];
+            for (rmj_u32 i = 0U; i < draw_count; ++i) {
+                if (!rmj_result_is_ok(rmj_handle_pool_validate(&p->mesh_handles, draw_meshes[i].handle))) continue;
+                const rmj_vk_gpu_mesh* gm = &p->meshes[draw_meshes[i].handle.index];
+                if (!gm->active) continue;
+                uint32_t dyn_off = (uint32_t)((VkDeviceSize)i * p->mat_stride);
+                rmj_vk_object_pc pc = {
+                    .world = snap->draws[i].world,
+                    .normal_mat = snap->draws[i].normal_mat
+                };
+                VkDescriptorSet s2 = p->set2_default;
+                if (draw_textures) {
+                    bool any_custom = false;
+                    (void)resolve_tex_or_fallback(p, draw_textures[i].albedo,   p->default_white_srgb,   &any_custom);
+                    (void)resolve_tex_or_fallback(p, draw_textures[i].normal,   p->default_normal_unorm, &any_custom);
+                    (void)resolve_tex_or_fallback(p, draw_textures[i].mr,       p->default_white_unorm,  &any_custom);
+                    (void)resolve_tex_or_fallback(p, draw_textures[i].emissive, p->default_white_srgb,   &any_custom);
+                    if (any_custom) s2 = slot->tex_desc_sets[i];
+                }
+                VkDeviceSize off = 0;
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 1U, 1U, &slot->set1, 1U, &dyn_off);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 2U, 1U, &s2, 0U, NULL);
+                vkCmdPushConstants(cmd, p->pbr_layout, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc), &pc);
+                vkCmdBindVertexBuffers(cmd, 0U, 1U, &gm->vbo, &off);
+                vkCmdBindIndexBuffer(cmd, gm->ibo, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(cmd, gm->index_count, 1U, 0U, 0, 0U);
+            }
+
+            /* Zero-readback GPU VFX indirect billboard draw inside main reverse-Z pass (ENG-020) */
+            if (vfx_count > 0U && p->vfx_draw_ready) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->vfx_draw_pipe);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->vfx_draw_layout,
+                                        0U, 1U, &slot->set0, 0U, NULL);
+                for (rmj_u32 v = 0U; v < vfx_count; ++v) {
+                    rmj_vk_vfx_gpu_buffers vb;
+                    rmj_vk_vfx_get_gpu_buffers(vfx_draws[v].sim, &vb);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->vfx_draw_layout,
+                                            1U, 1U, &slot->vfx_desc_sets[v], 0U, NULL);
+                    vkCmdDrawIndirect(cmd, vb.indirect_buf, 0, 1U, sizeof(VkDrawIndirectCommand));
+                }
+            }
+            vkCmdEndRenderPass(cmd);
+        } else if (out_rgba8 && ph.index == p_rb.index) {
+            VkBufferImageCopy bic;
+            memset(&bic, 0, sizeof(bic));
+            bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            bic.imageSubresource.layerCount = 1U;
+            bic.imageExtent.width = p->width;
+            bic.imageExtent.height = p->height;
+            bic.imageExtent.depth = 1U;
+            vkCmdCopyImageToBuffer(cmd, slot->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   slot->readback_buf, 1U, &bic);
+
+            VkBufferMemoryBarrier bmb;
+            memset(&bmb, 0, sizeof(bmb));
+            bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            bmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            bmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            bmb.buffer = slot->readback_buf;
+            bmb.offset = 0;
+            bmb.size = slot->readback_bytes;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0U, 0U, NULL, 1U, &bmb, 0U, NULL);
         }
-        VkDeviceSize off = 0;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 1U, 1U, &slot->set1, 1U, &dyn_off);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pbr_layout, 2U, 1U, &s2, 0U, NULL);
-        vkCmdPushConstants(cmd, p->pbr_layout, VK_SHADER_STAGE_VERTEX_BIT, 0U, sizeof(pc), &pc);
-        vkCmdBindVertexBuffers(cmd, 0U, 1U, &gm->vbo, &off);
-        vkCmdBindIndexBuffer(cmd, gm->ibo, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, gm->index_count, 1U, 0U, 0, 0U);
-    }
-    vkCmdEndRenderPass(cmd);
-
-    if (out_rgba8) {
-        VkBufferImageCopy bic;
-        memset(&bic, 0, sizeof(bic));
-        bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        bic.imageSubresource.layerCount = 1U;
-        bic.imageExtent.width = p->width;
-        bic.imageExtent.height = p->height;
-        bic.imageExtent.depth = 1U;
-        vkCmdCopyImageToBuffer(cmd, p->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot->readback_buf, 1U, &bic);
-
-        VkBufferMemoryBarrier bmb;
-        memset(&bmb, 0, sizeof(bmb));
-        bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-        bmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        bmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        bmb.buffer = slot->readback_buf;
-        bmb.offset = 0;
-        bmb.size = slot->readback_bytes;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                             0U, 0U, NULL, 1U, &bmb, 0U, NULL);
     }
 
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return RMJ_ERR_INTERNAL;
@@ -1649,6 +2010,25 @@ rmj_result rmj_vk_render_offscreen_textured(
     return RMJ_OK;
 }
 
+rmj_result rmj_vk_render_offscreen_textured(
+    rmj_vk_backend* vk,
+    const rmj_render_snapshot* snap,
+    const rmj_vk_mesh_h* draw_meshes,
+    const rmj_vk_material_ubo* draw_materials,
+    const rmj_vk_material_textures* draw_textures,
+    rmj_u32 draw_count,
+    rmj_vec3 sun_dir,
+    rmj_f32 sun_intensity,
+    rmj_vec3 sun_color,
+    rmj_f32 exposure,
+    rmj_u8* out_rgba8,
+    rmj_usize out_rgba_bytes
+) {
+    return rmj_vk_render_offscreen_vfx(
+        vk, snap, draw_meshes, draw_materials, draw_textures, draw_count,
+        NULL, 0U, sun_dir, sun_intensity, sun_color, exposure, out_rgba8, out_rgba_bytes);
+}
+
 rmj_result rmj_vk_render_offscreen(
     rmj_vk_backend* vk,
     const rmj_render_snapshot* snap,
@@ -1662,7 +2042,7 @@ rmj_result rmj_vk_render_offscreen(
     rmj_u8* out_rgba8,
     rmj_usize out_rgba_bytes
 ) {
-    return rmj_vk_render_offscreen_textured(
+    return rmj_vk_render_offscreen_vfx(
         vk, snap, draw_meshes, draw_materials, NULL, draw_count,
-        sun_dir, sun_intensity, sun_color, exposure, out_rgba8, out_rgba_bytes);
+        NULL, 0U, sun_dir, sun_intensity, sun_color, exposure, out_rgba8, out_rgba_bytes);
 }

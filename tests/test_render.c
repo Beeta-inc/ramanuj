@@ -3,6 +3,7 @@
 #include "ramanuj/render/render_graph.h"
 #include "ramanuj/render/snapshot.h"
 #include "ramanuj/render/vulkan_backend.h"
+#include "ramanuj/render/vk_vfx.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -594,6 +595,77 @@ static int test_vulkan_offscreen_pbr_and_csm(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_wait_idle(vk)));
     ASSERT_TRUE(rmj_vk_completed_timeline_value(vk) == rmj_vk_current_timeline_value(vk));
 
+    /* E) Verify T3.3-A live Render Graph stats + zero-readback GPU VFX compute -> vkCmdDrawIndirect compositing */
+    rmj_vk_caps caps_ex;
+    rmj_vk_get_caps(vk, &caps_ex);
+    rmj_vk_rg_stats rgst;
+    rmj_vk_get_last_rg_stats(vk, &rgst);
+    printf("[INFO] T3.3-A caps: sync2=%d dyn_render=%d ind_cnt=%d bda=%d bindless=%d q[g=%u,c=%u,t=%u] | RG passes=%u barriers=%u\n",
+           (int)caps_ex.has_sync2, (int)caps_ex.has_dynamic_rendering, (int)caps_ex.has_indirect_count,
+           (int)caps_ex.has_bda, (int)caps_ex.has_bindless,
+           caps_ex.graphics_family, caps_ex.compute_family, caps_ex.transfer_family,
+           rgst.executed_passes, rgst.barrier_count);
+    ASSERT_TRUE(rgst.executed_passes >= 2U);
+
+#ifdef RMJ_SHADER_SPV_DIR
+    {
+        rmj_u8 *vc = NULL, *vv = NULL, *vf = NULL;
+        rmj_usize vcsz = 0U, vvsz = 0U, vfsz = 0U;
+        if (rmj_result_is_ok(rmj_platform_read_file_all(RMJ_SHADER_SPV_DIR "/vfx_sim.comp.spv", 16U * 1024U * 1024U, &vc, &vcsz)) &&
+            rmj_result_is_ok(rmj_platform_read_file_all(RMJ_SHADER_SPV_DIR "/vfx_draw.vert.spv", 16U * 1024U * 1024U, &vv, &vvsz)) &&
+            rmj_result_is_ok(rmj_platform_read_file_all(RMJ_SHADER_SPV_DIR "/vfx_draw.frag.spv", 16U * 1024U * 1024U, &vf, &vfsz))) {
+            rmj_vk_vfx_draw_desc vdd = RMJ_DESC_INIT(rmj_vk_vfx_draw_desc);
+            vdd.vert_spv = vv; vdd.vert_spv_size = vvsz;
+            vdd.frag_spv = vf; vdd.frag_spv_size = vfsz;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_vk_vfx_draw_init(vk, &vdd)));
+
+            rmj_vk_vfx_desc vfd = RMJ_DESC_INIT(rmj_vk_vfx_desc);
+            vfd.comp_spv = vc; vfd.comp_spv_size = vcsz;
+            vfd.particle_cap = 128U;
+            vfd.verts_per_particle = 6U;
+            rmj_vk_vfx_sim* vsim = NULL;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_vk_vfx_create(vk, &vfd, &vsim)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_vk_vfx_reset(vsim)));
+
+            /* Bright green billboard burst directly in front of camera at (0, 1.5, 0) */
+            rmj_vfx_sim_ubo ubo;
+            memset(&ubo, 0, sizeof(ubo));
+            ubo.emitter_pos_dt = rmj_v4(0.0f, 1.5f, 0.0f, 0.016f);
+            ubo.shape_ext_type = rmj_v4(0.1f, 0.1f, 0.1f, 0.0f);
+            ubo.life_noise = rmj_v4(1.0f, 2.0f, 0.0f, 1.0f);
+            ubo.size_plane = rmj_v4(2.5f, 2.5f, 2.5f, -100.0f);
+            ubo.color_start = rmj_v4(0.0f, 5.0f, 0.0f, 1.0f);
+            ubo.color_mid   = rmj_v4(0.0f, 5.0f, 0.0f, 1.0f);
+            ubo.color_end   = rmj_v4(0.0f, 5.0f, 0.0f, 1.0f);
+            ubo.cone_shell_emissive = rmj_v4(0.5f, 0.0f, 1.0f, 0.0f);
+            ubo.wind_alpha = rmj_v4(0.0f, 0.0f, 0.0f, 1.0f);
+
+            /* Baseline (0 VFX) vs zero-readback indirect VFX compositing */
+            ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen_vfx(
+                vk, &snap, NULL, NULL, NULL, 0U, NULL, 0U,
+                sun_dir, 4.0f, rmj_v3(1.0f, 1.0f, 1.0f), 1.0f, img_nosh, 128U * 128U * 4U)));
+            rmj_vk_vfx_draw_item vi = { vsim, &ubo, 32U, 77U };
+            ASSERT_TRUE(rmj_result_is_ok(rmj_vk_render_offscreen_vfx(
+                vk, &snap, NULL, NULL, NULL, 0U, &vi, 1U,
+                sun_dir, 4.0f, rmj_v3(1.0f, 1.0f, 1.0f), 1.0f, img_shad, 128U * 128U * 4U)));
+            rmj_u64 green_px = 0ULL;
+            for (rmj_usize i = 0U; i < 128U * 128U * 4U; i += 4U) {
+                if ((int)img_shad[i + 1U] > (int)img_nosh[i + 1U] + 40) green_px++;
+            }
+            rmj_vk_get_last_rg_stats(vk, &rgst);
+            printf("[INFO] Zero-readback GPU VFX indirect draw: green_px=%llu rg_passes=%u rg_barriers=%u sync2=%d\n",
+                   (unsigned long long)green_px, rgst.executed_passes, rgst.barrier_count, (int)rgst.used_sync2);
+            ASSERT_TRUE(green_px > 40ULL);
+            ASSERT_TRUE(rgst.executed_passes >= 4U && rgst.barrier_count >= 3U);
+            ASSERT_TRUE(rmj_result_is_ok(rmj_vk_wait_idle(vk)));
+            rmj_vk_vfx_destroy(vsim);
+        }
+        if (vc) rmj_free_aligned(alloc, vc, vcsz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        if (vv) rmj_free_aligned(alloc, vv, vvsz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        if (vf) rmj_free_aligned(alloc, vf, vfsz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    }
+#endif
+
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_texture(vk, t_alb)));
     ASSERT_TRUE(rmj_vk_destroy_texture(vk, t_alb) == RMJ_ERR_STALE_HANDLE);
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_destroy_texture(vk, t_nrm)));
@@ -609,7 +681,7 @@ static int test_vulkan_offscreen_pbr_and_csm(void) {
     printf("[INFO] GPU VRAM post-free: blocks=%u suballocs=%u dedicated=%u live=%llu KiB\n",
            ms.block_count, ms.suballoc_count, ms.dedicated_count,
            (unsigned long long)(ms.live_bytes / 1024ULL));
-    ASSERT_TRUE(ms.live_bytes < 18ULL * 1024ULL * 1024ULL); /* only pipeline targets (incl. 16 MiB CSM) + defaults remain */
+    ASSERT_TRUE(ms.live_bytes < 20ULL * 1024ULL * 1024ULL); /* per-frame targets + 16 MiB CSM + defaults */
     ASSERT_TRUE(rmj_vk_validation_errors(vk) == 0ULL);
 
     rmj_free_aligned(alloc, img_shad, fb_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);

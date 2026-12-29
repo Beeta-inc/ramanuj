@@ -77,6 +77,16 @@ static bool dev_has_ext(const rmj_allocator* alloc, VkPhysicalDevice pd, const c
     return found;
 }
 
+static bool add_ext_unique(const char** list, rmj_u32* count, rmj_u32 cap, const char* name) {
+    if (!name || !name[0]) return true;
+    for (rmj_u32 i = 0U; i < *count; ++i) {
+        if (strcmp(list[i], name) == 0) return true;
+    }
+    if (*count >= cap) return false;
+    list[(*count)++] = name;
+    return true;
+}
+
 static rmj_vk_quality_tier score_quality_tier(const rmj_vk_caps* c) {
     if (!c->available) return RMJ_VK_QUALITY_NONE;
     rmj_u64 gib = 1024ULL * 1024ULL * 1024ULL;
@@ -92,12 +102,55 @@ static rmj_vk_quality_tier score_quality_tier(const rmj_vk_caps* c) {
     return RMJ_VK_QUALITY_LOW;
 }
 
+static void select_queues(VkPhysicalDevice pd, const rmj_allocator* alloc,
+                          rmj_u32* out_gfx, rmj_u32* out_comp, rmj_u32* out_xfer) {
+    *out_gfx = UINT32_MAX;
+    *out_comp = UINT32_MAX;
+    *out_xfer = UINT32_MAX;
+    uint32_t qf_count = 0U;
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, NULL);
+    if (qf_count == 0U) return;
+    rmj_usize qf_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)qf_count, sizeof(VkQueueFamilyProperties), &qf_bytes)) return;
+    VkQueueFamilyProperties* qfs = (VkQueueFamilyProperties*)rmj_alloc_aligned(
+        alloc, qf_bytes, _Alignof(VkQueueFamilyProperties), RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+    if (!qfs) return;
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &qf_count, qfs);
+
+    for (uint32_t q = 0U; q < qf_count; ++q) {
+        VkQueueFlags fl = qfs[q].queueFlags;
+        if (*out_gfx == UINT32_MAX && (fl & VK_QUEUE_GRAPHICS_BIT) != 0U) *out_gfx = q;
+        /* Prefer async compute queue without graphics bit */
+        if ((fl & VK_QUEUE_COMPUTE_BIT) != 0U && (fl & VK_QUEUE_GRAPHICS_BIT) == 0U && *out_comp == UINT32_MAX) {
+            *out_comp = q;
+        }
+        /* Prefer dedicated transfer queue without graphics or compute bits */
+        if ((fl & VK_QUEUE_TRANSFER_BIT) != 0U &&
+            (fl & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == 0U &&
+            *out_xfer == UINT32_MAX) {
+            *out_xfer = q;
+        }
+    }
+    if (*out_comp == UINT32_MAX) *out_comp = *out_gfx;
+    if (*out_xfer == UINT32_MAX) *out_xfer = *out_gfx;
+    rmj_free_aligned(alloc, qfs, qf_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
+}
+
 rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
-    if (!desc || !out_vk || desc->struct_size < sizeof(rmj_vk_desc)) {
+    if (!desc || !out_vk || desc->struct_size < offsetof(rmj_vk_desc, surface_provider)) {
         return RMJ_ERR_INVALID_ARG;
     }
     *out_vk = NULL;
     const rmj_allocator* a = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
+    const rmj_vk_surface_provider* surf_prov =
+        (desc->struct_size >= offsetof(rmj_vk_desc, surface_provider) + sizeof(desc->surface_provider))
+            ? desc->surface_provider : NULL;
+    bool want_swapchain = (desc->struct_size >= offsetof(rmj_vk_desc, enable_swapchain) + sizeof(desc->enable_swapchain))
+            ? desc->enable_swapchain : false;
+    bool want_bda = (desc->struct_size >= offsetof(rmj_vk_desc, enable_bda) + sizeof(desc->enable_bda))
+            ? desc->enable_bda : false;
+    if (surf_prov) want_swapchain = true;
+
     rmj_vk_backend* vk = (rmj_vk_backend*)rmj_alloc_aligned(a, sizeof(rmj_vk_backend),
                                                             _Alignof(rmj_vk_backend),
                                                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_RENDER);
@@ -123,9 +176,22 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
     memset(vk->retire_queue, 0, sizeof(rmj_vk_retire_item) * (rmj_usize)vk->retire_cap);
 
     const char* req_layers[1] = { "VK_LAYER_KHRONOS_validation" };
-    const char* req_exts[1]   = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME };
+    const char* inst_exts[32];
+    rmj_u32 inst_ext_count = 0U;
     bool use_val = desc->enable_validation && has_validation_layer(a);
     bool use_dbg_utils = use_val && inst_has_ext(a, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    if (use_dbg_utils) (void)add_ext_unique(inst_exts, &inst_ext_count, 32U, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+
+    if (surf_prov && surf_prov->get_instance_extensions) {
+        rmj_u32 pcnt = 0U;
+        const char* const* pexts = surf_prov->get_instance_extensions(surf_prov->user_data, &pcnt);
+        for (rmj_u32 i = 0U; i < pcnt; ++i) {
+            if (!add_ext_unique(inst_exts, &inst_ext_count, 32U, pexts[i])) {
+                rmj_vk_destroy(vk);
+                return RMJ_ERR_CAPACITY;
+            }
+        }
+    }
 
     VkApplicationInfo ai;
     memset(&ai, 0, sizeof(ai));
@@ -162,9 +228,11 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
         ici.enabledLayerCount = 1U;
         ici.ppEnabledLayerNames = req_layers;
     }
+    if (inst_ext_count > 0U) {
+        ici.enabledExtensionCount = inst_ext_count;
+        ici.ppEnabledExtensionNames = inst_exts;
+    }
     if (use_dbg_utils) {
-        ici.enabledExtensionCount = 1U;
-        ici.ppEnabledExtensionNames = req_exts;
         ici.pNext = &dbg_ci;
     }
 
@@ -210,27 +278,17 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
         return RMJ_ERR_NOT_FOUND;
     }
 
-    /* Select best physical device (discrete GPU preferred, then largest device-local VRAM) */
     VkPhysicalDevice best_pd = VK_NULL_HANDLE;
     rmj_u64 best_score = 0ULL;
-    rmj_u32 best_qf = 0U;
+    rmj_u32 best_gfx = UINT32_MAX, best_comp = UINT32_MAX, best_xfer = UINT32_MAX;
     for (uint32_t i = 0U; i < dev_count; ++i) {
-        uint32_t qf_count = 0U;
-        vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qf_count, NULL);
-        if (qf_count == 0U) continue;
-        rmj_usize qf_bytes = 0U;
-        if (!rmj_mul_size_checked((rmj_usize)qf_count, sizeof(VkQueueFamilyProperties), &qf_bytes)) continue;
-        VkQueueFamilyProperties* qfs = (VkQueueFamilyProperties*)rmj_alloc_aligned(
-            a, qf_bytes, _Alignof(VkQueueFamilyProperties), RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
-        if (!qfs) continue;
-        vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &qf_count, qfs);
-        rmj_u32 gfx_qf = UINT32_MAX;
-        for (uint32_t q = 0U; q < qf_count; ++q) {
-            if ((qfs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0U) { gfx_qf = q; break; }
+        rmj_u32 gf = UINT32_MAX, cf = UINT32_MAX, xf = UINT32_MAX;
+        select_queues(devs[i], a, &gf, &cf, &xf);
+        if (gf == UINT32_MAX) continue;
+        if (surf_prov && surf_prov->supports_present &&
+            !surf_prov->supports_present(surf_prov->user_data, devs[i], gf)) {
+            continue;
         }
-        rmj_free_aligned(a, qfs, qf_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
-        if (gfx_qf == UINT32_MAX) continue;
-
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(devs[i], &props);
         VkPhysicalDeviceMemoryProperties memp;
@@ -248,18 +306,21 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
         if (best_pd == VK_NULL_HANDLE || score > best_score) {
             best_pd = devs[i];
             best_score = score;
-            best_qf = gfx_qf;
+            best_gfx = gf;
+            best_comp = cf;
+            best_xfer = xf;
         }
     }
     rmj_free_aligned(a, devs, devs_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_RENDER);
-
     if (best_pd == VK_NULL_HANDLE) {
         rmj_vk_destroy(vk);
         return RMJ_ERR_NOT_FOUND;
     }
 
     vk->phys_device = best_pd;
-    vk->graphics_family = best_qf;
+    vk->graphics_family = best_gfx;
+    vk->compute_family = best_comp;
+    vk->transfer_family = best_xfer;
 
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(best_pd, &props);
@@ -282,11 +343,18 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
     vk->caps.device_local_bytes = vram;
     vk->caps.max_image_dim_2d = props.limits.maxImageDimension2D;
     vk->caps.max_push_constant_size = props.limits.maxPushConstantsSize;
+    vk->caps.graphics_family = best_gfx;
+    vk->caps.compute_family = best_comp;
+    vk->caps.transfer_family = best_xfer;
+    vk->caps.has_async_compute = (best_comp != best_gfx);
+    vk->caps.has_dedicated_transfer = (best_xfer != best_gfx);
     rmj_usize dlen = strnlen(props.deviceName, sizeof(vk->caps.device_name) - 1U);
     memcpy(vk->caps.device_name, props.deviceName, dlen);
     vk->caps.device_name[dlen] = '\0';
-    vk->caps.has_dynamic_rendering = dev_has_ext(a, best_pd, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) ||
-                                     props.apiVersion >= VK_API_VERSION_1_3;
+
+    bool dev_has_sw = dev_has_ext(a, best_pd, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    bool dev_has_dyn_ext = dev_has_ext(a, best_pd, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    bool dev_has_sync2_ext = dev_has_ext(a, best_pd, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     vk->caps.has_ray_tracing = dev_has_ext(a, best_pd, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
     vk->caps.has_mesh_shaders = dev_has_ext(a, best_pd, VK_EXT_MESH_SHADER_EXTENSION_NAME);
 
@@ -294,45 +362,103 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
     memset(&supported_feats, 0, sizeof(supported_feats));
     vkGetPhysicalDeviceFeatures(best_pd, &supported_feats);
     vk->caps.has_tessellation = (supported_feats.tessellationShader == VK_TRUE);
+    vk->caps.has_multi_draw_indirect = (supported_feats.multiDrawIndirect == VK_TRUE);
+    vk->caps.has_sampler_anisotropy = (supported_feats.samplerAnisotropy == VK_TRUE);
 
     VkPhysicalDeviceVulkan12Features feat12;
+    VkPhysicalDeviceVulkan13Features feat13;
     memset(&feat12, 0, sizeof(feat12));
+    memset(&feat13, 0, sizeof(feat13));
     feat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    feat13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     if (props.apiVersion >= VK_API_VERSION_1_2) {
         VkPhysicalDeviceFeatures2 feat2;
         memset(&feat2, 0, sizeof(feat2));
         feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         feat2.pNext = &feat12;
+        if (props.apiVersion >= VK_API_VERSION_1_3) feat12.pNext = &feat13;
         vkGetPhysicalDeviceFeatures2(best_pd, &feat2);
     }
+
     vk->caps.has_timeline_semaphores = (feat12.timelineSemaphore == VK_TRUE);
+    vk->caps.has_indirect_count = (feat12.drawIndirectCount == VK_TRUE);
+    vk->caps.has_bda = (feat12.bufferDeviceAddress == VK_TRUE);
+    vk->caps.has_bindless = (feat12.descriptorIndexing == VK_TRUE) &&
+                            (feat12.descriptorBindingPartiallyBound == VK_TRUE) &&
+                            (feat12.runtimeDescriptorArray == VK_TRUE);
+    vk->caps.has_dynamic_rendering = (feat13.dynamicRendering == VK_TRUE) || dev_has_dyn_ext;
+    vk->caps.has_sync2 = (feat13.synchronization2 == VK_TRUE) || dev_has_sync2_ext;
+    vk->caps.has_swapchain = want_swapchain && dev_has_sw;
+    vk->bda_enabled = want_bda && vk->caps.has_bda;
     vk->caps.recommended_tier = score_quality_tier(&vk->caps);
 
+    /* Deduplicate queue families for vkCreateDevice */
     float qprio = 1.0f;
-    VkDeviceQueueCreateInfo qci;
-    memset(&qci, 0, sizeof(qci));
-    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    qci.queueFamilyIndex = best_qf;
-    qci.queueCount = 1U;
-    qci.pQueuePriorities = &qprio;
+    VkDeviceQueueCreateInfo qcis[3];
+    uint32_t qci_count = 0U;
+    rmj_u32 qf_list[3] = { best_gfx, best_comp, best_xfer };
+    for (int i = 0; i < 3; ++i) {
+        bool dup = false;
+        for (uint32_t j = 0U; j < qci_count; ++j) {
+            if (qcis[j].queueFamilyIndex == qf_list[i]) { dup = true; break; }
+        }
+        if (dup) continue;
+        memset(&qcis[qci_count], 0, sizeof(VkDeviceQueueCreateInfo));
+        qcis[qci_count].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qcis[qci_count].queueFamilyIndex = qf_list[i];
+        qcis[qci_count].queueCount = 1U;
+        qcis[qci_count].pQueuePriorities = &qprio;
+        qci_count++;
+    }
+
+    const char* dev_exts[8];
+    rmj_u32 dev_ext_count = 0U;
+    if (vk->caps.has_swapchain) (void)add_ext_unique(dev_exts, &dev_ext_count, 8U, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    if (props.apiVersion < VK_API_VERSION_1_3) {
+        if (vk->caps.has_dynamic_rendering && dev_has_dyn_ext) {
+            (void)add_ext_unique(dev_exts, &dev_ext_count, 8U, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        }
+        if (vk->caps.has_sync2 && dev_has_sync2_ext) {
+            (void)add_ext_unique(dev_exts, &dev_ext_count, 8U, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+        }
+    }
 
     VkPhysicalDeviceFeatures enabled_feats;
     memset(&enabled_feats, 0, sizeof(enabled_feats));
     enabled_feats.tessellationShader = supported_feats.tessellationShader;
+    enabled_feats.multiDrawIndirect = supported_feats.multiDrawIndirect;
+    enabled_feats.samplerAnisotropy = supported_feats.samplerAnisotropy;
 
     VkPhysicalDeviceVulkan12Features enable12;
+    VkPhysicalDeviceVulkan13Features enable13;
     memset(&enable12, 0, sizeof(enable12));
+    memset(&enable13, 0, sizeof(enable13));
     enable12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     enable12.timelineSemaphore = feat12.timelineSemaphore;
+    enable12.drawIndirectCount = feat12.drawIndirectCount;
+    enable12.bufferDeviceAddress = vk->bda_enabled ? VK_TRUE : VK_FALSE;
+    if (vk->caps.has_bindless) {
+        enable12.descriptorIndexing = VK_TRUE;
+        enable12.descriptorBindingPartiallyBound = VK_TRUE;
+        enable12.runtimeDescriptorArray = VK_TRUE;
+        enable12.descriptorBindingSampledImageUpdateAfterBind = feat12.descriptorBindingSampledImageUpdateAfterBind;
+        enable12.shaderSampledImageArrayNonUniformIndexing = feat12.shaderSampledImageArrayNonUniformIndexing;
+    }
+    enable13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    enable13.dynamicRendering = (props.apiVersion >= VK_API_VERSION_1_3) ? feat13.dynamicRendering : VK_FALSE;
+    enable13.synchronization2 = (props.apiVersion >= VK_API_VERSION_1_3) ? feat13.synchronization2 : VK_FALSE;
 
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.queueCreateInfoCount = 1U;
-    dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = qci_count;
+    dci.pQueueCreateInfos = qcis;
+    dci.enabledExtensionCount = dev_ext_count;
+    dci.ppEnabledExtensionNames = dev_ext_count ? dev_exts : NULL;
     dci.pEnabledFeatures = &enabled_feats;
-    if (vk->caps.has_timeline_semaphores) {
+    if (props.apiVersion >= VK_API_VERSION_1_2) {
         dci.pNext = &enable12;
+        if (props.apiVersion >= VK_API_VERSION_1_3) enable12.pNext = &enable13;
     }
 
     vr = vkCreateDevice(best_pd, &dci, NULL, &vk->device);
@@ -341,7 +467,26 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
         rmj_vk_destroy(vk);
         return RMJ_ERR_INTERNAL;
     }
-    vkGetDeviceQueue(vk->device, best_qf, 0U, &vk->graphics_queue);
+    vkGetDeviceQueue(vk->device, vk->graphics_family, 0U, &vk->graphics_queue);
+    vkGetDeviceQueue(vk->device, vk->compute_family, 0U, &vk->compute_queue);
+    vkGetDeviceQueue(vk->device, vk->transfer_family, 0U, &vk->transfer_queue);
+
+    /* Load VK 1.3 or KHR entry points for dynamic rendering and synchronization2 */
+    vk->fn_cmd_begin_rendering = (PFN_vkCmdBeginRendering)vkGetDeviceProcAddr(vk->device, "vkCmdBeginRendering");
+    if (!vk->fn_cmd_begin_rendering) {
+        vk->fn_cmd_begin_rendering = (PFN_vkCmdBeginRendering)vkGetDeviceProcAddr(vk->device, "vkCmdBeginRenderingKHR");
+    }
+    vk->fn_cmd_end_rendering = (PFN_vkCmdEndRendering)vkGetDeviceProcAddr(vk->device, "vkCmdEndRendering");
+    if (!vk->fn_cmd_end_rendering) {
+        vk->fn_cmd_end_rendering = (PFN_vkCmdEndRendering)vkGetDeviceProcAddr(vk->device, "vkCmdEndRenderingKHR");
+    }
+    vk->fn_cmd_pipeline_barrier2 = (PFN_vkCmdPipelineBarrier2)vkGetDeviceProcAddr(vk->device, "vkCmdPipelineBarrier2");
+    if (!vk->fn_cmd_pipeline_barrier2) {
+        vk->fn_cmd_pipeline_barrier2 = (PFN_vkCmdPipelineBarrier2)vkGetDeviceProcAddr(vk->device, "vkCmdPipelineBarrier2KHR");
+    }
+    if (!vk->fn_cmd_begin_rendering || !vk->fn_cmd_end_rendering) vk->caps.has_dynamic_rendering = false;
+    if (!vk->fn_cmd_pipeline_barrier2) vk->caps.has_sync2 = false;
+
     if (!rmj_result_is_ok(rmj_vk_vram_init(vk))) {
         rmj_vk_destroy(vk);
         return RMJ_ERR_INTERNAL;
@@ -364,15 +509,25 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
         }
     }
 
-    RMJ_LOGI("render", "Vulkan device: %s (VRAM=%llu MiB, tier=%d, timeline=%d, dyn_render=%d, val=%d)",
+    RMJ_LOGI("render",
+             "Vulkan device: %s (VRAM=%llu MiB, tier=%d, timeline=%d, dyn_render=%d, sync2=%d, ind_cnt=%d, bda=%d, bindless=%d, q[g=%u,c=%u,t=%u], val=%d)",
              vk->caps.device_name,
              (unsigned long long)(vk->caps.device_local_bytes / (1024ULL * 1024ULL)),
              (int)vk->caps.recommended_tier,
              (int)vk->caps.has_timeline_semaphores,
              (int)vk->caps.has_dynamic_rendering,
+             (int)vk->caps.has_sync2,
+             (int)vk->caps.has_indirect_count,
+             (int)vk->caps.has_bda,
+             (int)vk->caps.has_bindless,
+             vk->graphics_family, vk->compute_family, vk->transfer_family,
              (int)vk->caps.validation_enabled);
     *out_vk = vk;
     return RMJ_OK;
+}
+
+void* rmj_vk_get_instance_raw(const rmj_vk_backend* vk) {
+    return vk ? (void*)vk->instance : NULL;
 }
 
 void rmj_vk_destroy(rmj_vk_backend* vk) {
@@ -380,7 +535,6 @@ void rmj_vk_destroy(rmj_vk_backend* vk) {
     if (vk->device != VK_NULL_HANDLE) {
         (void)vkDeviceWaitIdle(vk->device);
     }
-    /* Drain all remaining deferred retirements on shutdown after device idle */
     (void)rmj_vk_collect_retired(vk, UINT64_MAX);
     rmj_vk_pipeline_shutdown_internal(vk);
     rmj_vk_vram_shutdown(vk);
@@ -440,11 +594,8 @@ rmj_result rmj_vk_defer_retire(rmj_vk_backend* vk, rmj_u64 retire_after_value,
     for (rmj_u32 i = 0U; i < vk->retire_cap; ++i) {
         if (!vk->retire_queue[i].active) {
             vk->retire_queue[i] = (rmj_vk_retire_item){
-                .active = true,
-                .after_value = retire_after_value,
-                .fn = fn,
-                .handle = handle,
-                .user_data = user_data
+                .active = true, .after_value = retire_after_value,
+                .fn = fn, .handle = handle, .user_data = user_data
             };
             rmj_mutex_unlock(&vk->retire_lock);
             return RMJ_OK;
@@ -473,11 +624,8 @@ rmj_result rmj_vk_defer_retire(rmj_vk_backend* vk, rmj_u64 retire_after_value,
     vk->retire_queue = nq;
     vk->retire_cap = new_cap;
     vk->retire_queue[slot] = (rmj_vk_retire_item){
-        .active = true,
-        .after_value = retire_after_value,
-        .fn = fn,
-        .handle = handle,
-        .user_data = user_data
+        .active = true, .after_value = retire_after_value,
+        .fn = fn, .handle = handle, .user_data = user_data
     };
     rmj_mutex_unlock(&vk->retire_lock);
     return RMJ_OK;

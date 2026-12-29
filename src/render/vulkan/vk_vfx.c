@@ -81,7 +81,9 @@ static rmj_result vfx_create_buf(rmj_vk_backend* vk, VkDeviceSize size, VkBuffer
     if (vkCreateBuffer(vk->device, &bci, NULL, out_buf) != VK_SUCCESS) return RMJ_ERR_INTERNAL;
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(vk->device, *out_buf, &req);
-    rmj_result r = rmj_vk_vram_alloc(vk, &req, mem_flags, RMJ_VK_MEM_CLASS_BUFFER, false, out_mem);
+    rmj_vk_mem_tag tag = ((mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0U)
+        ? RMJ_VK_MEM_TAG_STAGING : RMJ_VK_MEM_TAG_VFX;
+    rmj_result r = rmj_vk_vram_alloc_tagged(vk, &req, mem_flags, RMJ_VK_MEM_CLASS_BUFFER, tag, false, false, out_mem);
     if (!rmj_result_is_ok(r)) {
         vkDestroyBuffer(vk->device, *out_buf, NULL);
         *out_buf = VK_NULL_HANDLE;
@@ -581,5 +583,61 @@ rmj_result rmj_vk_vfx_readback_indirect(rmj_vk_vfx_sim* sim, rmj_vfx_draw_indire
     if (out_alive_indices && copy_n > 0U) {
         memcpy(out_alive_indices, sim->alive_idx_rb_mem.mapped, (size_t)copy_bytes);
     }
+    return RMJ_OK;
+}
+
+#include "vk_vfx_internal.h"
+
+void rmj_vk_vfx_get_gpu_buffers(const rmj_vk_vfx_sim* sim, rmj_vk_vfx_gpu_buffers* out_bufs) {
+    if (!out_bufs) return;
+    memset(out_bufs, 0, sizeof(*out_bufs));
+    if (!sim) return;
+    out_bufs->particle_buf = sim->particle_buf;
+    out_bufs->particle_bytes = sim->particle_bytes;
+    out_bufs->alive_idx_buf = sim->alive_idx_buf;
+    out_bufs->alive_idx_bytes = sim->alive_idx_bytes;
+    out_bufs->indirect_buf = sim->indirect_buf;
+    out_bufs->counter_buf = sim->counter_buf;
+    out_bufs->verts_per_particle = sim->verts_per_particle;
+    out_bufs->particle_cap = sim->particle_cap;
+}
+
+rmj_result rmj_vk_vfx_record_step_cmd(
+    rmj_vk_vfx_sim* sim,
+    VkCommandBuffer cmd,
+    const rmj_vfx_sim_ubo* ubo,
+    rmj_u32 spawn_budget,
+    rmj_u32 frame_seed
+) {
+    if (!sim || !cmd || !ubo || !sim->ubo_mem.mapped) return RMJ_ERR_INVALID_ARG;
+    memcpy(sim->ubo_mem.mapped, ubo, sizeof(*ubo));
+
+    vfx_gpu_counters init_c = { spawn_budget, 0U };
+    rmj_vfx_draw_indirect_cmd init_cmd = { sim->verts_per_particle, 0U, 0U, 0U };
+    vkCmdUpdateBuffer(cmd, sim->counter_buf, 0, sizeof(init_c), &init_c);
+    vkCmdUpdateBuffer(cmd, sim->indirect_buf, 0, sizeof(init_cmd), &init_cmd);
+
+    VkBufferMemoryBarrier pre[2];
+    memset(pre, 0, sizeof(pre));
+    pre[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    pre[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    pre[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].buffer = sim->counter_buf;
+    pre[0].size = sizeof(init_c);
+    pre[1] = pre[0];
+    pre[1].buffer = sim->indirect_buf;
+    pre[1].size = sizeof(init_cmd);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0U, 0U, NULL, 2U, pre, 0U, NULL);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sim->pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sim->pipe_layout,
+                            0U, 1U, &sim->desc_set, 0U, NULL);
+    rmj_vfx_gpu_pc pc = { spawn_budget, frame_seed, sim->particle_cap, 2U };
+    vkCmdPushConstants(cmd, sim->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                       0U, (uint32_t)sizeof(pc), &pc);
+    vkCmdDispatch(cmd, (sim->particle_cap + 63U) / 64U, 1U, 1U);
     return RMJ_OK;
 }

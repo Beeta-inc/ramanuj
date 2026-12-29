@@ -40,6 +40,7 @@ typedef struct rmj_rg_pass {
     rmj_u32 dep_count;
     bool pinned;
     bool alive;
+    rmj_rg_queue_kind queue;
 } rmj_rg_pass;
 
 struct rmj_rg_graph {
@@ -432,6 +433,27 @@ bool rmj_rg_get_lifetime(const rmj_rg_graph* g, rmj_rg_res_h res, rmj_rg_lifetim
     out_lt->first_order = r->first_order;
     out_lt->last_order = r->last_order;
     return r->alive;
+}
+
+rmj_result rmj_rg_pass_set_queue(rmj_rg_graph* g, rmj_rg_pass_h pass, rmj_rg_queue_kind queue) {
+    if (!g || pass.index >= g->pass_count) return RMJ_ERR_INVALID_ARG;
+    g->passes[pass.index].queue = queue;
+    return RMJ_OK;
+}
+
+rmj_rg_queue_kind rmj_rg_pass_get_queue(const rmj_rg_graph* g, rmj_rg_pass_h pass) {
+    if (!g || pass.index >= g->pass_count) return RMJ_RG_QUEUE_GRAPHICS;
+    return g->passes[pass.index].queue;
+}
+
+rmj_rg_res_kind rmj_rg_res_kind_of(const rmj_rg_graph* g, rmj_rg_res_h res) {
+    if (!g || res.index >= g->res_count) return RMJ_RG_RES_BUFFER;
+    return g->resources[res.index].kind;
+}
+
+const char* rmj_rg_pass_name(const rmj_rg_graph* g, rmj_rg_pass_h pass) {
+    if (!g || pass.index >= g->pass_count) return "";
+    return g->passes[pass.index].name;
 }
 
 void rmj_rg_get_stats(const rmj_rg_graph* g, rmj_rg_stats* out_stats) {

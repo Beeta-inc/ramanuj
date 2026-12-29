@@ -3,10 +3,14 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QGuiApplication>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QResizeEvent>
 #include <QStringList>
+#include <QVulkanInstance>
 #include <QWheelEvent>
+#include <QWindow>
 
 #include <algorithm>
 #include <cmath>
@@ -15,8 +19,44 @@
 #include <vector>
 
 #ifdef RMJ_EDITOR_HAS_VULKAN
+#include <vulkan/vulkan.h>
 extern "C" {
 #include "ramanuj/core/log.h"
+}
+
+struct QtSurfaceAdapterCtx {
+    QVulkanInstance* vkInst = nullptr;
+    QWindow*         window = nullptr;
+    std::vector<const char*> exts;
+};
+
+static const char* const* qt_get_inst_exts(void* ud, rmj_u32* out_count) {
+    auto* c = static_cast<QtSurfaceAdapterCtx*>(ud);
+    if (out_count) *out_count = c ? static_cast<rmj_u32>(c->exts.size()) : 0U;
+    return (c && !c->exts.empty()) ? c->exts.data() : nullptr;
+}
+
+static rmj_result qt_create_surface(void* ud, void* /*raw_inst*/, rmj_u64* out_surf) {
+    auto* c = static_cast<QtSurfaceAdapterCtx*>(ud);
+    if (!c || !c->window || !out_surf) return RMJ_ERR_INVALID_ARG;
+    VkSurfaceKHR s = QVulkanInstance::surfaceForWindow(c->window);
+    if (s == VK_NULL_HANDLE) return RMJ_ERR_INTERNAL;
+    *out_surf = static_cast<rmj_u64>(reinterpret_cast<uintptr_t>(s));
+    return RMJ_OK;
+}
+
+static void qt_get_drawable_size(void* ud, rmj_u32* out_w, rmj_u32* out_h) {
+    auto* c = static_cast<QtSurfaceAdapterCtx*>(ud);
+    if (!c || !c->window) { if (out_w) *out_w = 0U; if (out_h) *out_h = 0U; return; }
+    const qreal dpr = c->window->devicePixelRatio();
+    if (out_w) *out_w = static_cast<rmj_u32>(std::max(0, static_cast<int>(std::lround(c->window->width() * dpr))));
+    if (out_h) *out_h = static_cast<rmj_u32>(std::max(0, static_cast<int>(std::lround(c->window->height() * dpr))));
+}
+
+static bool qt_supports_present(void* ud, void* raw_pd, rmj_u32 qf) {
+    auto* c = static_cast<QtSurfaceAdapterCtx*>(ud);
+    if (!c || !c->vkInst || !c->window) return true;
+    return c->vkInst->supportsPresent(static_cast<VkPhysicalDevice>(raw_pd), qf, c->window);
 }
 
 static bool loadSpvFile(const QString& path, QByteArray& out) {
@@ -83,10 +123,112 @@ void ViewportWidget::renderFrameNow() {
     repaint();
 }
 
+bool ViewportWidget::eventFilter(QObject* obj, QEvent* event) {
 #ifdef RMJ_EDITOR_HAS_VULKAN
+    if (obj == m_vkWindow && event) {
+        switch (event->type()) {
+            case QEvent::MouseButtonPress: {
+                auto* me = static_cast<QMouseEvent*>(event);
+                mousePressEvent(me);
+                return false;
+            }
+            case QEvent::MouseMove: {
+                auto* me = static_cast<QMouseEvent*>(event);
+                mouseMoveEvent(me);
+                return false;
+            }
+            case QEvent::Wheel: {
+                auto* we = static_cast<QWheelEvent*>(event);
+                wheelEvent(we);
+                return false;
+            }
+            case QEvent::Expose:
+                update();
+                return false;
+            default:
+                break;
+        }
+    }
+#else
+    (void)obj;
+    (void)event;
+#endif
+    return QWidget::eventFilter(obj, event);
+}
+
+void ViewportWidget::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+#ifdef RMJ_EDITOR_HAS_VULKAN
+    if (m_vkContainer) {
+        m_vkContainer->setGeometry(rect());
+    }
+    if (m_swapchain && width() > 0 && height() > 0) {
+        const qreal dpr = devicePixelRatioF();
+        (void)rmj_vk_swapchain_resize(
+            m_swapchain,
+            static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(width() * dpr)))),
+            static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(height() * dpr)))));
+    }
+#endif
+}
+
+#ifdef RMJ_EDITOR_HAS_VULKAN
+bool ViewportWidget::initNativeSwapchain(int w, int h) {
+    if (!m_vk || !m_vkCaps.has_swapchain) return false;
+    auto* rawInst = static_cast<VkInstance>(rmj_vk_get_instance_raw(m_vk));
+    if (!rawInst) return false;
+
+    m_vkInst = new QVulkanInstance();
+    m_vkInst->setVkInstance(rawInst); /* Qt adopts without owning VkInstance */
+    if (!m_vkInst->create()) {
+        delete m_vkInst;
+        m_vkInst = nullptr;
+        return false;
+    }
+
+    m_vkWindow = new QWindow();
+    m_vkWindow->setSurfaceType(QSurface::VulkanSurface);
+    m_vkWindow->setVulkanInstance(m_vkInst);
+    m_vkWindow->resize(std::max(64, w), std::max(64, h));
+    m_vkWindow->create();
+
+    delete m_surfCtx;
+    m_surfCtx = new QtSurfaceAdapterCtx{};
+    m_surfCtx->vkInst = m_vkInst;
+    m_surfCtx->window = m_vkWindow;
+    rmj_vk_surface_provider prov{};
+    prov.create_surface = qt_create_surface;
+    prov.destroy_surface = nullptr; /* Single-owner: QWindow destroys Qt-managed VkSurfaceKHR */
+    prov.get_drawable_size = qt_get_drawable_size;
+    prov.supports_present = qt_supports_present;
+    prov.user_data = m_surfCtx;
+
+    rmj_vk_swapchain_desc scd{};
+    scd.struct_size = static_cast<rmj_u32>(sizeof(scd));
+    scd.provider = &prov;
+    scd.width = static_cast<rmj_u32>(std::max(64, w));
+    scd.height = static_cast<rmj_u32>(std::max(64, h));
+    scd.present_mode = RMJ_VK_PRESENT_MAILBOX;
+    scd.srgb = false;
+    if (!rmj_result_is_ok(rmj_vk_swapchain_create(m_vk, &scd, &m_swapchain))) {
+        m_swapchain = nullptr;
+        delete m_surfCtx; m_surfCtx = nullptr;
+        delete m_vkWindow; m_vkWindow = nullptr;
+        delete m_vkInst; m_vkInst = nullptr;
+        return false;
+    }
+
+    m_vkWindow->installEventFilter(this);
+    m_vkContainer = QWidget::createWindowContainer(m_vkWindow, this);
+    m_vkContainer->setGeometry(rect());
+    m_vkContainer->show();
+    m_useSwapchain = true;
+    return true;
+}
+
 bool ViewportWidget::ensureVulkan(int w, int h) {
     if (m_vkReady) {
-        if (w > 0 && h > 0) {
+        if (!m_useSwapchain && w > 0 && h > 0) {
             (void)rmj_vk_pipeline_resize(m_vk, static_cast<rmj_u32>(w), static_cast<rmj_u32>(h));
         }
         return true;
@@ -107,10 +249,30 @@ bool ViewportWidget::ensureVulkan(int w, int h) {
         return false;
     }
 
+    const bool wantInteractive =
+        (QGuiApplication::platformName() != QStringLiteral("offscreen")) &&
+        (qgetenv("RMJ_FORCE_OFFSCREEN") != "1");
+
+    QtSurfaceAdapterCtx extCtx{};
+    rmj_vk_surface_provider extProv{};
+    if (wantInteractive) {
+        extCtx.exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        const QString plat = QGuiApplication::platformName();
+        if (plat == QStringLiteral("wayland")) {
+            extCtx.exts.push_back("VK_KHR_wayland_surface");
+        } else {
+            extCtx.exts.push_back("VK_KHR_xcb_surface");
+        }
+        extProv.get_instance_extensions = qt_get_inst_exts;
+        extProv.user_data = &extCtx;
+    }
+
     rmj_vk_desc vd{};
     vd.struct_size = static_cast<rmj_u32>(sizeof(vd));
     vd.app_name = "RamanujEditor";
     vd.enable_validation = true;
+    vd.surface_provider = wantInteractive ? &extProv : nullptr;
+    vd.enable_swapchain = wantInteractive;
     if (!rmj_result_is_ok(rmj_vk_create(&vd, &m_vk))) {
         m_vk = nullptr;
         RMJ_LOGW("editor", "No Vulkan GPU available; using software wireframe fallback");
@@ -139,6 +301,10 @@ bool ViewportWidget::ensureVulkan(int w, int h) {
         return false;
     }
     m_snapReady = true;
+
+    if (wantInteractive && !initNativeSwapchain(w, h)) {
+        RMJ_LOGW("editor", "Native QWindow+QVulkanInstance swapchain unavailable; using offscreen RGBA8 readback");
+    }
 
     /* Editor viewport reference floor mesh + subtle checker texture (never saved to scene) */
     rmj_vertex fv[4]{};
@@ -176,14 +342,36 @@ bool ViewportWidget::ensureVulkan(int w, int h) {
     (void)rmj_vk_upload_texture(m_vk, &tp, &m_floorTex);
 
     m_vkReady = true;
-    RMJ_LOGI("editor", "Vulkan viewport ready: %s (val=%d, timeline=%d)",
-             m_vkCaps.device_name, (int)m_vkCaps.validation_enabled, (int)m_vkCaps.has_timeline_semaphores);
+    RMJ_LOGI("editor", "Vulkan viewport ready: %s (mode=%s, val=%d, timeline=%d)",
+             m_vkCaps.device_name, m_useSwapchain ? "QWindow+QVulkanInstance" : "offscreen",
+             (int)m_vkCaps.validation_enabled, (int)m_vkCaps.has_timeline_semaphores);
     return true;
 }
 
 void ViewportWidget::shutdownVulkan() {
     if (m_vk) {
         (void)rmj_vk_wait_idle(m_vk);
+        /* Destroy swapchain BEFORE QWindow/VkSurfaceKHR, m_surfCtx, and VkInstance */
+        if (m_swapchain) {
+            rmj_vk_swapchain_destroy(m_swapchain);
+            m_swapchain = nullptr;
+        }
+        delete m_surfCtx;
+        m_surfCtx = nullptr;
+        m_useSwapchain = false;
+        if (m_vkContainer) {
+            delete m_vkContainer;
+            m_vkContainer = nullptr;
+            m_vkWindow = nullptr; /* owned by container once embedded */
+        } else if (m_vkWindow) {
+            delete m_vkWindow;
+            m_vkWindow = nullptr;
+        }
+        if (m_vkInst) {
+            delete m_vkInst;
+            m_vkInst = nullptr;
+        }
+
         const rmj_u64 valErrs = rmj_vk_validation_errors(m_vk);
         if (valErrs != 0ULL) {
             std::fprintf(stderr, "ERROR: Vulkan viewport recorded %llu validation errors\n",
@@ -392,6 +580,22 @@ bool ViewportWidget::renderWithVulkan(int w, int h, const rmj_mat4& /*viewProj*/
         outDraws++;
     }
 
+    if (m_useSwapchain && m_swapchain) {
+        bool needsRecreate = false;
+        const rmj_result pr = rmj_vk_swapchain_render_and_present(
+            m_swapchain, &m_snap, meshes.data(), mats.data(), texs.data(),
+            static_cast<rmj_u32>(meshes.size()),
+            sunDir, 3.8f, rmj_v3(1.0f, 0.96f, 0.90f), 1.0f, &needsRecreate);
+        if (needsRecreate && width() > 0 && height() > 0) {
+            const qreal dpr = devicePixelRatioF();
+            (void)rmj_vk_swapchain_resize(
+                m_swapchain,
+                static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(width() * dpr)))),
+                static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(height() * dpr)))));
+        }
+        return rmj_result_is_ok(pr);
+    }
+
     if (m_frameImg.width() != w || m_frameImg.height() != h || m_frameImg.format() != QImage::Format_RGBA8888) {
         m_frameImg = QImage(w, h, QImage::Format_RGBA8888);
     }
@@ -449,6 +653,9 @@ void ViewportWidget::paintEvent(QPaintEvent* /*event*/) {
 #ifdef RMJ_EDITOR_HAS_VULKAN
     usedGpu = renderWithVulkan(iw, ih, vp, gpuDraws);
     if (usedGpu) {
+        if (m_useSwapchain) {
+            return;
+        }
         p.drawImage(0, 0, m_frameImg);
     }
 #endif

@@ -1482,7 +1482,7 @@ rmj_result rmj_vk_human_render_frame(
     VkRenderPassBeginInfo m_rpbi = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = p->main_rp,
-        .framebuffer = p->main_fb,
+        .framebuffer = p->frames[0].main_fb,
         .renderArea = m_sc,
         .clearValueCount = 2U, .pClearValues = m_clr
     };
@@ -1570,7 +1570,7 @@ rmj_result rmj_vk_human_render_frame(
         bic.imageExtent.width = p->width;
         bic.imageExtent.height = p->height;
         bic.imageExtent.depth = 1U;
-        vkCmdCopyImageToBuffer(cmd, p->color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        vkCmdCopyImageToBuffer(cmd, p->frames[0].color_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                ctx->readback_buf, 1U, &bic);
         hum_buf_barrier(cmd, ctx->readback_buf, need_rb,
                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
