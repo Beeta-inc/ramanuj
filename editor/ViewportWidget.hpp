@@ -33,6 +33,7 @@ public:
 
 protected:
     bool eventFilter(QObject* obj, QEvent* event) override;
+    void showEvent(QShowEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
@@ -40,6 +41,7 @@ protected:
     void wheelEvent(QWheelEvent* event) override;
 
 private:
+    void requestFrame();
 #ifdef RMJ_EDITOR_HAS_VULKAN
     struct CachedMesh {
         rmj_vk_mesh_h handle = RMJ_VK_MESH_H_INVALID;
@@ -51,21 +53,26 @@ private:
     };
 
     bool ensureVulkan(int w, int h);
-    bool initNativeSwapchain(int w, int h);
+    bool ensureNativeWindow();
+    bool ensureSwapchainCreated();
+    void destroyNativeSwapchain();
     void shutdownVulkan();
     rmj_vk_mesh_h getOrUploadMesh(rmj_asset_id id, const rmj_mesh_payload* mp);
     rmj_vk_tex_h  getOrUploadTex(rmj_asset_id id, const rmj_asset_manager* amgr);
     bool renderWithVulkan(int w, int h, const rmj_mat4& viewProj, rmj_u32& outDraws);
 
-    rmj_vk_backend*   m_vk = nullptr;
-    rmj_vk_swapchain* m_swapchain = nullptr;
+    rmj_vk_backend*      m_vk = nullptr;
+    rmj_vk_swapchain*    m_swapchain = nullptr;
     QtSurfaceAdapterCtx* m_surfCtx = nullptr;
-    QVulkanInstance*  m_vkInst = nullptr;
-    QWindow*          m_vkWindow = nullptr;
-    QWidget*          m_vkContainer = nullptr;
-    bool              m_useSwapchain = false;
-    bool              m_vkTried = false;
-    bool              m_vkReady = false;
+    QVulkanInstance*     m_vkInst = nullptr;
+    QWindow*             m_vkWindow = nullptr;
+    QWidget*             m_vkContainer = nullptr;
+    bool                 m_wantSwapchain = false;
+    bool                 m_surfaceValid = false;
+    bool                 m_useSwapchain = false;
+    bool                 m_presentQueued = false;
+    bool                 m_vkTried = false;
+    bool                 m_vkReady = false;
     rmj_vk_caps       m_vkCaps{};
     rmj_vk_mesh_h     m_floorMesh = RMJ_VK_MESH_H_INVALID;
     rmj_vk_tex_h      m_floorTex = RMJ_VK_TEX_H_INVALID;

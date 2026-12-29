@@ -6,8 +6,11 @@
 #include <QGuiApplication>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPlatformSurfaceEvent>
 #include <QResizeEvent>
+#include <QShowEvent>
 #include <QStringList>
+#include <QTimer>
 #include <QVulkanInstance>
 #include <QWheelEvent>
 #include <QWindow>
@@ -100,9 +103,31 @@ ViewportWidget::~ViewportWidget() {
 #endif
 }
 
+void ViewportWidget::requestFrame() {
+#ifdef RMJ_EDITOR_HAS_VULKAN
+    if (m_wantSwapchain && m_vkWindow && m_surfaceValid && m_vkWindow->isExposed()) {
+        if (!m_presentQueued) {
+            m_presentQueued = true;
+            QTimer::singleShot(0, this, [this]() {
+                m_presentQueued = false;
+                if (!m_vkReady || !m_wantSwapchain || !m_surfaceValid ||
+                    !m_vkWindow || !m_vkWindow->isExposed()) {
+                    return;
+                }
+                rmj_u32 draws = 0U;
+                const rmj_mat4 dummy = rmj_mat4_id();
+                (void)renderWithVulkan(std::max(8, width()), std::max(8, height()), dummy, draws);
+            });
+        }
+        return;
+    }
+#endif
+    update();
+}
+
 void ViewportWidget::setSelectedEntity(rmj_entity_uuid uuid) {
     m_selected = uuid;
-    update();
+    requestFrame();
 }
 
 void ViewportWidget::setCameraOverride(bool active, rmj_vec3 pos, rmj_quat rot, float fovYRad) {
@@ -112,21 +137,50 @@ void ViewportWidget::setCameraOverride(bool active, rmj_vec3 pos, rmj_quat rot, 
         m_overrideRot = rmj_quat_norm(rot);
         m_overrideFovY = RMJ_CLAMP(fovYRad, 0.087f, 2.6f);
     }
-    update();
+    requestFrame();
 }
 
 void ViewportWidget::refreshScene() {
-    update();
+    requestFrame();
 }
 
 void ViewportWidget::renderFrameNow() {
+#ifdef RMJ_EDITOR_HAS_VULKAN
+    if (m_wantSwapchain && m_vkReady && m_surfaceValid && m_vkWindow && m_vkWindow->isExposed()) {
+        rmj_u32 draws = 0U;
+        const rmj_mat4 dummy = rmj_mat4_id();
+        (void)renderWithVulkan(std::max(8, width()), std::max(8, height()), dummy, draws);
+        return;
+    }
+#endif
     repaint();
+}
+
+void ViewportWidget::showEvent(QShowEvent* event) {
+    QWidget::showEvent(event);
+#ifdef RMJ_EDITOR_HAS_VULKAN
+    if (width() >= 8 && height() >= 8) {
+        (void)ensureVulkan(width(), height());
+    }
+#endif
 }
 
 bool ViewportWidget::eventFilter(QObject* obj, QEvent* event) {
 #ifdef RMJ_EDITOR_HAS_VULKAN
     if (obj == m_vkWindow && event) {
         switch (event->type()) {
+            case QEvent::PlatformSurface: {
+                auto* pse = static_cast<QPlatformSurfaceEvent*>(event);
+                if (pse->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+                    /* Strict Vulkan ordering: destroy VkSwapchainKHR BEFORE Qt calls vkDestroySurfaceKHR */
+                    m_surfaceValid = false;
+                    destroyNativeSwapchain();
+                } else if (pse->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
+                    m_surfaceValid = true;
+                    requestFrame();
+                }
+                return false;
+            }
             case QEvent::MouseButtonPress: {
                 auto* me = static_cast<QMouseEvent*>(event);
                 mousePressEvent(me);
@@ -142,8 +196,22 @@ bool ViewportWidget::eventFilter(QObject* obj, QEvent* event) {
                 wheelEvent(we);
                 return false;
             }
+            case QEvent::Resize:
+                if (m_swapchain && m_surfaceValid && m_vkWindow->isExposed() &&
+                    width() > 0 && height() > 0) {
+                    const qreal dpr = m_vkWindow->devicePixelRatio();
+                    (void)rmj_vk_swapchain_resize(
+                        m_swapchain,
+                        static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(m_vkWindow->width() * dpr)))),
+                        static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(m_vkWindow->height() * dpr)))));
+                }
+                requestFrame();
+                return false;
             case QEvent::Expose:
-                update();
+                if (m_vkWindow->isExposed()) {
+                    m_surfaceValid = true;
+                    requestFrame();
+                }
                 return false;
             default:
                 break;
@@ -162,18 +230,20 @@ void ViewportWidget::resizeEvent(QResizeEvent* event) {
     if (m_vkContainer) {
         m_vkContainer->setGeometry(rect());
     }
-    if (m_swapchain && width() > 0 && height() > 0) {
-        const qreal dpr = devicePixelRatioF();
+    if (m_swapchain && m_surfaceValid && m_vkWindow && m_vkWindow->isExposed() &&
+        width() > 0 && height() > 0) {
+        const qreal dpr = m_vkWindow->devicePixelRatio();
         (void)rmj_vk_swapchain_resize(
             m_swapchain,
-            static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(width() * dpr)))),
-            static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(height() * dpr)))));
+            static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(m_vkWindow->width() * dpr)))),
+            static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(m_vkWindow->height() * dpr)))));
     }
 #endif
 }
 
 #ifdef RMJ_EDITOR_HAS_VULKAN
-bool ViewportWidget::initNativeSwapchain(int w, int h) {
+bool ViewportWidget::ensureNativeWindow() {
+    if (m_vkContainer) return true;
     if (!m_vk || !m_vkCaps.has_swapchain) return false;
     auto* rawInst = static_cast<VkInstance>(rmj_vk_get_instance_raw(m_vk));
     if (!rawInst) return false;
@@ -186,11 +256,33 @@ bool ViewportWidget::initNativeSwapchain(int w, int h) {
         return false;
     }
 
+    /* Do NOT call m_vkWindow->create() or create VkSwapchainKHR before createWindowContainer():
+     * reparenting on Wayland destroys the pre-reparent wl_surface / VkSurfaceKHR. */
     m_vkWindow = new QWindow();
     m_vkWindow->setSurfaceType(QSurface::VulkanSurface);
     m_vkWindow->setVulkanInstance(m_vkInst);
-    m_vkWindow->resize(std::max(64, w), std::max(64, h));
-    m_vkWindow->create();
+    m_vkWindow->installEventFilter(this);
+
+    m_vkContainer = QWidget::createWindowContainer(m_vkWindow, this);
+    m_vkContainer->setGeometry(rect());
+    m_vkContainer->show();
+    m_wantSwapchain = true;
+    m_surfaceValid = m_vkWindow->isExposed();
+    return true;
+}
+
+bool ViewportWidget::ensureSwapchainCreated() {
+    if (m_swapchain) return true;
+    if (!m_vk || !m_vkInst || !m_vkWindow || !m_surfaceValid || !m_vkWindow->isExposed()) {
+        return false;
+    }
+    if (QVulkanInstance::surfaceForWindow(m_vkWindow) == VK_NULL_HANDLE) {
+        return false;
+    }
+    const qreal dpr = m_vkWindow->devicePixelRatio();
+    const rmj_u32 dw = static_cast<rmj_u32>(std::max(0, static_cast<int>(std::lround(m_vkWindow->width() * dpr))));
+    const rmj_u32 dh = static_cast<rmj_u32>(std::max(0, static_cast<int>(std::lround(m_vkWindow->height() * dpr))));
+    if (dw == 0U || dh == 0U) return false;
 
     delete m_surfCtx;
     m_surfCtx = new QtSurfaceAdapterCtx{};
@@ -206,24 +298,30 @@ bool ViewportWidget::initNativeSwapchain(int w, int h) {
     rmj_vk_swapchain_desc scd{};
     scd.struct_size = static_cast<rmj_u32>(sizeof(scd));
     scd.provider = &prov;
-    scd.width = static_cast<rmj_u32>(std::max(64, w));
-    scd.height = static_cast<rmj_u32>(std::max(64, h));
+    scd.width = dw;
+    scd.height = dh;
     scd.present_mode = RMJ_VK_PRESENT_MAILBOX;
     scd.srgb = false;
     if (!rmj_result_is_ok(rmj_vk_swapchain_create(m_vk, &scd, &m_swapchain))) {
         m_swapchain = nullptr;
-        delete m_surfCtx; m_surfCtx = nullptr;
-        delete m_vkWindow; m_vkWindow = nullptr;
-        delete m_vkInst; m_vkInst = nullptr;
+        delete m_surfCtx;
+        m_surfCtx = nullptr;
         return false;
     }
-
-    m_vkWindow->installEventFilter(this);
-    m_vkContainer = QWidget::createWindowContainer(m_vkWindow, this);
-    m_vkContainer->setGeometry(rect());
-    m_vkContainer->show();
-    m_useSwapchain = true;
     return true;
+}
+
+void ViewportWidget::destroyNativeSwapchain() {
+    if (m_vk) {
+        (void)rmj_vk_wait_idle(m_vk);
+    }
+    if (m_swapchain) {
+        rmj_vk_swapchain_destroy(m_swapchain);
+        m_swapchain = nullptr;
+    }
+    delete m_surfCtx;
+    m_surfCtx = nullptr;
+    m_useSwapchain = false;
 }
 
 bool ViewportWidget::ensureVulkan(int w, int h) {
@@ -302,8 +400,8 @@ bool ViewportWidget::ensureVulkan(int w, int h) {
     }
     m_snapReady = true;
 
-    if (wantInteractive && !initNativeSwapchain(w, h)) {
-        RMJ_LOGW("editor", "Native QWindow+QVulkanInstance swapchain unavailable; using offscreen RGBA8 readback");
+    if (wantInteractive && !ensureNativeWindow()) {
+        RMJ_LOGW("editor", "Native QWindow+QVulkanInstance unavailable; using offscreen RGBA8 readback");
     }
 
     /* Editor viewport reference floor mesh + subtle checker texture (never saved to scene) */
@@ -343,22 +441,20 @@ bool ViewportWidget::ensureVulkan(int w, int h) {
 
     m_vkReady = true;
     RMJ_LOGI("editor", "Vulkan viewport ready: %s (mode=%s, val=%d, timeline=%d)",
-             m_vkCaps.device_name, m_useSwapchain ? "QWindow+QVulkanInstance" : "offscreen",
+             m_vkCaps.device_name, m_wantSwapchain ? "QWindow+QVulkanInstance" : "offscreen",
              (int)m_vkCaps.validation_enabled, (int)m_vkCaps.has_timeline_semaphores);
     return true;
 }
 
 void ViewportWidget::shutdownVulkan() {
     if (m_vk) {
-        (void)rmj_vk_wait_idle(m_vk);
         /* Destroy swapchain BEFORE QWindow/VkSurfaceKHR, m_surfCtx, and VkInstance */
-        if (m_swapchain) {
-            rmj_vk_swapchain_destroy(m_swapchain);
-            m_swapchain = nullptr;
+        destroyNativeSwapchain();
+        m_wantSwapchain = false;
+        m_surfaceValid = false;
+        if (m_vkWindow) {
+            m_vkWindow->removeEventFilter(this);
         }
-        delete m_surfCtx;
-        m_surfCtx = nullptr;
-        m_useSwapchain = false;
         if (m_vkContainer) {
             delete m_vkContainer;
             m_vkContainer = nullptr;
@@ -580,20 +676,28 @@ bool ViewportWidget::renderWithVulkan(int w, int h, const rmj_mat4& /*viewProj*/
         outDraws++;
     }
 
-    if (m_useSwapchain && m_swapchain) {
-        bool needsRecreate = false;
-        const rmj_result pr = rmj_vk_swapchain_render_and_present(
-            m_swapchain, &m_snap, meshes.data(), mats.data(), texs.data(),
-            static_cast<rmj_u32>(meshes.size()),
-            sunDir, 3.8f, rmj_v3(1.0f, 0.96f, 0.90f), 1.0f, &needsRecreate);
-        if (needsRecreate && width() > 0 && height() > 0) {
-            const qreal dpr = devicePixelRatioF();
-            (void)rmj_vk_swapchain_resize(
-                m_swapchain,
-                static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(width() * dpr)))),
-                static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(height() * dpr)))));
+    if (m_wantSwapchain) {
+        if (!m_swapchain) {
+            (void)ensureSwapchainCreated();
         }
-        return rmj_result_is_ok(pr);
+        if (m_swapchain && m_surfaceValid && m_vkWindow && m_vkWindow->isExposed()) {
+            m_useSwapchain = true;
+            bool needsRecreate = false;
+            const rmj_result pr = rmj_vk_swapchain_render_and_present(
+                m_swapchain, &m_snap, meshes.data(), mats.data(), texs.data(),
+                static_cast<rmj_u32>(meshes.size()),
+                sunDir, 3.8f, rmj_v3(1.0f, 0.96f, 0.90f), 1.0f, &needsRecreate);
+            if (needsRecreate && m_surfaceValid && m_vkWindow->isExposed() &&
+                m_vkWindow->width() > 0 && m_vkWindow->height() > 0) {
+                const qreal dpr = m_vkWindow->devicePixelRatio();
+                (void)rmj_vk_swapchain_resize(
+                    m_swapchain,
+                    static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(m_vkWindow->width() * dpr)))),
+                    static_cast<rmj_u32>(std::max(1, static_cast<int>(std::lround(m_vkWindow->height() * dpr)))));
+            }
+            return rmj_result_is_ok(pr);
+        }
+        m_useSwapchain = false;
     }
 
     if (m_frameImg.width() != w || m_frameImg.height() != h || m_frameImg.format() != QImage::Format_RGBA8888) {
@@ -796,7 +900,7 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
     if (event->buttons() & Qt::LeftButton) {
         m_yaw -= static_cast<float>(d.x()) * 0.008f;
         m_pitch = RMJ_CLAMP(m_pitch + static_cast<float>(d.y()) * 0.008f, -1.45f, 1.45f);
-        update();
+        requestFrame();
     } else if (event->buttons() & Qt::RightButton) {
         const float cp = std::cos(m_pitch);
         const rmj_vec3 fwd = rmj_v3_norm_fallback(
@@ -808,12 +912,12 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
         m_targetX += (-right.x * static_cast<float>(d.x()) + up.x * static_cast<float>(d.y())) * panScale;
         m_targetY += (-right.y * static_cast<float>(d.x()) + up.y * static_cast<float>(d.y())) * panScale;
         m_targetZ += (-right.z * static_cast<float>(d.x()) + up.z * static_cast<float>(d.y())) * panScale;
-        update();
+        requestFrame();
     }
 }
 
 void ViewportWidget::wheelEvent(QWheelEvent* event) {
     const float delta = static_cast<float>(event->angleDelta().y()) / 120.0f;
     m_distance = RMJ_CLAMP(m_distance - delta * 1.2f, 1.5f, 150.0f);
-    update();
+    requestFrame();
 }
