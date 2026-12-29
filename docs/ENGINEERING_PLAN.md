@@ -69,9 +69,26 @@ For high-risk, specialized low-level plumbing where industry-standard libraries 
 - Spatial Audio System (voices, buses, streaming)
 
 ### Track 3 — Cinematics, Digital Humans & Hyper-AAA Rendering (`v0.7`–`v1.0`)
-- Sequencer / Cutscene Editor (camera rigs, animation/facial/audio/VFX/event tracks)
-- Digital Human Pipeline (real rigged DCC/MetaHuman-compatible imports, FACS blendshapes, subsurface skin shader, hair cards/strands, cloth/hair secondary physics)
-- GPU-Driven Rendering & Scalability (meshlet culling, visibility buffer / virtualized geometry, scalable SDF/Probe GI + optional HW Ray Tracing, volumetrics, water/atmosphere — benchmarked on high-end GPU hardware)
+- Sequencer / Cutscene Editor (camera rigs, animation/facial/audio/VFX/event tracks) — preserved at checkpoint `checkpoint-t3.1-t3.2` (`940cf65`)
+- Digital Human Pipeline (real rigged DCC/MetaHuman-compatible imports, FACS blendshapes, subsurface skin shader, hair cards/strands, cloth/hair secondary physics) — preserved at checkpoint `checkpoint-t3.1-t3.2` (`940cf65`)
+- **T3.3 — GPU-Driven Rendering & Scalability** (staged after module capability audit & detailed rendering spec):
+  - **T3.3-A — Production Rendering Foundation:** Vulkan swapchain presentation, per-frame resources/attachments, GPU synchronisation, TLSF/barrier hardening, and VFX graphics draw integration (`ENG-011`, `ENG-012`, `ENG-020`)
+  - **T3.3-B — GPU-Driven Rendering:** meshlets, indirect drawing, visibility & GPU culling
+  - **T3.3-C — Virtualised Geometry:** cluster hierarchies, streaming, residency & fine-grained LOD
+  - **T3.3-D — Advanced Lighting:** global illumination, reflections, shadows & optional hardware ray tracing
+  - **T3.3-E — Atmosphere & Volumetrics:** clouds, fog, atmospheric scattering & water
+  - **T3.3-F — Rendering Optimisation:** temporal rendering, adaptive quality, profiling & scalability
+
+### Post-T3.3 Capability Programmes ([`MASTER_CAPABILITY_ARCHITECTURE.md`](MASTER_CAPABILITY_ARCHITECTURE.md))
+- **Advanced Simulation:** fluids, destruction, fire, deformable environments, advanced physical interactions
+- **World Systems:** procedural terrain, ecosystems, oceans, vegetation, weather & geological simulation
+- **Advanced Characters:** creatures, muscles, facial systems, motion matching & advanced animation
+- **Developer Studios:** material graphs, VFX graphs, visual scripting, animation graphs & procedural tools
+- **Production Systems:** networking, collaboration, XR, virtual production & advanced profiling
+
+> **Generalisation Principle:** Existing domain implementations stay working without rewrites or renames; interfaces generalise incrementally as engineering design calls for it (e.g., digital human → general character technology, FACS → human facial animation, morph targets → general mesh deformation, retargeting → general skeletal retargeting, hair sim → hair/fur/strand sim, cloth sim → general cloth/deformables, MetaHuman importer → one supported character-import format).
+>
+> **Milestone vs. Capability Rule:** *Never confuse a completed milestone with a completed engine capability.* [`WORK_TRACKER.md`](WORK_TRACKER.md) records verified milestone gates; [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md) tracks long-term `M0`–`M5` maturity; [`ENGINEERING_ISSUES.md`](ENGINEERING_ISSUES.md) tracks open defects, limits, and hardening.
 
 ## 4. Verification Rules
 
@@ -80,4 +97,4 @@ Every completed module must pass before moving to the next item:
 - Unit & integration tests passing in **CTest**.
 - **ASan + UBSan** clean (zero leaks, zero UB).
 - **TSan** clean for concurrent modules.
-- Explicit update to [`docs/WORK_TRACKER.md`](WORK_TRACKER.md).
+- Explicit update to [`docs/WORK_TRACKER.md`](WORK_TRACKER.md) (and [`docs/CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md) / [`docs/ENGINEERING_ISSUES.md`](ENGINEERING_ISSUES.md) when maturity or limits change).

@@ -2,7 +2,7 @@
 
 **Revision:** 0.1  
 **Baseline date:** 29 December 2026  
-**Companion to:** [`15_master_capability_architecture.md`](15_master_capability_architecture.md)  
+**Companion to:** [`MASTER_CAPABILITY_ARCHITECTURE.md`](MASTER_CAPABILITY_ARCHITECTURE.md)  
 **Purpose:** turn the long-term capability architecture into traceable engineering programmes.
 
 > This is an initial registry, not a replacement for `docs/WORK_TRACKER.md` or `docs/ENGINEERING_ISSUES.md`. Current-state notes were derived from the current `main` branch documentation and engineering ledger. They are not a new source-code audit or a fresh local build. Maturity levels are conservative architecture assessments, not official tracker checkboxes.

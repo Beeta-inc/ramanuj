@@ -1,6 +1,9 @@
 # Ramanuj Engine — Pure Work Tracker
 
 Tracks concrete engineering deliverables and verification gates only (no time/hour estimates).
+Parent roadmap: [`MASTER_CAPABILITY_ARCHITECTURE.md`](MASTER_CAPABILITY_ARCHITECTURE.md) · Capability maturity (`M0`–`M5`): [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md) · Open defects/limits: [`ENGINEERING_ISSUES.md`](ENGINEERING_ISSUES.md) · T3.1/T3.2 checkpoint tag: `checkpoint-t3.1-t3.2` (`940cf65`).
+
+> Never confuse a completed milestone checkbox with a completed `M5` engine capability.
 
 **Status legend:** `[x]` Verified Done · `[~]` In Progress · `[ ]` Pending
 
@@ -150,7 +153,13 @@ Tracks concrete engineering deliverables and verification gates only (no time/ho
     - Tests (`TEST SUITE ONLY`): `tests/test_digital_human.c` (`digital_human.unit`), `tests/test_digital_human_integration.c` (`digital_human_integration.unit`, `VK_LAYER_VALIDATE_SYNC=1`).
   - Gate (**Final Integration Gate 9/9**): rigged + morph-target `.glb` import & `.rmjmesh` v3 round-trip → Sequencer skeletal animation → cross-rig retargeting → FACS-to-morph CPU/GPU parity (`< 1e-4`) → PBD hair/cloth simulation → Vulkan skin SSS + eye refraction + tessellated Marschner hair (`hair_tess=1`) → Sequencer cameras, audio, and VFX → `.rseq` save/reload → stability/memory/perf verified across all 6 presets (`headless` **28/28**; `dev`, `clang`, `asan`, `tsan`, `release` **32/32** each), 0 warnings/leaks/UB/races, `NO_BARE_ALLOC`, `NO_LAYER_LEAK`.
   - Release GPU/Integration Metric (`./build/release/rmj_test_digital_human_integration`, AMD Radeon RX 550 / RADV POLARIS12, `VK_LAYER_VALIDATE_SYNC=1`): `lit_px=20896`, `hair_tess=1`, `render=3.15ms`, `total=77.60ms`, `vram=5.34MiB`, `audio_peak=0.276`, `vfx=8`, 0 validation/SyncVal errors, 0 leaks. (`dev`: `render=3.12ms`, `total=51.48ms`, `vram=5.34MiB`.)
-- [ ] **T3.3 — GPU-Driven Rendering & Scalability** (meshlets, visibility buffer / virtualized geometry, scalable GI + optional HW ray tracing, volumetrics, water/atmosphere — benchmarked on high-end GPU hardware)
+- [ ] **T3.3 — GPU-Driven Rendering & Scalability** (preceded by module capability audit & detailed rendering spec; benchmarked on representative hardware)
+  - `[ ]` **T3.3-A — Production Rendering Foundation**: Vulkan swapchain presentation, per-frame resources/attachments, GPU synchronisation, TLSF/barrier hardening, and VFX indirect graphics draw pass integration (`ENG-011`, `ENG-012`, `ENG-020`)
+  - `[ ]` **T3.3-B — GPU-Driven Rendering**: meshlets, indirect drawing, visibility & GPU culling
+  - `[ ]` **T3.3-C — Virtualised Geometry**: cluster hierarchies, streaming, residency & fine-grained LOD
+  - `[ ]` **T3.3-D — Advanced Lighting**: global illumination, reflections, shadows & optional hardware ray tracing
+  - `[ ]` **T3.3-E — Atmosphere & Volumetrics**: clouds, fog, atmospheric scattering & water
+  - `[ ]` **T3.3-F — Rendering Optimisation**: temporal rendering, adaptive quality, profiling & scalability
 
 ---
 

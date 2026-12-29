@@ -2,8 +2,9 @@
 
 **Ramanuj** is a C11, Linux-first, Vulkan-first real-time game engine and developer toolkit built around strict modular architecture, data-driven pipelines, and hardware-scalable rendering.
 
-The full architectural specification lives in [`architecture/`](architecture/00_overview.md), including the [Master Capability Architecture](architecture/15_master_capability_architecture.md) and [Capability Registry](architecture/16_capability_registry.md).
-The engineering plan and live work tracker live in [`docs/ENGINEERING_PLAN.md`](docs/ENGINEERING_PLAN.md) and [`docs/WORK_TRACKER.md`](docs/WORK_TRACKER.md).
+The technical implementation architecture lives in [`architecture/`](architecture/00_overview.md) (`00`–`14`).
+The parent capability roadmap and maturity registry live in [`docs/MASTER_CAPABILITY_ARCHITECTURE.md`](docs/MASTER_CAPABILITY_ARCHITECTURE.md) and [`docs/CAPABILITY_REGISTRY.md`](docs/CAPABILITY_REGISTRY.md).
+The engineering plan, live work tracker, and issue ledger live in [`docs/ENGINEERING_PLAN.md`](docs/ENGINEERING_PLAN.md), [`docs/WORK_TRACKER.md`](docs/WORK_TRACKER.md), and [`docs/ENGINEERING_ISSUES.md`](docs/ENGINEERING_ISSUES.md).
 
 > **Note:** The previous prototype state was archived on branch `legacy-null` (commit `57f86d5`) and is kept only for reference and selective algorithm auditing per [`architecture/13_migration_plan.md`](architecture/13_migration_plan.md).
 
@@ -39,8 +40,8 @@ cmake --preset release && cmake --build --preset release -j6 && ctest --preset r
 ## Layout
 
 ```text
-architecture/       Authoritative architecture specs (00–16)
-docs/               Engineering plan & pure work tracker
+architecture/       Technical implementation authority specs (00–14)
+docs/               MCA, Capability Registry, Engineering Plan, Tracker, Issues
 include/ramanuj/    Public C11 headers (opaque types, rmj_ API)
 src/                Private module implementations
   platform/linux/   OS-specific code isolated here

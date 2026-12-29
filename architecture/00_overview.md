@@ -52,8 +52,13 @@ These are baseline decisions, not claims that the integrations are already imple
 
 The first deliverable is a reliable foundation runtime and integrated demonstration. Virtualized geometry, advanced GI, digital humans, fluids and large-scale destruction are later programmes that depend on the foundation.
 
-## Document Index
+## Parent Roadmap & Document Index
 
+The long-term capability roadmap and maturity tracking live in:
+- [`docs/MASTER_CAPABILITY_ARCHITECTURE.md`](../docs/MASTER_CAPABILITY_ARCHITECTURE.md) — Parent roadmap (MCA, Rev 0.1)
+- [`docs/CAPABILITY_REGISTRY.md`](../docs/CAPABILITY_REGISTRY.md) — Capability Registry (`CAP-001`–`CAP-028`, M0–M5 maturity)
+
+The specifications in `architecture/` (`00`–`14`) remain the **technical implementation authority**:
 - `00_overview.md` — Architecture Overview
 - `01_architecture_principles.md` — Core Principles
 - `02_module_dependency_graph.md` — Module Dependency Graph
@@ -69,6 +74,4 @@ The first deliverable is a reliable foundation runtime and integrated demonstrat
 - `12_testing_and_benchmarks.md` — Testing & Benchmarks
 - `13_migration_plan.md` — Migration Plan
 - `14_architecture_decisions.md` — Architecture Decision Records (ADRs)
-- [`15_master_capability_architecture.md`](15_master_capability_architecture.md) — Master Capability Architecture (MCA, Rev 0.1)
-- [`16_capability_registry.md`](16_capability_registry.md) — Capability Registry (CAP-001–CAP-028, Rev 0.1)
 

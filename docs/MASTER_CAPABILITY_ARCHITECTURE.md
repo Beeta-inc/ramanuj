@@ -988,7 +988,7 @@ The registry should eventually become the engineering source of truth. The maste
 
 The master architecture should be split into smaller maintained documents as implementation grows:
 
-1. [`16_capability_registry.md`](16_capability_registry.md) — complete feature inventory with owner, maturity, API, dependencies and evidence.
+1. [`CAPABILITY_REGISTRY.md`](CAPABILITY_REGISTRY.md) — complete feature inventory with owner, maturity, API, dependencies and evidence.
 2. `SYSTEM_CONTRACTS.md` — standard module contract template and cross-system data flow rules.
 3. `RENDERING_ROADMAP.md` — GPU-driven rendering, virtualized geometry, GI, volumetrics, water and hardware tiers.
 4. `SIMULATION_ROADMAP.md` — rigid/soft/fluid/cloth/hair/destruction/terrain/weather systems and fidelity levels.
