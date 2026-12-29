@@ -1,142 +1,86 @@
-# Ramanuj AN — Capability Registry
+# Ramanuj AN — Capability Registry (Audited Module Map)
 
-**Revision:** 0.1  
-**Baseline date:** 29 December 2026  
+**Revision:** 0.2 — Codebase-audited against `main` (`checkpoint-t3.1-t3.2` / `940cf65` & `efbfc3c`)  
+**Audit date:** 29 December 2026  
 **Companion to:** [`MASTER_CAPABILITY_ARCHITECTURE.md`](MASTER_CAPABILITY_ARCHITECTURE.md)  
-**Purpose:** turn the long-term capability architecture into traceable engineering programmes.
+**Detailed rendering spec:** [`T3_3_RENDERING_SPEC.md`](T3_3_RENDERING_SPEC.md)  
+**Purpose:** turn the long-term capability architecture into a truthful, codebase-verified engineering register linking every capability to exact CMake targets, public headers, `ENG-*` issues, tests, generalisation direction, and honest `M0`–`M5` maturity.
 
-> This is an initial registry, not a replacement for `docs/WORK_TRACKER.md` or `docs/ENGINEERING_ISSUES.md`. Current-state notes were derived from the current `main` branch documentation and engineering ledger. They are not a new source-code audit or a fresh local build. Maturity levels are conservative architecture assessments, not official tracker checkboxes.
+> This registry does **not** replace [`WORK_TRACKER.md`](WORK_TRACKER.md) (verified milestone gates) or [`ENGINEERING_ISSUES.md`](ENGINEERING_ISSUES.md) (confirmed defects, limits, and hardening). *Never confuse a completed milestone with a completed `M5` engine capability.*
 
-## 1. Maturity key
+## 1. Maturity Key
 
 | Level | Meaning | Minimum evidence |
 |---|---|---|
-| **M0 — Planned** | Capability identified but not yet contracted. | Scope, risks and dependencies documented. |
-| **M1 — Contracted** | Public contract and ownership are defined. | API, threading, lifetime, error, serialization and test plan. |
+| **M0 — Planned** | Capability identified, not yet contracted. | Scope, risks and dependencies documented. |
+| **M1 — Contracted** | Public contract and ownership defined. | API, threading, lifetime, error, serialization and test plan. |
 | **M2 — Prototype** | Core algorithm or service works. | Unit tests and known limitations. |
-| **M3 — Integrated** | It works with its real runtime consumers. | Cross-module integration and at least one end-to-end test. |
-| **M4 — Production workflow** | Developers can use it in a complete editor/runtime workflow. | Real assets, authoring, preview, save/reload, debug and package path. |
-| **M5 — Scaled and hardened** | Production scale is demonstrated. | Stress tests, performance budgets, fallback paths and representative hardware validation. |
+| **M3 — Integrated** | Connected to real runtime consumers. | Cross-module integration and at least one end-to-end test. |
+| **M4 — Production workflow** | Complete editor/runtime authoring workflow. | Real production assets, authoring, preview, save/reload, debug and package path. |
+| **M5 — Scaled and hardened** | Production scale demonstrated. | Stress tests, performance budgets, fallback paths and representative hardware validation. |
 
-A system can contain capabilities at different maturity levels. Do not assign a whole subsystem M4 because one feature inside it is M4.
+## 2. Codebase Module Audit & Capability Register
 
-## 2. Capability register
+Every library/tool target declared in [`CMakeLists.txt`](../CMakeLists.txt) and every file in `include/ramanuj/` and `src/` is mapped below.
 
-| ID | Capability family | Authoritative owner | Depends on | Public integration surface | Required editor/developer workflow | Current baseline / documented gaps | Initial maturity |
-|---|---|---|---|---|---|---|---|
-| CAP-001 | Core ABI, memory, math, handles, logging | Core/platform | Platform only | Existing `rmj_core` C11 APIs; `rmj_result`; allocator; generation handles | Project diagnostics, memory tags/budgets, API/version inspection | Strong foundation; strict builds and tests documented. Continue ABI review, platform abstraction and diagnostics hardening. | **M3** |
-| CAP-002 | Job system, event bus, runtime scheduler | Jobs/runtime | Core, platform | Existing `rmj_jobs`, `rmj_runtime`, event/fence APIs | Job graph and phase viewer; cancellation and wait diagnostics | Worker pool, DAG, fences, event bus and fixed-step scheduler documented. Need keep all newer async features on the same lifecycle contract. | **M3** |
-| CAP-003 | ECS, reflection, serialization, project state | ECS/serialize | Core, memory, jobs where needed | Existing `rmj_ecs`, `rmj_serialize`, reflection, project/scene codecs | Outliner, reflected inspector, change transactions, schema migration, save/load validation | Substantial foundation and editor use. Continue complex migration, malformed-input and structural-churn testing. | **M3** |
-| CAP-004 | Asset registry and content pipeline | Asset manager | Core, serialization, jobs, platform | Existing `rmj_assets`, stable asset IDs/handles, importer interfaces | Content browser, import settings, validation report, dependency view, reimport and cook | glTF/GLB base path exists. Multi-primitive scenes, morph weights, broader interchange, texture compression, cooking/cache and provenance remain. | **M2** |
-| CAP-005 | World model, scenes and partition streaming | World service | Core, ECS, jobs, assets, serialization | Existing `rmj_world` sector/domain API; target scene/world APIs | World/sector editor, streaming preview, pin/eviction inspection, persistent-delta inspector | Async independent sector domains exist. Terrain payloads, persistent sector deltas and in-flight budget reservation are recorded gaps. | **M2** |
-| CAP-006 | Physics and mechanics | Physics service | Core, math, memory; optional world/asset adapters | Existing `rmj_physics` C API and physics handles/events | Body/shape/joint editor, collision view, solver counters, query and stress tools | Rigid bodies, CCD, joints, vehicles, character controller, ragdoll and destruction events documented. Coupled solve/warm-start and wider scale hardening remain. | **M2** |
-| CAP-007 | Destruction and damage | Physics reports events; gameplay owns meaning | Physics, gameplay, world, assets, VFX, audio, AI/navigation | Existing destruction event stream; proposed damage/fracture asset contracts | Fracture authoring, damage thresholds, preview, debris budget and persistent-damage controls | Breakable joints and fracture events exist; runtime mesh fracture/debris lifecycle is explicitly delegated to consumers. Build the full cross-system destruction workflow. | **M2** |
-| CAP-008 | Animation and motion | Animation service | Core, assets; bridge adapters to physics/ECS/gameplay | Existing `rmj_animation`, animation graph, event and ragdoll bridge APIs | Skeleton viewer, animation graph, state machine, blend-space, IK, retarget and pose debugger | Extensive C11 animation stack and exit demo documented. Motion matching, importer completeness, richer authoring and production character integration remain. | **M3** |
-| CAP-009 | AI, navigation and crowds | AI services / gameplay | Core, jobs, world/nav data, animation bridge; physics query adapter | Existing `rmj_ai`, `rmj_ai_runtime`; future ECS/physics adapters | Behaviour/decision graph, navmesh tools, perception and blackboard debugger, crowd visualiser | Navigation, perception, BT, utility, crowd LOD and runtime bridge exist. Geometry/heightfield baking, dynamic tile rebuild and ECS adapter remain. | **M2** |
-| CAP-010 | VFX and particle simulation | VFX service; renderer owns GPU resources | Core, jobs, assets; renderer backend adapter | Existing `rmj_vfx` and Vulkan compute backend; render packets and events | Emitter/effect graph, parameter curves, live preview, GPU timing, collision and budget debugger | GPU compute, alive compaction and indirect command generation exist. Graphics-pass integration, async render-graph dispatch, depth/SDF collisions and graph UI remain. | **M2** |
-| CAP-011 | Audio and acoustics | Audio service | Core, assets, jobs, platform audio backend; physics query adapter | Existing `rmj_audio` C API, output callback and DSP graph concepts | Mixer/bus graph, sound cue editor, spatial preview, acoustic zones, voice and underrun profiler | WAV decode, DSP, reverb zones and spatialisation documented. Live Linux sink, OGG/FLAC, HRTF and physics occlusion remain. | **M2** |
-| CAP-012 | Rendering backend and render graph | Renderer | Core, jobs, assets, immutable render snapshots; platform Vulkan | Existing `rmj_render`, render graph, snapshot and Vulkan backend interfaces | Render graph view, GPU capture, resource/VRAM inspector, pipeline diagnostics | PBR, CSM, allocation and deferred retirement are documented. Swapchain, per-frame attachments, async transfer hardening and modern rendering programme remain. | **M2** |
-| CAP-013 | GPU-driven geometry and virtualized rendering | Renderer + asset cooker | Renderer, assets, jobs, world streaming, GPU memory manager | Proposed meshlet/cluster/page interfaces, indirect draw and visibility data | Geometry/LOD inspector, page residency and visibility visualisers, mesh cook settings | T3.3 remains pending. No claim of Nanite-equivalent production implementation yet. | **M0–M1** |
-| CAP-014 | Lighting, GI, atmosphere, volumetrics and water rendering | Renderer; simulation owners for water/atmosphere state | Renderer, world, assets, physics/fluid services where applicable | Proposed render features/material contracts and environment parameter data | Lighting/environment editor, volumetric preview, quality-tier and GPU cost display | Basic PBR + CSM baseline. Scalable GI, optional RT, atmosphere, volumetrics and water are future programmes. | **M0–M1** |
-| CAP-015 | Digital humans and creature deformation | Human/animation services; renderer owns GPU execution | Assets, animation, physics, VFX, renderer, Sequencer | Existing `rmj_human`, morph/FACS/retarget/secondary-sim contracts; target GPU deformation interface | Character import/validation, facial rig editor, groom editor, skin/eye material preview, cloth/hair debug | CPU algorithms, material parameter validation and shader prototypes exist. GPU skin/morph, strand rendering, eye path, MetaHuman DNA/USD import and authoring UI remain. | **M2** |
-| CAP-016 | Sequencer and cinematics | Sequencer service; editor owns authoring transactions | Animation, human, audio, VFX, camera/render, ECS/world | Existing `rmj_sequencer`, `rmj_seq_binder`, `.rseq`, Qt timeline panel | Timeline, curve editor, shot/camera preview, track inspector, undo/redo and render queue | Runtime, binder and timeline exist. Callback wiring, curve editor, viewport preview, Undo/Redo and rendered cutscene demo remain. | **M2** |
-| CAP-017 | Gameplay framework and scripting | Gameplay runtime/module host | Core, ECS, reflection, serialization, assets, jobs/events, physics/AI/animation | Existing `rmj_module` C ABI and service vtables; proposed gameplay command/component APIs | Component/prefab authoring, visual logic, debugger, hot-reload and state migration | Module ABI v2 and reload foundation exist. File watcher, ECS pool migration and cascading reload remain. Full gameplay framework/visual scripting is a future programme. | **M2** |
-| CAP-018 | Runtime UI, HUD and input workflows | UI/input services | Platform, renderer, assets, reflection, localisation | Proposed `rmj_ui`/input service contracts; names are not yet committed APIs | Widget/layout editor, input mapping, navigation/focus preview, accessibility checks | Qt editor UI exists; a complete runtime UI/HUD and UI authoring system is not yet documented as complete. | **M0–M1** |
-| CAP-019 | Developer Studio and domain editors | Editor/tooling layer | Public C APIs, reflection, assets, serialization, render/preview services | Existing Qt6 shell and public `rmj_editor` tooling API | Scene, asset, material, VFX, animation, AI, audio, physics, terrain, UI and graph studios | Shell, Outliner, Content Browser, Inspector and viewport exist. Transform gizmos and most domain-specific studios remain. | **M2** |
-| CAP-020 | Profiling, debugging and validation | Core diagnostics plus per-domain tools | All runtime services | Existing logger, allocator/job/render/AI telemetry; proposed common diagnostics schema | Unified CPU/GPU timeline, memory and streaming views, physics/AI/VFX/audio inspectors | Useful subsystem counters and benchmarks exist. Need a unified capture, timeline, budget and diagnostics experience. | **M2** |
-| CAP-021 | Networking and multiplayer | Networking service (future) | Core, runtime commands, world, ECS, serialization, physics policy, platform sockets | Proposed versioned transport/replication interfaces; no public API committed | Replication inspector, network simulator, replay and packet profiler | No completed networking programme identified in current plan. Design identity/commands now; implement as a separate staged programme. | **M0** |
-| CAP-022 | XR and immersive presentation | Optional platform/render/input modules | Platform, renderer, input, assets, runtime | Proposed backend adapters; no public API committed | XR preview, tracking/input inspector, performance and comfort diagnostics | Future optional programme; must not become a dependency of desktop runtime. | **M0** |
-| CAP-023 | Virtual production and multi-display | Cinematic/render/platform tooling | Sequencer, renderer, camera/input, time synchronisation, platform/display | Proposed timecode, camera tracking, lens and display-cluster adapters | Camera calibration, tracked-camera preview, LED/display configuration and sync monitor | Sequencer foundation exists; production tracking, lens calibration, timecode/genlock and multi-display are future programmes. | **M0–M1** |
-| CAP-024 | Procedural world, terrain and environment simulation | World/terrain services | World partition, assets, jobs, physics, VFX, renderer, audio/AI adapters | Proposed procedural graph, terrain source and environment-state APIs | Terrain sculpting, erosion, biome/foliage placement, road/river tools, weather preview | World partition exists; terrain payload integration is an open issue. Broad PCG and environmental simulation remain. | **M0–M1** |
-| CAP-025 | Fluids, soft bodies and advanced environmental mechanics | Specialist simulation services | Core, jobs, physics contracts, world, renderer/VFX adapters | Proposed separate fluid/deformable solver APIs | Fluid-volume authoring, solver settings, collision visualisation, performance budgets | Secondary PBD cloth/hair prototype exists; broad production fluid and soft-body systems are not yet established. | **M0–M1** |
-| CAP-026 | Build, cook, package and deployment | Build/content tooling | Assets, serialization, platform, runtime, module registry | Project/build manifests, cooked asset schema, deployment descriptors | Build profiles, cook queue, package report, dependency and licence audit | CMake/CTest and library install foundation exist. Full game asset cooking, packaging, patching and deployment workflow needs its own programme. | **M1–M2** |
-| CAP-027 | Localisation, accessibility and production compliance | UI/content/tooling | UI, assets, audio, input, platform, build tools | Metadata and validation interfaces; no dedicated service committed | Localisation table editor, subtitle/caption preview, accessibility audit and asset provenance report | Not identified as a complete subsystem in current tracker; plan as production toolchain capability. | **M0** |
-| CAP-028 | Replay, capture and offline simulation | Runtime/capture services | Runtime scheduler, serialization, jobs, input/commands, renderer/audio optionally | Command/event recording, world snapshots, capture manifests | Timeline capture, deterministic replay, render queue, simulation batch runner | Fixed-step runtime and Sequencer foundations exist; unified replay/capture and reproducibility workflow remains future work. | **M0–M1** |
+| ID | Capability Family | CMake Targets & Key Paths | Linked Issues | Current Verified Reality (`940cf65`) | Remaining Gaps to Next Maturity | Maturity |
+|---|---|---|---|---|---|---|
+| **CAP-001** | Core ABI, memory, math, handles, logging | `ramanuj::core` (`include/ramanuj/core/*.h`, `src/core/*.c`, `src/platform/linux/platform_linux.c`) | — | Strict C11, tracked `rmj_allocator` classes/tags/leaks, arenas, pools, generation handles, full math/quats/dual-quats/QEM, OS isolated in `platform_linux.c`. Tests: `core.unit`, `math.unit`. | Cross-platform backends beyond Linux; crash handler/minidumps; SIMD math fast paths; ABI compatibility test suite. | **M3** |
+| **CAP-002** | Job system, event bus, runtime scheduler | `ramanuj::jobs`, `ramanuj::runtime`, `rmj_headless_server` (`include/ramanuj/{jobs,runtime}/*.h`, `src/{jobs,runtime}/*.c`, `tools/rmj_headless_server.c`) | `ENG-007` | Worker pool, DAG dependencies, fences, cancellation, phase event bus, fixed-step accumulator w/ alpha & headless mode. Tests: `jobs.unit`, `runtime.unit`. | Deep cycle/fence-lifetime/shutdown stress tests (`ENG-007`); work-stealing deque; unified frame profiler timeline. | **M3** |
+| **CAP-003** | ECS, reflection, serialization, project state | `ramanuj::ecs`, `ramanuj::serialize` (`include/ramanuj/{ecs,serialize}/*.h`, `src/{ecs,serialize}/*.c`) | `ENG-008`, `ENG-009` | Sparse-set ECS, deferred commands, depth-ordered transforms, Reflection v2 (O(1) hash, CDO delta, diff/patch, migration), CRC-32 `RMJR`/`.rmjproj`. Tests: `ecs.unit`, `reflect.unit`, `serialize_assets.unit`. | Structural-churn & shear policy tests (`ENG-008`); multi-hop migration & truncated-file fuzz tests (`ENG-009`); prefabs/sub-scenes & parallel ECS queries. | **M3** |
+| **CAP-004** | Asset registry and content pipeline | `ramanuj::assets` (`include/ramanuj/assets/{assets,gltf_import}.h`, `src/assets/{assets,gltf_import}.c`) | `ENG-010` | Stable 64-bit IDs, refcount unload guard, `.rmjmesh` v3 (morph targets, auto-migrates v1/v2), `.rmjtex` v1 (RGBA8 + libpng), glTF 2.0 `.glb` skins/anims/`CUBICSPLINE`/ancestor-bake/**morph targets & `weights` channels**. Tests: `serialize_assets.unit`, `animation_exit_demo.unit`, `digital_human_integration.unit`. | Multi-primitive glTF scenes (`ENG-010`), KTX2/BC/ASTC texture compression, meshlet/LOD cooking (`T3.3-B/C`), incremental DDC cache, asset provenance, FBX/full USD. | **M2** *(near M3)* |
+| **CAP-005** | World model, scenes & partition streaming | `ramanuj::world` (`include/ramanuj/world/world_partition.h`, `src/world/world_partition.c`) | `ENG-004`, `ENG-005`, `ENG-006` | Bijective 64-bit sector IDs, independent `CPU`/`PHYSICS`/`AI`/`GPU` state machines, async job loader w/ cancel & pins, multi-anchor look-ahead & budget eviction. Test: `world.unit`. | Terrain/heightfield sector payloads (`ENG-004`), persistent sector-delta disk serialization (`ENG-005`), in-flight byte reservation (`ENG-006`), floating-origin rebasing. | **M2** |
+| **CAP-006** | Physics and mechanics | `ramanuj::physics` (`include/ramanuj/physics/physics.h`, `src/physics/{bvh,narrowphase,physics}.c`) | `ENG-001`, `ENG-002`, `ENG-003` | Opaque ABI, BVH, primitive/convex/trimesh/heightfield/compound narrowphase, CCD, sleeping, vehicles (8-wheel), character controller, `HINGE`/`CONE_TWIST`/`FIXED` joints w/ motors/limits, ECS sync. Test: `physics.unit`. | Coupled 3×3 block joint solver & warm starting (`ENG-001`), 180° cone-twist & 1k–10k body bench (`ENG-002`), OOM/overflow fault injection (`ENG-003`), optional Jolt C ABI evaluation. | **M2** |
+| **CAP-007** | Destruction and damage | `ramanuj::physics` event stream (`RMJ_PHYS_DESTRUCT_*`) | `ENG-003` | Breakable joints (`break_force`/`break_torque`) and summed-manifold body fracture impulses emit bounded events. Verified in `physics.unit`. | Damage/structural-health layer, pre-fractured/runtime mesh fracturing, budgeted debris rigid-body lifecycle, VFX/audio/NavMesh/persistent-delta wiring. | **M2** |
+| **CAP-008** | Animation and motion | `ramanuj::animation`, `ramanuj::anim_physics` (`include/ramanuj/{animation,anim_physics}/*.h`, `src/{animation,anim_physics}/*.c`) | — | Pure C11 skeleton/pose/clip/instance/SM/1D-2D blend-space/layers/IK (2-bone, look-at, FABRIK)/root-motion/events/graph + decoupled ragdoll PD bridge + live `.glb` exit demo & `rmj_anim_bench`. Tests: 9 `animation*.unit` suites. | Motion matching/pose databases, animation track compression, FABRIK joint cones, O(1) SM param lookup, visual graph editor. | **M3** |
+| **CAP-009** | AI, navigation and crowds | `ramanuj::ai`, `ramanuj::ai_runtime` (`include/ramanuj/{ai,ai_runtime}/*.h`, `src/{ai,ai_runtime}/*.c`, `tools/rmj_ai_bench.c`) | `ENG-018`, `ENG-019` *(fixed: `ENG-015`, `ENG-016`, `ENG-017`)* | Indexed A* heap, hashed adjacency, XZ grid + link CSR, funnel paths, obstacles, off-mesh links; BB/perception/memory/iterative ref-counted BT/utility; deterministic parallel Jacobi crowd w/ 4 LOD tiers; autonomous NPC bridge `rmj_ai_runtime`. Tests: `ai.unit`, `ai_runtime.unit`. | Triangle-soup/heightfield NavMesh baking & live tile rebuild (`ENG-018`), ECS adapter, reactive BT decorators, LP-solved ORCA (`ENG-019`), debug overlay UI. | **M3** *(core runtime)* |
+| **CAP-010** | VFX and particle simulation | `ramanuj::vfx`, `src/render/vulkan/vk_vfx.c` (`include/ramanuj/vfx/vfx.h`, `include/ramanuj/render/vk_vfx.h`, `shaders/vfx_sim.comp`) | `ENG-020` | Pure C11 emitters/shapes/forces/3-octave curl/sub-emitters/CPU packet builders; GPU compute SSBO w/ atomic alive-index compaction & `VkDrawIndirectCommand` (`65k` particles `0.552 ms/step` RX 550). Tests: `vfx.unit`, `vfx_gpu.unit`, `cutscene_render.unit`. | **GPU graphics pass executing `vkCmdDrawIndirect` inside main render graph (`T3.3-A`, `ENG-020`)**, remove synchronous `vkWaitForFences` per step, depth/SDF collisions, emitter graph UI. | **M2** |
+| **CAP-011** | Audio and acoustics | `ramanuj::audio` (`include/ramanuj/audio/audio.h`, `src/audio/audio.c`) | `ENG-022` | Pure C11 WAV (`8/16/24/32` PCM + float32), cubic Hermite resampling, 16-bus hierarchy, RBJ biquad EQ, Freeverb stereo reverb + zones, master limiter, ITD Haas, cones, occlusion LPF, Doppler, cues, lock-free SPSC command ring. Test: `audio.unit`. | Live PipeWire/ALSA device sink thread, OGG/FLAC streaming decoders, HRTF binaural IR convolution, physics raycast occlusion bridge (`ENG-022`). | **M2** |
+| **CAP-012** | Rendering backend and render graph | `ramanuj::render` (`include/ramanuj/render/{snapshot,render_graph,vulkan_backend}.h`, `src/render/{snapshot,render_graph}.c`, `src/render/vulkan/vk_{alloc,backend,pipeline,human}.c`, `shaders/{pbr,shadow}.*`) | `ENG-011`, `ENG-012` | Immutable snapshots, declarative Kahn/liveness render graph compiler, Vulkan 1.4/1.3 probe (timeline, dyn_render, tessellation), multi-frame uniform ring, deferred retirement, offscreen PBR + 4-cascade CSM + ACES, `spirv-val`-clean shaders, SyncVal clean. Tests: `render.unit`, `cutscene_render.unit`, `digital_human_integration.unit`. | **`VkSwapchainKHR` present, per-frame attachments, async queues, `synchronization2`/`dynamicRendering`, render-graph live execution, TLSF allocator + explicit staging→VBO/IBO barriers (`T3.3-A`, `ENG-011`, `ENG-012`).** | **M2** |
+| **CAP-013** | GPU-driven geometry & virtualized rendering | Planned inside `ramanuj::render` + `ramanuj::assets` | — | **Not implemented yet.** Spec ready in [`T3_3_RENDERING_SPEC.md`](T3_3_RENDERING_SPEC.md) (`T3.3-B`, `T3.3-C`). | Meshlet builder/format, compute cull + `vkCmdDrawIndexedIndirectCount` (w/ optional `VK_EXT_mesh_shader`), Hi-Z occlusion, cluster DAG, `.rmjvg` streaming, visibility buffer. | **M0 → M1** |
+| **CAP-014** | Lighting, GI, atmosphere, volumetrics & water | Planned inside `ramanuj::render` | — | Only 1 directional sun + 4-cascade CSM + ACES baseline in `pbr.frag`. Spec ready in [`T3_3_RENDERING_SPEC.md`](T3_3_RENDERING_SPEC.md) (`T3.3-D`, `T3.3-E`). | Clustered forward+ point/spot lights, VSM/PCSS, probe/DDGI + SDF/screen-space GI, optional RT, Rayleigh/Mie sky, froxel fog, clouds, water rendering. | **M0 → M1** |
+| **CAP-015** | Character tech & digital humans *(generalises `rmj_human`)* | `ramanuj::human`, `src/render/vulkan/vk_human.c`, `editor/FacialRigPanel.*` (`include/ramanuj/human/{digital_human,human_import}.h`, `include/ramanuj/render/vk_human.h`, 7 new shaders) | `ENG-024` *(hardening fixed; `.usdc`/DNA gen!=2 deferred)* | **Bumped `M2 → M3` (`940cf65`)**: sparse/dense morphs, FACS+correctives (`isfinite`), identity-checked `>64`-bone retargeting, bounded PBD pin/unpin cloth/hair, `#usda 1.0` + DNA v2 header + DNA JSON, GPU vertex-CSR morph compute (`<1e-4` CPU parity), SSBO skinning, skin SSS, eye refraction, tessellated Marschner hair (`hair_tess=1`), `FacialRigPanel`, full 9/9 gate (`digital_human_integration.unit`, 6/6 presets, SyncVal clean). | Hero multi-10k-tri DCC character sample; binary `.usdc` Crate & DNA gen `!= 2` (or full RigLogic adapter); distinct-mesh constraint removal in `vk_human.c`; dual-quat skinning, muscle/tissue, general creature/fur/deformable API naming as needed. | **M3** |
+| **CAP-016** | Sequencer and cinematics | `ramanuj::sequencer`, `ramanuj::seq_binder`, `ramanuj::seq_runtime`, `editor/SequencerPanel.*` | `ENG-023` *(fixed)* | **Bumped `M2 → M3` (`940cf65`)**: 8 track types, `BEZIER`/`CUBIC`/`LINEAR`/`STEP`, overflow counters & `RMJ_ERR_CAPACITY`, `RSEQ` v2, growable authoring, `Bind Sel`, `rmj_seq_runtime` wiring anim/FACS/audio/VFX, 64-snapshot Undo/Redo, `CurveEditorWidget`, `Preview Cam` + `[SEQ CAM]`, `QElapsedTimer`, `cutscene_render.unit` (6/6 presets, SyncVal clean). | Nested sub-sequences/shots, offline movie/render queue, take management, packaged-project cutscene sample. | **M3** |
+| **CAP-017** | Gameplay framework & module hot-reload | `ramanuj::module` (`include/ramanuj/module/module_hotreload.h`, `src/module/module_hotreload.c`) | `ENG-021` | ABI v2 `.so` shadow staging, FNV-1a poll, deps + reverse teardown, tracked systems/reflection/events/service vtables, ECS snapshot/restore, rollback. Test: `module_hotreload.unit`. | OS `inotify` watcher, cross-size ECS pool reallocation migration, cascading dependent auto-reload (`ENG-021`); full gameplay framework / visual scripting. | **M2** |
+| **CAP-018** | Runtime UI, HUD and input workflows | Not yet created | — | Only editor Qt6 UI exists; no runtime UI/HUD or enhanced-input mapping service exists. | Contract `rmj_input` + `rmj_ui` (layout, text shaping, localisation, accessibility, widget editor). | **M0** |
+| **CAP-019** | Developer Studio and domain editors | `ramanuj::editor`, `rmj_editor_app` (`include/ramanuj/editor/editor.h`, `src/editor/editor.c`, `editor/*.{hpp,cpp}`) | `ENG-013` | Public C11 authoring API, Undo/Redo `.rmjscene`, `.rmjproj`/`.rmjcat`, live `.glb` import, PIE rollback, Outliner, Content Browser, Reflection Inspector, Log, Vulkan/SW Viewport + `SequencerPanel` + `FacialRigPanel`. Tests: `editor.exit_proof`, `--smoke-test`. | W/E/R gizmos, ECS directional lighting, JPEG/KTX2 (`ENG-013`), Material/VFX/Anim/AI/Audio/Physics/Terrain studios. | **M2** |
+| **CAP-020** | Profiling, debugging and validation | `ramanuj::core` telemetry + `tools/rmj_{ai,anim}_bench.c` + `rmj_vk_get_mem_stats` | — | Per-tag allocator leaks/high-water, job telemetry, render/VRAM stats, GPU validation/SyncVal assertions, reproducible AI & anim release benchmarks. | Unified CPU/GPU frame timeline (`vkCmdWriteTimestamp` in `T3.3-F`), memory/streaming live UI, debug draw overlays for physics/AI/anim/VFX. | **M2** |
+| **CAP-021** | Networking and multiplayer | Not yet created | — | Dedicated headless binary exists (`rmj_headless_server`), but no transport/replication/prediction stack exists. | Versioned transport, replication schemas, relevancy, prediction/reconciliation, replay. | **M0** |
+| **CAP-022** | XR and immersive presentation | Not yet created | — | Not started; isolated future optional module. | OpenXR backend adapter, multiview/stereo, tracking input. | **M0** |
+| **CAP-023** | Virtual production & multi-display | Foundations via `CAP-016` camera rig/cuts | — | `CAMERA_RIG` (FOV/focus/aperture) & `CAMERA_CUT` exist in Sequencer. | Timecode/genlock, lens calibration, live-link tracking, multi-display cluster. | **M0–M1** |
+| **CAP-024** | Procedural world, terrain & environment | Foundations via `CAP-005` (`rmj_world`) | `ENG-004` | Sector streaming exists without terrain payload contract or sculpting/PCG. | Heightfield payloads (`ENG-004`), erosion/caves/SDF, biomes, foliage, roads/rivers, weather state. | **M0–M1** |
+| **CAP-025** | Fluids, soft bodies & advanced mechanics | Prototype PBD cloth/hair inside `rmj_human` | — | `rmj_secondary_sim` handles particle distance constraints, sphere/capsule/ground collision, wind, pin/unpin. | Standalone general deformable/cloth/rope/fluid solver APIs, SPH/FLIP/grid water, buoyancy, self-collision. | **M1** |
+| **CAP-026** | Build, cook, package & deployment | `CMakeLists.txt`, `CMakePresets.json`, `.github/workflows/ci.yml` | `ENG-014` | 6 CMake presets (GCC, Clang, ASan/UBSan, TSan, Release, Headless), CTest (32/32), SPIR-V validation, `EXPORT` targets, green GitHub CI. | CI `libpng-dev` + validation layers & optional headless header gating (`ENG-014`); CLI cooker/packager, asset pruning, crash bundles, provenance/licence report. | **M2** |
+| **CAP-027** | Localisation, accessibility & compliance | Not yet created | — | Not started. | String tables, subtitles/captions, accessibility checks, third-party notice generator. | **M0** |
+| **CAP-028** | Replay, capture & offline simulation | Foundations via `rmj_runtime` fixed-step & `rmj_sequencer` | — | Deterministic fixed-step simulation, `rmj_editor_world_hash`, stateless `evaluate_at(t)` scrubbing, offscreen RGBA8 readback. | Command/input recording, deterministic replay manifest, offline cinematic render queue. | **M1** |
 
-## 3. Dependency spine
+## 3. Generalisation Alignment (Phase 3 Principle)
 
-The primary dependency sequence should remain:
+Existing implementations are **kept intact and working**; interfaces generalise incrementally when new consumers need them (no premature renames/rewrites):
 
-```text
-Platform
-  -> Core / Memory / Math / Handles / Diagnostics
-  -> Jobs / Events / Reflection / Serialization / Module Registry
-  -> ECS / Scene / Asset Manager / Runtime Scheduler
-  -> World Partition / Streaming
-  -> Simulation Services (Physics / Animation / AI / Navigation)
-  -> Media Services (Renderer / VFX / Audio / UI)
-  -> Gameplay Framework / Networking
-  -> Developer Studio / Import-Cook-Package Tools
-  -> Advanced Production Programmes (Virtual Geometry / GI / Fluids / XR / Virtual Production)
-```
+| Current Component | Broader Target Capability | Increment Strategy |
+|---|---|---|
+| `rmj_human` (`digital_human.{h,c}`) | General character & deformation tech | Keep `rmj_human` ABI; extract reusable mesh-deform / strand / deformable descriptors only when creature/prop consumers arrive. |
+| `rmj_facs_rig` | Human facial animation (one rig driver) | Support arbitrary control channels/drivers (lipsync, mocap, procedural) alongside FACS AUs. |
+| `rmj_morph_bank` + `morph_eval.comp` | General GPU/CPU mesh deformation | Already rig-agnostic (`rmj_vertex` CSR deltas); usable directly for damage dents, props, creatures. |
+| `rmj_retarget_map` | General skeletal retargeting | Already rig-agnostic with structural fingerprint validation and no bone cap. |
+| `rmj_secondary_sim` + `hair_strand.*` | Hair, fur, grass, ropes & cloth deformables | Already bone/human-agnostic particle+constraint solver; attach to non-human rigs & props as needed. |
+| `human_import.{h,c}` (`.dna`/`.usda`) | Pluggable character interchange formats | Keep as optional importer module alongside glTF 2.0 (`.glb`) and future FBX/full USD adapters. |
 
-This is a dependency guide, not a rule that every later family must wait for every earlier one. Independent modules can progress in parallel once their contracts are stable. Avoid circular build dependencies even when runtime event relationships are bidirectional.
+## 4. Audit Summary & Immediate Next Step
 
-## 4. Cross-system interface map
+- **All 21 CMake library targets + 3 tools + Qt6 shell** map cleanly to `CAP-001`–`CAP-028` with **zero circular build dependencies** and strict public-header isolation (`NO_BARE_ALLOC`, `NO_LAYER_LEAK`).
+- **M3 count:** `CAP-001`, `CAP-002`, `CAP-003`, `CAP-008`, `CAP-009`, `CAP-015`, `CAP-016` (7 capabilities verified end-to-end).
+- **Critical rendering gap confirmed directly in code:** `vk_backend.c` lacks swapchain/multi-queue/sync2/dyn-render activation, `vk_alloc.c` uses a linear free-list, `vk_pipeline.c` lacks staging→VBO/IBO barriers and per-frame attachments, `vk_vfx.c` waits synchronously and doesn't expose its indirect draw buffer, and `render_graph.c` doesn't drive Vulkan execution yet.
+- **Next concrete step:** Review and execute [`T3_3_RENDERING_SPEC.md`](T3_3_RENDERING_SPEC.md), starting with **`T3.3-A` (Production Rendering Foundation)**.
 
-| Producer | Contract | Consumer examples | Rule |
-|---|---|---|---|
-| Gameplay | Validated commands and gameplay events | Physics, AI, animation, world, UI | Gameplay requests state changes through owning services. |
-| Physics | Contact, trigger, joint-break and fracture events; query results | Gameplay, VFX, audio, AI, navigation | Physics reports mechanics; gameplay decides game meaning. |
-| Animation | Evaluated poses, root motion and animation events | Renderer, physics bridge, audio/VFX/gameplay | Pose storage lifetime and ownership must be explicit. |
-| AI | Movement/goal/interaction intent | Gameplay, navigation, animation | AI does not directly write physics or renderer internals. |
-| World | Sector readiness, world deltas and environment state | Assets, physics, AI, renderer, audio | Per-domain readiness and persistent changes are explicit. |
-| Assets | Stable IDs, metadata and CPU payload views | Renderer, animation, human, audio, VFX, editor | Asset manager owns CPU payload lifetime; renderer owns GPU copies. |
-| VFX | Effect requests, events and render packets | Renderer, gameplay, physics adapters | GPU simulation and graphics submission follow render-graph contracts. |
-| Audio | Voice/bus commands and spatial parameters | Runtime, Sequencer, gameplay, world | Audio has its own sample clock and output-device lifecycle. |
-| Sequencer | Time-evaluated property outputs and crossing events | Camera, animation, FACS, audio, VFX, gameplay | Scrubbing must be stateless where possible; events must define seek semantics. |
-| Editor | Transactional commands and asset authoring operations | Runtime tooling APIs | No direct private runtime mutation; Undo/Redo is transactional. |
-| Renderer | Render snapshots and completion/telemetry | Editor, capture, profiling | Renderer is a consumer of world state, never its authority. |
-
-## 5. Per-capability acceptance template
-
-Every new registry entry or major upgrade must be completed with this record:
+## 5. Dependency Spine & Rules
 
 ```text
-Capability ID:
-Name:
-Owner module:
-Maturity target:
-Public header / API:
-Build target:
-Dependencies:
-Forbidden dependencies:
-Authoritative state:
-Inputs / outputs:
-Threading and time domain:
-Memory / capacity budgets:
-Serialization and versioning:
-Headless behaviour:
-Hardware capability requirements:
-Fallbacks:
-Editor workflow:
-Debug visualisation:
-Unit tests:
-Integration scenario:
-Stress and failure tests:
-Performance benchmark:
-Known limitations:
-Exit evidence:
+Platform -> Core/Memory/Math/Handles -> Jobs/Events/Serialize -> ECS/Assets/Runtime
+  -> World Partition -> Simulation (Physics/Anim/AI) -> Media (Render/VFX/Audio/UI)
+  -> Gameplay/Networking -> Developer Studio/Cook/Package -> Advanced Programmes
 ```
 
-## 6. Immediate focus from this registry
-
-The registry does not change the current agreed sequence:
-
-1. Close the outstanding Sequencer integration and authoring work (CAP-016).
-2. Close the Digital Human import, GPU deformation, rendering and authoring workflow (CAP-015), including its animation/asset dependencies (CAP-004/CAP-008/CAP-012).
-3. Complete the current runtime integration spine: swapchain/render path, VFX graphics pass, audio output, world persistence/terrain links, AI adapters and editor workflows.
-4. Then execute T3.3 as the dedicated GPU-driven rendering and scalability programme (CAP-013/CAP-014).
-5. Expand the rest of the capability map in dependency order, preserving the destination rather than shrinking it.
-
-## 7. Registry maintenance rules
-
-- The master capability architecture defines the destination.
-- This registry defines ownership, dependencies, maturity and workflows.
-- `docs/WORK_TRACKER.md` remains the source of concrete milestone deliverables and verified completion.
-- `docs/ENGINEERING_ISSUES.md` remains the source of confirmed bugs, debt, hardening gaps and regression requirements.
-- Each capability must link to one or more tracker tasks and issue IDs when implementation begins.
-- Do not mark a capability M3+ without an end-to-end integration proof.
-- Do not mark a capability M4 without a usable developer workflow.
-- Do not mark a capability M5 without benchmark, stress, fallback and hardware evidence.
-- Keep the registry honest: distinguish implemented, prototype, integrated, production workflow and future scope.
+- Every `CAP-*` row stays traceable to `WORK_TRACKER.md` tasks and `ENG-*` issues.
+- Do **not** mark `M3+` without cross-module integration proof, `M4` without a real authoring/asset workflow, or `M5` without stress, budget, fallback, and representative hardware benchmarks.
