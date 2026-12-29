@@ -329,7 +329,7 @@ rmj_result rmj_vk_swapchain_render_and_present(
     pre[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     pre[0].subresourceRange.levelCount = 1U;
     pre[0].subresourceRange.layerCount = 1U;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0U, 0U, NULL, 0U, NULL, 1U, pre);
 
     VkImageBlit bl;

@@ -1080,6 +1080,34 @@ if(BUILD_TESTING)
                     ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1"
                 )
             endif()
+
+            if(SDL3_FOUND)
+                add_executable(rmj_test_sdl3_swapchain tests/test_sdl3_swapchain.c)
+                target_link_libraries(rmj_test_sdl3_swapchain PRIVATE ramanuj::platform_sdl3 rmj_internal_flags)
+                if(UNIX AND NOT APPLE)
+                    target_link_libraries(rmj_test_sdl3_swapchain PRIVATE m)
+                endif()
+                target_compile_definitions(rmj_test_sdl3_swapchain PRIVATE RMJ_SHADER_SPV_DIR="${RMJ_SPV_DIR}")
+                add_dependencies(rmj_test_sdl3_swapchain rmj_shaders)
+                add_test(NAME sdl3_swapchain.unit COMMAND rmj_test_sdl3_swapchain)
+                if(RMJ_SANITIZE_ASAN)
+                    # On Wayland, libSDL3 loads libdecor-gtk -> GTK3/fontconfig/pango globals that
+                    # trigger LSan noise; use X11 under sanitizers when DISPLAY is available.
+                    set_tests_properties(sdl3_swapchain.unit PROPERTIES
+                        ENVIRONMENT "SDL_VIDEO_DRIVER=x11;VK_LAYER_VALIDATE_SYNC=1;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"
+                    )
+                elseif(RMJ_SANITIZE_TSAN)
+                    # On Wayland, libdecor-gtk spawns uninstrumented gdbus/PulseAudio threads that
+                    # trip TSan; X11 exercises SDL3 + Vulkan swapchain cleanly with zero races.
+                    set_tests_properties(sdl3_swapchain.unit PROPERTIES
+                        ENVIRONMENT "SDL_VIDEO_DRIVER=x11;VK_LAYER_VALIDATE_SYNC=1"
+                    )
+                else()
+                    set_tests_properties(sdl3_swapchain.unit PROPERTIES
+                        ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1"
+                    )
+                endif()
+            endif()
         endif()
     endif()
 endif()
