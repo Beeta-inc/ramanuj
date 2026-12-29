@@ -21,6 +21,7 @@ public:
     ~ViewportWidget() override;
 
     void setSelectedEntity(rmj_entity_uuid uuid);
+    void setCameraOverride(bool active, rmj_vec3 pos, rmj_quat rot, float fovYRad);
     void refreshScene();
     void renderFrameNow();
 
@@ -62,6 +63,11 @@ private:
 
     rmj_editor*     m_ed = nullptr;
     rmj_entity_uuid m_selected = RMJ_ENTITY_UUID_INVALID;
+
+    bool     m_camOverride = false;
+    rmj_vec3 m_overridePos = { 0.0f, 2.0f, 6.0f };
+    rmj_quat m_overrideRot = { 0.0f, 0.0f, 0.0f, 1.0f };
+    float    m_overrideFovY = 1.04719755f;
 
     float m_yaw = 0.6f;
     float m_pitch = 0.42f;

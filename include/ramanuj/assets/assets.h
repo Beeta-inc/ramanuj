@@ -27,7 +27,7 @@ typedef struct rmj_asset_h  { rmj_handle handle; } rmj_asset_h;
 #define RMJ_ASSET_H_INVALID  ((rmj_asset_h){ RMJ_HANDLE_INVALID })
 #define RMJ_ASSET_NAME_CAP   128U
 #define RMJ_COOKED_MESH_MAGIC "RMJM"
-#define RMJ_COOKED_MESH_VERSION 2U
+#define RMJ_COOKED_MESH_VERSION 3U
 #define RMJ_COOKED_TEX_MAGIC  "RMJT"
 #define RMJ_COOKED_TEX_VERSION 1U
 
@@ -61,13 +61,23 @@ typedef struct rmj_vertex {
     rmj_f32  weights[4];
 } rmj_vertex;
 
+typedef struct rmj_morph_target_payload {
+    char      name[RMJ_ASSET_NAME_CAP];
+    rmj_vec3* delta_pos;     /* length = vertex_count (optional) */
+    rmj_vec3* delta_normal;  /* length = vertex_count (optional) */
+    rmj_vec3* delta_tangent; /* length = vertex_count (optional) */
+    rmj_u32   vertex_count;
+} rmj_morph_target_payload;
+
 typedef struct rmj_mesh_payload {
-    rmj_vertex* vertices;
-    rmj_u32 vertex_count;
-    rmj_u32* indices;
-    rmj_u32 index_count;
-    rmj_aabb bounds;
-    rmj_asset_id material_id;
+    rmj_vertex*                 vertices;
+    rmj_u32                     vertex_count;
+    rmj_u32*                    indices;
+    rmj_u32                     index_count;
+    rmj_aabb                    bounds;
+    rmj_asset_id                material_id;
+    rmj_morph_target_payload*   morph_targets;
+    rmj_u32                     morph_target_count;
 } rmj_mesh_payload;
 
 typedef struct rmj_texture_payload {

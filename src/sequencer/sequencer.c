@@ -6,8 +6,9 @@
 #include <stdint.h>
 #include <string.h>
 
-#define RMJ_SEQ_MAGIC   "RSEQ"
-#define RMJ_SEQ_VERSION 1U
+#define RMJ_SEQ_MAGIC      "RSEQ"
+#define RMJ_SEQ_VERSION_V1 1U
+#define RMJ_SEQ_VERSION_V2 2U
 
 typedef struct seq_track_rt {
     rmj_seq_track_type type;
@@ -46,6 +47,22 @@ static rmj_f32 catmull_rom(rmj_f32 p0, rmj_f32 p1, rmj_f32 p2, rmj_f32 p3, rmj_f
                    (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
 }
 
+static rmj_f32 hermite_bezier(rmj_f32 p0, rmj_f32 m0_slope, rmj_f32 p1, rmj_f32 m1_slope,
+                              rmj_f32 dt, rmj_f32 u) {
+    rmj_f32 u2 = u * u, u3 = u2 * u;
+    rmj_f32 h00 = 2.0f * u3 - 3.0f * u2 + 1.0f;
+    rmj_f32 h10 = u3 - 2.0f * u2 + u;
+    rmj_f32 h01 = -2.0f * u3 + 3.0f * u2;
+    rmj_f32 h11 = u3 - u2;
+    return h00 * p0 + h10 * (m0_slope * dt) + h01 * p1 + h11 * (m1_slope * dt);
+}
+
+static rmj_f32 bezier_ease_param(rmj_f32 out_tan, rmj_f32 in_tan, rmj_f32 u) {
+    /* Smooth normalized progress curve for vector/camera channels driven by scalar tangent handles. */
+    rmj_f32 s = hermite_bezier(0.0f, 1.0f + out_tan, 1.0f, 1.0f + in_tan, 1.0f, u);
+    return isfinite(s) ? s : u;
+}
+
 static rmj_vec3 catmull_rom_v3(rmj_vec3 p0, rmj_vec3 p1, rmj_vec3 p2, rmj_vec3 p3, rmj_f32 t) {
     return rmj_v3(catmull_rom(p0.x, p1.x, p2.x, p3.x, t),
                   catmull_rom(p0.y, p1.y, p2.y, p3.y, t),
@@ -81,7 +98,8 @@ static void seq_asset_release(rmj_seq_asset* asset) {
 
 static bool validate_key(const rmj_seq_key* k, rmj_seq_track_type type, rmj_f32 duration) {
     if (!isfinite(k->time) || k->time < 0.0f || k->time > duration ||
-        (rmj_u32)k->interp > RMJ_SEQ_INTERP_CUBIC) {
+        (rmj_u32)k->interp > RMJ_SEQ_INTERP_BEZIER ||
+        !isfinite(k->in_tangent) || !isfinite(k->out_tangent)) {
         return false;
     }
     switch (type) {
@@ -115,7 +133,7 @@ static bool validate_key(const rmj_seq_key* k, rmj_seq_track_type type, rmj_f32 
 rmj_result rmj_seq_asset_create(const rmj_seq_asset_desc* desc, rmj_seq_asset** out_asset) {
     if (!desc || !out_asset || desc->struct_size < sizeof(rmj_seq_asset_desc) ||
         !isfinite(desc->duration) || desc->duration <= 0.0f ||
-        (desc->track_count > 0U && !desc->tracks) || desc->track_count > 4096U) {
+        (desc->track_count > 0U && !desc->tracks) || desc->track_count > RMJ_SEQ_MAX_TRACKS_LIMIT) {
         return RMJ_ERR_INVALID_ARG;
     }
     *out_asset = NULL;
@@ -123,7 +141,7 @@ rmj_result rmj_seq_asset_create(const rmj_seq_asset_desc* desc, rmj_seq_asset** 
     for (rmj_u32 ti = 0U; ti < desc->track_count; ++ti) {
         const rmj_seq_track_desc* t = &desc->tracks[ti];
         if ((rmj_u32)t->type > RMJ_SEQ_TRACK_EVENT ||
-            (t->key_count > 0U && !t->keys) || t->key_count > 65536U) {
+            (t->key_count > 0U && !t->keys) || t->key_count > RMJ_SEQ_MAX_KEYS_PER_TRACK) {
             return RMJ_ERR_INVALID_ARG;
         }
         for (rmj_u32 ki = 0U; ki < t->key_count; ++ki) {
@@ -180,10 +198,38 @@ void rmj_seq_asset_destroy(rmj_seq_asset* asset) { seq_asset_release(asset); }
 rmj_f32 rmj_seq_asset_duration(const rmj_seq_asset* asset) { return asset ? asset->duration : 0.0f; }
 rmj_u32 rmj_seq_asset_track_count(const rmj_seq_asset* asset) { return asset ? asset->track_count : 0U; }
 
-static rmj_u32 find_key_span(const seq_track_rt* tr, rmj_f32 t, rmj_u32* out_i1, rmj_f32* out_alpha) {
+rmj_result rmj_seq_asset_get_track_info(const rmj_seq_asset* asset, rmj_u32 track_idx,
+                                        rmj_seq_track_type* out_type, rmj_u64* out_target_id,
+                                        rmj_u32* out_channel_id, char out_name[RMJ_SEQ_NAME_CAP],
+                                        rmj_u32* out_key_count) {
+    if (!asset || track_idx >= asset->track_count) return RMJ_ERR_INVALID_ARG;
+    const seq_track_rt* t = &asset->tracks[track_idx];
+    if (out_type) *out_type = t->type;
+    if (out_target_id) *out_target_id = t->target_id;
+    if (out_channel_id) *out_channel_id = t->channel_id;
+    if (out_name) memcpy(out_name, t->name, RMJ_SEQ_NAME_CAP);
+    if (out_key_count) *out_key_count = t->key_count;
+    return RMJ_OK;
+}
+
+rmj_result rmj_seq_asset_get_key(const rmj_seq_asset* asset, rmj_u32 track_idx,
+                                 rmj_u32 key_idx, rmj_seq_key* out_key) {
+    if (!asset || !out_key || track_idx >= asset->track_count) return RMJ_ERR_INVALID_ARG;
+    const seq_track_rt* t = &asset->tracks[track_idx];
+    if (key_idx >= t->key_count) return RMJ_ERR_INVALID_ARG;
+    *out_key = t->keys[key_idx];
+    return RMJ_OK;
+}
+
+static rmj_u32 find_key_span(const seq_track_rt* tr, rmj_f32 t, rmj_u32* out_i1,
+                             rmj_f32* out_alpha, rmj_f32* out_dt) {
     rmj_u32 n = tr->key_count;
-    if (n == 1U || t <= tr->keys[0].time) { *out_i1 = 0U; *out_alpha = 0.0f; return 0U; }
-    if (t >= tr->keys[n - 1U].time) { *out_i1 = n - 1U; *out_alpha = 0.0f; return n - 1U; }
+    if (n == 1U || t <= tr->keys[0].time) {
+        *out_i1 = 0U; *out_alpha = 0.0f; *out_dt = 0.0f; return 0U;
+    }
+    if (t >= tr->keys[n - 1U].time) {
+        *out_i1 = n - 1U; *out_alpha = 0.0f; *out_dt = 0.0f; return n - 1U;
+    }
     rmj_u32 lo = 0U, hi = n - 1U;
     while (lo + 1U < hi) {
         rmj_u32 mid = lo + (hi - lo) / 2U;
@@ -191,6 +237,7 @@ static rmj_u32 find_key_span(const seq_track_rt* tr, rmj_f32 t, rmj_u32* out_i1,
     }
     rmj_f32 dt = tr->keys[hi].time - tr->keys[lo].time;
     *out_i1 = hi;
+    *out_dt = dt;
     *out_alpha = (dt > 1e-6f) ? ((t - tr->keys[lo].time) / dt) : 0.0f;
     return lo;
 }
@@ -203,15 +250,18 @@ rmj_result rmj_seq_evaluate_at(const rmj_seq_asset* asset, rmj_f32 time_sec, rmj
     out->has_camera = false;
     out->active_camera_id = 0ULL;
     out->transform_count = 0U;
+    out->transforms_dropped = 0U;
     out->anim_count = 0U;
+    out->anims_dropped = 0U;
     out->facial_count = 0U;
+    out->facials_dropped = 0U;
 
     for (rmj_u32 ti = 0U; ti < asset->track_count; ++ti) {
         const seq_track_rt* tr = &asset->tracks[ti];
         if (tr->key_count == 0U) continue;
         rmj_u32 i1 = 0U;
-        rmj_f32 u = 0.0f;
-        rmj_u32 i0 = find_key_span(tr, time_sec, &i1, &u);
+        rmj_f32 u = 0.0f, dt_span = 0.0f;
+        rmj_u32 i0 = find_key_span(tr, time_sec, &i1, &u, &dt_span);
         rmj_u32 ip = (i0 > 0U) ? (i0 - 1U) : i0;
         rmj_u32 in = (i1 + 1U < tr->key_count) ? (i1 + 1U) : i1;
         const rmj_seq_key* k0 = &tr->keys[i0];
@@ -230,14 +280,25 @@ rmj_result rmj_seq_evaluate_at(const rmj_seq_asset* asset, rmj_f32 time_sec, rmj
                                                     k1->data.camera.focus_dist, tr->keys[in].data.camera.focus_dist, u);
                         cs.aperture = catmull_rom(tr->keys[ip].data.camera.aperture, k0->data.camera.aperture,
                                                   k1->data.camera.aperture, tr->keys[in].data.camera.aperture, u);
+                        cs.rot = slerp_shortest(rmj_quat_norm(k0->data.camera.rot),
+                                                rmj_quat_norm(k1->data.camera.rot), u);
+                    } else if (k0->interp == RMJ_SEQ_INTERP_BEZIER) {
+                        rmj_f32 eu = bezier_ease_param(k0->out_tangent, k1->in_tangent, u);
+                        rmj_f32 clamped_u = (eu < 0.0f) ? 0.0f : ((eu > 1.0f) ? 1.0f : eu);
+                        cs.pos = rmj_v3_lerp(k0->data.camera.pos, k1->data.camera.pos, eu);
+                        cs.fov_y_rad = rmj_lerpf(k0->data.camera.fov_y_rad, k1->data.camera.fov_y_rad, eu);
+                        cs.focus_dist = rmj_lerpf(k0->data.camera.focus_dist, k1->data.camera.focus_dist, eu);
+                        cs.aperture = rmj_lerpf(k0->data.camera.aperture, k1->data.camera.aperture, eu);
+                        cs.rot = slerp_shortest(rmj_quat_norm(k0->data.camera.rot),
+                                                rmj_quat_norm(k1->data.camera.rot), clamped_u);
                     } else {
                         cs.pos = rmj_v3_lerp(k0->data.camera.pos, k1->data.camera.pos, u);
                         cs.fov_y_rad = rmj_lerpf(k0->data.camera.fov_y_rad, k1->data.camera.fov_y_rad, u);
                         cs.focus_dist = rmj_lerpf(k0->data.camera.focus_dist, k1->data.camera.focus_dist, u);
                         cs.aperture = rmj_lerpf(k0->data.camera.aperture, k1->data.camera.aperture, u);
+                        cs.rot = slerp_shortest(rmj_quat_norm(k0->data.camera.rot),
+                                                rmj_quat_norm(k1->data.camera.rot), u);
                     }
-                    cs.rot = slerp_shortest(rmj_quat_norm(k0->data.camera.rot),
-                                            rmj_quat_norm(k1->data.camera.rot), u);
                 } else {
                     cs.rot = rmj_quat_norm(cs.rot);
                 }
@@ -249,51 +310,77 @@ rmj_result rmj_seq_evaluate_at(const rmj_seq_asset* asset, rmj_f32 time_sec, rmj
                 out->active_camera_id = k0->data.camera_cut_id;
                 break;
             case RMJ_SEQ_TRACK_TRANSFORM: {
-                if (out->transforms && out->transform_count < out->transform_cap) {
-                    rmj_transform tf = k0->data.transform;
-                    if (i0 != i1 && k0->interp != RMJ_SEQ_INTERP_STEP) {
-                        if (k0->interp == RMJ_SEQ_INTERP_CUBIC) {
-                            tf.pos = catmull_rom_v3(tr->keys[ip].data.transform.pos, k0->data.transform.pos,
-                                                    k1->data.transform.pos, tr->keys[in].data.transform.pos, u);
-                            tf.scale = catmull_rom_v3(tr->keys[ip].data.transform.scale, k0->data.transform.scale,
-                                                      k1->data.transform.scale, tr->keys[in].data.transform.scale, u);
-                        } else {
-                            tf.pos = rmj_v3_lerp(k0->data.transform.pos, k1->data.transform.pos, u);
-                            tf.scale = rmj_v3_lerp(k0->data.transform.scale, k1->data.transform.scale, u);
-                        }
+                if (!out->transforms || out->transform_count >= out->transform_cap) {
+                    if (out->transforms) out->transforms_dropped++;
+                    break;
+                }
+                rmj_transform tf = k0->data.transform;
+                if (i0 != i1 && k0->interp != RMJ_SEQ_INTERP_STEP) {
+                    if (k0->interp == RMJ_SEQ_INTERP_CUBIC) {
+                        tf.pos = catmull_rom_v3(tr->keys[ip].data.transform.pos, k0->data.transform.pos,
+                                                k1->data.transform.pos, tr->keys[in].data.transform.pos, u);
+                        tf.scale = catmull_rom_v3(tr->keys[ip].data.transform.scale, k0->data.transform.scale,
+                                                  k1->data.transform.scale, tr->keys[in].data.transform.scale, u);
                         tf.rot = slerp_shortest(rmj_quat_norm(k0->data.transform.rot),
                                                 rmj_quat_norm(k1->data.transform.rot), u);
+                    } else if (k0->interp == RMJ_SEQ_INTERP_BEZIER) {
+                        rmj_f32 eu = bezier_ease_param(k0->out_tangent, k1->in_tangent, u);
+                        rmj_f32 clamped_u = (eu < 0.0f) ? 0.0f : ((eu > 1.0f) ? 1.0f : eu);
+                        tf.pos = rmj_v3_lerp(k0->data.transform.pos, k1->data.transform.pos, eu);
+                        tf.scale = rmj_v3_lerp(k0->data.transform.scale, k1->data.transform.scale, eu);
+                        tf.rot = slerp_shortest(rmj_quat_norm(k0->data.transform.rot),
+                                                rmj_quat_norm(k1->data.transform.rot), clamped_u);
                     } else {
-                        tf.rot = rmj_quat_norm(tf.rot);
+                        tf.pos = rmj_v3_lerp(k0->data.transform.pos, k1->data.transform.pos, u);
+                        tf.scale = rmj_v3_lerp(k0->data.transform.scale, k1->data.transform.scale, u);
+                        tf.rot = slerp_shortest(rmj_quat_norm(k0->data.transform.rot),
+                                                rmj_quat_norm(k1->data.transform.rot), u);
                     }
-                    out->transforms[out->transform_count++] = (rmj_seq_transform_eval){ tr->target_id, tf };
+                } else {
+                    tf.rot = rmj_quat_norm(tf.rot);
                 }
+                out->transforms[out->transform_count++] = (rmj_seq_transform_eval){ tr->target_id, tf };
                 break;
             }
             case RMJ_SEQ_TRACK_ANIMATION: {
-                if (out->anims && out->anim_count < out->anim_cap && time_sec >= k0->time) {
-                    rmj_f32 w = k0->data.anim.weight;
-                    if (i0 != i1 && k0->interp != RMJ_SEQ_INTERP_STEP) {
+                if (time_sec < k0->time) break;
+                if (!out->anims || out->anim_count >= out->anim_cap) {
+                    if (out->anims) out->anims_dropped++;
+                    break;
+                }
+                rmj_f32 w = k0->data.anim.weight;
+                if (i0 != i1 && k0->interp != RMJ_SEQ_INTERP_STEP) {
+                    if (k0->interp == RMJ_SEQ_INTERP_BEZIER) {
+                        w = hermite_bezier(k0->data.anim.weight, k0->out_tangent,
+                                           k1->data.anim.weight, k1->in_tangent, dt_span, u);
+                    } else {
                         w = rmj_lerpf(k0->data.anim.weight, k1->data.anim.weight, u);
                     }
-                    rmj_f32 sample_t = k0->data.anim.clip_offset + (time_sec - k0->time) * k0->data.anim.play_rate;
-                    out->anims[out->anim_count++] = (rmj_seq_anim_eval){
-                        tr->target_id, k0->data.anim.clip_asset_id, sample_t, w, k0->data.anim.looping
-                    };
                 }
+                rmj_f32 sample_t = k0->data.anim.clip_offset + (time_sec - k0->time) * k0->data.anim.play_rate;
+                out->anims[out->anim_count++] = (rmj_seq_anim_eval){
+                    tr->target_id, k0->data.anim.clip_asset_id, sample_t, w, k0->data.anim.looping
+                };
                 break;
             }
             case RMJ_SEQ_TRACK_FACIAL: {
-                if (out->facials && out->facial_count < out->facial_cap) {
-                    rmj_f32 w = k0->data.facial_weight;
-                    if (i0 != i1 && k0->interp != RMJ_SEQ_INTERP_STEP) {
-                        w = (k0->interp == RMJ_SEQ_INTERP_CUBIC)
-                            ? catmull_rom(tr->keys[ip].data.facial_weight, k0->data.facial_weight,
-                                          k1->data.facial_weight, tr->keys[in].data.facial_weight, u)
-                            : rmj_lerpf(k0->data.facial_weight, k1->data.facial_weight, u);
-                    }
-                    out->facials[out->facial_count++] = (rmj_seq_facial_eval){ tr->target_id, tr->channel_id, w };
+                if (!out->facials || out->facial_count >= out->facial_cap) {
+                    if (out->facials) out->facials_dropped++;
+                    break;
                 }
+                rmj_f32 w = k0->data.facial_weight;
+                if (i0 != i1 && k0->interp != RMJ_SEQ_INTERP_STEP) {
+                    if (k0->interp == RMJ_SEQ_INTERP_CUBIC) {
+                        w = catmull_rom(tr->keys[ip].data.facial_weight, k0->data.facial_weight,
+                                        k1->data.facial_weight, tr->keys[in].data.facial_weight, u);
+                    } else if (k0->interp == RMJ_SEQ_INTERP_BEZIER) {
+                        w = hermite_bezier(k0->data.facial_weight, k0->out_tangent,
+                                           k1->data.facial_weight, k1->in_tangent, dt_span, u);
+                    } else {
+                        w = rmj_lerpf(k0->data.facial_weight, k1->data.facial_weight, u);
+                    }
+                }
+                out->facials[out->facial_count++] = (rmj_seq_facial_eval){ tr->target_id, tr->channel_id, w };
                 break;
             }
             default:
@@ -304,7 +391,8 @@ rmj_result rmj_seq_evaluate_at(const rmj_seq_asset* asset, rmj_f32 time_sec, rmj
 }
 
 static void collect_triggers_interval(const rmj_seq_asset* asset, rmj_f32 t0, rmj_f32 t1,
-                                      bool inclusive_start, bool forward, rmj_seq_eval_out* out) {
+                                      bool inclusive_start, bool inclusive_end,
+                                      bool forward, rmj_seq_eval_out* out) {
     if (!out->triggers) return;
     for (rmj_u32 ti = 0U; ti < asset->track_count; ++ti) {
         const seq_track_rt* tr = &asset->tracks[ti];
@@ -316,9 +404,13 @@ static void collect_triggers_interval(const rmj_seq_asset* asset, rmj_f32 t0, rm
             const rmj_seq_key* k = &tr->keys[ki];
             bool hit = false;
             if (forward) {
-                hit = inclusive_start ? (k->time >= t0 && k->time <= t1) : (k->time > t0 && k->time <= t1);
+                bool lo_ok = inclusive_start ? (k->time >= t0) : (k->time > t0);
+                bool hi_ok = inclusive_end ? (k->time <= t1) : (k->time < t1);
+                hit = lo_ok && hi_ok;
             } else {
-                hit = inclusive_start ? (k->time <= t0 && k->time >= t1) : (k->time < t0 && k->time >= t1);
+                bool hi_ok = inclusive_start ? (k->time <= t0) : (k->time < t0);
+                bool lo_ok = inclusive_end ? (k->time >= t1) : (k->time > t1);
+                hit = hi_ok && lo_ok;
             }
             if (!hit) continue;
             if (out->trigger_count >= out->trigger_cap) {
@@ -413,37 +505,46 @@ rmj_result rmj_seq_player_step(rmj_seq_player* p, rmj_f32 dt, rmj_seq_eval_out* 
         if (delta > 0.0f) {
             if (!p->looping) {
                 if (next >= dur) { next = dur; p->playing = false; }
-                collect_triggers_interval(p->asset, prev, next, inc0, true, out);
+                collect_triggers_interval(p->asset, prev, next, inc0, true, true, out);
             } else {
-                if (next <= dur) {
-                    collect_triggers_interval(p->asset, prev, next, inc0, true, out);
+                if (next < dur) {
+                    collect_triggers_interval(p->asset, prev, next, inc0, true, true, out);
                 } else {
-                    collect_triggers_interval(p->asset, prev, dur, inc0, true, out);
+                    /* Finish current cycle [prev, dur) or (prev, dur) — keys at dur fire cleanly on wrap! */
+                    collect_triggers_interval(p->asset, prev, dur, inc0, true, true, out);
                     rmj_f32 rem = next - dur;
-                    while (rem > dur) {
-                        collect_triggers_interval(p->asset, 0.0f, dur, true, true, out);
+                    while (rem >= dur) {
+                        collect_triggers_interval(p->asset, 0.0f, dur, true, true, true, out);
                         rem -= dur;
                     }
-                    collect_triggers_interval(p->asset, 0.0f, rem, true, true, out);
+                    if (rem > 0.0f) {
+                        collect_triggers_interval(p->asset, 0.0f, rem, true, true, true, out);
+                    } else {
+                        p->just_started = true;
+                    }
                     next = rem;
                 }
             }
         } else {
             if (!p->looping) {
                 if (next <= 0.0f) { next = 0.0f; p->playing = false; }
-                collect_triggers_interval(p->asset, prev, next, inc0, false, out);
+                collect_triggers_interval(p->asset, prev, next, inc0, true, false, out);
             } else {
-                if (next >= 0.0f) {
-                    collect_triggers_interval(p->asset, prev, next, inc0, false, out);
+                if (next > 0.0f) {
+                    collect_triggers_interval(p->asset, prev, next, inc0, true, false, out);
                 } else {
-                    collect_triggers_interval(p->asset, prev, 0.0f, inc0, false, out);
+                    collect_triggers_interval(p->asset, prev, 0.0f, inc0, true, false, out);
                     rmj_f32 rem = -next;
-                    while (rem > dur) {
-                        collect_triggers_interval(p->asset, dur, 0.0f, true, false, out);
+                    while (rem >= dur) {
+                        collect_triggers_interval(p->asset, dur, 0.0f, true, true, false, out);
                         rem -= dur;
                     }
                     next = dur - rem;
-                    collect_triggers_interval(p->asset, dur, next, true, false, out);
+                    if (rem > 0.0f) {
+                        collect_triggers_interval(p->asset, dur, next, true, true, false, out);
+                    } else {
+                        p->just_started = true;
+                    }
                 }
             }
         }
@@ -497,6 +598,9 @@ rmj_result rmj_seq_asset_save_binary(const rmj_allocator* alloc, const rmj_seq_a
             const rmj_seq_key* k = &tr->keys[ki];
             (void)rmj_bin_writer_write_f32(&w, k->time);
             (void)rmj_bin_writer_write_u32(&w, (rmj_u32)k->interp);
+            /* RSEQ v2: explicit Bezier/Hermite tangents per key */
+            (void)rmj_bin_writer_write_f32(&w, k->in_tangent);
+            (void)rmj_bin_writer_write_f32(&w, k->out_tangent);
             switch (tr->type) {
                 case RMJ_SEQ_TRACK_CAMERA_RIG:
                     write_v3(&w, k->data.camera.pos);
@@ -547,7 +651,7 @@ rmj_result rmj_seq_asset_save_binary(const rmj_allocator* alloc, const rmj_seq_a
         rmj_bin_writer_destroy(&w);
         return er;
     }
-    r = rmj_bin_pack_container(a, RMJ_SEQ_MAGIC, RMJ_SEQ_VERSION, w.data, w.size, out_buf, out_size);
+    r = rmj_bin_pack_container(a, RMJ_SEQ_MAGIC, RMJ_SEQ_VERSION_V2, w.data, w.size, out_buf, out_size);
     rmj_bin_writer_destroy(&w);
     return r;
 }
@@ -558,14 +662,15 @@ rmj_result rmj_seq_asset_load_binary(const rmj_allocator* alloc, const rmj_u8* b
     *out_asset = NULL;
     rmj_bin_header hdr;
     rmj_bin_reader rd;
-    rmj_result r = rmj_bin_open_container(buf, size, RMJ_SEQ_MAGIC, RMJ_SEQ_VERSION, RMJ_SEQ_VERSION, &hdr, &rd);
+    rmj_result r = rmj_bin_open_container(buf, size, RMJ_SEQ_MAGIC,
+                                          RMJ_SEQ_VERSION_V1, RMJ_SEQ_VERSION_V2, &hdr, &rd);
     if (!rmj_result_is_ok(r)) return r;
 
     rmj_f32 duration = 0.0f;
     rmj_u32 track_count = 0U;
     if (!rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &duration)) ||
         !rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &track_count)) ||
-        track_count > 4096U) {
+        track_count > RMJ_SEQ_MAX_TRACKS_LIMIT) {
         return RMJ_ERR_CORRUPT_DATA;
     }
 
@@ -579,6 +684,7 @@ rmj_result rmj_seq_asset_load_binary(const rmj_allocator* alloc, const rmj_u8* b
         memset(tracks, 0, sizeof(rmj_seq_track_desc) * (rmj_usize)track_count);
     }
 
+    bool has_tangents = (hdr.version >= RMJ_SEQ_VERSION_V2);
     rmj_result out_r = RMJ_OK;
     for (rmj_u32 ti = 0U; ti < track_count; ++ti) {
         rmj_u32 type_u = 0U, kc = 0U;
@@ -587,7 +693,7 @@ rmj_result rmj_seq_asset_load_binary(const rmj_allocator* alloc, const rmj_u8* b
             !rmj_result_is_ok(rmj_bin_reader_read_u64(&rd, &tracks[ti].target_id)) ||
             !rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &tracks[ti].channel_id)) ||
             !rmj_result_is_ok(rmj_bin_reader_read_str(&rd, tracks[ti].name, RMJ_SEQ_NAME_CAP)) ||
-            !rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &kc)) || kc > 65536U) {
+            !rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &kc)) || kc > RMJ_SEQ_MAX_KEYS_PER_TRACK) {
             out_r = RMJ_ERR_CORRUPT_DATA;
             break;
         }
@@ -605,6 +711,13 @@ rmj_result rmj_seq_asset_load_binary(const rmj_allocator* alloc, const rmj_u8* b
                     !rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &iu))) {
                     out_r = RMJ_ERR_CORRUPT_DATA;
                     break;
+                }
+                if (has_tangents) {
+                    if (!rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &ks[ki].in_tangent)) ||
+                        !rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &ks[ki].out_tangent))) {
+                        out_r = RMJ_ERR_CORRUPT_DATA;
+                        break;
+                    }
                 }
                 ks[ki].interp = (rmj_seq_interp)iu;
                 bool ok = false;

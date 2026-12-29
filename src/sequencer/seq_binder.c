@@ -1,7 +1,6 @@
 #include "ramanuj/sequencer/seq_binder.h"
 #include "ramanuj/core/platform.h"
 #include "ramanuj/ecs/transform.h"
-#include "ramanuj/serialize/codec.h"
 
 #include <math.h>
 #include <string.h>
@@ -9,10 +8,8 @@
 _Static_assert(sizeof(rmj_seq_event_payload) <= RMJ_EVENT_MAX_PAYLOAD,
                "rmj_seq_event_payload exceeds RMJ_EVENT_MAX_PAYLOAD");
 
-#define RMJ_SEQ_AUTHOR_MAX_TRACKS 128U
-#define RMJ_SEQ_AUTHOR_MAX_KEYS   256U
-#define RMJ_SEQ_EVAL_SCRATCH_CAP  64U
-#define RMJ_SEQ_MAX_FILE_BYTES    (16U * 1024U * 1024U)
+#define RMJ_SEQ_DEFAULT_EVAL_CAP 256U
+#define RMJ_SEQ_MAX_FILE_BYTES   (64U * 1024U * 1024U)
 
 typedef struct auth_track {
     rmj_seq_track_type type;
@@ -27,8 +24,9 @@ typedef struct auth_track {
 struct rmj_seq_authoring {
     const rmj_allocator* alloc;
     rmj_f32              duration;
-    auth_track           tracks[RMJ_SEQ_AUTHOR_MAX_TRACKS];
+    auth_track*          tracks;
     rmj_u32              track_count;
+    rmj_u32              track_cap;
 };
 
 typedef struct entity_binding {
@@ -38,21 +36,24 @@ typedef struct entity_binding {
 } entity_binding;
 
 struct rmj_seq_binder {
-    const rmj_allocator*   alloc;
-    rmj_ecs_world*         ecs;
-    rmj_event_bus*         event_bus;
-    rmj_u32                event_phase;
-    rmj_seq_camera_cb      camera_cb;
-    rmj_seq_anim_cb        anim_cb;
-    rmj_seq_facial_cb      facial_cb;
-    rmj_seq_trigger_cb     audio_cb;
-    rmj_seq_trigger_cb     vfx_cb;
-    void*                  user_data;
-    entity_binding         bindings[RMJ_SEQ_BINDER_MAX_BINDINGS];
-    rmj_seq_transform_eval tf_scratch[RMJ_SEQ_EVAL_SCRATCH_CAP];
-    rmj_seq_anim_eval      anim_scratch[RMJ_SEQ_EVAL_SCRATCH_CAP];
-    rmj_seq_facial_eval    face_scratch[RMJ_SEQ_EVAL_SCRATCH_CAP];
-    rmj_seq_trigger        trig_scratch[RMJ_SEQ_EVAL_SCRATCH_CAP];
+    const rmj_allocator*    alloc;
+    rmj_ecs_world*          ecs;
+    rmj_event_bus*          event_bus;
+    rmj_u32                 event_phase;
+    rmj_seq_camera_cb       camera_cb;
+    rmj_seq_anim_cb         anim_cb;
+    rmj_seq_facial_cb       facial_cb;
+    rmj_seq_trigger_cb      audio_cb;
+    rmj_seq_trigger_cb      vfx_cb;
+    void*                   user_data;
+    entity_binding          bindings[RMJ_SEQ_BINDER_MAX_BINDINGS];
+    rmj_u32                 eval_cap;
+    rmj_u32                 trig_cap;
+    rmj_seq_transform_eval* tf_scratch;
+    rmj_seq_anim_eval*      anim_scratch;
+    rmj_seq_facial_eval*    face_scratch;
+    rmj_seq_trigger*        trig_scratch;
+    rmj_seq_binder_stats    stats;
 };
 
 static void auth_track_free(const rmj_allocator* a, auth_track* t) {
@@ -80,6 +81,10 @@ rmj_result rmj_seq_author_create(const rmj_allocator* alloc, rmj_f32 duration, r
 void rmj_seq_author_destroy(rmj_seq_authoring* doc) {
     if (!doc) return;
     for (rmj_u32 i = 0U; i < doc->track_count; ++i) auth_track_free(doc->alloc, &doc->tracks[i]);
+    if (doc->tracks && doc->track_cap > 0U) {
+        rmj_free_aligned(doc->alloc, doc->tracks, sizeof(auth_track) * (rmj_usize)doc->track_cap,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    }
     rmj_free_aligned(doc->alloc, doc, sizeof(*doc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
 }
 
@@ -112,6 +117,14 @@ rmj_result rmj_seq_author_get_track_info(const rmj_seq_authoring* doc, rmj_u32 t
     return RMJ_OK;
 }
 
+rmj_result rmj_seq_author_set_track_target(rmj_seq_authoring* doc, rmj_u32 track_idx,
+                                           rmj_u64 target_id, rmj_u32 channel_id) {
+    if (!doc || track_idx >= doc->track_count) return RMJ_ERR_INVALID_ARG;
+    doc->tracks[track_idx].target_id = target_id;
+    doc->tracks[track_idx].channel_id = channel_id;
+    return RMJ_OK;
+}
+
 rmj_result rmj_seq_author_get_key(const rmj_seq_authoring* doc, rmj_u32 track_idx,
                                   rmj_u32 key_idx, rmj_seq_key* out_key) {
     if (!doc || !out_key || track_idx >= doc->track_count) return RMJ_ERR_INVALID_ARG;
@@ -125,7 +138,24 @@ rmj_result rmj_seq_author_add_track(rmj_seq_authoring* doc, rmj_seq_track_type t
                                     rmj_u64 target_id, rmj_u32 channel_id,
                                     const char* name, rmj_u32* out_track_idx) {
     if (!doc || (rmj_u32)type > RMJ_SEQ_TRACK_EVENT) return RMJ_ERR_INVALID_ARG;
-    if (doc->track_count >= RMJ_SEQ_AUTHOR_MAX_TRACKS) return RMJ_ERR_CAPACITY;
+    if (doc->track_count >= RMJ_SEQ_MAX_TRACKS_LIMIT) return RMJ_ERR_CAPACITY;
+    if (doc->track_count == doc->track_cap) {
+        rmj_u32 ncap = doc->track_cap ? (doc->track_cap * 2U) : 32U;
+        if (ncap > RMJ_SEQ_MAX_TRACKS_LIMIT) ncap = RMJ_SEQ_MAX_TRACKS_LIMIT;
+        auth_track* nt = (auth_track*)rmj_alloc_aligned(
+            doc->alloc, sizeof(auth_track) * (rmj_usize)ncap, _Alignof(auth_track),
+            RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+        if (!nt) return RMJ_ERR_OUT_OF_MEMORY;
+        memset(nt, 0, sizeof(auth_track) * (rmj_usize)ncap);
+        if (doc->tracks && doc->track_count > 0U) {
+            memcpy(nt, doc->tracks, sizeof(auth_track) * (rmj_usize)doc->track_count);
+            rmj_free_aligned(doc->alloc, doc->tracks, sizeof(auth_track) * (rmj_usize)doc->track_cap,
+                             RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+        }
+        doc->tracks = nt;
+        doc->track_cap = ncap;
+    }
+
     rmj_u32 idx = doc->track_count++;
     auth_track* t = &doc->tracks[idx];
     memset(t, 0, sizeof(*t));
@@ -155,9 +185,13 @@ rmj_result rmj_seq_author_remove_track(rmj_seq_authoring* doc, rmj_u32 track_idx
 
 rmj_result rmj_seq_author_insert_key(rmj_seq_authoring* doc, rmj_u32 track_idx,
                                      const rmj_seq_key* key, rmj_u32* out_key_idx) {
-    if (!doc || !key || track_idx >= doc->track_count || !isfinite(key->time)) return RMJ_ERR_INVALID_ARG;
+    if (!doc || !key || track_idx >= doc->track_count || !isfinite(key->time) ||
+        !isfinite(key->in_tangent) || !isfinite(key->out_tangent) ||
+        (rmj_u32)key->interp > RMJ_SEQ_INTERP_BEZIER) {
+        return RMJ_ERR_INVALID_ARG;
+    }
     auth_track* t = &doc->tracks[track_idx];
-    if (t->key_count >= RMJ_SEQ_AUTHOR_MAX_KEYS) return RMJ_ERR_CAPACITY;
+    if (t->key_count >= RMJ_SEQ_MAX_KEYS_PER_TRACK) return RMJ_ERR_CAPACITY;
 
     rmj_seq_key k = *key;
     if (k.time < 0.0f) k.time = 0.0f;
@@ -165,7 +199,7 @@ rmj_result rmj_seq_author_insert_key(rmj_seq_authoring* doc, rmj_u32 track_idx,
 
     if (t->key_count == t->key_cap) {
         rmj_u32 new_cap = t->key_cap ? (t->key_cap * 2U) : 16U;
-        if (new_cap > RMJ_SEQ_AUTHOR_MAX_KEYS) new_cap = RMJ_SEQ_AUTHOR_MAX_KEYS;
+        if (new_cap > RMJ_SEQ_MAX_KEYS_PER_TRACK) new_cap = RMJ_SEQ_MAX_KEYS_PER_TRACK;
         rmj_seq_key* nk = (rmj_seq_key*)rmj_alloc_aligned(
             doc->alloc, sizeof(rmj_seq_key) * (rmj_usize)new_cap,
             _Alignof(rmj_seq_key), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
@@ -190,6 +224,16 @@ rmj_result rmj_seq_author_insert_key(rmj_seq_authoring* doc, rmj_u32 track_idx,
     return RMJ_OK;
 }
 
+rmj_result rmj_seq_author_replace_key(rmj_seq_authoring* doc, rmj_u32 track_idx,
+                                      rmj_u32 key_idx, const rmj_seq_key* key,
+                                      rmj_u32* out_new_idx) {
+    if (!doc || !key || track_idx >= doc->track_count) return RMJ_ERR_INVALID_ARG;
+    auth_track* t = &doc->tracks[track_idx];
+    if (key_idx >= t->key_count) return RMJ_ERR_INVALID_ARG;
+    (void)rmj_seq_author_remove_key(doc, track_idx, key_idx);
+    return rmj_seq_author_insert_key(doc, track_idx, key, out_new_idx);
+}
+
 rmj_result rmj_seq_author_remove_key(rmj_seq_authoring* doc, rmj_u32 track_idx, rmj_u32 key_idx) {
     if (!doc || track_idx >= doc->track_count) return RMJ_ERR_INVALID_ARG;
     auth_track* t = &doc->tracks[track_idx];
@@ -206,181 +250,83 @@ rmj_result rmj_seq_author_move_key(rmj_seq_authoring* doc, rmj_u32 track_idx,
     if (key_idx >= t->key_count) return RMJ_ERR_INVALID_ARG;
     rmj_seq_key k = t->keys[key_idx];
     k.time = new_time;
-    (void)rmj_seq_author_remove_key(doc, track_idx, key_idx);
-    return rmj_seq_author_insert_key(doc, track_idx, &k, out_new_idx);
+    return rmj_seq_author_replace_key(doc, track_idx, key_idx, &k, out_new_idx);
 }
 
 rmj_result rmj_seq_author_bake(const rmj_seq_authoring* doc, rmj_seq_asset** out_asset) {
     if (!doc || !out_asset) return RMJ_ERR_INVALID_ARG;
-    rmj_seq_track_desc tds[RMJ_SEQ_AUTHOR_MAX_TRACKS];
-    memset(tds, 0, sizeof(tds));
-    for (rmj_u32 i = 0U; i < doc->track_count; ++i) {
-        tds[i].type = doc->tracks[i].type;
-        tds[i].target_id = doc->tracks[i].target_id;
-        tds[i].channel_id = doc->tracks[i].channel_id;
-        memcpy(tds[i].name, doc->tracks[i].name, RMJ_SEQ_NAME_CAP);
-        tds[i].keys = doc->tracks[i].keys;
-        tds[i].key_count = doc->tracks[i].key_count;
+    *out_asset = NULL;
+    rmj_seq_track_desc* tds = NULL;
+    if (doc->track_count > 0U) {
+        tds = (rmj_seq_track_desc*)rmj_alloc_aligned(
+            doc->alloc, sizeof(rmj_seq_track_desc) * (rmj_usize)doc->track_count,
+            _Alignof(rmj_seq_track_desc), RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
+        if (!tds) return RMJ_ERR_OUT_OF_MEMORY;
+        memset(tds, 0, sizeof(rmj_seq_track_desc) * (rmj_usize)doc->track_count);
+        for (rmj_u32 i = 0U; i < doc->track_count; ++i) {
+            tds[i].type = doc->tracks[i].type;
+            tds[i].target_id = doc->tracks[i].target_id;
+            tds[i].channel_id = doc->tracks[i].channel_id;
+            memcpy(tds[i].name, doc->tracks[i].name, RMJ_SEQ_NAME_CAP);
+            tds[i].keys = doc->tracks[i].keys;
+            tds[i].key_count = doc->tracks[i].key_count;
+        }
     }
     rmj_seq_asset_desc ad = RMJ_DESC_INIT(rmj_seq_asset_desc);
     ad.alloc = doc->alloc;
     ad.duration = doc->duration;
     ad.tracks = tds;
     ad.track_count = doc->track_count;
-    return rmj_seq_asset_create(&ad, out_asset);
-}
-
-rmj_result rmj_seq_author_save_file(const rmj_seq_authoring* doc, const char* path) {
-    if (!doc || !path || !path[0]) return RMJ_ERR_INVALID_ARG;
-    rmj_seq_asset* asset = NULL;
-    rmj_result r = rmj_seq_author_bake(doc, &asset);
-    if (!rmj_result_is_ok(r)) return r;
-    rmj_u8* blob = NULL;
-    rmj_usize sz = 0U;
-    r = rmj_seq_asset_save_binary(doc->alloc, asset, &blob, &sz);
-    rmj_seq_asset_destroy(asset);
-    if (!rmj_result_is_ok(r)) return r;
-    r = rmj_platform_write_file_atomic(path, blob, sz);
-    rmj_free_aligned(doc->alloc, blob, sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
+    rmj_result r = rmj_seq_asset_create(&ad, out_asset);
+    if (tds) {
+        rmj_free_aligned(doc->alloc, tds, sizeof(rmj_seq_track_desc) * (rmj_usize)doc->track_count,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
+    }
     return r;
 }
 
-rmj_result rmj_seq_author_load_file(const rmj_allocator* alloc, const char* path,
-                                    rmj_seq_authoring** out_doc) {
-    if (!path || !path[0] || !out_doc) return RMJ_ERR_INVALID_ARG;
+rmj_result rmj_seq_author_save_bytes(const rmj_seq_authoring* doc, rmj_u8** out_buf, rmj_usize* out_size) {
+    if (!doc || !out_buf || !out_size) return RMJ_ERR_INVALID_ARG;
+    rmj_seq_asset* asset = NULL;
+    rmj_result r = rmj_seq_author_bake(doc, &asset);
+    if (!rmj_result_is_ok(r)) return r;
+    r = rmj_seq_asset_save_binary(doc->alloc, asset, out_buf, out_size);
+    rmj_seq_asset_destroy(asset);
+    return r;
+}
+
+rmj_result rmj_seq_author_load_bytes(const rmj_allocator* alloc, const rmj_u8* buf,
+                                     rmj_usize size, rmj_seq_authoring** out_doc) {
+    if (!buf || size == 0U || !out_doc) return RMJ_ERR_INVALID_ARG;
     *out_doc = NULL;
     const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
-    const rmj_allocator* def_a = rmj_memory_default_allocator();
-    rmj_u8* blob = NULL;
-    rmj_usize sz = 0U;
-    rmj_result r = rmj_platform_read_file_all(path, RMJ_SEQ_MAX_FILE_BYTES, &blob, &sz);
+    rmj_seq_asset* asset = NULL;
+    rmj_result r = rmj_seq_asset_load_binary(a, buf, size, &asset);
     if (!rmj_result_is_ok(r)) return r;
 
-    rmj_bin_header hdr;
-    rmj_bin_reader rd;
-    r = rmj_bin_open_container(blob, sz, "RSEQ", 1U, 1U, &hdr, &rd);
-    if (!rmj_result_is_ok(r)) {
-        rmj_free_aligned(def_a, blob, sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
-        return r;
-    }
-    rmj_f32 dur = 0.0f;
-    rmj_u32 tc = 0U;
     rmj_seq_authoring* doc = NULL;
-    if (!rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &dur)) ||
-        !rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &tc)) ||
-        !isfinite(dur) || dur <= 0.0f || tc > RMJ_SEQ_AUTHOR_MAX_TRACKS) {
-        rmj_free_aligned(def_a, blob, sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
-        return RMJ_ERR_CORRUPT_DATA;
-    }
-    r = rmj_seq_author_create(a, dur, &doc);
+    r = rmj_seq_author_create(a, rmj_seq_asset_duration(asset), &doc);
     if (!rmj_result_is_ok(r)) {
-        rmj_free_aligned(def_a, blob, sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        rmj_seq_asset_destroy(asset);
         return r;
     }
-    for (rmj_u32 ti = 0U; ti < tc; ++ti) {
-        rmj_u32 type_u = 0U, ch = 0U, kc = 0U;
+    rmj_u32 tc = rmj_seq_asset_track_count(asset);
+    for (rmj_u32 ti = 0U; ti < tc && rmj_result_is_ok(r); ++ti) {
+        rmj_seq_track_type type;
         rmj_u64 tid = 0ULL;
+        rmj_u32 ch = 0U, kc = 0U;
         char name[RMJ_SEQ_NAME_CAP];
-        if (!rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &type_u)) || type_u > RMJ_SEQ_TRACK_EVENT ||
-            !rmj_result_is_ok(rmj_bin_reader_read_u64(&rd, &tid)) ||
-            !rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &ch)) ||
-            !rmj_result_is_ok(rmj_bin_reader_read_str(&rd, name, RMJ_SEQ_NAME_CAP)) ||
-            !rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &kc)) || kc > RMJ_SEQ_AUTHOR_MAX_KEYS) {
-            r = RMJ_ERR_CORRUPT_DATA;
-            break;
-        }
+        r = rmj_seq_asset_get_track_info(asset, ti, &type, &tid, &ch, name, &kc);
+        if (!rmj_result_is_ok(r)) break;
         rmj_u32 out_ti = 0U;
-        r = rmj_seq_author_add_track(doc, (rmj_seq_track_type)type_u, tid, ch, name, &out_ti);
-        if (!rmj_result_is_ok(r)) break;
-        for (rmj_u32 ki = 0U; ki < kc; ++ki) {
+        r = rmj_seq_author_add_track(doc, type, tid, ch, name, &out_ti);
+        for (rmj_u32 ki = 0U; ki < kc && rmj_result_is_ok(r); ++ki) {
             rmj_seq_key k;
-            memset(&k, 0, sizeof(k));
-            rmj_u32 iu = 0U;
-            if (!rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.time)) ||
-                !rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &iu)) ||
-                !isfinite(k.time) || k.time < 0.0f || k.time > dur ||
-                iu > (rmj_u32)RMJ_SEQ_INTERP_CUBIC) {
-                r = RMJ_ERR_CORRUPT_DATA;
-                break;
-            }
-            k.interp = (rmj_seq_interp)iu;
-            bool ok = false;
-            switch ((rmj_seq_track_type)type_u) {
-                case RMJ_SEQ_TRACK_CAMERA_RIG:
-                    ok = rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.camera.pos.x)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.camera.pos.y)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.camera.pos.z)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.camera.rot.x)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.camera.rot.y)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.camera.rot.z)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.camera.rot.w)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.camera.fov_y_rad)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.camera.focus_dist)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.camera.aperture));
-                    break;
-                case RMJ_SEQ_TRACK_CAMERA_CUT:
-                    ok = rmj_result_is_ok(rmj_bin_reader_read_u64(&rd, &k.data.camera_cut_id));
-                    break;
-                case RMJ_SEQ_TRACK_TRANSFORM:
-                    ok = rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.transform.pos.x)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.transform.pos.y)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.transform.pos.z)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.transform.rot.x)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.transform.rot.y)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.transform.rot.z)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.transform.rot.w)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.transform.scale.x)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.transform.scale.y)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.transform.scale.z));
-                    break;
-                case RMJ_SEQ_TRACK_ANIMATION: {
-                    rmj_u8 lp = 0U;
-                    ok = rmj_result_is_ok(rmj_bin_reader_read_u64(&rd, &k.data.anim.clip_asset_id)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.anim.clip_offset)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.anim.play_rate)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.anim.weight)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_u8(&rd, &lp));
-                    k.data.anim.looping = (lp != 0U);
-                    break;
-                }
-                case RMJ_SEQ_TRACK_FACIAL:
-                    ok = rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.facial_weight));
-                    break;
-                case RMJ_SEQ_TRACK_AUDIO:
-                    ok = rmj_result_is_ok(rmj_bin_reader_read_u64(&rd, &k.data.audio.clip_asset_id)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &k.data.audio.bus_id)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.audio.gain));
-                    break;
-                case RMJ_SEQ_TRACK_VFX:
-                    ok = rmj_result_is_ok(rmj_bin_reader_read_u64(&rd, &k.data.vfx.system_asset_id)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_u32(&rd, &k.data.vfx.burst_count)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.vfx.local_offset.x)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.vfx.local_offset.y)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_f32(&rd, &k.data.vfx.local_offset.z));
-                    break;
-                case RMJ_SEQ_TRACK_EVENT:
-                    ok = rmj_result_is_ok(rmj_bin_reader_read_u64(&rd, &k.data.event.event_id)) &&
-                         rmj_result_is_ok(rmj_bin_reader_read_u64(&rd, &k.data.event.payload));
-                    break;
-                default:
-                    ok = false;
-                    break;
-            }
-            if (!ok) { r = RMJ_ERR_CORRUPT_DATA; break; }
-            r = rmj_seq_author_insert_key(doc, out_ti, &k, NULL);
-            if (!rmj_result_is_ok(r)) break;
+            r = rmj_seq_asset_get_key(asset, ti, ki, &k);
+            if (rmj_result_is_ok(r)) r = rmj_seq_author_insert_key(doc, out_ti, &k, NULL);
         }
-        if (!rmj_result_is_ok(r)) break;
     }
-    if (rmj_result_is_ok(r) && rd.cursor != rd.size) {
-        r = RMJ_ERR_CORRUPT_DATA;
-    }
-    rmj_free_aligned(def_a, blob, sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
-    if (rmj_result_is_ok(r)) {
-        rmj_seq_asset* verify = NULL;
-        r = rmj_seq_author_bake(doc, &verify);
-        if (verify) rmj_seq_asset_destroy(verify);
-    }
+    rmj_seq_asset_destroy(asset);
     if (!rmj_result_is_ok(r)) {
         rmj_seq_author_destroy(doc);
         return r;
@@ -389,11 +335,40 @@ rmj_result rmj_seq_author_load_file(const rmj_allocator* alloc, const char* path
     return RMJ_OK;
 }
 
+rmj_result rmj_seq_author_save_file(const rmj_seq_authoring* doc, const char* path) {
+    if (!doc || !path || !path[0]) return RMJ_ERR_INVALID_ARG;
+    rmj_u8* blob = NULL;
+    rmj_usize sz = 0U;
+    rmj_result r = rmj_seq_author_save_bytes(doc, &blob, &sz);
+    if (!rmj_result_is_ok(r)) return r;
+    r = rmj_platform_write_file_atomic(path, blob, sz);
+    rmj_free_aligned(doc->alloc, blob, sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    return r;
+}
+
+rmj_result rmj_seq_author_load_file(const rmj_allocator* alloc, const char* path,
+                                    rmj_seq_authoring** out_doc) {
+    if (!path || !path[0] || !out_doc) return RMJ_ERR_INVALID_ARG;
+    *out_doc = NULL;
+    const rmj_allocator* def_a = rmj_memory_default_allocator();
+    rmj_u8* blob = NULL;
+    rmj_usize sz = 0U;
+    rmj_result r = rmj_platform_read_file_all(path, RMJ_SEQ_MAX_FILE_BYTES, &blob, &sz);
+    if (!rmj_result_is_ok(r)) return r;
+    r = rmj_seq_author_load_bytes(alloc, blob, sz, out_doc);
+    rmj_free_aligned(def_a, blob, sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    return r;
+}
+
 /* ---- Live Runtime Binder ---- */
 rmj_result rmj_seq_binder_create(const rmj_seq_binder_desc* desc, rmj_seq_binder** out_binder) {
     if (!desc || !out_binder || desc->struct_size < sizeof(rmj_seq_binder_desc)) return RMJ_ERR_INVALID_ARG;
     *out_binder = NULL;
     const rmj_allocator* a = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
+    rmj_u32 ecap = desc->eval_capacity ? desc->eval_capacity : RMJ_SEQ_DEFAULT_EVAL_CAP;
+    rmj_u32 tcap = desc->trigger_capacity ? desc->trigger_capacity : RMJ_SEQ_DEFAULT_EVAL_CAP;
+    if (ecap > RMJ_SEQ_MAX_TRACKS_LIMIT || tcap > RMJ_SEQ_MAX_KEYS_PER_TRACK) return RMJ_ERR_INVALID_ARG;
+
     rmj_seq_binder* b = (rmj_seq_binder*)rmj_alloc_aligned(
         a, sizeof(*b), _Alignof(rmj_seq_binder), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
     if (!b) return RMJ_ERR_OUT_OF_MEMORY;
@@ -408,13 +383,39 @@ rmj_result rmj_seq_binder_create(const rmj_seq_binder_desc* desc, rmj_seq_binder
     b->audio_cb = desc->audio_cb;
     b->vfx_cb = desc->vfx_cb;
     b->user_data = desc->user_data;
+    b->eval_cap = ecap;
+    b->trig_cap = tcap;
+    b->stats.eval_capacity = ecap;
+    b->stats.trigger_capacity = tcap;
+
+    b->tf_scratch = (rmj_seq_transform_eval*)rmj_alloc_aligned(
+        a, sizeof(rmj_seq_transform_eval) * (rmj_usize)ecap, _Alignof(rmj_seq_transform_eval),
+        RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    b->anim_scratch = (rmj_seq_anim_eval*)rmj_alloc_aligned(
+        a, sizeof(rmj_seq_anim_eval) * (rmj_usize)ecap, _Alignof(rmj_seq_anim_eval),
+        RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    b->face_scratch = (rmj_seq_facial_eval*)rmj_alloc_aligned(
+        a, sizeof(rmj_seq_facial_eval) * (rmj_usize)ecap, _Alignof(rmj_seq_facial_eval),
+        RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    b->trig_scratch = (rmj_seq_trigger*)rmj_alloc_aligned(
+        a, sizeof(rmj_seq_trigger) * (rmj_usize)tcap, _Alignof(rmj_seq_trigger),
+        RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    if (!b->tf_scratch || !b->anim_scratch || !b->face_scratch || !b->trig_scratch) {
+        rmj_seq_binder_destroy(b);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
     *out_binder = b;
     return RMJ_OK;
 }
 
 void rmj_seq_binder_destroy(rmj_seq_binder* b) {
     if (!b) return;
-    rmj_free_aligned(b->alloc, b, sizeof(*b), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    const rmj_allocator* a = b->alloc;
+    if (b->trig_scratch) rmj_free_aligned(a, b->trig_scratch, sizeof(rmj_seq_trigger) * (rmj_usize)b->trig_cap, RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    if (b->face_scratch) rmj_free_aligned(a, b->face_scratch, sizeof(rmj_seq_facial_eval) * (rmj_usize)b->eval_cap, RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    if (b->anim_scratch) rmj_free_aligned(a, b->anim_scratch, sizeof(rmj_seq_anim_eval) * (rmj_usize)b->eval_cap, RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    if (b->tf_scratch)   rmj_free_aligned(a, b->tf_scratch, sizeof(rmj_seq_transform_eval) * (rmj_usize)b->eval_cap, RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
+    rmj_free_aligned(a, b, sizeof(*b), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
 }
 
 rmj_result rmj_seq_binder_bind_entity(rmj_seq_binder* b, rmj_u64 target_id, rmj_entity entity) {
@@ -447,6 +448,19 @@ rmj_result rmj_seq_binder_unbind(rmj_seq_binder* b, rmj_u64 target_id) {
     return RMJ_ERR_NOT_FOUND;
 }
 
+void rmj_seq_binder_get_stats(const rmj_seq_binder* b, rmj_seq_binder_stats* out_stats) {
+    if (!b || !out_stats) return;
+    *out_stats = b->stats;
+}
+
+void rmj_seq_binder_reset_stats(rmj_seq_binder* b) {
+    if (!b) return;
+    rmj_u32 ec = b->eval_cap, tc = b->trig_cap;
+    memset(&b->stats, 0, sizeof(b->stats));
+    b->stats.eval_capacity = ec;
+    b->stats.trigger_capacity = tc;
+}
+
 static bool lookup_entity(const rmj_seq_binder* b, rmj_u64 target_id, rmj_entity* out_e) {
     for (rmj_u32 i = 0U; i < RMJ_SEQ_BINDER_MAX_BINDINGS; ++i) {
         if (b->bindings[i].active && b->bindings[i].target_id == target_id) {
@@ -457,7 +471,16 @@ static bool lookup_entity(const rmj_seq_binder* b, rmj_u64 target_id, rmj_entity
     return false;
 }
 
-static void dispatch_eval(rmj_seq_binder* b, const rmj_seq_eval_out* out) {
+static rmj_result dispatch_eval(rmj_seq_binder* b, const rmj_seq_eval_out* out) {
+    b->stats.last_transforms_dropped = out->transforms_dropped;
+    b->stats.last_anims_dropped = out->anims_dropped;
+    b->stats.last_facials_dropped = out->facials_dropped;
+    b->stats.last_triggers_dropped = out->triggers_dropped;
+    b->stats.total_transforms_dropped += out->transforms_dropped;
+    b->stats.total_anims_dropped += out->anims_dropped;
+    b->stats.total_facials_dropped += out->facials_dropped;
+    b->stats.total_triggers_dropped += out->triggers_dropped;
+
     if ((out->has_camera || out->active_camera_id != 0ULL) && b->camera_cb) {
         b->camera_cb(b->user_data, out->active_camera_id, out->has_camera ? &out->camera : NULL);
     }
@@ -488,31 +511,35 @@ static void dispatch_eval(rmj_seq_binder* b, const rmj_seq_eval_out* out) {
             (void)rmj_event_publish(b->event_bus, RMJ_SEQ_EVENT_TYPE_CUSTOM, b->event_phase, &p, sizeof(p));
         }
     }
+
+    if (out->transforms_dropped || out->anims_dropped ||
+        out->facials_dropped || out->triggers_dropped) {
+        return RMJ_ERR_CAPACITY;
+    }
+    return RMJ_OK;
 }
 
 rmj_result rmj_seq_binder_apply_step(rmj_seq_binder* b, rmj_seq_player* player, rmj_f32 dt) {
     if (!b || !player) return RMJ_ERR_INVALID_ARG;
     rmj_seq_eval_out out = {
-        .transforms = b->tf_scratch, .transform_cap = RMJ_SEQ_EVAL_SCRATCH_CAP,
-        .anims = b->anim_scratch, .anim_cap = RMJ_SEQ_EVAL_SCRATCH_CAP,
-        .facials = b->face_scratch, .facial_cap = RMJ_SEQ_EVAL_SCRATCH_CAP,
-        .triggers = b->trig_scratch, .trigger_cap = RMJ_SEQ_EVAL_SCRATCH_CAP
+        .transforms = b->tf_scratch, .transform_cap = b->eval_cap,
+        .anims = b->anim_scratch, .anim_cap = b->eval_cap,
+        .facials = b->face_scratch, .facial_cap = b->eval_cap,
+        .triggers = b->trig_scratch, .trigger_cap = b->trig_cap
     };
     rmj_result r = rmj_seq_player_step(player, dt, &out);
     if (!rmj_result_is_ok(r)) return r;
-    dispatch_eval(b, &out);
-    return RMJ_OK;
+    return dispatch_eval(b, &out);
 }
 
 rmj_result rmj_seq_binder_apply_at(rmj_seq_binder* b, const rmj_seq_asset* asset, rmj_f32 time_sec) {
     if (!b || !asset) return RMJ_ERR_INVALID_ARG;
     rmj_seq_eval_out out = {
-        .transforms = b->tf_scratch, .transform_cap = RMJ_SEQ_EVAL_SCRATCH_CAP,
-        .anims = b->anim_scratch, .anim_cap = RMJ_SEQ_EVAL_SCRATCH_CAP,
-        .facials = b->face_scratch, .facial_cap = RMJ_SEQ_EVAL_SCRATCH_CAP
+        .transforms = b->tf_scratch, .transform_cap = b->eval_cap,
+        .anims = b->anim_scratch, .anim_cap = b->eval_cap,
+        .facials = b->face_scratch, .facial_cap = b->eval_cap
     };
     rmj_result r = rmj_seq_evaluate_at(asset, time_sec, &out);
     if (!rmj_result_is_ok(r)) return r;
-    dispatch_eval(b, &out);
-    return RMJ_OK;
+    return dispatch_eval(b, &out);
 }

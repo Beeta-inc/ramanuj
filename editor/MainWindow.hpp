@@ -8,6 +8,7 @@ class QTimer;
 class QTreeWidget;
 class QVBoxLayout;
 class QWidget;
+class FacialRigPanel;
 class SequencerPanel;
 class ViewportWidget;
 
@@ -56,6 +57,7 @@ private:
 
     ViewportWidget* m_viewport = nullptr;
     SequencerPanel* m_sequencer = nullptr;
+    FacialRigPanel* m_facial = nullptr;
     QTreeWidget*    m_outliner = nullptr;
     QListWidget*    m_assets = nullptr;
     QWidget*        m_inspectorRoot = nullptr;

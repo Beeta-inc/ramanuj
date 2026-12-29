@@ -474,9 +474,36 @@ set_target_properties(rmj_seq_binder PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
+# Sequencer Live Runtime Bridge (T3.1/T3.2: connects Sequencer to anim/FACS/audio/VFX)
+add_library(rmj_seq_runtime ${RMJ_LIB_TYPE}
+    src/sequencer/seq_runtime.c
+)
+add_library(ramanuj::seq_runtime ALIAS rmj_seq_runtime)
+list(APPEND RMJ_EXPORT_TARGETS rmj_seq_runtime)
+
+target_link_libraries(rmj_seq_runtime
+    PUBLIC
+        ramanuj::seq_binder
+        ramanuj::animation
+        ramanuj::human
+        ramanuj::audio
+        ramanuj::vfx
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_seq_runtime PRIVATE m)
+endif()
+set_target_properties(rmj_seq_runtime PROPERTIES
+    EXPORT_NAME seq_runtime
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
 # Digital Human Pipeline (T3.2, pure C11, zero Vulkan/Qt/OS/ECS/physics headers)
 add_library(rmj_human ${RMJ_LIB_TYPE}
     src/human/digital_human.c
+    src/human/human_import.c
 )
 add_library(ramanuj::human ALIAS rmj_human)
 list(APPEND RMJ_EXPORT_TARGETS rmj_human)
@@ -507,6 +534,7 @@ if(RMJ_BUILD_RENDERER)
         src/render/vulkan/vk_backend.c
         src/render/vulkan/vk_pipeline.c
         src/render/vulkan/vk_vfx.c
+        src/render/vulkan/vk_human.c
     )
     add_library(ramanuj::render ALIAS rmj_render)
     list(APPEND RMJ_EXPORT_TARGETS rmj_render)
@@ -517,6 +545,7 @@ if(RMJ_BUILD_RENDERER)
             ramanuj::ecs
             ramanuj::assets
             ramanuj::vfx
+            ramanuj::human
         PRIVATE
             $<BUILD_INTERFACE:rmj_internal_flags>
             Vulkan::Vulkan
@@ -538,7 +567,11 @@ if(RMJ_BUILD_RENDERER)
         set(RMJ_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
         file(MAKE_DIRECTORY "${RMJ_SPV_DIR}")
         set(RMJ_SPV_OUTPUTS "")
-        foreach(SH pbr.vert pbr.frag shadow.vert vfx_sim.comp skin_sss.frag hair_marschner.frag)
+        foreach(SH
+            pbr.vert pbr.frag shadow.vert vfx_sim.comp
+            morph_eval.comp skinned_pbr.vert skinned_shadow.vert
+            skin_sss.frag eye_refract.frag
+            hair_strand.vert hair_strand.tesc hair_strand.tese hair_marschner.frag)
             set(OUT_SPV "${RMJ_SPV_DIR}/${SH}.spv")
             if(RMJ_SPIRV_VAL)
                 add_custom_command(
@@ -619,6 +652,8 @@ if(RMJ_BUILD_EDITOR)
             editor/main.cpp
             editor/MainWindow.hpp
             editor/MainWindow.cpp
+            editor/FacialRigPanel.hpp
+            editor/FacialRigPanel.cpp
             editor/SequencerPanel.hpp
             editor/SequencerPanel.cpp
             editor/ViewportWidget.hpp
@@ -630,7 +665,7 @@ if(RMJ_BUILD_EDITOR)
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
         )
-        target_link_libraries(rmj_editor_app PRIVATE ramanuj::editor ramanuj::seq_binder Qt6::Widgets)
+        target_link_libraries(rmj_editor_app PRIVATE ramanuj::editor ramanuj::seq_binder ramanuj::human Qt6::Widgets)
         if(RMJ_BUILD_RENDERER)
             target_link_libraries(rmj_editor_app PRIVATE ramanuj::render)
             target_compile_definitions(rmj_editor_app PRIVATE RMJ_EDITOR_HAS_VULKAN=1)
@@ -910,6 +945,13 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME seq_binder.unit COMMAND rmj_test_seq_binder)
 
+    add_executable(rmj_test_seq_runtime tests/test_seq_runtime.c)
+    target_link_libraries(rmj_test_seq_runtime PRIVATE ramanuj::seq_runtime rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_seq_runtime PRIVATE m)
+    endif()
+    add_test(NAME seq_runtime.unit COMMAND rmj_test_seq_runtime)
+
     add_executable(rmj_test_digital_human tests/test_digital_human.c)
     target_link_libraries(rmj_test_digital_human PRIVATE ramanuj::human rmj_internal_flags)
     if(UNIX AND NOT APPLE)
@@ -953,6 +995,43 @@ if(BUILD_TESTING)
                 )
             else()
                 set_tests_properties(vfx_gpu.unit PROPERTIES
+                    ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1"
+                )
+            endif()
+
+            add_executable(rmj_test_cutscene_render tests/test_cutscene_render.c)
+            target_link_libraries(rmj_test_cutscene_render PRIVATE ramanuj::render ramanuj::seq_runtime rmj_internal_flags)
+            if(UNIX AND NOT APPLE)
+                target_link_libraries(rmj_test_cutscene_render PRIVATE m)
+            endif()
+            target_compile_definitions(rmj_test_cutscene_render PRIVATE RMJ_SHADER_SPV_DIR="${RMJ_SPV_DIR}")
+            add_dependencies(rmj_test_cutscene_render rmj_shaders)
+            add_test(NAME cutscene_render.unit COMMAND rmj_test_cutscene_render)
+            if(RMJ_SANITIZE_ASAN)
+                set_tests_properties(cutscene_render.unit PROPERTIES
+                    ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"
+                )
+            else()
+                set_tests_properties(cutscene_render.unit PROPERTIES
+                    ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1"
+                )
+            endif()
+
+            add_executable(rmj_test_digital_human_integration tests/test_digital_human_integration.c)
+            target_link_libraries(rmj_test_digital_human_integration PRIVATE
+                ramanuj::render ramanuj::seq_runtime ramanuj::assets rmj_internal_flags)
+            if(UNIX AND NOT APPLE)
+                target_link_libraries(rmj_test_digital_human_integration PRIVATE m)
+            endif()
+            target_compile_definitions(rmj_test_digital_human_integration PRIVATE RMJ_SHADER_SPV_DIR="${RMJ_SPV_DIR}")
+            add_dependencies(rmj_test_digital_human_integration rmj_shaders)
+            add_test(NAME digital_human_integration.unit COMMAND rmj_test_digital_human_integration)
+            if(RMJ_SANITIZE_ASAN)
+                set_tests_properties(digital_human_integration.unit PROPERTIES
+                    ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1;LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_vk.supp"
+                )
+            else()
+                set_tests_properties(digital_human_integration.unit PROPERTIES
                     ENVIRONMENT "VK_LAYER_VALIDATE_SYNC=1"
                 )
             endif()

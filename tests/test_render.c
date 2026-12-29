@@ -351,7 +351,7 @@ static int test_vulkan_offscreen_pbr_and_csm(void) {
         make_vtx(-6.0f, 0.0f, -6.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f)
     };
     rmj_u32 g_idx[6] = { 0U, 1U, 2U, 0U, 2U, 3U };
-    rmj_mesh_payload g_pay = { g_verts, 4U, g_idx, 6U, { rmj_v3(-6.0f, 0.0f, -6.0f), rmj_v3(6.0f, 0.0f, 6.0f) }, { 0ULL } };
+    rmj_mesh_payload g_pay = { g_verts, 4U, g_idx, 6U, { rmj_v3(-6.0f, 0.0f, -6.0f), rmj_v3(6.0f, 0.0f, 6.0f) }, { 0ULL }, NULL, 0U };
 
     /* Upload unit cube ([-1,1]^3, flat CCW outward faces) */
     rmj_vertex c_verts[24] = {
@@ -381,7 +381,7 @@ static int test_vulkan_offscreen_pbr_and_csm(void) {
         c_idx[i0 + 0U] = v0; c_idx[i0 + 1U] = v0 + 1U; c_idx[i0 + 2U] = v0 + 2U;
         c_idx[i0 + 3U] = v0; c_idx[i0 + 4U] = v0 + 2U; c_idx[i0 + 5U] = v0 + 3U;
     }
-    rmj_mesh_payload c_pay = { c_verts, 24U, c_idx, 36U, { rmj_v3(-1.0f, -1.0f, -1.0f), rmj_v3(1.0f, 1.0f, 1.0f) }, { 0ULL } };
+    rmj_mesh_payload c_pay = { c_verts, 24U, c_idx, 36U, { rmj_v3(-1.0f, -1.0f, -1.0f), rmj_v3(1.0f, 1.0f, 1.0f) }, { 0ULL }, NULL, 0U };
 
     rmj_vk_mesh_h h_ground = RMJ_VK_MESH_H_INVALID, h_cube = RMJ_VK_MESH_H_INVALID;
     ASSERT_TRUE(rmj_result_is_ok(rmj_vk_upload_mesh(vk, &g_pay, &h_ground)));

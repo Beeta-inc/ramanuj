@@ -65,6 +65,16 @@ void ViewportWidget::setSelectedEntity(rmj_entity_uuid uuid) {
     update();
 }
 
+void ViewportWidget::setCameraOverride(bool active, rmj_vec3 pos, rmj_quat rot, float fovYRad) {
+    m_camOverride = active;
+    if (active) {
+        m_overridePos = pos;
+        m_overrideRot = rmj_quat_norm(rot);
+        m_overrideFovY = RMJ_CLAMP(fovYRad, 0.087f, 2.6f);
+    }
+    update();
+}
+
 void ViewportWidget::refreshScene() {
     update();
 }
@@ -259,7 +269,7 @@ bool ViewportWidget::renderWithVulkan(int w, int h, const rmj_mat4& /*viewProj*/
     if (!m_ed || w < 8 || h < 8 || !ensureVulkan(w, h)) return false;
 
     const float cp = std::cos(m_pitch);
-    const rmj_vec3 camPos = rmj_v3(
+    const rmj_vec3 orbitPos = rmj_v3(
         m_targetX + m_distance * cp * std::sin(m_yaw),
         m_targetY + m_distance * std::sin(m_pitch),
         m_targetZ + m_distance * cp * std::cos(m_yaw)
@@ -268,9 +278,15 @@ bool ViewportWidget::renderWithVulkan(int w, int h, const rmj_mat4& /*viewProj*/
     const rmj_quat qPitch = rmj_quat_from_axis_angle(rmj_v3(1.0f, 0.0f, 0.0f), -m_pitch);
 
     rmj_render_snapshot_reset(&m_snap);
-    m_snap.camera.position = camPos;
-    m_snap.camera.rotation = rmj_quat_mul(qYaw, qPitch);
-    m_snap.camera.fov_y_rad = 1.04719755f;
+    if (m_camOverride) {
+        m_snap.camera.position = m_overridePos;
+        m_snap.camera.rotation = m_overrideRot;
+        m_snap.camera.fov_y_rad = m_overrideFovY;
+    } else {
+        m_snap.camera.position = orbitPos;
+        m_snap.camera.rotation = rmj_quat_mul(qYaw, qPitch);
+        m_snap.camera.fov_y_rad = 1.04719755f;
+    }
     m_snap.camera.aspect = static_cast<float>(w) / static_cast<float>(h);
     m_snap.camera.near_z = 0.1f;
     m_snap.camera.far_z = 0.0f;
@@ -398,15 +414,24 @@ void ViewportWidget::paintEvent(QPaintEvent* /*event*/) {
     const float h = static_cast<float>(ih);
     if (w < 8.0f || h < 8.0f) return;
 
-    const float cp = std::cos(m_pitch);
-    const rmj_vec3 camPos = rmj_v3(
-        m_targetX + m_distance * cp * std::sin(m_yaw),
-        m_targetY + m_distance * std::sin(m_pitch),
-        m_targetZ + m_distance * cp * std::cos(m_yaw)
-    );
-    const rmj_vec3 target = rmj_v3(m_targetX, m_targetY, m_targetZ);
-    const rmj_mat4 view = rmj_mat4_look_at_rh(camPos, target, rmj_v3(0.0f, 1.0f, 0.0f));
-    const rmj_mat4 proj = rmj_mat4_perspective_vk(1.04719755f, w / h, 0.1f, 500.0f);
+    rmj_mat4 view = rmj_mat4_id();
+    rmj_mat4 proj = rmj_mat4_id();
+    if (m_camOverride) {
+        const rmj_vec3 fwd = rmj_quat_rotate_v3(m_overrideRot, rmj_v3(0.0f, 0.0f, -1.0f));
+        const rmj_vec3 up = rmj_quat_rotate_v3(m_overrideRot, rmj_v3(0.0f, 1.0f, 0.0f));
+        view = rmj_mat4_look_at_rh(m_overridePos, rmj_v3_add(m_overridePos, fwd), up);
+        proj = rmj_mat4_perspective_vk(m_overrideFovY, w / h, 0.1f, 500.0f);
+    } else {
+        const float cp = std::cos(m_pitch);
+        const rmj_vec3 camPos = rmj_v3(
+            m_targetX + m_distance * cp * std::sin(m_yaw),
+            m_targetY + m_distance * std::sin(m_pitch),
+            m_targetZ + m_distance * cp * std::cos(m_yaw)
+        );
+        const rmj_vec3 target = rmj_v3(m_targetX, m_targetY, m_targetZ);
+        view = rmj_mat4_look_at_rh(camPos, target, rmj_v3(0.0f, 1.0f, 0.0f));
+        proj = rmj_mat4_perspective_vk(1.04719755f, w / h, 0.1f, 500.0f);
+    }
     const rmj_mat4 vp = rmj_mat4_mul(proj, view);
 
     auto project = [&](rmj_vec3 world, QPointF& outPt, float& outZ) -> bool {
@@ -536,7 +561,9 @@ void ViewportWidget::paintEvent(QPaintEvent* /*event*/) {
     }
 
     /* HUD overlay */
-    const QString mode = rmj_editor_is_pie_active(m_ed) ? "PIE RUNNING" : "EDIT";
+    const QString mode = rmj_editor_is_pie_active(m_ed)
+        ? (m_camOverride ? QStringLiteral("PIE + SEQ CAM") : QStringLiteral("PIE RUNNING"))
+        : (m_camOverride ? QStringLiteral("EDIT + SEQ CAM") : QStringLiteral("EDIT"));
     p.setPen(QColor(215, 222, 234));
 #ifdef RMJ_EDITOR_HAS_VULKAN
     if (usedGpu) {

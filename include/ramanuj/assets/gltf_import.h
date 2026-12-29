@@ -16,8 +16,9 @@ extern "C" {
  *  - PBR metallic-roughness material factors and (with libpng) embedded PNGs
  *  - Node hierarchies (TRS or column-major matrix), skins (joint lists, derived
  *    parent indices within each skin, non-joint ancestor transform baking, MAT4
- *    inverseBindMatrices), and animations (STEP / LINEAR / CUBICSPLINE translation,
- *    rotation, scale)
+ *    inverseBindMatrices), morph targets (POSITION/NORMAL/TANGENT deltas and
+ *    extras.targetNames), and animations (STEP / LINEAR / CUBICSPLINE translation,
+ *    rotation, scale, and morph weights)
  *
  * All outputs are caller-owned pure CPU payloads with zero dependency on Vulkan,
  * Qt, or rmj_animation. Meshless skin/animation-only GLBs are accepted.
@@ -25,6 +26,7 @@ extern "C" {
  */
 
 #define RMJ_GLTF_NAME_CAP 128U
+#define RMJ_GLTF_MAX_MORPH_TARGETS 64U
 
 typedef enum rmj_gltf_anim_interp {
     RMJ_GLTF_ANIM_INTERP_STEP = 0,
@@ -35,7 +37,8 @@ typedef enum rmj_gltf_anim_interp {
 typedef enum rmj_gltf_anim_path {
     RMJ_GLTF_ANIM_PATH_TRANSLATION = 0,
     RMJ_GLTF_ANIM_PATH_ROTATION = 1,
-    RMJ_GLTF_ANIM_PATH_SCALE = 2
+    RMJ_GLTF_ANIM_PATH_SCALE = 2,
+    RMJ_GLTF_ANIM_PATH_WEIGHTS = 3
 } rmj_gltf_anim_path;
 
 typedef struct rmj_gltf_vec3_key {
@@ -68,12 +71,17 @@ typedef struct rmj_gltf_anim_channel_payload {
     rmj_u32              target_joint; /* Index in skins[0].joints[] if mapped, else UINT32_MAX */
     rmj_gltf_anim_path   path;
     rmj_gltf_anim_interp interp;
-    rmj_gltf_vec3_key*   vec3_keys;         /* Populated for TRANSLATION or SCALE */
-    rmj_vec3*            vec3_in_tangents;  /* Populated when CUBICSPLINE */
-    rmj_vec3*            vec3_out_tangents; /* Populated when CUBICSPLINE */
-    rmj_gltf_quat_key*   quat_keys;         /* Populated for ROTATION */
-    rmj_quat*            quat_in_tangents;  /* Populated when CUBICSPLINE */
-    rmj_quat*            quat_out_tangents; /* Populated when CUBICSPLINE */
+    rmj_gltf_vec3_key*   vec3_keys;           /* Populated for TRANSLATION or SCALE */
+    rmj_vec3*            vec3_in_tangents;    /* Populated when CUBICSPLINE */
+    rmj_vec3*            vec3_out_tangents;   /* Populated when CUBICSPLINE */
+    rmj_gltf_quat_key*   quat_keys;           /* Populated for ROTATION */
+    rmj_quat*            quat_in_tangents;    /* Populated when CUBICSPLINE */
+    rmj_quat*            quat_out_tangents;   /* Populated when CUBICSPLINE */
+    rmj_f32*             weight_times;        /* Populated for WEIGHTS (length = key_count) */
+    rmj_f32*             weight_values;       /* Populated for WEIGHTS (key_count * weight_target_count) */
+    rmj_f32*             weight_in_tangents;  /* Populated when WEIGHTS + CUBICSPLINE */
+    rmj_f32*             weight_out_tangents; /* Populated when WEIGHTS + CUBICSPLINE */
+    rmj_u32              weight_target_count; /* Morph target count per keyframe for WEIGHTS */
     rmj_u32              key_count;
 } rmj_gltf_anim_channel_payload;
 

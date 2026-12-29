@@ -48,6 +48,7 @@ typedef struct rmj_vk_caps {
     bool                 has_dynamic_rendering;
     bool                 has_ray_tracing;
     bool                 has_mesh_shaders;
+    bool                 has_tessellation;
     rmj_u32              api_version_major;
     rmj_u32              api_version_minor;
     rmj_u32              vendor_id;

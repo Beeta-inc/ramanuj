@@ -152,8 +152,61 @@ int main(void) {
     rmj_seq_asset_destroy(asset);
     rmj_event_bus_destroy(bus);
     rmj_ecs_world_destroy(ecs);
+
+    /* T3.1 #2, #3, #9: binder capacity overflow reporting + target rebind + save_bytes/load_bytes */
+    {
+        rmj_seq_authoring* d2 = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_create(a, 2.0f, &d2)));
+        rmj_u32 t0 = 0, t1 = 0, t2 = 0;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_add_track(d2, RMJ_SEQ_TRACK_FACIAL, 1ULL, 0U, "f0", &t0)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_add_track(d2, RMJ_SEQ_TRACK_FACIAL, 1ULL, 1U, "f1", &t1)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_add_track(d2, RMJ_SEQ_TRACK_FACIAL, 1ULL, 2U, "f2", &t2)));
+        rmj_seq_key fk = { .time = 0.0f, .interp = RMJ_SEQ_INTERP_BEZIER, .out_tangent = 2.0f, .data.facial_weight = 0.5f };
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_insert_key(d2, t0, &fk, NULL)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_insert_key(d2, t1, &fk, NULL)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_insert_key(d2, t2, &fk, NULL)));
+
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_set_track_target(d2, t0, 42ULL, 9U)));
+        rmj_u64 got_tid = 0ULL; rmj_u32 got_ch = 0U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_get_track_info(d2, t0, NULL, &got_tid, &got_ch, NULL, NULL)));
+        ASSERT_TRUE(got_tid == 42ULL && got_ch == 9U);
+
+        fk.data.facial_weight = 0.9f;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_replace_key(d2, t0, 0U, &fk, NULL)));
+
+        rmj_u8* snap = NULL; rmj_usize snap_sz = 0U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_save_bytes(d2, &snap, &snap_sz)));
+        rmj_seq_authoring* d_restored = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_load_bytes(a, snap, snap_sz, &d_restored)));
+        rmj_free_aligned(a, snap, snap_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        rmj_seq_key rk = { 0 };
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_get_key(d_restored, t0, 0U, &rk)));
+        ASSERT_TRUE(fabsf(rk.data.facial_weight - 0.9f) < 1e-5f);
+
+        rmj_seq_asset* a2 = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_bake(d_restored, &a2)));
+        rmj_seq_author_destroy(d_restored);
+        rmj_seq_author_destroy(d2);
+
+        rmj_seq_binder_desc small_bd = RMJ_DESC_INIT(rmj_seq_binder_desc);
+        small_bd.alloc = a;
+        small_bd.eval_capacity = 1U;
+        small_bd.trigger_capacity = 1U;
+        rmj_seq_binder* sb = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_binder_create(&small_bd, &sb)));
+        ASSERT_TRUE(rmj_seq_binder_apply_at(sb, a2, 0.0f) == RMJ_ERR_CAPACITY);
+        rmj_seq_binder_stats st = { 0 };
+        rmj_seq_binder_get_stats(sb, &st);
+        ASSERT_TRUE(st.last_facials_dropped == 2U && st.total_facials_dropped == 2ULL);
+        rmj_seq_binder_reset_stats(sb);
+        rmj_seq_binder_get_stats(sb, &st);
+        ASSERT_TRUE(st.total_facials_dropped == 0ULL);
+        rmj_seq_binder_destroy(sb);
+        rmj_seq_asset_destroy(a2);
+    }
+
     ASSERT_TRUE(rmj_memory_check_leaks(true) == 0ULL);
     rmj_memory_shutdown();
-    printf("PASS: test_seq_binder (authoring, RSEQ file round-trip, live ECS/cam/anim/FACS/audio/VFX/EventBus, stale-entity safe, 0 leaks)\n");
+    printf("PASS: test_seq_binder (authoring, RSEQ v2 bytes/file, overflow RMJ_ERR_CAPACITY, target rebind, live ECS/EventBus, 0 leaks)\n");
     return 0;
 }

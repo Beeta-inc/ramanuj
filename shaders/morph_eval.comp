@@ -1,0 +1,104 @@
+#version 460
+
+/*
+ * Race-free GPU Morph Target / Blendshape Evaluator (T3.2).
+ *
+ * Uses per-vertex CSR delta lists so every vertex writes exclusively to its own
+ * 96-byte (24-uint) rmj_vertex slot with zero atomics and exact bit preservation
+ * of UV0, UV1, color, joints[4], weights[4], and tangent handedness (w).
+ */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BaseVerts {
+    uint base_words[];
+};
+
+layout(set = 0, binding = 1) writeonly buffer OutVerts {
+    uint out_words[];
+};
+
+layout(set = 0, binding = 2) readonly buffer VertexRanges {
+    uvec2 ranges[]; /* x = delta offset, y = delta count */
+};
+
+layout(set = 0, binding = 3) readonly buffer MorphDeltas {
+    /* 3 vec4s per delta entry:
+     *   [3*i + 0] = (dp.xyz, uintBitsToFloat(target_idx))
+     *   [3*i + 1] = (dn.xyz, 0.0)
+     *   [3*i + 2] = (dt.xyz, 0.0)
+     */
+    vec4 deltas[];
+};
+
+layout(set = 0, binding = 4) readonly buffer MorphWeights {
+    float weights[];
+};
+
+layout(push_constant) uniform MorphPC {
+    uint vertex_count;
+    uint weight_count;
+    uint renormalize_basis;
+    uint pad0;
+} pc;
+
+vec3 safe_normalize(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-12) ? (v * inversesqrt(l2)) : fallback;
+}
+
+void main() {
+    uint v = gl_GlobalInvocationID.x;
+    if (v >= pc.vertex_count) return;
+
+    uint base = v * 24u;
+    vec3 pos = vec3(
+        uintBitsToFloat(base_words[base + 0u]),
+        uintBitsToFloat(base_words[base + 1u]),
+        uintBitsToFloat(base_words[base + 2u])
+    );
+    vec3 nrm = vec3(
+        uintBitsToFloat(base_words[base + 3u]),
+        uintBitsToFloat(base_words[base + 4u]),
+        uintBitsToFloat(base_words[base + 5u])
+    );
+    vec3 tan = vec3(
+        uintBitsToFloat(base_words[base + 6u]),
+        uintBitsToFloat(base_words[base + 7u]),
+        uintBitsToFloat(base_words[base + 8u])
+    );
+
+    uvec2 rng = ranges[v];
+    for (uint i = 0u; i < rng.y; ++i) {
+        uint d = (rng.x + i) * 3u;
+        vec4 d0 = deltas[d + 0u];
+        uint tidx = floatBitsToUint(d0.w);
+        if (tidx < pc.weight_count) {
+            float w = weights[tidx];
+            if (abs(w) > 1e-6) {
+                pos += d0.xyz * w;
+                nrm += deltas[d + 1u].xyz * w;
+                tan += deltas[d + 2u].xyz * w;
+            }
+        }
+    }
+
+    if (pc.renormalize_basis != 0u) {
+        nrm = safe_normalize(nrm, vec3(0.0, 1.0, 0.0));
+        vec3 t_orth = tan - nrm * dot(nrm, tan);
+        tan = safe_normalize(t_orth, vec3(1.0, 0.0, 0.0));
+    }
+
+    out_words[base + 0u] = floatBitsToUint(pos.x);
+    out_words[base + 1u] = floatBitsToUint(pos.y);
+    out_words[base + 2u] = floatBitsToUint(pos.z);
+    out_words[base + 3u] = floatBitsToUint(nrm.x);
+    out_words[base + 4u] = floatBitsToUint(nrm.y);
+    out_words[base + 5u] = floatBitsToUint(nrm.z);
+    out_words[base + 6u] = floatBitsToUint(tan.x);
+    out_words[base + 7u] = floatBitsToUint(tan.y);
+    out_words[base + 8u] = floatBitsToUint(tan.z);
+    for (uint k = 9u; k < 24u; ++k) {
+        out_words[base + k] = base_words[base + k];
+    }
+}

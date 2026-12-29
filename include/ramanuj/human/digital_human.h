@@ -31,6 +31,10 @@ extern "C" {
 #define RMJ_HUMAN_NAME_CAP        64U
 #define RMJ_HUMAN_MAX_CORRECTIVES 256U
 #define RMJ_HUMAN_MAX_COLLIDERS   32U
+#define RMJ_HUMAN_MAX_PARTICLES   65536U
+#define RMJ_HUMAN_MAX_CONSTRAINTS 262144U
+#define RMJ_HUMAN_MAX_SUBSTEPS    16U
+#define RMJ_HUMAN_MAX_ITERATIONS  64U
 
 typedef struct rmj_morph_bank    rmj_morph_bank;
 typedef struct rmj_facs_rig      rmj_facs_rig;
@@ -85,7 +89,10 @@ RMJ_API void       rmj_morph_bank_retain(rmj_morph_bank* bank);
 RMJ_API void       rmj_morph_bank_release(rmj_morph_bank* bank);
 RMJ_API rmj_u32    rmj_morph_bank_vertex_count(const rmj_morph_bank* bank);
 RMJ_API rmj_u32    rmj_morph_bank_target_count(const rmj_morph_bank* bank);
+RMJ_API rmj_u32    rmj_morph_bank_target_delta_offset(const rmj_morph_bank* bank, rmj_u32 target_idx);
 RMJ_API rmj_u32    rmj_morph_bank_target_delta_count(const rmj_morph_bank* bank, rmj_u32 target_idx);
+RMJ_API rmj_u32    rmj_morph_bank_delta_total(const rmj_morph_bank* bank);
+RMJ_API const rmj_morph_delta* rmj_morph_bank_deltas(const rmj_morph_bank* bank);
 RMJ_API rmj_u32    rmj_morph_bank_find_target(const rmj_morph_bank* bank, const char* name); /* UINT32_MAX if missing */
 RMJ_API const char* rmj_morph_bank_target_name(const rmj_morph_bank* bank, rmj_u32 target_idx);
 
@@ -247,7 +254,13 @@ RMJ_API rmj_result rmj_secondary_sim_create(const rmj_secondary_sim_desc* desc, 
 RMJ_API void       rmj_secondary_sim_destroy(rmj_secondary_sim* sim);
 RMJ_API rmj_u32    rmj_secondary_sim_particle_count(const rmj_secondary_sim* sim);
 
+/* Pins particle at world_pos and sets its inverse mass to 0.0f. */
 RMJ_API rmj_result rmj_secondary_sim_set_pin(rmj_secondary_sim* sim, rmj_u32 index, rmj_vec3 world_pos);
+/* Explicitly sets particle inverse mass (0 = pinned, > 0 = dynamic). */
+RMJ_API rmj_result rmj_secondary_sim_set_inv_mass(rmj_secondary_sim* sim, rmj_u32 index, rmj_f32 inv_mass);
+/* Unpins a particle by setting inverse mass > 0. */
+RMJ_API rmj_result rmj_secondary_sim_unpin(rmj_secondary_sim* sim, rmj_u32 index, rmj_f32 inv_mass);
+RMJ_API rmj_result rmj_secondary_sim_get_inv_mass(const rmj_secondary_sim* sim, rmj_u32 index, rmj_f32* out_inv_mass);
 RMJ_API rmj_result rmj_secondary_sim_set_colliders(rmj_secondary_sim* sim,
                                                    const rmj_human_collider* colliders,
                                                    rmj_u32 count);
@@ -278,6 +291,8 @@ RMJ_API rmj_result rmj_groom_create(const rmj_groom_desc* desc, rmj_groom_asset*
 RMJ_API void       rmj_groom_destroy(rmj_groom_asset* groom);
 RMJ_API rmj_u32    rmj_groom_strand_count(const rmj_groom_asset* groom);
 RMJ_API rmj_u32    rmj_groom_point_count(const rmj_groom_asset* groom);
+RMJ_API const rmj_u32*  rmj_groom_curve_offsets(const rmj_groom_asset* groom);
+RMJ_API const rmj_vec4* rmj_groom_control_points(const rmj_groom_asset* groom);
 RMJ_API rmj_usize  rmj_groom_memory_bytes(const rmj_groom_asset* groom);
 
 /* std140 UBO matching shaders/skin_sss.frag (64 bytes). */
@@ -304,6 +319,14 @@ typedef struct rmj_eye_material_params {
     rmj_vec3 iris_color;
     rmj_vec3 sclera_color;
 } rmj_eye_material_params;
+
+/* std140 UBO matching shaders/eye_refract.frag (64 bytes). */
+typedef struct rmj_eye_material_gpu_params {
+    alignas(16) rmj_vec4 iris_color_radius;    /* rgb = iris albedo, a = iris UV radius (e.g. 0.24) */
+    alignas(16) rmj_vec4 sclera_color_sss;     /* rgb = sclera albedo, a = sclera SSS wrap */
+    alignas(16) rmj_vec4 refraction_params;    /* x = ior (1.376), y = iris_depth, z = cornea_rough, w = pupil_radius */
+    alignas(16) rmj_vec4 eye_forward_limbus;   /* xyz = local gaze forward, w = limbus darkening */
+} rmj_eye_material_gpu_params;
 
 RMJ_API rmj_result rmj_skin_material_validate(const rmj_skin_material_params* p);
 RMJ_API rmj_result rmj_hair_material_validate(const rmj_hair_material_params* p);

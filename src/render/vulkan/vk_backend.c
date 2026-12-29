@@ -290,6 +290,11 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
     vk->caps.has_ray_tracing = dev_has_ext(a, best_pd, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
     vk->caps.has_mesh_shaders = dev_has_ext(a, best_pd, VK_EXT_MESH_SHADER_EXTENSION_NAME);
 
+    VkPhysicalDeviceFeatures supported_feats;
+    memset(&supported_feats, 0, sizeof(supported_feats));
+    vkGetPhysicalDeviceFeatures(best_pd, &supported_feats);
+    vk->caps.has_tessellation = (supported_feats.tessellationShader == VK_TRUE);
+
     VkPhysicalDeviceVulkan12Features feat12;
     memset(&feat12, 0, sizeof(feat12));
     feat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -311,6 +316,10 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
     qci.queueCount = 1U;
     qci.pQueuePriorities = &qprio;
 
+    VkPhysicalDeviceFeatures enabled_feats;
+    memset(&enabled_feats, 0, sizeof(enabled_feats));
+    enabled_feats.tessellationShader = supported_feats.tessellationShader;
+
     VkPhysicalDeviceVulkan12Features enable12;
     memset(&enable12, 0, sizeof(enable12));
     enable12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -321,6 +330,7 @@ rmj_result rmj_vk_create(const rmj_vk_desc* desc, rmj_vk_backend** out_vk) {
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1U;
     dci.pQueueCreateInfos = &qci;
+    dci.pEnabledFeatures = &enabled_feats;
     if (vk->caps.has_timeline_semaphores) {
         dci.pNext = &enable12;
     }

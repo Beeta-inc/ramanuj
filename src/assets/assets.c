@@ -522,6 +522,24 @@ void rmj_mesh_payload_destroy(rmj_mesh_payload* mesh, const rmj_allocator* alloc
         rmj_free_aligned(a, mesh->indices, sizeof(rmj_u32) * (rmj_usize)mesh->index_count,
                          RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
     }
+    if (mesh->morph_targets && mesh->morph_target_count > 0U) {
+        for (rmj_u32 ti = 0U; ti < mesh->morph_target_count; ++ti) {
+            rmj_morph_target_payload* mt = &mesh->morph_targets[ti];
+            rmj_usize mv = (rmj_usize)mt->vertex_count;
+            if (mt->delta_pos && mv > 0U) {
+                rmj_free_aligned(a, mt->delta_pos, sizeof(rmj_vec3) * mv, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+            }
+            if (mt->delta_normal && mv > 0U) {
+                rmj_free_aligned(a, mt->delta_normal, sizeof(rmj_vec3) * mv, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+            }
+            if (mt->delta_tangent && mv > 0U) {
+                rmj_free_aligned(a, mt->delta_tangent, sizeof(rmj_vec3) * mv, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+            }
+        }
+        rmj_free_aligned(a, mesh->morph_targets,
+                         sizeof(rmj_morph_target_payload) * (rmj_usize)mesh->morph_target_count,
+                         RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    }
     memset(mesh, 0, sizeof(*mesh));
 }
 
@@ -563,7 +581,9 @@ rmj_result rmj_mesh_cook_binary(
         (mesh->index_count > 0U && (!mesh->indices || mesh->vertex_count == 0U)) ||
         (mesh->index_count % 3U) != 0U ||
         mesh->vertex_count > RMJ_MAX_COOKED_VERTS ||
-        mesh->index_count > RMJ_MAX_COOKED_INDICES) {
+        mesh->index_count > RMJ_MAX_COOKED_INDICES ||
+        (mesh->morph_target_count > 0U && !mesh->morph_targets) ||
+        mesh->morph_target_count > 256U) {
         return RMJ_ERR_INVALID_ARG;
     }
     if (!f32s_all_finite(&mesh->bounds.min.x, 3U) || !f32s_all_finite(&mesh->bounds.max.x, 3U)) {
@@ -624,6 +644,37 @@ rmj_result rmj_mesh_cook_binary(
     for (rmj_u32 i = 0U; i < mesh->index_count; ++i) {
         (void)rmj_bin_writer_write_u32(&w, mesh->indices[i]);
     }
+    /* RMJM v3 tail: morph targets */
+    (void)rmj_bin_writer_write_u32(&w, mesh->morph_target_count);
+    for (rmj_u32 ti = 0U; ti < mesh->morph_target_count; ++ti) {
+        const rmj_morph_target_payload* mt = &mesh->morph_targets[ti];
+        (void)rmj_bin_writer_write_str(&w, mt->name);
+        rmj_u8 flags = (rmj_u8)((mt->delta_pos ? 1U : 0U) |
+                                (mt->delta_normal ? 2U : 0U) |
+                                (mt->delta_tangent ? 4U : 0U));
+        (void)rmj_bin_writer_write_u8(&w, flags);
+        if (mt->delta_pos) {
+            for (rmj_u32 v = 0U; v < mesh->vertex_count; ++v) {
+                (void)rmj_bin_writer_write_f32(&w, mt->delta_pos[v].x);
+                (void)rmj_bin_writer_write_f32(&w, mt->delta_pos[v].y);
+                (void)rmj_bin_writer_write_f32(&w, mt->delta_pos[v].z);
+            }
+        }
+        if (mt->delta_normal) {
+            for (rmj_u32 v = 0U; v < mesh->vertex_count; ++v) {
+                (void)rmj_bin_writer_write_f32(&w, mt->delta_normal[v].x);
+                (void)rmj_bin_writer_write_f32(&w, mt->delta_normal[v].y);
+                (void)rmj_bin_writer_write_f32(&w, mt->delta_normal[v].z);
+            }
+        }
+        if (mt->delta_tangent) {
+            for (rmj_u32 v = 0U; v < mesh->vertex_count; ++v) {
+                (void)rmj_bin_writer_write_f32(&w, mt->delta_tangent[v].x);
+                (void)rmj_bin_writer_write_f32(&w, mt->delta_tangent[v].y);
+                (void)rmj_bin_writer_write_f32(&w, mt->delta_tangent[v].z);
+            }
+        }
+    }
 
     if (!rmj_result_is_ok(w.error)) {
         rmj_result err = w.error;
@@ -663,7 +714,7 @@ rmj_result rmj_mesh_load_cooked_binary(
         return RMJ_ERR_CORRUPT_DATA;
     }
 
-    /* Validate EXACT payload byte size BEFORE allocating vertices/indices (blocks alloc DoS) */
+    /* Validate minimum payload byte size BEFORE allocating vertices/indices (blocks alloc DoS) */
     rmj_usize vert_wire_bytes = (hdr.version == 1U) ? RMJ_COOKED_VERT_WIRE_BYTES_V1 : RMJ_COOKED_VERT_WIRE_BYTES_V2;
     rmj_usize vert_wire = 0U, idx_wire = 0U;
     rmj_usize vert_mem = 0U, idx_mem = 0U;
@@ -675,9 +726,11 @@ rmj_result rmj_mesh_load_cooked_binary(
         (RMJ_COOKED_HDR_TAIL_BYTES + vert_wire) > SIZE_MAX - idx_wire) {
         return RMJ_ERR_CORRUPT_DATA;
     }
-    rmj_usize expected_rem = RMJ_COOKED_HDR_TAIL_BYTES + vert_wire + idx_wire;
-    if (rd.size - rd.cursor != expected_rem) {
-        return RMJ_ERR_CORRUPT_DATA;
+    rmj_usize base_rem = RMJ_COOKED_HDR_TAIL_BYTES + vert_wire + idx_wire;
+    if (hdr.version <= 2U) {
+        if (rd.size - rd.cursor != base_rem) return RMJ_ERR_CORRUPT_DATA;
+    } else {
+        if (rd.size - rd.cursor < base_rem + 4U) return RMJ_ERR_CORRUPT_DATA;
     }
 
     const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
@@ -739,7 +792,7 @@ rmj_result rmj_mesh_load_cooked_binary(
                 (void)rmj_bin_reader_read_u16(&rd, &v->joints[k]);
             }
         } else {
-            /* Auto-migrate .rmjmesh v1 -> v2 */
+            /* Auto-migrate .rmjmesh v1 -> v3 */
             v->tangent = rmj_v4(1.0f, 0.0f, 0.0f, 1.0f);
             (void)rmj_bin_reader_read_f32(&rd, &v->uv.x);
             (void)rmj_bin_reader_read_f32(&rd, &v->uv.y);
@@ -769,6 +822,55 @@ rmj_result rmj_mesh_load_cooked_binary(
             return RMJ_ERR_CORRUPT_DATA;
         }
         out_mesh->indices[i] = idx;
+    }
+
+    if (hdr.version >= 3U) {
+        rmj_u32 mtc = 0U;
+        (void)rmj_bin_reader_read_u32(&rd, &mtc);
+        if (!rmj_result_is_ok(rd.error) || mtc > 256U) {
+            rmj_mesh_payload_destroy(out_mesh, a);
+            return RMJ_ERR_CORRUPT_DATA;
+        }
+        if (mtc > 0U) {
+            out_mesh->morph_targets = (rmj_morph_target_payload*)rmj_alloc_aligned(
+                a, sizeof(rmj_morph_target_payload) * (rmj_usize)mtc,
+                _Alignof(rmj_morph_target_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+            if (!out_mesh->morph_targets) {
+                rmj_mesh_payload_destroy(out_mesh, a);
+                return RMJ_ERR_OUT_OF_MEMORY;
+            }
+            memset(out_mesh->morph_targets, 0, sizeof(rmj_morph_target_payload) * (rmj_usize)mtc);
+            out_mesh->morph_target_count = mtc;
+            for (rmj_u32 ti = 0U; ti < mtc; ++ti) {
+                rmj_morph_target_payload* mt = &out_mesh->morph_targets[ti];
+                mt->vertex_count = vc;
+                rmj_u8 flags = 0U;
+                if (!rmj_result_is_ok(rmj_bin_reader_read_str(&rd, mt->name, RMJ_ASSET_NAME_CAP)) ||
+                    !rmj_result_is_ok(rmj_bin_reader_read_u8(&rd, &flags)) || (flags & ~7U) != 0U) {
+                    rmj_mesh_payload_destroy(out_mesh, a);
+                    return RMJ_ERR_CORRUPT_DATA;
+                }
+                for (int slot = 0; slot < 3; ++slot) {
+                    if ((flags & (1U << slot)) == 0U || vc == 0U) continue;
+                    rmj_vec3* arr = (rmj_vec3*)rmj_alloc_aligned(
+                        a, sizeof(rmj_vec3) * (rmj_usize)vc, _Alignof(rmj_vec3),
+                        RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    if (!arr) { rmj_mesh_payload_destroy(out_mesh, a); return RMJ_ERR_OUT_OF_MEMORY; }
+                    if (slot == 0) mt->delta_pos = arr;
+                    else if (slot == 1) mt->delta_normal = arr;
+                    else mt->delta_tangent = arr;
+                    for (rmj_u32 v = 0U; v < vc; ++v) {
+                        (void)rmj_bin_reader_read_f32(&rd, &arr[v].x);
+                        (void)rmj_bin_reader_read_f32(&rd, &arr[v].y);
+                        (void)rmj_bin_reader_read_f32(&rd, &arr[v].z);
+                        if (!rmj_result_is_ok(rd.error) || !f32s_all_finite(&arr[v].x, 3U)) {
+                            rmj_mesh_payload_destroy(out_mesh, a);
+                            return RMJ_ERR_CORRUPT_DATA;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (rd.cursor != rd.size) {

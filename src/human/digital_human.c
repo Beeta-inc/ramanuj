@@ -16,6 +16,12 @@ _Static_assert(offsetof(rmj_hair_material_params, melanin_red_rough) == 0U, "hai
 _Static_assert(offsetof(rmj_hair_material_params, tint_shift) == 16U, "hair offset 16");
 _Static_assert(offsetof(rmj_hair_material_params, lobe_weights) == 32U, "hair offset 32");
 
+_Static_assert(sizeof(rmj_eye_material_gpu_params) == 64U, "rmj_eye_material_gpu_params must be 64B std140");
+_Static_assert(offsetof(rmj_eye_material_gpu_params, iris_color_radius) == 0U, "eye offset 0");
+_Static_assert(offsetof(rmj_eye_material_gpu_params, sclera_color_sss) == 16U, "eye offset 16");
+_Static_assert(offsetof(rmj_eye_material_gpu_params, refraction_params) == 32U, "eye offset 32");
+_Static_assert(offsetof(rmj_eye_material_gpu_params, eye_forward_limbus) == 48U, "eye offset 48");
+
 static bool v3_finite(rmj_vec3 v) {
     return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
 }
@@ -332,9 +338,14 @@ void rmj_morph_bank_release(rmj_morph_bank* bank) {
 
 rmj_u32 rmj_morph_bank_vertex_count(const rmj_morph_bank* bank) { return bank ? bank->vertex_count : 0U; }
 rmj_u32 rmj_morph_bank_target_count(const rmj_morph_bank* bank) { return bank ? bank->target_count : 0U; }
+rmj_u32 rmj_morph_bank_target_delta_offset(const rmj_morph_bank* bank, rmj_u32 target_idx) {
+    return (bank && target_idx < bank->target_count) ? bank->targets[target_idx].delta_offset : 0U;
+}
 rmj_u32 rmj_morph_bank_target_delta_count(const rmj_morph_bank* bank, rmj_u32 target_idx) {
     return (bank && target_idx < bank->target_count) ? bank->targets[target_idx].delta_count : 0U;
 }
+rmj_u32 rmj_morph_bank_delta_total(const rmj_morph_bank* bank) { return bank ? bank->delta_total : 0U; }
+const rmj_morph_delta* rmj_morph_bank_deltas(const rmj_morph_bank* bank) { return bank ? bank->deltas : NULL; }
 rmj_u32 rmj_morph_bank_find_target(const rmj_morph_bank* bank, const char* name) {
     return bank ? morph_hash_find_internal(bank, name) : UINT32_MAX;
 }
@@ -520,12 +531,13 @@ rmj_result rmj_facs_rig_evaluate(const rmj_facs_rig* rig,
     for (rmj_u32 t = 0U; t < rig->target_count; ++t) out_target_weights[t] = 0.0f;
 
     rmj_u32 usable_aus = (au_count < rig->au_count) ? au_count : rig->au_count;
+    for (rmj_u32 a = 0U; a < usable_aus; ++a) {
+        if (!isfinite(au_weights[a])) return RMJ_ERR_INVALID_ARG;
+    }
     for (rmj_u32 i = 0U; i < rig->binding_count; ++i) {
         const rmj_facs_binding* b = &rig->bindings[i];
         if (b->au_id >= usable_aus) continue;
-        rmj_f32 w = au_weights[b->au_id];
-        if (!isfinite(w)) return RMJ_ERR_INVALID_ARG;
-        out_target_weights[b->target_index] += w * b->weight_scale;
+        out_target_weights[b->target_index] += au_weights[b->au_id] * b->weight_scale;
     }
     for (rmj_u32 i = 0U; i < rig->corrective_count; ++i) {
         const rmj_facs_corrective* c = &rig->correctives[i];
@@ -569,13 +581,46 @@ typedef struct retarget_pair_rt {
 } retarget_pair_rt;
 
 struct rmj_retarget_map {
-    const rmj_allocator* alloc;
-    rmj_u32              src_bone_count;
-    rmj_u32              dst_bone_count;
-    rmj_f32              height_scale;
-    rmj_u32              pair_count;
-    retarget_pair_rt*    pairs;
+    const rmj_allocator*         alloc;
+    const rmj_skeleton_registry* src_reg;
+    rmj_skeleton_h               src_skel;
+    const rmj_skeleton_registry* dst_reg;
+    rmj_skeleton_h               dst_skel;
+    rmj_u64                      src_fingerprint;
+    rmj_u64                      dst_fingerprint;
+    rmj_u32                      src_bone_count;
+    rmj_u32                      dst_bone_count;
+    rmj_f32                      height_scale;
+    rmj_u32                      pair_count;
+    retarget_pair_rt*            pairs;
 };
+
+static rmj_u64 fnv1a_bytes(rmj_u64 h, const void* ptr, rmj_usize n) {
+    const unsigned char* b = (const unsigned char*)ptr;
+    for (rmj_usize i = 0U; i < n; ++i) {
+        h ^= (rmj_u64)b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static rmj_u64 compute_skel_fingerprint(const rmj_skeleton_registry* reg, rmj_skeleton_h skel) {
+    rmj_u64 h = 14695981039346656037ULL;
+    rmj_u32 bc = rmj_skeleton_bone_count(reg, skel);
+    h = fnv1a_bytes(h, &bc, sizeof(bc));
+    for (rmj_u32 i = 0U; i < bc; ++i) {
+        rmj_u32 p = rmj_skeleton_get_bone_parent(reg, skel, i);
+        rmj_bone_id bid = rmj_skeleton_get_bone_id(reg, skel, i);
+        rmj_transform lt = rmj_transform_id();
+        (void)rmj_skeleton_get_bone_bind_local(reg, skel, i, &lt);
+        h = fnv1a_bytes(h, &p, sizeof(p));
+        h = fnv1a_bytes(h, &bid.value, sizeof(bid.value));
+        h = fnv1a_bytes(h, &lt.pos, sizeof(lt.pos));
+        h = fnv1a_bytes(h, &lt.rot, sizeof(lt.rot));
+        h = fnv1a_bytes(h, &lt.scale, sizeof(lt.scale));
+    }
+    return h ? h : 1ULL;
+}
 
 static rmj_quat mat4_to_unit_quat(rmj_mat4 m) {
     rmj_vec3 c0 = rmj_v3(m.m[0], m.m[1], m.m[2]);
@@ -670,6 +715,12 @@ rmj_result rmj_retarget_map_create(const rmj_retarget_desc* desc, rmj_retarget_m
     }
     memset(map, 0, sizeof(*map));
     map->alloc = a;
+    map->src_reg = desc->src_reg;
+    map->src_skel = desc->src_skel;
+    map->dst_reg = desc->dst_reg;
+    map->dst_skel = desc->dst_skel;
+    map->src_fingerprint = compute_skel_fingerprint(desc->src_reg, desc->src_skel);
+    map->dst_fingerprint = compute_skel_fingerprint(desc->dst_reg, desc->dst_skel);
     map->src_bone_count = sc;
     map->dst_bone_count = dc;
     map->pair_count = desc->pair_count;
@@ -687,6 +738,11 @@ rmj_result rmj_retarget_map_create(const rmj_retarget_desc* desc, rmj_retarget_m
         }
         /* Store pairs ordered by dst skeleton topological order so parent writes precede children. */
         rmj_u32 out_i = 0U;
+        rmj_f32 src_min_y = INFINITY, src_max_y = -INFINITY;
+        rmj_f32 dst_min_y = INFINITY, dst_max_y = -INFINITY;
+        rmj_f32 src_chain_sum = 0.0f, dst_chain_sum = 0.0f;
+        rmj_f32 first_match_ratio = 0.0f;
+
         for (rmj_u32 ti = 0U; ti < dst_topo_n; ++ti) {
             rmj_u32 db = dst_topo[ti];
             for (rmj_u32 pi = 0U; pi < desc->pair_count; ++pi) {
@@ -701,14 +757,42 @@ rmj_result rmj_retarget_map_create(const rmj_retarget_desc* desc, rmj_retarget_m
                 rt->dst_bind_global_rot = mat4_to_unit_quat(dst_bind[p->dst_bone]);
                 rt->src_bind_global_pos = mat4_translation(src_bind[p->src_bone]);
                 rt->dst_bind_global_pos = mat4_translation(dst_bind[p->dst_bone]);
-                if (map->height_scale == 0.0f && p->match_translation &&
+
+                if (rt->src_bind_global_pos.y < src_min_y) src_min_y = rt->src_bind_global_pos.y;
+                if (rt->src_bind_global_pos.y > src_max_y) src_max_y = rt->src_bind_global_pos.y;
+                if (rt->dst_bind_global_pos.y < dst_min_y) dst_min_y = rt->dst_bind_global_pos.y;
+                if (rt->dst_bind_global_pos.y > dst_max_y) dst_max_y = rt->dst_bind_global_pos.y;
+
+                if (first_match_ratio == 0.0f && p->match_translation &&
                     rt->src_bind_global_pos.y > 1e-4f && rt->dst_bind_global_pos.y > 1e-4f) {
-                    map->height_scale = rt->dst_bind_global_pos.y / rt->src_bind_global_pos.y;
+                    first_match_ratio = rt->dst_bind_global_pos.y / rt->src_bind_global_pos.y;
                 }
             }
         }
+        /* Pairwise chain distance across mapped bones for horizontal/Z-up rigs. */
+        for (rmj_u32 i = 0U; i < out_i; ++i) {
+            for (rmj_u32 j = i + 1U; j < out_i; ++j) {
+                rmj_vec3 ds = rmj_v3_sub(map->pairs[j].src_bind_global_pos, map->pairs[i].src_bind_global_pos);
+                rmj_vec3 dd = rmj_v3_sub(map->pairs[j].dst_bind_global_pos, map->pairs[i].dst_bind_global_pos);
+                src_chain_sum += sqrtf(rmj_v3_dot(ds, ds));
+                dst_chain_sum += sqrtf(rmj_v3_dot(dd, dd));
+            }
+        }
+        if (map->height_scale == 0.0f) {
+            rmj_f32 s_span = (src_max_y > src_min_y) ? (src_max_y - src_min_y) : 0.0f;
+            rmj_f32 d_span = (dst_max_y > dst_min_y) ? (dst_max_y - dst_min_y) : 0.0f;
+            if (first_match_ratio > 0.0f) {
+                /* Prefer explicit hip/pelvis root ratio when valid above ground plane,
+                 * falling back to vertical span or total mapped bone span. */
+                map->height_scale = first_match_ratio;
+            } else if (s_span > 1e-3f && d_span > 1e-3f) {
+                map->height_scale = d_span / s_span;
+            } else if (src_chain_sum > 1e-3f && dst_chain_sum > 1e-3f) {
+                map->height_scale = dst_chain_sum / src_chain_sum;
+            }
+        }
     }
-    if (map->height_scale <= 0.0f) map->height_scale = 1.0f;
+    if (map->height_scale <= 0.0f || !isfinite(map->height_scale)) map->height_scale = 1.0f;
 
     rmj_free_aligned(a, src_bind, sizeof(rmj_mat4) * (rmj_usize)sc, RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
     rmj_free_aligned(a, dst_bind, sizeof(rmj_mat4) * (rmj_usize)dc, RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
@@ -737,34 +821,65 @@ rmj_result rmj_retarget_apply(const rmj_retarget_map* map,
                               const rmj_skeleton_registry* dst_reg,
                               rmj_skeleton_h dst_skel,
                               rmj_anim_pose* dst_pose) {
-    if (!map || !src_reg || !src_pose || !dst_reg || !dst_pose ||
-        !rmj_skeleton_is_valid(src_reg, src_skel) ||
-        !rmj_skeleton_is_valid(dst_reg, dst_skel) ||
-        src_pose->bone_count != map->src_bone_count ||
+    if (!map || !src_reg || !src_pose || !dst_reg || !dst_pose) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (!rmj_skeleton_is_valid(src_reg, src_skel) || !rmj_skeleton_is_valid(dst_reg, dst_skel)) {
+        return RMJ_ERR_STALE_HANDLE;
+    }
+    if (src_reg != map->src_reg || !rmj_handle_eq(src_skel.handle, map->src_skel.handle) ||
+        dst_reg != map->dst_reg || !rmj_handle_eq(dst_skel.handle, map->dst_skel.handle)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (src_pose->bone_count != map->src_bone_count ||
         dst_pose->bone_count != map->dst_bone_count ||
         rmj_skeleton_bone_count(src_reg, src_skel) != map->src_bone_count ||
-        rmj_skeleton_bone_count(dst_reg, dst_skel) != map->dst_bone_count) {
+        rmj_skeleton_bone_count(dst_reg, dst_skel) != map->dst_bone_count ||
+        compute_skel_fingerprint(src_reg, src_skel) != map->src_fingerprint ||
+        compute_skel_fingerprint(dst_reg, dst_skel) != map->dst_fingerprint) {
         return RMJ_ERR_INVALID_ARG;
     }
 
     const rmj_mat4* src_globals = src_pose->global_matrices;
     rmj_mat4 stack_src[64];
+    rmj_mat4* heap_src = NULL;
     if (!src_pose->globals_valid) {
-        if (src_pose->bone_count > 64U) return RMJ_ERR_INVALID_STATE;
+        rmj_mat4* dst_tmp = stack_src;
+        if (src_pose->bone_count > 64U) {
+            heap_src = (rmj_mat4*)rmj_alloc_aligned(
+                map->alloc, sizeof(rmj_mat4) * (rmj_usize)src_pose->bone_count,
+                _Alignof(rmj_mat4), RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
+            if (!heap_src) return RMJ_ERR_OUT_OF_MEMORY;
+            dst_tmp = heap_src;
+        }
         rmj_result sr = rmj_skeleton_eval_global_mats(
             src_reg, src_skel, src_pose->local_transforms, src_pose->bone_count,
-            stack_src, src_pose->bone_count);
-        if (!rmj_result_is_ok(sr)) return sr;
-        src_globals = stack_src;
+            dst_tmp, src_pose->bone_count);
+        if (!rmj_result_is_ok(sr)) {
+            if (heap_src) {
+                rmj_free_aligned(map->alloc, heap_src,
+                                 sizeof(rmj_mat4) * (rmj_usize)src_pose->bone_count,
+                                 RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
+            }
+            return sr;
+        }
+        src_globals = dst_tmp;
     }
 
     rmj_result r = rmj_anim_pose_reset_to_bind(dst_pose, dst_reg, dst_skel);
-    if (!rmj_result_is_ok(r)) return r;
-
     const rmj_u32* dst_topo = NULL;
     rmj_u32 dst_topo_n = 0U;
-    r = rmj_skeleton_get_topo_order(dst_reg, dst_skel, &dst_topo, &dst_topo_n);
-    if (!rmj_result_is_ok(r)) return r;
+    if (rmj_result_is_ok(r)) {
+        r = rmj_skeleton_get_topo_order(dst_reg, dst_skel, &dst_topo, &dst_topo_n);
+    }
+    if (!rmj_result_is_ok(r)) {
+        if (heap_src) {
+            rmj_free_aligned(map->alloc, heap_src,
+                             sizeof(rmj_mat4) * (rmj_usize)src_pose->bone_count,
+                             RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
+        }
+        return r;
+    }
 
     /* Single O(B) topological pass: pairs are pre-sorted in dst_topo order. */
     rmj_u32 pi = 0U;
@@ -816,6 +931,11 @@ rmj_result rmj_retarget_apply(const rmj_retarget_map* map,
             : rmj_mat4_mul(dst_pose->global_matrices[dst_parent], local_m);
     }
 
+    if (heap_src) {
+        rmj_free_aligned(map->alloc, heap_src,
+                         sizeof(rmj_mat4) * (rmj_usize)src_pose->bone_count,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
+    }
     dst_pose->globals_valid = true;
     dst_pose->skin_valid = false;
     return rmj_anim_pose_eval(dst_pose, dst_reg, dst_skel, true);
@@ -858,8 +978,11 @@ struct rmj_secondary_sim {
 
 rmj_result rmj_secondary_sim_create(const rmj_secondary_sim_desc* desc, rmj_secondary_sim** out_sim) {
     if (!desc || !out_sim || desc->struct_size < sizeof(rmj_secondary_sim_desc) ||
-        desc->particle_count == 0U || !desc->particles ||
+        desc->particle_count == 0U || desc->particle_count > RMJ_HUMAN_MAX_PARTICLES || !desc->particles ||
+        desc->constraint_count > RMJ_HUMAN_MAX_CONSTRAINTS ||
         (desc->constraint_count > 0U && !desc->constraints) ||
+        desc->substeps > RMJ_HUMAN_MAX_SUBSTEPS ||
+        desc->iterations > RMJ_HUMAN_MAX_ITERATIONS ||
         !v3_finite(desc->gravity) || !isfinite(desc->damping) ||
         desc->damping < 0.0f || desc->damping >= 1.0f ||
         !isfinite(desc->max_speed) || desc->max_speed < 0.0f) {
@@ -959,6 +1082,30 @@ rmj_result rmj_secondary_sim_set_pin(rmj_secondary_sim* sim, rmj_u32 index, rmj_
     if (!sim || index >= sim->particle_count || !v3_finite(world_pos)) return RMJ_ERR_INVALID_ARG;
     sim->pos[index] = world_pos;
     sim->prev_pos[index] = world_pos;
+    sim->inv_mass[index] = 0.0f;
+    return RMJ_OK;
+}
+
+rmj_result rmj_secondary_sim_set_inv_mass(rmj_secondary_sim* sim, rmj_u32 index, rmj_f32 inv_mass) {
+    if (!sim || index >= sim->particle_count || !isfinite(inv_mass) || inv_mass < 0.0f) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    sim->inv_mass[index] = inv_mass;
+    return RMJ_OK;
+}
+
+rmj_result rmj_secondary_sim_unpin(rmj_secondary_sim* sim, rmj_u32 index, rmj_f32 inv_mass) {
+    if (!sim || index >= sim->particle_count || !isfinite(inv_mass) || inv_mass <= 0.0f) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    sim->inv_mass[index] = inv_mass;
+    sim->prev_pos[index] = sim->pos[index];
+    return RMJ_OK;
+}
+
+rmj_result rmj_secondary_sim_get_inv_mass(const rmj_secondary_sim* sim, rmj_u32 index, rmj_f32* out_inv_mass) {
+    if (!sim || !out_inv_mass || index >= sim->particle_count) return RMJ_ERR_INVALID_ARG;
+    *out_inv_mass = sim->inv_mass[index];
     return RMJ_OK;
 }
 
@@ -1167,6 +1314,8 @@ void rmj_groom_destroy(rmj_groom_asset* g) {
 
 rmj_u32 rmj_groom_strand_count(const rmj_groom_asset* g) { return g ? g->strand_count : 0U; }
 rmj_u32 rmj_groom_point_count(const rmj_groom_asset* g) { return g ? g->point_count : 0U; }
+const rmj_u32* rmj_groom_curve_offsets(const rmj_groom_asset* g) { return g ? g->curve_offsets : NULL; }
+const rmj_vec4* rmj_groom_control_points(const rmj_groom_asset* g) { return g ? g->control_points : NULL; }
 rmj_usize rmj_groom_memory_bytes(const rmj_groom_asset* g) {
     if (!g) return 0U;
     return sizeof(*g) +

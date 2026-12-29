@@ -1,4 +1,5 @@
 #include "MainWindow.hpp"
+#include "FacialRigPanel.hpp"
 #include "SequencerPanel.hpp"
 #include "ViewportWidget.hpp"
 
@@ -94,7 +95,7 @@ void MainWindow::buildUi() {
     insDock->setWidget(insScroll);
     addDockWidget(Qt::RightDockWidgetArea, insDock);
 
-    /* Bottom Dock: Content Browser, Sequencer & Output Log */
+    /* Bottom Dock: Content Browser, Sequencer, Facial Rig & Output Log */
     auto* botDock = new QDockWidget("Content Browser", this);
     auto* botW = new QWidget(botDock);
     auto* botL = new QVBoxLayout(botW);
@@ -115,6 +116,19 @@ void MainWindow::buildUi() {
     seqDock->setWidget(m_sequencer);
     addDockWidget(Qt::BottomDockWidgetArea, seqDock);
     connect(m_sequencer, &SequencerPanel::poseApplied, this, &MainWindow::refreshAll);
+    connect(m_sequencer, &SequencerPanel::cameraPreviewUpdated,
+            m_viewport, &ViewportWidget::setCameraOverride);
+
+    auto* facDock = new QDockWidget("Facial Rig (FACS)", this);
+    m_facial = new FacialRigPanel(
+        [this](const QString& line) { appendLogLine(line); },
+        facDock);
+    facDock->setWidget(m_facial);
+    addDockWidget(Qt::BottomDockWidgetArea, facDock);
+    connect(m_sequencer, &SequencerPanel::facialEvaluated,
+            m_facial, &FacialRigPanel::onSequencerFacial);
+    connect(m_facial, &FacialRigPanel::keyAuRequested,
+            m_sequencer, &SequencerPanel::addFacialKey);
 
     auto* logDock = new QDockWidget("Output Log", this);
     m_log = new QPlainTextEdit(logDock);
@@ -124,7 +138,8 @@ void MainWindow::buildUi() {
     addDockWidget(Qt::BottomDockWidgetArea, logDock);
 
     tabifyDockWidget(botDock, seqDock);
-    tabifyDockWidget(seqDock, logDock);
+    tabifyDockWidget(seqDock, facDock);
+    tabifyDockWidget(facDock, logDock);
     seqDock->raise();
 }
 
