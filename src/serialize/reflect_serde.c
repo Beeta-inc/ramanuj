@@ -418,6 +418,7 @@ static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id
     (void)rmj_bin_reader_read_u32(r, &file_ver);
     (void)rmj_bin_reader_read_u32(r, &fcount);
     if (!rmj_result_is_ok(r->error)) return r->error;
+    if (file_ver > td->version) return RMJ_ERR_UNSUPPORTED_VERSION;
     if (file_ver != td->version && !td->on_migrate) return RMJ_ERR_UNSUPPORTED_VERSION;
     if (fcount > RMJ_REFLECT_MAX_FIELDS_FLAT) return RMJ_ERR_CORRUPT_DATA;
 
@@ -427,6 +428,7 @@ static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id
     if (!rmj_result_is_ok(cr)) return cr;
     if (local_cnt > RMJ_REFLECT_MAX_FIELDS_FLAT) return RMJ_ERR_CAPACITY;
 
+    rmj_result fail_r = RMJ_OK;
     for (rmj_u32 i = 0U; i < fcount; ++i) {
         rmj_u64 hash = 0ULL;
         rmj_u8 wtype = 0U, wcont = 0U;
@@ -435,8 +437,8 @@ static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id
         (void)rmj_bin_reader_read_u8(r, &wtype);
         (void)rmj_bin_reader_read_u8(r, &wcont);
         (void)rmj_bin_reader_read_u32(r, &psize);
-        if (!rmj_result_is_ok(r->error)) return r->error;
-        if (psize > r->size - r->cursor) return RMJ_ERR_CORRUPT_DATA;
+        if (!rmj_result_is_ok(r->error)) { fail_r = r->error; break; }
+        if (psize > r->size - r->cursor) { fail_r = RMJ_ERR_CORRUPT_DATA; break; }
 
         /* Slice exact field window for guaranteed bounds safety and unknown-field skip */
         rmj_bin_reader fr = { r->data + r->cursor, psize, 0U, RMJ_OK };
@@ -493,24 +495,29 @@ static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id
                         if (!ep) { lr = RMJ_ERR_INTERNAL; break; }
                         lr = read_scalar_bin(reg, match, wtype, ep, opts, &fr, depth);
                     }
-                    if (!rmj_result_is_ok(lr)) {
-                        if (match->array_ops->clear) match->array_ops->clear(fp);
-                        else (void)match->array_ops->resize(fp, 0U);
-                    }
                 }
             }
         }
-        if (!rmj_result_is_ok(lr)) return lr;
+        if (!rmj_result_is_ok(lr)) { fail_r = lr; break; }
     }
 
-    if (file_ver != td->version && td->on_migrate) {
-        rmj_result mr = td->on_migrate(file_ver, td->version, inst);
-        if (!rmj_result_is_ok(mr)) return mr;
+    if (rmj_result_is_ok(fail_r) && file_ver != td->version && td->on_migrate) {
+        fail_r = td->on_migrate(file_ver, td->version, inst);
     }
-    if (opts && opts->validate_after_load && td->on_validate) {
+    if (rmj_result_is_ok(fail_r) && opts && opts->validate_after_load && td->on_validate) {
         char err_buf[256];
-        rmj_result vr = td->on_validate(inst, err_buf, sizeof(err_buf));
-        if (!rmj_result_is_ok(vr)) return vr;
+        fail_r = td->on_validate(inst, err_buf, sizeof(err_buf));
+    }
+    if (!rmj_result_is_ok(fail_r)) {
+        for (rmj_u32 k = 0U; k < local_cnt; ++k) {
+            const rmj_field_desc* df = fields[k];
+            if (df->container == RMJ_CONTAINER_DYNAMIC_ARRAY && df->array_ops) {
+                rmj_u8* dfp = (rmj_u8*)inst + df->offset;
+                if (df->array_ops->clear) df->array_ops->clear(dfp);
+                else if (df->array_ops->resize) (void)df->array_ops->resize(dfp, 0U);
+            }
+        }
+        return fail_r;
     }
     return RMJ_OK;
 }
@@ -1244,31 +1251,41 @@ static rmj_result parse_object_impl(const rmj_reflect_registry* reg, rmj_type_id
         return RMJ_ERR_CORRUPT_DATA;
     }
     if (file_ver > UINT32_MAX) return RMJ_ERR_CORRUPT_DATA;
+    if ((rmj_u32)file_ver > td->version) {
+        return RMJ_ERR_UNSUPPORTED_VERSION;
+    }
     if ((rmj_u32)file_ver != td->version && !td->on_migrate) {
         return RMJ_ERR_UNSUPPORTED_VERSION;
     }
 
+    const rmj_field_desc* all_fields[RMJ_REFLECT_MAX_FIELDS_FLAT];
+    rmj_u32 all_cnt = 0U;
+    rmj_result cr = rmj_reflect_collect_fields(reg, tid, all_fields, RMJ_REFLECT_MAX_FIELDS_FLAT, &all_cnt);
+    if (!rmj_result_is_ok(cr)) return cr;
+
+    rmj_result fail_r = RMJ_OK;
     for (;;) {
         tp_skip_ws(tp);
-        if (tp->pos >= tp->len) return RMJ_ERR_CORRUPT_DATA;
+        if (tp->pos >= tp->len) { fail_r = RMJ_ERR_CORRUPT_DATA; break; }
         if (tp->s[tp->pos] == '}') { tp->pos++; break; }
 
         char fname[256];
         if (!tp_read_ident(tp, fname, sizeof(fname)) || !tp_eat_char(tp, '=')) {
-            return RMJ_ERR_CORRUPT_DATA;
+            fail_r = RMJ_ERR_CORRUPT_DATA;
+            break;
         }
         const rmj_field_desc* f = find_field_or_deprecated(reg, tid, fname);
         if (!f) {
-            if (!tp_skip_value(tp)) return RMJ_ERR_CORRUPT_DATA;
+            if (!tp_skip_value(tp)) { fail_r = RMJ_ERR_CORRUPT_DATA; break; }
             continue;
         }
 
         rmj_u8* fp = (rmj_u8*)instance + f->offset;
         if (f->container == RMJ_CONTAINER_NONE) {
             rmj_result r = parse_scalar_text(reg, f, fp, tp, depth);
-            if (!rmj_result_is_ok(r)) return r;
+            if (!rmj_result_is_ok(r)) { fail_r = r; break; }
         } else if (f->container == RMJ_CONTAINER_FIXED_ARRAY) {
-            if (!tp_eat_char(tp, '[')) return RMJ_ERR_CORRUPT_DATA;
+            if (!tp_eat_char(tp, '[')) { fail_r = RMJ_ERR_CORRUPT_DATA; break; }
             rmj_u32 idx = 0U;
             tp_skip_ws(tp);
             if (tp->pos < tp->len && tp->s[tp->pos] == ']') { tp->pos++; }
@@ -1277,44 +1294,62 @@ static rmj_result parse_object_impl(const rmj_reflect_registry* reg, rmj_type_id
                     if (idx < f->array_len) {
                         void* ep = fp + (rmj_usize)idx * f->elem_size;
                         rmj_result r = parse_scalar_text(reg, f, ep, tp, depth);
-                        if (!rmj_result_is_ok(r)) return r;
+                        if (!rmj_result_is_ok(r)) { fail_r = r; break; }
                     } else {
-                        if (!tp_skip_value(tp)) return RMJ_ERR_CORRUPT_DATA;
+                        if (!tp_skip_value(tp)) { fail_r = RMJ_ERR_CORRUPT_DATA; break; }
                     }
                     idx++;
                     if (tp_eat_char(tp, ',')) continue;
                     if (tp_eat_char(tp, ']')) break;
-                    return RMJ_ERR_CORRUPT_DATA;
+                    fail_r = RMJ_ERR_CORRUPT_DATA;
+                    break;
                 }
             }
+            if (!rmj_result_is_ok(fail_r)) break;
         } else if (f->container == RMJ_CONTAINER_DYNAMIC_ARRAY) {
-            if (!f->array_ops || !f->array_ops->resize || !f->array_ops->get_elem) return RMJ_ERR_INVALID_STATE;
-            if (!tp_eat_char(tp, '[')) return RMJ_ERR_CORRUPT_DATA;
+            if (!f->array_ops || !f->array_ops->resize || !f->array_ops->get_elem) {
+                fail_r = RMJ_ERR_INVALID_STATE;
+                break;
+            }
+            if (!tp_eat_char(tp, '[')) { fail_r = RMJ_ERR_CORRUPT_DATA; break; }
             if (f->array_ops->clear) f->array_ops->clear(fp);
+            else (void)f->array_ops->resize(fp, 0U);
             rmj_u32 idx = 0U;
             tp_skip_ws(tp);
             if (tp->pos < tp->len && tp->s[tp->pos] == ']') { tp->pos++; }
             else {
                 for (;;) {
-                    if (idx >= RMJ_REFLECT_MAX_ARRAY_ELEMS) { if (f->array_ops->clear) f->array_ops->clear(fp); return RMJ_ERR_CORRUPT_DATA; }
+                    if (idx >= RMJ_REFLECT_MAX_ARRAY_ELEMS) { fail_r = RMJ_ERR_CORRUPT_DATA; break; }
                     rmj_result rr = f->array_ops->resize(fp, idx + 1U);
-                    if (!rmj_result_is_ok(rr)) { if (f->array_ops->clear) f->array_ops->clear(fp); return rr; }
+                    if (!rmj_result_is_ok(rr)) { fail_r = rr; break; }
                     void* ep = f->array_ops->get_elem(fp, idx);
-                    if (!ep) { if (f->array_ops->clear) f->array_ops->clear(fp); return RMJ_ERR_INTERNAL; }
+                    if (!ep) { fail_r = RMJ_ERR_INTERNAL; break; }
                     rmj_result r = parse_scalar_text(reg, f, ep, tp, depth);
-                    if (!rmj_result_is_ok(r)) { if (f->array_ops->clear) f->array_ops->clear(fp); return r; }
+                    if (!rmj_result_is_ok(r)) { fail_r = r; break; }
                     idx++;
                     if (tp_eat_char(tp, ',')) continue;
                     if (tp_eat_char(tp, ']')) break;
-                    if (f->array_ops->clear) f->array_ops->clear(fp);
-                    return RMJ_ERR_CORRUPT_DATA;
+                    fail_r = RMJ_ERR_CORRUPT_DATA;
+                    break;
                 }
             }
+            if (!rmj_result_is_ok(fail_r)) break;
         }
     }
 
-    if ((rmj_u32)file_ver != td->version && td->on_migrate) {
-        return td->on_migrate((rmj_u32)file_ver, td->version, instance);
+    if (rmj_result_is_ok(fail_r) && (rmj_u32)file_ver != td->version && td->on_migrate) {
+        fail_r = td->on_migrate((rmj_u32)file_ver, td->version, instance);
+    }
+    if (!rmj_result_is_ok(fail_r)) {
+        for (rmj_u32 k = 0U; k < all_cnt; ++k) {
+            const rmj_field_desc* df = all_fields[k];
+            if (df->container == RMJ_CONTAINER_DYNAMIC_ARRAY && df->array_ops) {
+                rmj_u8* dfp = (rmj_u8*)instance + df->offset;
+                if (df->array_ops->clear) df->array_ops->clear(dfp);
+                else if (df->array_ops->resize) (void)df->array_ops->resize(dfp, 0U);
+            }
+        }
+        return fail_r;
     }
     return RMJ_OK;
 }

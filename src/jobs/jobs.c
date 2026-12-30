@@ -337,6 +337,7 @@ static rmj_u32 try_steal_any(rmj_job_system* js, rmj_u32 skip_deque_idx) {
 }
 
 static _Thread_local rmj_u32 t_worker_index = 0U;
+static _Thread_local rmj_job_system* t_worker_js = NULL;
 
 static void worker_thread_main(void* user_data) {
     rmj_worker_arg* arg = (rmj_worker_arg*)user_data;
@@ -344,6 +345,7 @@ static void worker_thread_main(void* user_data) {
     rmj_u32 widx = arg->worker_index; /* 1..worker_count */
     rmj_u32 didx = widx - 1U;
     t_worker_index = widx;
+    t_worker_js = js;
     rmj_free_aligned(js->alloc, arg, sizeof(rmj_worker_arg), RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS);
 
     for (;;) {
@@ -396,6 +398,8 @@ static void worker_thread_main(void* user_data) {
         (void)rmj_cond_wait_timeout_ns(&js->cv_work, &js->lock, 2000000ULL);
         rmj_mutex_unlock(&js->lock);
     }
+    t_worker_index = 0U;
+    t_worker_js = NULL;
 }
 
 rmj_result rmj_job_system_create(const rmj_job_system_desc* desc, rmj_job_system** out_js) {
@@ -889,16 +893,26 @@ rmj_result rmj_job_wait(rmj_job_system* js, rmj_job_fence fence) {
 
     /* Re-validate handle liveness each iteration to prevent ABA slot reuse races.
      * Never exit early during shutdown while remaining > 0 (in-flight job still uses caller data). */
+    const rmj_u32 widx = (t_worker_js == js) ? t_worker_index : 0U;
     while (rmj_handle_pool_is_alive(&js->fence_handles, fence.handle) &&
            js->fences[fence.handle.index].remaining > 0U) {
-        if (run_one_job_locked(js, t_worker_index)) {
+        if (run_one_job_locked(js, widx)) {
             continue;
         }
-        rmj_u32 skip = (t_worker_index > 0U) ? (t_worker_index - 1U) : UINT32_MAX;
+        rmj_u32 skip = (widx > 0U) ? (widx - 1U) : UINT32_MAX;
         rmj_mutex_unlock(&js->lock);
-        rmj_u32 stolen = try_steal_any(js, skip);
-        if (stolen != RMJ_JOB_NONE) {
-            execute_claimed_job_unlocked(js, stolen, t_worker_index);
+        rmj_u32 owned = RMJ_JOB_NONE;
+        if (widx > 0U) {
+            owned = ws_deque_pop(&js->deques[widx - 1U]);
+            if (owned != RMJ_JOB_NONE) {
+                atomic_fetch_sub_explicit(&js->deque_queued, 1U, memory_order_acq_rel);
+            }
+        }
+        if (owned == RMJ_JOB_NONE) {
+            owned = try_steal_any(js, skip);
+        }
+        if (owned != RMJ_JOB_NONE) {
+            execute_claimed_job_unlocked(js, owned, widx);
             rmj_mutex_lock(&js->lock);
             continue;
         }
@@ -965,14 +979,24 @@ rmj_result rmj_job_cancel(rmj_job_system* js, rmj_job_fence fence) {
 
 bool rmj_job_pump_one(rmj_job_system* js) {
     if (!js) return false;
+    const rmj_u32 widx = (t_worker_js == js) ? t_worker_index : 0U;
     rmj_mutex_lock(&js->lock);
-    bool ran = run_one_job_locked(js, t_worker_index);
+    bool ran = run_one_job_locked(js, widx);
     rmj_mutex_unlock(&js->lock);
     if (ran) return true;
-    rmj_u32 skip = (t_worker_index > 0U) ? (t_worker_index - 1U) : UINT32_MAX;
-    rmj_u32 stolen = try_steal_any(js, skip);
-    if (stolen != RMJ_JOB_NONE) {
-        execute_claimed_job_unlocked(js, stolen, t_worker_index);
+    rmj_u32 owned = RMJ_JOB_NONE;
+    if (widx > 0U) {
+        owned = ws_deque_pop(&js->deques[widx - 1U]);
+        if (owned != RMJ_JOB_NONE) {
+            atomic_fetch_sub_explicit(&js->deque_queued, 1U, memory_order_acq_rel);
+        }
+    }
+    if (owned == RMJ_JOB_NONE) {
+        rmj_u32 skip = (widx > 0U) ? (widx - 1U) : UINT32_MAX;
+        owned = try_steal_any(js, skip);
+    }
+    if (owned != RMJ_JOB_NONE) {
+        execute_claimed_job_unlocked(js, owned, widx);
         return true;
     }
     return false;

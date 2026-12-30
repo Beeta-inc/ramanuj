@@ -479,6 +479,37 @@ static int test_hardening_regressions(const rmj_allocator* a) {
         ASSERT_TRUE(rmj_result_is_ok(rmj_human_import_dna_json(dna_json, strlen(dna_json), a, &asset)));
         ASSERT_TRUE(asset.raw_control_count == 2U && asset.joint_count == 2U);
         rmj_human_import_asset_destroy(&asset, a);
+
+        /* Phase A PA-003: reject USDA u32 wraparound faceVertexCounts overflow */
+        const char* usda_wrap =
+            "#usda 1.0\n"
+            "def Mesh \"Evil\" {\n"
+            "  point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n"
+            "  int[] faceVertexCounts = [3, 4294967293, 7]\n"
+            "  int[] faceVertexIndices = [0, 1, 2]\n"
+            "}\n";
+        ASSERT_TRUE(rmj_human_import_usda_memory(usda_wrap, strlen(usda_wrap), a, &asset) == RMJ_ERR_CORRUPT_DATA);
+
+        /* Reject DNA offset overlapping the 23-byte header */
+        dna_bin[4] = 2U;
+        dna_bin[10] = 10U;
+        ASSERT_TRUE(rmj_human_import_dna_binary(dna_bin, sizeof(dna_bin), a, &asset) == RMJ_ERR_CORRUPT_DATA);
+
+        /* Reject OOB BlendShape pointIndices */
+        const char* usda_bs_oob =
+            "#usda 1.0\n"
+            "def Mesh \"Head\" {\n"
+            "  point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n"
+            "  int[] faceVertexCounts = [3]\n"
+            "  int[] faceVertexIndices = [0, 1, 2]\n"
+            "}\n"
+            "def BlendShape \"Bad\" {\n"
+            "  int[] pointIndices = [9]\n"
+            "  vector3f[] offsets = [(0.1, 0.0, 0.0)]\n"
+            "}\n";
+        ASSERT_TRUE(rmj_result_is_ok(rmj_human_import_usda_memory(usda_bs_oob, strlen(usda_bs_oob), a, &asset)));
+        ASSERT_TRUE(asset.blendshape_count == 0U);
+        rmj_human_import_asset_destroy(&asset, a);
     }
 
     return 0;

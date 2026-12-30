@@ -187,14 +187,19 @@ rmj_result rmj_asset_manager_create(const rmj_asset_manager_desc* desc, rmj_asse
     mgr->slots = (rmj_asset_slot*)rmj_alloc_aligned(
         a, slots_bytes, _Alignof(rmj_asset_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS
     );
-    mgr->id_map = (rmj_asset_hash_slot*)rmj_alloc_aligned(
-        a, map_bytes, _Alignof(rmj_asset_hash_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS
-    );
-    if (!mgr->slots || !mgr->id_map) {
+    if (!mgr->slots) {
         rmj_asset_manager_destroy(mgr);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
     memset(mgr->slots, 0, slots_bytes);
+
+    mgr->id_map = (rmj_asset_hash_slot*)rmj_alloc_aligned(
+        a, map_bytes, _Alignof(rmj_asset_hash_slot), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS
+    );
+    if (!mgr->id_map) {
+        rmj_asset_manager_destroy(mgr);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
     memset(mgr->id_map, 0, map_bytes);
     *out_mgr = mgr;
     return RMJ_OK;

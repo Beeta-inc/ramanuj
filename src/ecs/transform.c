@@ -6,32 +6,34 @@
 #define RMJ_COMP_NAME_TRANSFORM "rmj_transform"
 #define RMJ_COMP_NAME_HIERARCHY "rmj_hierarchy"
 
-static void mark_subtree_dirty_and_depth(rmj_ecs_world* w, rmj_entity root, rmj_u32 base_depth) {
+#define RMJ_ECS_MAX_HIERARCHY_DEPTH 4096U
+
+static rmj_result mark_subtree_dirty_and_depth(rmj_ecs_world* w, rmj_entity root, rmj_u32 root_depth) {
     rmj_comp_id tid = rmj_ecs_transform_comp_id(w);
     rmj_comp_id hid = rmj_ecs_hierarchy_comp_id(w);
-    if (tid == RMJ_COMP_INVALID || hid == RMJ_COMP_INVALID) return;
+    if (hid == RMJ_COMP_INVALID) return RMJ_OK;
 
-    /* Purely iterative DFS with inline fast-path and growable heap fallback (zero recursion) */
+    const rmj_allocator* alloc = rmj_ecs_world_allocator(w);
+    rmj_u32 max_visits = rmj_ecs_entity_count(w);
+    if (max_visits < UINT32_MAX) max_visits += 1U;
+
     rmj_entity inline_e[64];
     rmj_u32 inline_d[64];
     rmj_entity* stack_e = inline_e;
     rmj_u32* stack_d = inline_d;
-    rmj_u32 cap = (rmj_u32)RMJ_ARRAY_COUNT(inline_e);
-    bool heap = false;
-    const rmj_allocator* alloc = rmj_ecs_world_allocator(w);
-
+    rmj_u32 cap = 64U;
     rmj_u32 top = 0U;
+    bool heap = false;
+    rmj_result res = RMJ_OK;
+
     stack_e[top] = root;
-    stack_d[top] = base_depth;
+    stack_d[top] = root_depth;
     top++;
 
-    rmj_u32 max_visits = rmj_ecs_entity_count(w);
-    if (max_visits < UINT32_MAX) max_visits += 1U;
-    rmj_u32 visited = 0U;
-
-    while (top > 0U && visited < max_visits) {
+    rmj_u32 visits = 0U;
+    while (top > 0U && visits < max_visits) {
+        visits++;
         top--;
-        visited++;
         rmj_entity cur = stack_e[top];
         rmj_u32 d = stack_d[top];
         rmj_comp_transform* tr = (rmj_comp_transform*)rmj_ecs_get(w, cur, tid);
@@ -40,7 +42,11 @@ static void mark_subtree_dirty_and_depth(rmj_ecs_world* w, rmj_entity root, rmj_
         if (!hi) continue;
         hi->depth = d;
 
-        rmj_u32 child_d = (d < UINT32_MAX) ? (d + 1U) : UINT32_MAX;
+        if (d >= RMJ_ECS_MAX_HIERARCHY_DEPTH && rmj_entity_is_valid(hi->first_child)) {
+            res = RMJ_ERR_CAPACITY;
+            continue;
+        }
+        rmj_u32 child_d = d + 1U;
         rmj_entity ch = hi->first_child;
         rmj_u32 sib_guard = 0U;
         while (rmj_entity_is_valid(ch) && sib_guard < max_visits) {
@@ -49,10 +55,11 @@ static void mark_subtree_dirty_and_depth(rmj_ecs_world* w, rmj_entity root, rmj_
             if (!chi) break;
             if (top >= cap) {
                 rmj_u32 new_cap = (cap <= UINT32_MAX / 2U) ? (cap * 2U) : cap;
-                if (new_cap == cap) break;
+                if (new_cap == cap) { res = RMJ_ERR_CAPACITY; break; }
                 rmj_usize eb = 0U, db = 0U;
                 if (!rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_entity), &eb) ||
                     !rmj_mul_size_checked((rmj_usize)new_cap, sizeof(rmj_u32), &db)) {
+                    res = RMJ_ERR_CAPACITY;
                     break;
                 }
                 rmj_entity* ne = (rmj_entity*)rmj_alloc_aligned(
@@ -64,6 +71,7 @@ static void mark_subtree_dirty_and_depth(rmj_ecs_world* w, rmj_entity root, rmj_
                 if (!ne || !nd) {
                     if (ne) rmj_free_aligned(alloc, ne, eb, RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
                     if (nd) rmj_free_aligned(alloc, nd, db, RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+                    res = RMJ_ERR_OUT_OF_MEMORY;
                     break;
                 }
                 memcpy(ne, stack_e, sizeof(rmj_entity) * (rmj_usize)top);
@@ -92,6 +100,7 @@ static void mark_subtree_dirty_and_depth(rmj_ecs_world* w, rmj_entity root, rmj_
         rmj_free_aligned(alloc, stack_d, sizeof(rmj_u32) * (rmj_usize)cap,
                          RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
     }
+    return res;
 }
 
 static void detach_from_parent_list(rmj_ecs_world* w, rmj_comp_id hid, rmj_entity child, rmj_comp_hierarchy* chi) {
@@ -144,7 +153,7 @@ static void on_hierarchy_destroy(void* comp_ptr, rmj_entity entity, void* user_d
         rmj_entity next = chi->next_sibling;
         chi->parent = RMJ_ENTITY_INVALID;
         chi->next_sibling = RMJ_ENTITY_INVALID;
-        mark_subtree_dirty_and_depth(w, ch, 0U);
+        (void)mark_subtree_dirty_and_depth(w, ch, 0U);
         ch = next;
     }
     hi->first_child = RMJ_ENTITY_INVALID;
@@ -228,7 +237,7 @@ rmj_result rmj_ecs_mark_transform_dirty(rmj_ecs_world* w, rmj_entity entity) {
     if (hid != RMJ_COMP_INVALID) {
         const rmj_comp_hierarchy* hi = (const rmj_comp_hierarchy*)rmj_ecs_get_const(w, entity, hid);
         if (hi) {
-            mark_subtree_dirty_and_depth(w, entity, hi->depth);
+            return mark_subtree_dirty_and_depth(w, entity, hi->depth);
         }
     }
     return RMJ_OK;
@@ -239,6 +248,9 @@ rmj_result rmj_ecs_set_parent(rmj_ecs_world* w, rmj_entity child, rmj_entity par
     rmj_comp_id hid = rmj_ecs_hierarchy_comp_id(w);
     if (tid == RMJ_COMP_INVALID || hid == RMJ_COMP_INVALID) return RMJ_ERR_INVALID_STATE;
     if (!rmj_ecs_entity_is_alive(w, child)) return RMJ_ERR_STALE_HANDLE;
+    if (!rmj_entity_is_valid(parent) && !rmj_ecs_has(w, child, hid)) {
+        return RMJ_OK;
+    }
     if (rmj_entity_is_valid(parent)) {
         if (!rmj_ecs_entity_is_alive(w, parent)) return RMJ_ERR_STALE_HANDLE;
         if (rmj_entity_eq(child, parent)) return RMJ_ERR_INVALID_ARG;
@@ -256,7 +268,7 @@ rmj_result rmj_ecs_set_parent(rmj_ecs_world* w, rmj_entity child, rmj_entity par
             walk = wh->parent;
         }
         const rmj_comp_hierarchy* existing_ph = (const rmj_comp_hierarchy*)rmj_ecs_get_const(w, parent, hid);
-        if (existing_ph && existing_ph->depth == UINT32_MAX) return RMJ_ERR_CAPACITY;
+        if (existing_ph && existing_ph->depth >= RMJ_ECS_MAX_HIERARCHY_DEPTH) return RMJ_ERR_CAPACITY;
     }
 
     bool added_child_h = false;
@@ -279,19 +291,34 @@ rmj_result rmj_ecs_set_parent(rmj_ecs_world* w, rmj_entity child, rmj_entity par
     if (!chi) return RMJ_ERR_INTERNAL;
     if (rmj_entity_eq(chi->parent, parent)) return RMJ_OK;
 
+    rmj_entity old_parent = chi->parent;
+    rmj_u32 old_depth = chi->depth;
     detach_from_parent_list(w, hid, child, chi);
 
     rmj_u32 new_depth = 0U;
     if (rmj_entity_is_valid(parent)) {
         rmj_comp_hierarchy* phi = (rmj_comp_hierarchy*)rmj_ecs_get(w, parent, hid);
         if (!phi) return RMJ_ERR_INTERNAL;
-        if (phi->depth == UINT32_MAX) return RMJ_ERR_CAPACITY;
+        if (phi->depth >= RMJ_ECS_MAX_HIERARCHY_DEPTH) return RMJ_ERR_CAPACITY;
         chi->parent = parent;
         chi->next_sibling = phi->first_child;
         phi->first_child = child;
         new_depth = phi->depth + 1U;
     }
-    mark_subtree_dirty_and_depth(w, child, new_depth);
+    rmj_result mr = mark_subtree_dirty_and_depth(w, child, new_depth);
+    if (!rmj_result_is_ok(mr)) {
+        detach_from_parent_list(w, hid, child, chi);
+        if (rmj_entity_is_valid(old_parent)) {
+            rmj_comp_hierarchy* ophi = (rmj_comp_hierarchy*)rmj_ecs_get(w, old_parent, hid);
+            if (ophi) {
+                chi->parent = old_parent;
+                chi->next_sibling = ophi->first_child;
+                ophi->first_child = child;
+            }
+        }
+        chi->depth = old_depth;
+        return mr;
+    }
     return RMJ_OK;
 }
 
@@ -315,6 +342,7 @@ rmj_result rmj_ecs_propagate_transforms(rmj_ecs_world* w) {
             const rmj_comp_hierarchy* hi = (const rmj_comp_hierarchy*)rmj_ecs_get_const(w, it.current, hid);
             if (hi) d = hi->depth;
         }
+        if (d > RMJ_ECS_MAX_HIERARCHY_DEPTH) d = RMJ_ECS_MAX_HIERARCHY_DEPTH;
         if (d > max_depth) max_depth = d;
         if (d == 0U) {
             rmj_comp_transform* tr = (rmj_comp_transform*)rmj_ecs_get(w, it.current, tid);
@@ -327,9 +355,9 @@ rmj_result rmj_ecs_propagate_transforms(rmj_ecs_world* w) {
     }
     rmj_ecs_query_end(&it);
 
-    /* Passes 1..max_depth: overflow-safe even if max_depth == UINT32_MAX */
+    /* Passes 1..max_depth: bounded by RMJ_ECS_MAX_HIERARCHY_DEPTH */
     if (max_depth > 0U) {
-        for (rmj_u32 depth = 1U; ; ++depth) {
+        for (rmj_u32 depth = 1U; depth <= max_depth; ++depth) {
             qr = rmj_ecs_query_begin(w, &qd, &it);
             if (!rmj_result_is_ok(qr)) return qr;
             while (rmj_ecs_query_next(&it)) {
@@ -337,14 +365,21 @@ rmj_result rmj_ecs_propagate_transforms(rmj_ecs_world* w) {
                 if (!hi || hi->depth != depth) continue;
                 rmj_comp_transform* tr = (rmj_comp_transform*)rmj_ecs_get(w, it.current, tid);
                 if (!tr || !tr->dirty) continue;
-                const rmj_comp_transform* p_tr = (const rmj_comp_transform*)rmj_ecs_get_const(w, hi->parent, tid);
+                const rmj_comp_transform* p_tr = NULL;
+                rmj_entity anc = hi->parent;
+                rmj_u32 steps = 0U;
+                while (rmj_entity_is_valid(anc) && steps++ <= RMJ_ECS_MAX_HIERARCHY_DEPTH) {
+                    p_tr = (const rmj_comp_transform*)rmj_ecs_get_const(w, anc, tid);
+                    if (p_tr) break;
+                    const rmj_comp_hierarchy* ah = (const rmj_comp_hierarchy*)rmj_ecs_get_const(w, anc, hid);
+                    anc = ah ? ah->parent : RMJ_ENTITY_INVALID;
+                }
                 rmj_mat4 local_m = rmj_transform_to_mat4(tr->local);
                 tr->world = p_tr ? rmj_mat4_mul(p_tr->world, local_m) : local_m;
                 tr->dirty = false;
                 tr->version++;
             }
             rmj_ecs_query_end(&it);
-            if (depth == max_depth) break;
         }
     }
     return RMJ_OK;

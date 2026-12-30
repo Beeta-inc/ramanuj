@@ -648,6 +648,10 @@ static int test_reflect_text_all_26_types_and_guards(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_parse_text(reg, tid, &dst, mig_txt, strlen(mig_txt))));
     ASSERT_TRUE(dst.en == 2U && strcmp(dst.str, "okA") == 0 && dst.migrated_from == 1U);
 
+    /* Reject future schema downgrade (file_ver > td->version) even when on_migrate is set */
+    const char* fut_txt = "all_26_obj (v99) { i32 = 1 }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(reg, tid, &dst, fut_txt, strlen(fut_txt)) == RMJ_ERR_UNSUPPORTED_VERSION);
+
     /* Reject ERANGE overflows, mid-token signs, \x00 escape, and raw NUL byte */
     const char* ovf_i = "all_26_obj (v2) { i64 = 99999999999999999999999999 }\n";
     ASSERT_TRUE(rmj_reflect_parse_text(reg, tid, &dst, ovf_i, strlen(ovf_i)) == RMJ_ERR_CORRUPT_DATA);

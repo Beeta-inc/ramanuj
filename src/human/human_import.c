@@ -229,14 +229,36 @@ rmj_result rmj_human_import_usda_memory(const char* text, rmj_usize len,
         parse_u32_list(text, len, &p, a, &fvc, &fvc_n) &&
         find_token_after(text, len, 0U, "faceVertexIndices = ", &p) &&
         parse_u32_list(text, len, &p, a, &fvi, &fvi_n)) {
-        /* Fan-triangulate arbitrary convex polygons */
+        /* Fan-triangulate arbitrary convex polygons with overflow-safe bounds */
         rmj_u32 tri_count = 0U;
+        rmj_u32 total_fvi = 0U;
+        bool counts_ok = true;
         for (rmj_u32 fi = 0U; fi < fvc_n; ++fi) {
-            if (fvc[fi] >= 3U) tri_count += (fvc[fi] - 2U);
+            rmj_u32 cnt = fvc[fi];
+            if (cnt > fvi_n - total_fvi) { counts_ok = false; break; }
+            total_fvi += cnt;
+            if (cnt >= 3U) {
+                rmj_u32 add_t = cnt - 2U;
+                if (add_t > (UINT32_MAX / 3U) - tri_count) { counts_ok = false; break; }
+                tri_count += add_t;
+            }
+        }
+        if (!counts_ok) {
+            rmj_free_aligned(a, fvc, sizeof(rmj_u32) * (rmj_usize)fvc_n, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+            rmj_free_aligned(a, fvi, sizeof(rmj_u32) * (rmj_usize)fvi_n, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+            rmj_human_import_asset_destroy(out_asset, a);
+            return RMJ_ERR_CORRUPT_DATA;
         }
         if (tri_count > 0U) {
             rmj_u32 ic = tri_count * 3U;
-            rmj_u32* idxs = (rmj_u32*)rmj_alloc_aligned(a, sizeof(rmj_u32) * (rmj_usize)ic,
+            rmj_usize ibytes = 0U;
+            if (!rmj_mul_size_checked((rmj_usize)ic, sizeof(rmj_u32), &ibytes)) {
+                rmj_free_aligned(a, fvc, sizeof(rmj_u32) * (rmj_usize)fvc_n, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                rmj_free_aligned(a, fvi, sizeof(rmj_u32) * (rmj_usize)fvi_n, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                rmj_human_import_asset_destroy(out_asset, a);
+                return RMJ_ERR_CAPACITY;
+            }
+            rmj_u32* idxs = (rmj_u32*)rmj_alloc_aligned(a, ibytes,
                                                         _Alignof(rmj_u32), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
             if (!idxs) {
                 rmj_free_aligned(a, fvc, sizeof(rmj_u32) * (rmj_usize)fvc_n, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
@@ -248,7 +270,7 @@ rmj_result rmj_human_import_usda_memory(const char* text, rmj_usize len,
             bool ok = true;
             for (rmj_u32 fi = 0U; fi < fvc_n && ok; ++fi) {
                 rmj_u32 cnt = fvc[fi];
-                if (cur + cnt > fvi_n) { ok = false; break; }
+                if (cnt > fvi_n - cur) { ok = false; break; }
                 for (rmj_u32 k = 1U; k + 1U < cnt; ++k) {
                     rmj_u32 i0 = fvi[cur], i1 = fvi[cur + k], i2 = fvi[cur + k + 1U];
                     if (i0 >= out_asset->mesh.vertex_count || i1 >= out_asset->mesh.vertex_count ||
@@ -261,7 +283,7 @@ rmj_result rmj_human_import_usda_memory(const char* text, rmj_usize len,
                 out_asset->mesh.indices = idxs;
                 out_asset->mesh.index_count = o;
             } else {
-                rmj_free_aligned(a, idxs, sizeof(rmj_u32) * (rmj_usize)ic, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                rmj_free_aligned(a, idxs, ibytes, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
                 rmj_free_aligned(a, fvc, sizeof(rmj_u32) * (rmj_usize)fvc_n, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
                 rmj_free_aligned(a, fvi, sizeof(rmj_u32) * (rmj_usize)fvi_n, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
                 rmj_human_import_asset_destroy(out_asset, a);
@@ -357,7 +379,13 @@ rmj_result rmj_human_import_usda_memory(const char* text, rmj_usize len,
         if (find_token_after(text, block_end, p, "offsets = ", &op)) {
             (void)parse_vec3_list(text, block_end, &op, a, &offs, &offs_n);
         }
-        if (pidx && offs && pidx_n == offs_n && offs_n > 0U) {
+        bool pidx_ok = (pidx && offs && pidx_n == offs_n && offs_n > 0U);
+        if (pidx_ok && out_asset->has_mesh) {
+            for (rmj_u32 k = 0U; k < pidx_n; ++k) {
+                if (pidx[k] >= out_asset->mesh.vertex_count) { pidx_ok = false; break; }
+            }
+        }
+        if (pidx_ok) {
             bs_tmp[bs_cnt].point_indices = pidx;
             bs_tmp[bs_cnt].delta_pos = offs;
             bs_tmp[bs_cnt].delta_count = offs_n;
@@ -372,10 +400,24 @@ rmj_result rmj_human_import_usda_memory(const char* text, rmj_usize len,
         out_asset->blendshapes = (rmj_human_import_blendshape*)rmj_alloc_aligned(
             a, sizeof(rmj_human_import_blendshape) * (rmj_usize)bs_cnt,
             _Alignof(rmj_human_import_blendshape), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-        if (out_asset->blendshapes) {
-            memcpy(out_asset->blendshapes, bs_tmp, sizeof(rmj_human_import_blendshape) * (rmj_usize)bs_cnt);
-            out_asset->blendshape_count = bs_cnt;
+        if (!out_asset->blendshapes) {
+            for (rmj_u32 bi = 0U; bi < bs_cnt; ++bi) {
+                if (bs_tmp[bi].point_indices && bs_tmp[bi].delta_count > 0U) {
+                    rmj_free_aligned(a, bs_tmp[bi].point_indices,
+                                     sizeof(rmj_u32) * (rmj_usize)bs_tmp[bi].delta_count,
+                                     RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                }
+                if (bs_tmp[bi].delta_pos && bs_tmp[bi].delta_count > 0U) {
+                    rmj_free_aligned(a, bs_tmp[bi].delta_pos,
+                                     sizeof(rmj_vec3) * (rmj_usize)bs_tmp[bi].delta_count,
+                                     RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                }
+            }
+            rmj_human_import_asset_destroy(out_asset, a);
+            return RMJ_ERR_OUT_OF_MEMORY;
         }
+        memcpy(out_asset->blendshapes, bs_tmp, sizeof(rmj_human_import_blendshape) * (rmj_usize)bs_cnt);
+        out_asset->blendshape_count = bs_cnt;
     }
 
     if (!out_asset->has_mesh && out_asset->joint_count == 0U && out_asset->blendshape_count == 0U) {
@@ -408,7 +450,7 @@ rmj_result rmj_human_import_dna_binary(const rmj_u8* data, rmj_usize size,
     rmj_u32 def_off  = read_u32_be(data + 11);
     rmj_u32 beh_off  = read_u32_be(data + 15);
     rmj_u32 geo_off  = read_u32_be(data + 19);
-    if (desc_off > size || def_off > size || beh_off > size || geo_off > size) {
+    if (desc_off < 23U || desc_off > size || def_off > size || beh_off > size || geo_off > size) {
         return RMJ_ERR_CORRUPT_DATA;
     }
     if (def_off < desc_off || beh_off < def_off || geo_off < beh_off) {

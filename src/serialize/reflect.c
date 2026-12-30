@@ -264,8 +264,9 @@ static rmj_result grow_enum_storage(rmj_reflect_registry* reg) {
 static void destroy_enum_owned(const rmj_allocator* a, rmj_enum_entry_owned* e) {
     free_str(a, e->name);
     if (e->entry_strs) {
-        for (rmj_u32 i = 0U; i < e->desc.entry_count * 4U; ++i) free_str(a, e->entry_strs[i]);
-        rmj_free_aligned(a, e->entry_strs, sizeof(char*) * (rmj_usize)e->desc.entry_count * 4U,
+        rmj_usize n = (rmj_usize)e->desc.entry_count * 4U;
+        for (rmj_usize i = 0U; i < n; ++i) free_str(a, e->entry_strs[i]);
+        rmj_free_aligned(a, e->entry_strs, sizeof(char*) * n,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
     }
     if (e->entries) {
@@ -285,8 +286,9 @@ static void destroy_type_owned(const rmj_allocator* a, rmj_type_entry_owned* t) 
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
     }
     if (t->field_strs) {
-        for (rmj_u32 i = 0U; i < t->desc.field_count * 8U; ++i) free_str(a, t->field_strs[i]);
-        rmj_free_aligned(a, t->field_strs, sizeof(char*) * (rmj_usize)t->desc.field_count * 8U,
+        rmj_usize n = (rmj_usize)t->desc.field_count * 8U;
+        for (rmj_usize i = 0U; i < n; ++i) free_str(a, t->field_strs[i]);
+        rmj_free_aligned(a, t->field_strs, sizeof(char*) * n,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
     }
     if (t->fields) {
@@ -315,8 +317,9 @@ static void destroy_type_owned(const rmj_allocator* a, rmj_type_entry_owned* t) 
                              RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
         }
         if (t->method_strs) {
-            for (rmj_u32 i = 0U; i < t->desc.method_count * 3U; ++i) free_str(a, t->method_strs[i]);
-            rmj_free_aligned(a, t->method_strs, sizeof(char*) * (rmj_usize)t->desc.method_count * 3U,
+            rmj_usize n = (rmj_usize)t->desc.method_count * 3U;
+            for (rmj_usize i = 0U; i < n; ++i) free_str(a, t->method_strs[i]);
+            rmj_free_aligned(a, t->method_strs, sizeof(char*) * n,
                              RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
         }
         rmj_free_aligned(a, t->methods, sizeof(rmj_method_desc) * (rmj_usize)t->desc.method_count,
@@ -470,10 +473,15 @@ rmj_result rmj_reflect_register_enum(rmj_reflect_registry* reg, const rmj_enum_d
         e->entries = (rmj_enum_entry*)rmj_alloc_aligned(
             reg->alloc, ent_b, _Alignof(rmj_enum_entry), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
+        if (!e->entries) {
+            destroy_enum_owned(reg->alloc, e);
+            return RMJ_ERR_OUT_OF_MEMORY;
+        }
+        memset(e->entries, 0, ent_b);
         e->entry_strs = (char**)rmj_alloc_aligned(
             reg->alloc, str_b, _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
-        if (!e->entries || !e->entry_strs) {
+        if (!e->entry_strs) {
             destroy_enum_owned(reg->alloc, e);
             return RMJ_ERR_OUT_OF_MEMORY;
         }
@@ -528,7 +536,7 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
         (desc->method_count > 0U && !desc->methods)) {
         return RMJ_ERR_INVALID_ARG;
     }
-    if (desc->alignment != 0U && (!RMJ_IS_POW2(desc->alignment) || desc->alignment > SIZE_MAX / 2U)) {
+    if (desc->alignment != 0U && (!RMJ_IS_POW2(desc->alignment) || desc->alignment > RMJ_MAX_ALLOC_ALIGN)) {
         return RMJ_ERR_INVALID_ARG;
     }
     if (desc->size == 0U && desc->field_count > 0U) return RMJ_ERR_INVALID_ARG;
@@ -610,10 +618,15 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
         t->fields = (rmj_field_desc*)rmj_alloc_aligned(
             reg->alloc, fb, _Alignof(rmj_field_desc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
+        if (!t->fields) {
+            destroy_type_owned(reg->alloc, t);
+            return RMJ_ERR_OUT_OF_MEMORY;
+        }
+        memset(t->fields, 0, fb);
         t->field_strs = (char**)rmj_alloc_aligned(
             reg->alloc, str_b, _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
-        if (!t->fields || !t->field_strs) {
+        if (!t->field_strs) {
             destroy_type_owned(reg->alloc, t);
             return RMJ_ERR_OUT_OF_MEMORY;
         }
@@ -664,22 +677,25 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
                     destroy_type_owned(reg->alloc, t);
                     return RMJ_ERR_INVALID_ARG;
                 }
-                if (esz == 0U) esz = sf->size;
             } else {
                 if (esz == 0U) esz = sf->size;
             }
             if (sf->type == RMJ_FIELD_ENUM || sf->type == RMJ_FIELD_BITFLAGS) {
-                rmj_usize ebytes = esz ? esz : 4U;
-                if (!valid_enum_size(ebytes)) {
-                    destroy_type_owned(reg->alloc, t);
-                    return RMJ_ERR_INVALID_ARG;
+                if (sf->container != RMJ_CONTAINER_DYNAMIC_ARRAY) {
+                    rmj_usize ebytes = esz ? esz : 4U;
+                    if (!valid_enum_size(ebytes)) {
+                        destroy_type_owned(reg->alloc, t);
+                        return RMJ_ERR_INVALID_ARG;
+                    }
                 }
-            } else if (sf->container != RMJ_CONTAINER_DYNAMIC_ARRAY &&
-                       sf->type != RMJ_FIELD_STRING &&
-                       sf->type != RMJ_FIELD_STRUCT) {
+            } else if (sf->type != RMJ_FIELD_STRING && sf->type != RMJ_FIELD_STRUCT) {
                 rmj_usize expected_sz = 0U;
                 switch (sf->type) {
                     case RMJ_FIELD_BOOL:      expected_sz = sizeof(bool); break;
+                    case RMJ_FIELD_I8:        expected_sz = sizeof(rmj_i8); break;
+                    case RMJ_FIELD_U8:        expected_sz = sizeof(rmj_u8); break;
+                    case RMJ_FIELD_I16:       expected_sz = sizeof(rmj_i16); break;
+                    case RMJ_FIELD_U16:       expected_sz = sizeof(rmj_u16); break;
                     case RMJ_FIELD_I32:       expected_sz = sizeof(rmj_i32); break;
                     case RMJ_FIELD_U32:       expected_sz = sizeof(rmj_u32); break;
                     case RMJ_FIELD_I64:       expected_sz = sizeof(rmj_i64); break;
@@ -695,17 +711,27 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
                     case RMJ_FIELD_TRANSFORM: expected_sz = sizeof(rmj_transform); break;
                     case RMJ_FIELD_AABB:      expected_sz = sizeof(rmj_aabb); break;
                     case RMJ_FIELD_ASSET_ID:  expected_sz = sizeof(rmj_u64); break;
+                    case RMJ_FIELD_TYPE_ID:   expected_sz = sizeof(rmj_type_id); break;
+                    case RMJ_FIELD_ENTITY:    expected_sz = sizeof(rmj_u64); break;
                     default: break;
                 }
-                if (expected_sz > 0U && esz < expected_sz) {
+                if (expected_sz > 0U &&
+                    ((esz > 0U && esz < expected_sz) ||
+                     (sf->container != RMJ_CONTAINER_DYNAMIC_ARRAY && esz < expected_sz))) {
                     destroy_type_owned(reg->alloc, t);
                     return RMJ_ERR_INVALID_ARG;
                 }
             }
-            if (sf->type == RMJ_FIELD_STRUCT && sf->sub_type_id == tid &&
-                sf->container != RMJ_CONTAINER_DYNAMIC_ARRAY) {
-                destroy_type_owned(reg->alloc, t);
-                return RMJ_ERR_INVALID_ARG;
+            if (sf->type == RMJ_FIELD_STRUCT && sf->container != RMJ_CONTAINER_DYNAMIC_ARRAY) {
+                if (sf->sub_type_id == tid) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_INVALID_ARG;
+                }
+                const rmj_type_desc* sub_td = rmj_reflect_find_by_id(reg, sf->sub_type_id);
+                if (sub_td && esz < sub_td->size) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_INVALID_ARG;
+                }
             }
 
             rmj_u64 nh = rmj_hash_cstr_64(sf->name);
@@ -761,21 +787,22 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
         t->methods = (rmj_method_desc*)rmj_alloc_aligned(
             reg->alloc, mb, _Alignof(rmj_method_desc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
+        if (!t->methods) { destroy_type_owned(reg->alloc, t); return RMJ_ERR_OUT_OF_MEMORY; }
+        memset(t->methods, 0, mb);
         t->method_strs = (char**)rmj_alloc_aligned(
             reg->alloc, ms_b, _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
+        if (!t->method_strs) { destroy_type_owned(reg->alloc, t); return RMJ_ERR_OUT_OF_MEMORY; }
+        memset(t->method_strs, 0, ms_b);
         t->method_params = (rmj_param_desc**)rmj_alloc_aligned(
             reg->alloc, mp_b, _Alignof(rmj_param_desc*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
+        if (!t->method_params) { destroy_type_owned(reg->alloc, t); return RMJ_ERR_OUT_OF_MEMORY; }
+        memset(t->method_params, 0, mp_b);
         t->method_param_names = (char***)rmj_alloc_aligned(
             reg->alloc, mpn_b, _Alignof(char**), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
         );
-        if (!t->methods || !t->method_strs || !t->method_params || !t->method_param_names) {
-            destroy_type_owned(reg->alloc, t);
-            return RMJ_ERR_OUT_OF_MEMORY;
-        }
-        memset(t->method_strs, 0, ms_b);
-        memset(t->method_params, 0, mp_b);
+        if (!t->method_param_names) { destroy_type_owned(reg->alloc, t); return RMJ_ERR_OUT_OF_MEMORY; }
         memset(t->method_param_names, 0, mpn_b);
 
         for (rmj_u32 i = 0U; i < desc->method_count; ++i) {
@@ -806,10 +833,15 @@ rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* 
                 t->method_params[i] = (rmj_param_desc*)rmj_alloc_aligned(
                     reg->alloc, pb, _Alignof(rmj_param_desc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
                 );
+                if (!t->method_params[i]) {
+                    destroy_type_owned(reg->alloc, t);
+                    return RMJ_ERR_OUT_OF_MEMORY;
+                }
+                memset(t->method_params[i], 0, pb);
                 t->method_param_names[i] = (char**)rmj_alloc_aligned(
                     reg->alloc, pnb, _Alignof(char*), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION
                 );
-                if (!t->method_params[i] || !t->method_param_names[i]) {
+                if (!t->method_param_names[i]) {
                     destroy_type_owned(reg->alloc, t);
                     return RMJ_ERR_OUT_OF_MEMORY;
                 }
@@ -1057,7 +1089,19 @@ bool rmj_reflect_scalar_equal(const rmj_reflect_registry* reg, const rmj_field_d
         case RMJ_FIELD_MAT4:
         case RMJ_FIELD_TRANSFORM:
         case RMJ_FIELD_AABB: {
-            rmj_usize n = f->elem_size / sizeof(rmj_f32);
+            rmj_usize n = 0U;
+            switch (f->type) {
+                case RMJ_FIELD_F32:        n = 1U;  break;
+                case RMJ_FIELD_VEC2:       n = 2U;  break;
+                case RMJ_FIELD_VEC3:       n = 3U;  break;
+                case RMJ_FIELD_VEC4:
+                case RMJ_FIELD_COLOR_RGBA:
+                case RMJ_FIELD_QUAT:       n = 4U;  break;
+                case RMJ_FIELD_AABB:       n = 6U;  break;
+                case RMJ_FIELD_TRANSFORM:  n = 10U; break;
+                case RMJ_FIELD_MAT4:       n = 16U; break;
+                default:                   n = f->elem_size / sizeof(rmj_f32); break;
+            }
             if (n == 0U) return memcmp(ap, bp, f->elem_size) == 0;
             rmj_f32 fa, fb;
             for (rmj_usize i = 0U; i < n; ++i) {
