@@ -172,6 +172,13 @@ rmj_result rmj_seq_runtime_create(const rmj_allocator* alloc,
 
 void rmj_seq_runtime_destroy(rmj_seq_runtime_bridge* br) {
     if (!br) return;
+    for (rmj_u32 i = 0U; i < RMJ_SEQ_RT_MAX_VFX; ++i) {
+        if (br->vfx_systems[i].active && br->vfx_systems[i].def) {
+            rmj_vfx_system_release(br->vfx_systems[i].def);
+            br->vfx_systems[i].def = NULL;
+            br->vfx_systems[i].active = false;
+        }
+    }
     rmj_free_aligned(br->alloc, br, sizeof(*br), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ANIMATION);
 }
 
@@ -192,6 +199,18 @@ rmj_result rmj_seq_runtime_register_anim_clip(rmj_seq_runtime_bridge* br,
     return RMJ_ERR_CAPACITY;
 }
 
+rmj_result rmj_seq_runtime_unregister_anim_clip(rmj_seq_runtime_bridge* br,
+                                                rmj_u64 clip_asset_id) {
+    if (!br || clip_asset_id == 0ULL) return RMJ_ERR_INVALID_ARG;
+    for (rmj_u32 i = 0U; i < RMJ_SEQ_RT_MAX_CLIPS; ++i) {
+        if (br->anim_clips[i].active && br->anim_clips[i].asset_id == clip_asset_id) {
+            memset(&br->anim_clips[i], 0, sizeof(br->anim_clips[i]));
+            return RMJ_OK;
+        }
+    }
+    return RMJ_ERR_NOT_FOUND;
+}
+
 rmj_result rmj_seq_runtime_bind_anim_target(rmj_seq_runtime_bridge* br,
                                             rmj_u64 target_id,
                                             rmj_anim_instance* inst,
@@ -210,6 +229,18 @@ rmj_result rmj_seq_runtime_bind_anim_target(rmj_seq_runtime_bridge* br,
     return RMJ_ERR_CAPACITY;
 }
 
+rmj_result rmj_seq_runtime_unbind_anim_target(rmj_seq_runtime_bridge* br,
+                                              rmj_u64 target_id) {
+    if (!br) return RMJ_ERR_INVALID_ARG;
+    for (rmj_u32 i = 0U; i < RMJ_SEQ_RT_MAX_ANIMS; ++i) {
+        if (br->anim_targets[i].active && br->anim_targets[i].target_id == target_id) {
+            memset(&br->anim_targets[i], 0, sizeof(br->anim_targets[i]));
+            return RMJ_OK;
+        }
+    }
+    return RMJ_ERR_NOT_FOUND;
+}
+
 rmj_result rmj_seq_runtime_bind_facial_target(rmj_seq_runtime_bridge* br,
                                               rmj_u64 target_id,
                                               const rmj_facs_rig* rig,
@@ -217,7 +248,10 @@ rmj_result rmj_seq_runtime_bind_facial_target(rmj_seq_runtime_bridge* br,
                                               rmj_u32 au_cap,
                                               rmj_f32* out_morph_weights,
                                               rmj_u32 morph_cap) {
-    if (!br || !rig || !au_weights || !out_morph_weights) return RMJ_ERR_INVALID_ARG;
+    if (!br || !rig || !au_weights || !out_morph_weights ||
+        au_cap == 0U || morph_cap < rmj_facs_rig_target_count(rig)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
     for (rmj_u32 i = 0U; i < RMJ_SEQ_RT_MAX_FACIALS; ++i) {
         if (br->facial_targets[i].active && br->facial_targets[i].target_id == target_id) {
             br->facial_targets[i] = (rt_facial_target){
@@ -237,6 +271,18 @@ rmj_result rmj_seq_runtime_bind_facial_target(rmj_seq_runtime_bridge* br,
     return RMJ_ERR_CAPACITY;
 }
 
+rmj_result rmj_seq_runtime_unbind_facial_target(rmj_seq_runtime_bridge* br,
+                                                rmj_u64 target_id) {
+    if (!br) return RMJ_ERR_INVALID_ARG;
+    for (rmj_u32 i = 0U; i < RMJ_SEQ_RT_MAX_FACIALS; ++i) {
+        if (br->facial_targets[i].active && br->facial_targets[i].target_id == target_id) {
+            memset(&br->facial_targets[i], 0, sizeof(br->facial_targets[i]));
+            return RMJ_OK;
+        }
+    }
+    return RMJ_ERR_NOT_FOUND;
+}
+
 rmj_result rmj_seq_runtime_register_audio_clip(rmj_seq_runtime_bridge* br,
                                                rmj_u64 clip_asset_id,
                                                rmj_audio_clip_h clip) {
@@ -254,21 +300,53 @@ rmj_result rmj_seq_runtime_register_audio_clip(rmj_seq_runtime_bridge* br,
     return RMJ_ERR_CAPACITY;
 }
 
+rmj_result rmj_seq_runtime_unregister_audio_clip(rmj_seq_runtime_bridge* br,
+                                                 rmj_u64 clip_asset_id) {
+    if (!br || clip_asset_id == 0ULL) return RMJ_ERR_INVALID_ARG;
+    for (rmj_u32 i = 0U; i < RMJ_SEQ_RT_MAX_CLIPS; ++i) {
+        if (br->audio_clips[i].active && br->audio_clips[i].asset_id == clip_asset_id) {
+            memset(&br->audio_clips[i], 0, sizeof(br->audio_clips[i]));
+            return RMJ_OK;
+        }
+    }
+    return RMJ_ERR_NOT_FOUND;
+}
+
 rmj_result rmj_seq_runtime_register_vfx_system(rmj_seq_runtime_bridge* br,
                                                rmj_u64 system_asset_id,
                                                const rmj_vfx_system_def* sys_def) {
     if (!br || system_asset_id == 0ULL || !sys_def) return RMJ_ERR_INVALID_ARG;
     for (rmj_u32 i = 0U; i < RMJ_SEQ_RT_MAX_VFX; ++i) {
         if (br->vfx_systems[i].active && br->vfx_systems[i].asset_id == system_asset_id) {
-            br->vfx_systems[i].def = sys_def; return RMJ_OK;
+            const rmj_vfx_system_def* old_def = br->vfx_systems[i].def;
+            rmj_vfx_system_retain(sys_def);
+            br->vfx_systems[i].def = sys_def;
+            if (old_def) rmj_vfx_system_release(old_def);
+            return RMJ_OK;
         }
     }
     for (rmj_u32 i = 0U; i < RMJ_SEQ_RT_MAX_VFX; ++i) {
         if (!br->vfx_systems[i].active) {
-            br->vfx_systems[i] = (rt_vfx_entry){ true, system_asset_id, sys_def }; return RMJ_OK;
+            rmj_vfx_system_retain(sys_def);
+            br->vfx_systems[i] = (rt_vfx_entry){ true, system_asset_id, sys_def };
+            return RMJ_OK;
         }
     }
     return RMJ_ERR_CAPACITY;
+}
+
+rmj_result rmj_seq_runtime_unregister_vfx_system(rmj_seq_runtime_bridge* br,
+                                                 rmj_u64 system_asset_id) {
+    if (!br || system_asset_id == 0ULL) return RMJ_ERR_INVALID_ARG;
+    for (rmj_u32 i = 0U; i < RMJ_SEQ_RT_MAX_VFX; ++i) {
+        if (br->vfx_systems[i].active && br->vfx_systems[i].asset_id == system_asset_id) {
+            const rmj_vfx_system_def* old_def = br->vfx_systems[i].def;
+            memset(&br->vfx_systems[i], 0, sizeof(br->vfx_systems[i]));
+            if (old_def) rmj_vfx_system_release(old_def);
+            return RMJ_OK;
+        }
+    }
+    return RMJ_ERR_NOT_FOUND;
 }
 
 void rmj_seq_runtime_attach_to_binder_desc(rmj_seq_runtime_bridge* br,

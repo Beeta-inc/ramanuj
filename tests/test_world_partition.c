@@ -2,6 +2,7 @@
 #include "ramanuj/core/platform.h"
 #include "ramanuj/world/world_partition.h"
 
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -376,8 +377,24 @@ static int test_lookahead_priority_and_budgets(const rmj_allocator* alloc) {
     ASSERT_TRUE(rmj_world_sector_is_ready(wp, h_far, RMJ_SECTOR_MASK_GPU));
     ASSERT_TRUE(!rmj_world_sector_is_ready(wp, h_pos, RMJ_SECTOR_MASK_GPU));
 
+    /* PA-018: huge anchor velocity with lookahead_sec=0 must not produce NaN distances */
     rmj_world_partition_destroy(wp);
     ASSERT_TRUE(atomic_load(&st.live_payloads) == 0U);
+    {
+        d.lookahead_sec = 0.0;
+        d.max_lookahead_dist = 100.0;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_world_partition_create(&d, &wp)));
+        rmj_sector_h hp = RMJ_SECTOR_H_INVALID;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_world_register_sector(wp, (rmj_sector_coord){ 0, 0 }, &hp)));
+        a = (rmj_streaming_anchor){ 50.0, 50.0, 1e30, 0.0 };
+        ASSERT_TRUE(rmj_result_is_ok(rmj_world_set_anchors(wp, &a, 1U)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_world_partition_tick(wp, 0.016)));
+        rmj_sector_info si = { 0 };
+        ASSERT_TRUE(rmj_result_is_ok(rmj_world_sector_get_info(wp, hp, &si)));
+        ASSERT_TRUE(isfinite(si.last_distance) && si.state[RMJ_SECTOR_DOMAIN_CPU] == RMJ_SECTOR_STATE_READY);
+        rmj_world_partition_destroy(wp);
+        ASSERT_TRUE(atomic_load(&st.live_payloads) == 0U);
+    }
     destroy_mock(&st);
     return 0;
 }

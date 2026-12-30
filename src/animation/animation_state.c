@@ -295,20 +295,21 @@ static bool exit_time_reached(rmj_f32 prev_time, rmj_f32 cur_time, rmj_f32 dt,
                               rmj_f32 speed, rmj_f32 duration, bool looping,
                               rmj_f32 exit_time_norm) {
     if (duration <= 0.0f) return true;
-    rmj_f32 target = exit_time_norm * duration;
-    rmj_f32 delta = dt * speed;
+    rmj_f64 dur_d = (rmj_f64)duration;
+    rmj_f64 target = (rmj_f64)exit_time_norm * dur_d;
+    rmj_f64 delta = (rmj_f64)dt * (rmj_f64)speed;
     if (speed >= 0.0f) {
-        if (!looping) return cur_time >= target;
-        if (delta >= duration) return true;
-        if (cur_time >= target) return true;
-        rmj_f32 unwrapped = prev_time + delta;
-        return unwrapped >= target && unwrapped >= duration;
+        if (!looping) return (rmj_f64)cur_time >= target;
+        if (delta >= dur_d) return true;
+        rmj_f64 unwrapped = (rmj_f64)prev_time + delta;
+        return ((rmj_f64)prev_time <= target && unwrapped >= target) ||
+               (unwrapped >= dur_d + target);
     }
-    if (!looping) return cur_time <= target;
-    if (-delta >= duration) return true;
-    if (cur_time <= target) return true;
-    rmj_f32 unwrapped = prev_time + delta;
-    return unwrapped <= target && unwrapped < 0.0f;
+    if (!looping) return (rmj_f64)cur_time <= target;
+    if (-delta >= dur_d) return true;
+    rmj_f64 unwrapped = (rmj_f64)prev_time + delta;
+    return ((rmj_f64)prev_time >= target && unwrapped <= target) ||
+           (unwrapped <= target - dur_d);
 }
 
 static bool eval_single_cond(const rmj_anim_sm_instance* inst,

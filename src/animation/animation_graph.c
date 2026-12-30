@@ -406,11 +406,20 @@ rmj_result rmj_anim_graph_update_and_eval(rmj_anim_graph* g,
             if (!rmj_result_is_ok(r)) return r;
             r = rmj_anim_pose_blend(&g->out_pose, &g->out_pose, &g->bs_pose, tr_a);
             if (!rmj_result_is_ok(r)) return r;
+        } else if (rmj_anim_sm_is_transitioning(g->sm_inst)) {
+            /* Keep state machine's crossfaded pose intact when entering blend-space state */
+            r = rmj_blend_space_evaluate(g->bs_reg, slot->blend_space, g->skel_reg, g->skeleton,
+                                         g->clip_reg, px, py, g->bs_norm_time, slot->looping,
+                                         &g->scratch_pose, &g->bs_pose, false, false);
+            if (!rmj_result_is_ok(r)) return r;
+            g->has_bs_pose = true;
         } else {
             r = rmj_blend_space_evaluate(g->bs_reg, slot->blend_space, g->skel_reg, g->skeleton,
                                          g->clip_reg, px, py, g->bs_norm_time, slot->looping,
                                          &g->scratch_pose, &g->out_pose, false, false);
             if (!rmj_result_is_ok(r)) return r;
+            (void)rmj_anim_pose_copy(&g->bs_pose, &g->out_pose);
+            g->has_bs_pose = true;
         }
         if (g->root_motion.mode != RMJ_ROOT_MOTION_DISABLED) {
             rmj_vec3 sum_dp = rmj_v3(0.0f, 0.0f, 0.0f);

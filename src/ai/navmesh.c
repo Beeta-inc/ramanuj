@@ -1233,21 +1233,24 @@ rmj_result rmj_navmesh_raycast(const rmj_navmesh* nav,
         }
         if (exit_edge == UINT32_MAX) {
             out_hit->hit = true;
-            out_hit->t = 0.0f;
+            out_hit->t = best_t < FLT_MAX ? best_t : 0.0f;
             out_hit->point = cur_pt;
             return RMJ_OK;
         }
+        rmj_vec3 hit_pt = rmj_v3_add(start_pos, rmj_v3_scale(d, best_t));
         rmj_u32 nb = p->neighbors[exit_edge];
         if (nb == RMJ_NAV_NO_POLY || !eval_poly_cost(nav, nb, filter, NULL)) {
             out_hit->hit = true;
             out_hit->t = best_t;
-            out_hit->point = rmj_v3_add(start_pos, rmj_v3_scale(d, best_t));
+            out_hit->point = hit_pt;
             out_hit->normal = hit_n;
             return RMJ_OK;
         }
+        cur_pt = hit_pt;
         prev = cur;
         cur = nb;
     }
     out_hit->hit = true;
+    out_hit->point = cur_pt;
     return RMJ_OK;
 }

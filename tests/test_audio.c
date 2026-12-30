@@ -134,8 +134,25 @@ int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_audio_stream_create(eng, &sd, &sclip)));
     vd.clip = sclip; vd.bus_id = RMJ_AUDIO_MASTER_BUS; vd.looping = false;
     ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &vc)));
+    /* PA-022: reject concurrent second voice on single-cursor stream */
+    rmj_audio_voice_h vc2;
+    ASSERT_TRUE(!rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &vc2)));
     ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 200U, out)));
     ASSERT_TRUE(!rmj_audio_voice_is_playing(eng, vc) && fsc.produced == 100U);
+
+    /* PA-022: NaN PCM clip samples sanitized; invalid limiter threshold rejected */
+    rmj_f32 nan_pcm[8] = { NAN, INFINITY, -INFINITY, 0.25f, 0.0f, 0.0f, 0.0f, 0.0f };
+    rmj_audio_clip_desc ncd = RMJ_DESC_INIT(rmj_audio_clip_desc);
+    ncd.pcm_interleaved = nan_pcm; ncd.frame_count = 8U; ncd.sample_rate = 48000U; ncd.channels = 1U;
+    rmj_audio_clip_h nclip;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_create(eng, &ncd, &nclip)));
+    vd.clip = nclip; vd.looping = false; vd.gain = 1.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &vc)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 64U, out)));
+    for (int i = 0; i < 128; ++i) ASSERT_TRUE(isfinite(out[i]));
+    rmj_audio_limiter_desc bad_lim = { .enabled = true, .threshold_db = 5.0f, .ratio = 4.0f, .attack_ms = 2.0f, .release_ms = 60.0f, .makeup_db = 0.0f };
+    ASSERT_TRUE(!rmj_result_is_ok(rmj_audio_set_master_limiter(eng, &bad_lim)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_destroy(eng, nclip)));
 
     ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_destroy(eng, sclip)));
     ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_destroy(eng, clip)));

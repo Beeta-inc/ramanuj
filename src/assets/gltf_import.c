@@ -546,11 +546,12 @@ static bool decode_png_memory(const rmj_u8* data, rmj_usize size, const rmj_allo
     rmj_png_decode_state st;
     memset(&st, 0, sizeof(st));
     st.alloc = alloc;
+    volatile rmj_png_decode_state* vst = &st;
     rmj_png_mem_ctx ctx = { data, size, 0U };
 
     if (setjmp(png_jmpbuf(png_ptr)) != 0) {
-        if (st.rows) rmj_free_aligned(st.alloc, st.rows, st.row_ptrs_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
-        if (st.pixels) rmj_free_aligned(st.alloc, st.pixels, st.px_bytes, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        if (vst->rows) rmj_free_aligned(vst->alloc, vst->rows, vst->row_ptrs_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+        if (vst->pixels) rmj_free_aligned(vst->alloc, vst->pixels, vst->px_bytes, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
         png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
         memset(out_tex, 0, sizeof(*out_tex));
         return false;
@@ -992,7 +993,6 @@ static bool decompose_gltf_mat4(const rmj_f32 m[16], rmj_transform* out_trs) {
     if (!isfinite(det) || fabsf(det) < 1e-12f) return false;
     if (det < 0.0f) {
         sx = -sx;
-        c0 = rmj_v3_neg(c0);
     }
 
     c0 = rmj_v3_scale(c0, 1.0f / sx);
@@ -2057,6 +2057,7 @@ rmj_result rmj_gltf_import_glb_memory(
                     } else {
                         memset(verts, 0, sizeof(rmj_vertex) * (rmj_usize)vc);
                         bool data_ok = true;
+                        bool morph_oom = false;
                         for (rmj_u32 i = 0U; i < vc; ++i) {
                             verts[i].color = rmj_v4(1.0f, 1.0f, 1.0f, 1.0f);
                             verts[i].normal = rmj_v3(0.0f, 1.0f, 0.0f);
@@ -2182,6 +2183,7 @@ rmj_result rmj_gltf_import_glb_memory(
                                     RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
                                 if (!mts) {
                                     data_ok = false;
+                                    morph_oom = true;
                                 } else {
                                     memset(mts, 0, mt_bytes);
                                     out_result->mesh.morph_targets = mts;
@@ -2198,7 +2200,7 @@ rmj_result rmj_gltf_import_glb_memory(
                                         if (ma->pos_acc >= 0) {
                                             mts[mt].delta_pos = (rmj_vec3*)rmj_alloc_aligned(
                                                 a, v3_bytes, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-                                            if (!mts[mt].delta_pos) { data_ok = false; break; }
+                                            if (!mts[mt].delta_pos) { data_ok = false; morph_oom = true; break; }
                                             for (rmj_u32 i = 0U; i < vc; ++i) {
                                                 const rmj_u8* dp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[ma->pos_acc], i, NULL);
                                                 if (!dp) { data_ok = false; break; }
@@ -2209,7 +2211,7 @@ rmj_result rmj_gltf_import_glb_memory(
                                         if (data_ok && ma->norm_acc >= 0) {
                                             mts[mt].delta_normal = (rmj_vec3*)rmj_alloc_aligned(
                                                 a, v3_bytes, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-                                            if (!mts[mt].delta_normal) { data_ok = false; break; }
+                                            if (!mts[mt].delta_normal) { data_ok = false; morph_oom = true; break; }
                                             for (rmj_u32 i = 0U; i < vc; ++i) {
                                                 const rmj_u8* dn = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[ma->norm_acc], i, NULL);
                                                 if (!dn) { data_ok = false; break; }
@@ -2220,7 +2222,7 @@ rmj_result rmj_gltf_import_glb_memory(
                                         if (data_ok && ma->tangent_acc >= 0) {
                                             mts[mt].delta_tangent = (rmj_vec3*)rmj_alloc_aligned(
                                                 a, v3_bytes, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-                                            if (!mts[mt].delta_tangent) { data_ok = false; break; }
+                                            if (!mts[mt].delta_tangent) { data_ok = false; morph_oom = true; break; }
                                             for (rmj_u32 i = 0U; i < vc; ++i) {
                                                 const rmj_u8* dt = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[ma->tangent_acc], i, NULL);
                                                 if (!dt) { data_ok = false; break; }
@@ -2249,7 +2251,7 @@ rmj_result rmj_gltf_import_glb_memory(
                             res = RMJ_OK;
                         } else {
                             rmj_mesh_payload_destroy(&out_result->mesh, a);
-                            res = RMJ_ERR_CORRUPT_DATA;
+                            res = morph_oom ? RMJ_ERR_OUT_OF_MEMORY : RMJ_ERR_CORRUPT_DATA;
                         }
                     }
                 }

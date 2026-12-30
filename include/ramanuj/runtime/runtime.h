@@ -107,9 +107,11 @@ RMJ_API rmj_f32    rmj_runtime_get_time_scale(const rmj_runtime* rt);
 /* Reset fixed-step accumulator, interpolation alpha, and tick counter (rejected mid-step). */
 RMJ_API rmj_result rmj_runtime_reset_clock(rmj_runtime* rt);
 
-/* Request clean shutdown exit for runner loops. */
+/* Request or clear clean shutdown exit for runner loops. */
 RMJ_API void rmj_runtime_request_quit(rmj_runtime* rt);
+RMJ_API void rmj_runtime_clear_quit(rmj_runtime* rt);
 RMJ_API bool rmj_runtime_should_quit(const rmj_runtime* rt);
+RMJ_API bool rmj_runtime_is_in_step(const rmj_runtime* rt);
 RMJ_API bool rmj_runtime_is_headless(const rmj_runtime* rt);
 
 /* Borrowed service pointers valid for the lifetime of rmj_runtime. */

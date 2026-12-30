@@ -278,26 +278,53 @@ rmj_result rmj_crowd_agent_remove(rmj_crowd* crowd, rmj_crowd_agent_h agent) {
 static rmj_result set_agent_goal_internal(rmj_crowd* crowd, rmj_u32 idx, rmj_vec3 goal_pos) {
     crowd_agent_slot* s = &crowd->agents[idx];
     rmj_nav_waypoint* wps = agent_wps(crowd, idx);
-    s->wp_count = 0U;
-    s->wp_index = 0U;
-    s->path_truncated = false;
-    s->offmesh_active = false;
-    s->at_goal = false;
 
     if (crowd->navmesh) {
+        rmj_nav_waypoint stack_wps[64];
+        rmj_nav_waypoint* tmp_wps = stack_wps;
+        bool heap_wps = false;
+        if (crowd->max_wp > 64U) {
+            tmp_wps = (rmj_nav_waypoint*)rmj_alloc_aligned(
+                crowd->alloc, sizeof(rmj_nav_waypoint) * (rmj_usize)crowd->max_wp,
+                _Alignof(rmj_nav_waypoint), RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+            if (!tmp_wps) return RMJ_ERR_OUT_OF_MEMORY;
+            heap_wps = true;
+        }
         rmj_u32 count = 0U;
         rmj_result pr = rmj_navmesh_find_path(crowd->navmesh, s->pos, goal_pos, &s->nav_filter,
-                                              wps, crowd->max_wp, &count, NULL);
+                                              tmp_wps, crowd->max_wp, &count, NULL);
         if (!rmj_result_is_ok(pr) && pr != RMJ_ERR_CAPACITY) {
+            if (heap_wps) {
+                rmj_free_aligned(crowd->alloc, tmp_wps, sizeof(rmj_nav_waypoint) * (rmj_usize)crowd->max_wp,
+                                 RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+            }
             return pr;
         }
-        if (count == 0U) return RMJ_ERR_NOT_FOUND;
+        if (count == 0U) {
+            if (heap_wps) {
+                rmj_free_aligned(crowd->alloc, tmp_wps, sizeof(rmj_nav_waypoint) * (rmj_usize)crowd->max_wp,
+                                 RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+            }
+            return RMJ_ERR_NOT_FOUND;
+        }
+        memcpy(wps, tmp_wps, sizeof(rmj_nav_waypoint) * (rmj_usize)count);
+        if (heap_wps) {
+            rmj_free_aligned(crowd->alloc, tmp_wps, sizeof(rmj_nav_waypoint) * (rmj_usize)crowd->max_wp,
+                             RMJ_ALLOC_SCRATCH, RMJ_MEM_AI);
+        }
         s->wp_count = count;
         s->wp_index = (count > 1U && !wps[0].is_offmesh_start &&
                        xz_len(rmj_v3_sub(wps[0].pos, s->pos)) < s->radius * 0.5f) ? 1U : 0U;
         s->goal_pos = (pr == RMJ_OK) ? wps[count - 1U].pos : goal_pos;
         s->path_truncated = (pr == RMJ_ERR_CAPACITY);
+        s->offmesh_active = false;
+        s->at_goal = false;
     } else {
+        s->wp_count = 0U;
+        s->wp_index = 0U;
+        s->path_truncated = false;
+        s->offmesh_active = false;
+        s->at_goal = false;
         wps[0] = (rmj_nav_waypoint){ goal_pos, RMJ_NAV_NO_POLY, false, false, 0U };
         s->wp_count = 1U;
         s->wp_index = 0U;

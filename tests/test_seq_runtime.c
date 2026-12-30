@@ -151,6 +151,34 @@ int main(void) {
     ASSERT_TRUE(rst.anim_applied == 1U && rst.facial_applied == 1U &&
                 rst.audio_triggered == 1U && rst.vfx_triggered == 1U);
 
+    /* PA-009: facial capacity validation */
+    ASSERT_TRUE(rmj_seq_runtime_bind_facial_target(br, 101ULL, frig, au_w, 0U, morph_w, 1U) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_seq_runtime_bind_facial_target(br, 101ULL, frig, au_w, 4U, morph_w, 0U) == RMJ_ERR_INVALID_ARG);
+
+    /* PA-009: caller destroys vsys while bridge retains ref -> burst still safe, released on unregister/destroy */
+    rmj_vfx_system_def* vsys2 = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vfx_system_create(&vsd, &vsys2)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_seq_runtime_register_vfx_system(br, 44ULL, vsys2)));
+    rmj_vfx_system_destroy(vsys2); /* bridge keeps ref alive! */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_seq_runtime_unregister_vfx_system(br, 44ULL)));
+    ASSERT_TRUE(rmj_seq_runtime_unregister_vfx_system(br, 44ULL) == RMJ_ERR_NOT_FOUND);
+
+    /* Re-register then let destroy() release final ref */
+    rmj_vfx_system_def* vsys3 = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_vfx_system_create(&vsd, &vsys3)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_seq_runtime_register_vfx_system(br, 55ULL, vsys3)));
+    rmj_vfx_system_destroy(vsys3);
+
+    /* PA-009: all unbind/unregister APIs remove cleanly and report NOT_FOUND on repeat */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_seq_runtime_unregister_anim_clip(br, 11ULL)));
+    ASSERT_TRUE(rmj_seq_runtime_unregister_anim_clip(br, 11ULL) == RMJ_ERR_NOT_FOUND);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_seq_runtime_unbind_anim_target(br, 100ULL)));
+    ASSERT_TRUE(rmj_seq_runtime_unbind_anim_target(br, 100ULL) == RMJ_ERR_NOT_FOUND);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_seq_runtime_unbind_facial_target(br, 100ULL)));
+    ASSERT_TRUE(rmj_seq_runtime_unbind_facial_target(br, 100ULL) == RMJ_ERR_NOT_FOUND);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_seq_runtime_unregister_audio_clip(br, 22ULL)));
+    ASSERT_TRUE(rmj_seq_runtime_unregister_audio_clip(br, 22ULL) == RMJ_ERR_NOT_FOUND);
+
     rmj_seq_player_destroy(pl);
     rmj_seq_asset_destroy(asset);
     rmj_seq_binder_destroy(binder);
@@ -164,6 +192,6 @@ int main(void) {
     rmj_skeleton_registry_destroy(sreg);
     ASSERT_TRUE(rmj_memory_check_leaks(true) == 0ULL);
     rmj_memory_shutdown();
-    printf("PASS: test_seq_runtime (anim/FACS->morph/audio/VFX live Sequencer runtime bridge, 0 leaks)\n");
+    printf("PASS: test_seq_runtime (anim/FACS->morph/audio/VFX live bridge, PA-009 unbind/refcount, 0 leaks)\n");
     return 0;
 }

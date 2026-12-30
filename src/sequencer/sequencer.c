@@ -483,7 +483,7 @@ rmj_result rmj_seq_player_seek(rmj_seq_player* p, rmj_f32 time_sec) {
     if (time_sec < 0.0f) time_sec = 0.0f;
     if (time_sec > p->asset->duration) time_sec = p->asset->duration;
     p->time = time_sec;
-    p->just_started = false;
+    p->just_started = (time_sec == 0.0f);
     return RMJ_OK;
 }
 
@@ -495,60 +495,74 @@ rmj_result rmj_seq_player_step(rmj_seq_player* p, rmj_f32 dt, rmj_seq_eval_out* 
     out->triggers_dropped = 0U;
 
     rmj_f32 dur = p->asset->duration;
-    if (p->playing && dt > 0.0f && p->rate != 0.0f) {
+    if (p->playing && dt > 0.0f && p->rate != 0.0f && dur > 0.0f) {
+        rmj_f64 dur_d = (rmj_f64)dur;
         rmj_f32 prev = p->time;
-        rmj_f32 delta = dt * p->rate;
-        rmj_f32 next = prev + delta;
+        rmj_f64 delta_d = (rmj_f64)dt * (rmj_f64)p->rate;
+        rmj_f64 next_d = (rmj_f64)prev + delta_d;
         bool inc0 = p->just_started;
         p->just_started = false;
 
-        if (delta > 0.0f) {
+        if (delta_d > 0.0) {
             if (!p->looping) {
-                if (next >= dur) { next = dur; p->playing = false; }
+                rmj_f32 next = (next_d >= dur_d) ? dur : (rmj_f32)next_d;
+                if (next_d >= dur_d) p->playing = false;
                 collect_triggers_interval(p->asset, prev, next, inc0, true, true, out);
+                p->time = next;
             } else {
-                if (next < dur) {
-                    collect_triggers_interval(p->asset, prev, next, inc0, true, true, out);
+                if (next_d < dur_d) {
+                    collect_triggers_interval(p->asset, prev, (rmj_f32)next_d, inc0, true, true, out);
+                    p->time = (rmj_f32)next_d;
                 } else {
-                    /* Finish current cycle [prev, dur) or (prev, dur) — keys at dur fire cleanly on wrap! */
-                    collect_triggers_interval(p->asset, prev, dur, inc0, true, true, out);
-                    rmj_f32 rem = next - dur;
-                    while (rem >= dur) {
-                        collect_triggers_interval(p->asset, 0.0f, dur, true, true, true, out);
-                        rem -= dur;
+                    collect_triggers_interval(p->asset, prev, dur, inc0, false, true, out);
+                    rmj_f64 over_d = next_d - dur_d;
+                    rmj_f64 full_d = floor(over_d / dur_d);
+                    rmj_f64 rem_d = over_d - full_d * dur_d;
+                    if (rem_d < 0.0) rem_d = 0.0;
+                    if (rem_d >= dur_d) rem_d = 0.0;
+                    rmj_u64 loops = (full_d > 64.0) ? 64ULL : (rmj_u64)full_d;
+                    for (rmj_u64 c = 0ULL; c < loops; ++c) {
+                        collect_triggers_interval(p->asset, 0.0f, dur, true, false, true, out);
                     }
-                    if (rem > 0.0f) {
-                        collect_triggers_interval(p->asset, 0.0f, rem, true, true, true, out);
+                    if (rem_d > 0.0) {
+                        collect_triggers_interval(p->asset, 0.0f, (rmj_f32)rem_d, true, true, true, out);
                     } else {
                         p->just_started = true;
                     }
-                    next = rem;
+                    p->time = (rmj_f32)rem_d;
                 }
             }
         } else {
             if (!p->looping) {
-                if (next <= 0.0f) { next = 0.0f; p->playing = false; }
+                rmj_f32 next = (next_d <= 0.0) ? 0.0f : (rmj_f32)next_d;
+                if (next_d <= 0.0) p->playing = false;
                 collect_triggers_interval(p->asset, prev, next, inc0, true, false, out);
+                p->time = next;
             } else {
-                if (next > 0.0f) {
-                    collect_triggers_interval(p->asset, prev, next, inc0, true, false, out);
+                if (next_d > 0.0) {
+                    collect_triggers_interval(p->asset, prev, (rmj_f32)next_d, inc0, true, false, out);
+                    p->time = (rmj_f32)next_d;
                 } else {
-                    collect_triggers_interval(p->asset, prev, 0.0f, inc0, true, false, out);
-                    rmj_f32 rem = -next;
-                    while (rem >= dur) {
-                        collect_triggers_interval(p->asset, dur, 0.0f, true, true, false, out);
-                        rem -= dur;
+                    collect_triggers_interval(p->asset, prev, 0.0f, inc0, false, false, out);
+                    rmj_f64 over_d = -next_d;
+                    rmj_f64 full_d = floor(over_d / dur_d);
+                    rmj_f64 rem_d = over_d - full_d * dur_d;
+                    if (rem_d < 0.0) rem_d = 0.0;
+                    if (rem_d >= dur_d) rem_d = 0.0;
+                    rmj_u64 loops = (full_d > 64.0) ? 64ULL : (rmj_u64)full_d;
+                    for (rmj_u64 c = 0ULL; c < loops; ++c) {
+                        collect_triggers_interval(p->asset, dur, 0.0f, true, false, false, out);
                     }
-                    next = dur - rem;
-                    if (rem > 0.0f) {
+                    rmj_f32 next = (rem_d > 0.0) ? (rmj_f32)(dur_d - rem_d) : dur;
+                    if (rem_d > 0.0) {
                         collect_triggers_interval(p->asset, dur, next, true, true, false, out);
                     } else {
                         p->just_started = true;
                     }
+                    p->time = next;
                 }
             }
         }
-        p->time = next;
     }
     return rmj_seq_evaluate_at(p->asset, p->time, out);
 }

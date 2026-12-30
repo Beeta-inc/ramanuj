@@ -1047,8 +1047,12 @@ void SequencerPanel::evaluateScrub() {
                   .arg(st.last_transforms_dropped).arg(st.last_anims_dropped)
                   .arg(st.last_facials_dropped).arg(st.last_triggers_dropped));
     }
-    if (m_previewCamCheck && m_previewCamCheck->isChecked() && m_hasLastCam) {
-        emit cameraPreviewUpdated(true, m_lastCam.pos, m_lastCam.rot, m_lastCam.fov_y_rad);
+    if (m_previewCamCheck && m_previewCamCheck->isChecked()) {
+        if (m_hasLastCam) {
+            emit cameraPreviewUpdated(true, m_lastCam.pos, m_lastCam.rot, m_lastCam.fov_y_rad);
+        } else {
+            emit cameraPreviewUpdated(false, rmj_v3(0.0f, 0.0f, 0.0f), rmj_quat_id(), 1.0472f);
+        }
     }
 }
 
@@ -1450,8 +1454,12 @@ void SequencerPanel::onPlayTick() {
                   .arg(st.last_transforms_dropped).arg(st.last_anims_dropped)
                   .arg(st.last_facials_dropped).arg(st.last_triggers_dropped));
     }
-    if (m_previewCamCheck && m_previewCamCheck->isChecked() && m_hasLastCam) {
-        emit cameraPreviewUpdated(true, m_lastCam.pos, m_lastCam.rot, m_lastCam.fov_y_rad);
+    if (m_previewCamCheck && m_previewCamCheck->isChecked()) {
+        if (m_hasLastCam) {
+            emit cameraPreviewUpdated(true, m_lastCam.pos, m_lastCam.rot, m_lastCam.fov_y_rad);
+        } else {
+            emit cameraPreviewUpdated(false, rmj_v3(0.0f, 0.0f, 0.0f), rmj_quat_id(), 1.0472f);
+        }
     }
     updateTimeLabel();
     if (m_canvas) m_canvas->update();

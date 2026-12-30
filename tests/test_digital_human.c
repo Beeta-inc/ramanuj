@@ -512,6 +512,32 @@ static int test_hardening_regressions(const rmj_allocator* a) {
         rmj_human_import_asset_destroy(&asset, a);
     }
 
+    /* Phase A PA-020: reject non-finite ground_y and reversed/wrapped groom strand offsets */
+    {
+        rmj_secondary_particle_desc parts[2] = {
+            { rmj_v3(0, 1, 0), 0.0f, 0.05f },
+            { rmj_v3(0, 0.5f, 0), 1.0f, 0.05f }
+        };
+        rmj_secondary_constraint_desc cons[1] = { { 0U, 1U, 0.5f, 0.5f } };
+        rmj_secondary_sim_desc sd = RMJ_DESC_INIT(rmj_secondary_sim_desc);
+        sd.alloc = a; sd.particles = parts; sd.particle_count = 2U;
+        sd.constraints = cons; sd.constraint_count = 1U;
+        sd.use_ground_y = true; sd.ground_y = NAN;
+        rmj_secondary_sim* sim = NULL;
+        ASSERT_TRUE(!rmj_result_is_ok(rmj_secondary_sim_create(&sd, &sim)));
+
+        rmj_vec4 pts[4] = {
+            { 0, 0, 0, 0.01f }, { 0, -0.1f, 0, 0.01f },
+            { 0, -0.2f, 0, 0.01f }, { 0, -0.3f, 0, 0.01f }
+        };
+        rmj_u32 bad_offs[2] = { 3U, 1U };
+        rmj_groom_desc gd = RMJ_DESC_INIT(rmj_groom_desc);
+        gd.alloc = a; gd.control_points = pts; gd.point_count = 4U;
+        gd.curve_offsets = bad_offs; gd.strand_count = 1U;
+        rmj_groom_asset* gr = NULL;
+        ASSERT_TRUE(!rmj_result_is_ok(rmj_groom_create(&gd, &gr)));
+    }
+
     return 0;
 }
 

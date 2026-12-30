@@ -212,6 +212,12 @@ void rmj_dbvt_remove(rmj_dbvt* tree, rmj_u32 proxy) {
 void rmj_dbvt_update(rmj_dbvt* tree, rmj_u32 proxy, rmj_aabb tight_box, rmj_vec3 disp) {
     if (!tree || proxy == RMJ_DBVT_NULL || proxy >= tree->cap || tree->nodes[proxy].height < 0) return;
     if (aabb_contains_aabb(tree->nodes[proxy].box, tight_box)) return;
+    /* Reserve a parent node before removing the leaf so OOM never detaches the proxy */
+    if (tree->free_head == RMJ_DBVT_NULL) {
+        if (tree->cap == UINT32_MAX || !rmj_result_is_ok(dbvt_grow(tree, tree->cap + 1U))) {
+            return;
+        }
+    }
     rmj_aabb old_box = tree->nodes[proxy].box;
     dbvt_remove_leaf(tree, proxy);
     rmj_aabb fat = aabb_fatten(tight_box, RMJ_DBVT_FAT_MARGIN);
@@ -220,10 +226,8 @@ void rmj_dbvt_update(rmj_dbvt* tree, rmj_u32 proxy, rmj_aabb tight_box, rmj_vec3
     if (lead.y < 0.0f) fat.min.y += lead.y; else fat.max.y += lead.y;
     if (lead.z < 0.0f) fat.min.z += lead.z; else fat.max.z += lead.z;
     tree->nodes[proxy].box = fat;
-    /* Reserve parent node capacity before re-insert; if OOM, fall back to old box at root safely */
     if (!dbvt_insert_leaf(tree, proxy)) {
         tree->nodes[proxy].box = old_box;
-        /* Keep proxy reachable by attaching as new root if tree was emptied, else leave detached cleanly */
         if (tree->root == RMJ_DBVT_NULL) {
             tree->root = proxy;
             tree->nodes[proxy].parent = RMJ_DBVT_NULL;

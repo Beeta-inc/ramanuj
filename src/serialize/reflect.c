@@ -885,25 +885,31 @@ static bool enum_belongs_to_module(const rmj_reflect_registry* reg, rmj_type_id 
     return reg->enums[idx].alive && reg->enums[idx].module_id == mod;
 }
 
+bool rmj_reflect_module_has_dependents(const rmj_reflect_registry* reg, rmj_module_id module_id) {
+    if (!reg || module_id == 0ULL) return false;
+    for (rmj_u32 i = 0U; i < reg->type_count; ++i) {
+        const rmj_type_entry_owned* t = &reg->types[i];
+        if (!t->alive || t->module_id == module_id) continue;
+        if (type_belongs_to_module(reg, t->desc.base_type_id, module_id)) return true;
+        for (rmj_u32 f = 0U; f < t->desc.field_count; ++f) {
+            const rmj_field_desc* fd = &t->fields[f];
+            if (fd->type == RMJ_FIELD_STRUCT && type_belongs_to_module(reg, fd->sub_type_id, module_id)) {
+                return true;
+            }
+            if ((fd->type == RMJ_FIELD_ENUM || fd->type == RMJ_FIELD_BITFLAGS) &&
+                enum_belongs_to_module(reg, fd->sub_type_id, module_id)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 rmj_u32 rmj_reflect_unregister_module(rmj_reflect_registry* reg, rmj_module_id module_id) {
     if (!reg || module_id == 0ULL) return 0U;
 
     /* Dependency guard: refuse unload if any surviving type references a type/enum in module_id */
-    for (rmj_u32 i = 0U; i < reg->type_count; ++i) {
-        const rmj_type_entry_owned* t = &reg->types[i];
-        if (!t->alive || t->module_id == module_id) continue;
-        if (type_belongs_to_module(reg, t->desc.base_type_id, module_id)) return 0U;
-        for (rmj_u32 f = 0U; f < t->desc.field_count; ++f) {
-            const rmj_field_desc* fd = &t->fields[f];
-            if (fd->type == RMJ_FIELD_STRUCT && type_belongs_to_module(reg, fd->sub_type_id, module_id)) {
-                return 0U;
-            }
-            if ((fd->type == RMJ_FIELD_ENUM || fd->type == RMJ_FIELD_BITFLAGS) &&
-                enum_belongs_to_module(reg, fd->sub_type_id, module_id)) {
-                return 0U;
-            }
-        }
-    }
+    if (rmj_reflect_module_has_dependents(reg, module_id)) return 0U;
 
     rmj_u32 removed = 0U;
     for (rmj_u32 i = 0U; i < reg->type_count; ++i) {

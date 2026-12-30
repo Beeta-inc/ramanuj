@@ -5,6 +5,7 @@
 #include "ramanuj/serialize/project.h"
 #include "ramanuj/serialize/reflect.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -513,6 +514,28 @@ int main(void) {
     }
     ASSERT_TRUE(c_s8 == ~c_ref);
     printf("[PASS] Slicing-by-8 CRC-32 IEEE 802.3 golden vectors\n");
+
+    /* Phase A PA-019: reject morph target vertex_count mismatch and NaN deltas during cook */
+    {
+        rmj_vertex mv[3];
+        memset(mv, 0, sizeof(mv));
+        mv[0].pos = rmj_v3(0, 0, 0); mv[0].normal = rmj_v3(0, 1, 0); mv[0].tangent = rmj_v4(1, 0, 0, 1); mv[0].color = rmj_v4(1, 1, 1, 1);
+        mv[1].pos = rmj_v3(1, 0, 0); mv[1].normal = rmj_v3(0, 1, 0); mv[1].tangent = rmj_v4(1, 0, 0, 1); mv[1].color = rmj_v4(1, 1, 1, 1);
+        mv[2].pos = rmj_v3(0, 1, 0); mv[2].normal = rmj_v3(0, 1, 0); mv[2].tangent = rmj_v4(1, 0, 0, 1); mv[2].color = rmj_v4(1, 1, 1, 1);
+        rmj_u32 mi[3] = { 0U, 1U, 2U };
+        rmj_vec3 dp[3] = { rmj_v3(0, 0, 0), rmj_v3(NAN, 0, 0), rmj_v3(0, 0, 0) };
+        rmj_morph_target_payload mt = { 0 };
+        mt.vertex_count = 2U; /* mismatch */
+        mt.delta_pos = dp;
+        rmj_mesh_payload mp = { 0 };
+        mp.vertices = mv; mp.vertex_count = 3U; mp.indices = mi; mp.index_count = 3U;
+        mp.morph_targets = &mt; mp.morph_target_count = 1U;
+        rmj_u8* outb = NULL; rmj_usize outsz = 0U;
+        ASSERT_TRUE(rmj_mesh_cook_binary(&mp, NULL, &outb, &outsz) == RMJ_ERR_INVALID_ARG);
+        mt.vertex_count = 3U;
+        ASSERT_TRUE(rmj_mesh_cook_binary(&mp, NULL, &outb, &outsz) == RMJ_ERR_INVALID_ARG);
+        printf("[PASS] PA-019 morph cook validation (vertex_count mismatch & NaN deltas)\n");
+    }
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

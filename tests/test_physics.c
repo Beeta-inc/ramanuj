@@ -1067,6 +1067,93 @@ static int test_v2_hardening_and_12bone_ragdoll(void) {
     return 0;
 }
 
+static int test_phase_a_batch3_regressions(void) {
+    rmj_physics_world* w = create_default_world(false);
+    ASSERT_TRUE(w != NULL);
+
+    /* PA-014: Reject dynamic plane & tiny fixed_dt floor */
+    rmj_phys_body_desc pd = RMJ_DESC_INIT(rmj_phys_body_desc);
+    pd.type = RMJ_PHYS_BODY_DYNAMIC;
+    pd.shape.type = RMJ_PHYS_SHAPE_PLANE;
+    pd.shape.leaf.data.plane.normal = rmj_v3(0.0f, 1.0f, 0.0f);
+    pd.mass = 1.0f;
+    rmj_phys_body_h bad_h;
+    ASSERT_TRUE(rmj_physics_body_create(w, &pd, &bad_h) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_physics_step(w, 1e-8f) == RMJ_ERR_INVALID_ARG);
+
+    /* PA-014: Small dynamic box retains non-zero angular response under off-center impulse */
+    rmj_phys_body_desc sm = RMJ_DESC_INIT(rmj_phys_body_desc);
+    sm.type = RMJ_PHYS_BODY_DYNAMIC;
+    sm.shape.type = RMJ_PHYS_SHAPE_BOX;
+    sm.shape.leaf.data.box.half_extents = rmj_v3(0.02f, 0.02f, 0.02f);
+    sm.mass = 0.05f;
+    sm.position = rmj_v3(0.0f, 5.0f, 0.0f);
+    rmj_phys_body_h small_b;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &sm, &small_b)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_add_force_at_point(
+        w, small_b, rmj_v3(0.0f, 0.0f, 1.0f), rmj_v3(0.02f, 5.0f, 0.0f))));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    rmj_phys_body_state sst;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, small_b, &sst)));
+    ASSERT_TRUE(rmj_v3_len(sst.angular_velocity) > 0.1f);
+
+    /* PA-012: character_move syncs DBVT proxy so raycast hits character at new position */
+    rmj_phys_body_desc cd = RMJ_DESC_INIT(rmj_phys_body_desc);
+    cd.type = RMJ_PHYS_BODY_KINEMATIC;
+    cd.shape.type = RMJ_PHYS_SHAPE_CAPSULE;
+    cd.shape.leaf.data.capsule.radius = 0.4f;
+    cd.shape.leaf.data.capsule.half_height = 0.6f;
+    cd.position = rmj_v3(20.0f, 1.0f, 20.0f);
+    rmj_phys_body_h char_b;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &cd, &char_b)));
+    rmj_phys_character_desc ccfg = { 0 };
+    rmj_phys_character_move_result mres;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_character_move(w, char_b, &ccfg, rmj_v3(10.0f, 0.0f, 0.0f), 1.0f, &mres)));
+    rmj_phys_ray_hit hit;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_raycast(
+        w, rmj_v3(30.0f, 5.0f, 20.0f), rmj_v3(0.0f, -1.0f, 0.0f), 10.0f, 0U, RMJ_PHYS_BODY_INVALID, &hit)));
+    ASSERT_TRUE(hit.hit && rmj_handle_eq(hit.body.handle, char_b.handle));
+
+    /* PA-017: Vehicle rejects negative brake/engine forces */
+    rmj_phys_vehicle_desc vd = RMJ_DESC_INIT(rmj_phys_vehicle_desc);
+    vd.chassis = small_b;
+    vd.wheel_count = 1U;
+    vd.wheels[0].rest_length = 0.5f;
+    vd.wheels[0].wheel_radius = 0.3f;
+    vd.wheels[0].suspension_stiffness = 100.0f;
+    vd.wheels[0].suspension_damping = 10.0f;
+    rmj_phys_vehicle_h vh;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_vehicle_create(w, &vd, &vh)));
+    rmj_phys_vehicle_input bad_in = { 1.0f, -0.5f, 0.0f, 100.0f, 100.0f };
+    ASSERT_TRUE(rmj_physics_vehicle_set_input(w, vh, &bad_in) == RMJ_ERR_INVALID_ARG);
+    bad_in = (rmj_phys_vehicle_input){ 1.0f, 0.0f, 0.0f, -100.0f, 100.0f };
+    ASSERT_TRUE(rmj_physics_vehicle_set_input(w, vh, &bad_in) == RMJ_ERR_INVALID_ARG);
+    bad_in = (rmj_phys_vehicle_input){ 1.0f, 0.0f, 0.0f, 100.0f, -10.0f };
+    ASSERT_TRUE(rmj_physics_vehicle_set_input(w, vh, &bad_in) == RMJ_ERR_INVALID_ARG);
+
+    /* PA-014/Joints: Destroying a joint wakes a sleeping dynamic partner */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_set_pose(w, small_b, rmj_v3(0.0f, 5.0f, 0.0f), rmj_quat_id())));
+    rmj_phys_body_desc anchor_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+    anchor_d.type = RMJ_PHYS_BODY_STATIC;
+    anchor_d.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+    anchor_d.shape.leaf.data.sphere.radius = 0.1f;
+    anchor_d.position = rmj_v3(0.0f, 6.0f, 0.0f);
+    rmj_phys_body_h anc;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &anchor_d, &anc)));
+    rmj_phys_joint_desc jd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+    jd.type = RMJ_PHYS_JOINT_DISTANCE;
+    jd.body_a = anc; jd.body_b = small_b; jd.distance = 1.0f;
+    rmj_phys_joint_h jh;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &jd, &jh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_destroy(w, jh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, small_b, &sst)));
+    ASSERT_TRUE(!sst.sleeping);
+
+    rmj_physics_destroy(w);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -1097,6 +1184,9 @@ int main(void) {
 
     ASSERT_TRUE(test_v2_hardening_and_12bone_ragdoll() == 0);
     printf("[PASS] T2.2 Hardening: break_torque, 1-step full-chain wake & 12-bone ragdoll on uneven terrain + ECS sync\n");
+
+    ASSERT_TRUE(test_phase_a_batch3_regressions() == 0);
+    printf("[PASS] Phase A Batch 3 regressions: static-only guard, tiny dt floor, small inertia, DBVT char sync, vehicle inputs & joint wake\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

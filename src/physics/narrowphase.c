@@ -535,28 +535,6 @@ static rmj_f32 obb_project_radius(const rmj_vec3 ax[3], rmj_vec3 he, rmj_vec3 ax
            absf_safe(rmj_v3_dot(ax[2], axis)) * he.z;
 }
 
-static int clip_poly_plane(const rmj_vec3* in_pts, int in_cnt, rmj_vec3 pn, rmj_f32 pd, rmj_vec3* out_pts, int max_out) {
-    int out_cnt = 0;
-    if (in_cnt <= 0) return 0;
-    rmj_vec3 prev = in_pts[in_cnt - 1];
-    rmj_f32 prev_d = rmj_v3_dot(prev, pn) - pd;
-    for (int i = 0; i < in_cnt; ++i) {
-        rmj_vec3 cur = in_pts[i];
-        rmj_f32 cur_d = rmj_v3_dot(cur, pn) - pd;
-        bool prev_in = (prev_d <= 0.0f);
-        bool cur_in = (cur_d <= 0.0f);
-        if (prev_in != cur_in) {
-            rmj_f32 den = prev_d - cur_d;
-            rmj_f32 t = (absf_safe(den) > 1e-8f) ? (prev_d / den) : 0.0f;
-            if (out_cnt < max_out) out_pts[out_cnt++] = rmj_v3_lerp(prev, cur, t);
-        }
-        if (cur_in && out_cnt < max_out) out_pts[out_cnt++] = cur;
-        prev = cur;
-        prev_d = cur_d;
-    }
-    return out_cnt;
-}
-
 static void get_box_face_quad(rmj_vec3 center, const rmj_vec3 ax[3], rmj_vec3 he, int face_axis, rmj_f32 sign, rmj_vec3 out[4]) {
     rmj_f32 hes[3] = { he.x, he.y, he.z };
     int u_ax = (face_axis + 1) % 3;
@@ -568,6 +546,43 @@ static void get_box_face_quad(rmj_vec3 center, const rmj_vec3 ax[3], rmj_vec3 he
     out[1] = rmj_v3_add(fc, rmj_v3_add(u, rmj_v3_neg(v)));
     out[2] = rmj_v3_add(fc, rmj_v3_add(u, v));
     out[3] = rmj_v3_add(fc, rmj_v3_add(rmj_v3_neg(u), v));
+}
+
+static int clip_poly_plane_ids(const rmj_vec3* in_pts, const rmj_u32* in_ids, int in_cnt,
+                               rmj_vec3 n, rmj_f32 d,
+                               rmj_vec3* out_pts, rmj_u32* out_ids, int max_out) {
+    if (in_cnt <= 0 || max_out <= 0) return 0;
+    int out_cnt = 0;
+    rmj_vec3 prev = in_pts[in_cnt - 1];
+    rmj_u32 prev_id = in_ids[in_cnt - 1];
+    rmj_f32 prev_d = rmj_v3_dot(prev, n) - d;
+    for (int i = 0; i < in_cnt; ++i) {
+        rmj_vec3 cur = in_pts[i];
+        rmj_u32 cur_id = in_ids[i];
+        rmj_f32 cur_d = rmj_v3_dot(cur, n) - d;
+        bool prev_in = (prev_d <= 0.0f);
+        bool cur_in = (cur_d <= 0.0f);
+        if (prev_in != cur_in) {
+            rmj_f32 den = prev_d - cur_d;
+            rmj_f32 t = (absf_safe(den) > 1e-8f) ? (prev_d / den) : 0.0f;
+            if (out_cnt < max_out) {
+                out_pts[out_cnt] = rmj_v3_lerp(prev, cur, t);
+                rmj_u32 lo = prev_id < cur_id ? prev_id : cur_id;
+                rmj_u32 hi = prev_id < cur_id ? cur_id : prev_id;
+                out_ids[out_cnt] = 0x800U | ((lo & 0x1FU) << 5U) | (hi & 0x1FU);
+                out_cnt++;
+            }
+        }
+        if (cur_in && out_cnt < max_out) {
+            out_pts[out_cnt] = cur;
+            out_ids[out_cnt] = cur_id;
+            out_cnt++;
+        }
+        prev = cur;
+        prev_id = cur_id;
+        prev_d = cur_d;
+    }
+    return out_cnt;
 }
 
 static bool box_vs_box_manifold(rmj_vec3 pa, rmj_quat qa, rmj_vec3 ha,
@@ -586,7 +601,7 @@ static bool box_vs_box_manifold(rmj_vec3 pa, rmj_quat qa, rmj_vec3 ha,
     for (int i = 0; i < 3; ++i) {
         rmj_vec3 ax = aa[i];
         rmj_f32 ov = obb_project_radius(aa, ha, ax) + obb_project_radius(ab, hb, ax) - absf_safe(rmj_v3_dot(d, ax));
-        if (ov <= 0.0f) return false;
+        if (!isfinite(ov) || ov <= 0.0f) return false;
         if (ov < best_overlap) {
             best_overlap = ov;
             best_axis = (rmj_v3_dot(d, ax) >= 0.0f) ? ax : rmj_v3_neg(ax);
@@ -596,7 +611,7 @@ static bool box_vs_box_manifold(rmj_vec3 pa, rmj_quat qa, rmj_vec3 ha,
     for (int i = 0; i < 3; ++i) {
         rmj_vec3 ax = ab[i];
         rmj_f32 ov = obb_project_radius(aa, ha, ax) + obb_project_radius(ab, hb, ax) - absf_safe(rmj_v3_dot(d, ax));
-        if (ov <= 0.0f) return false;
+        if (!isfinite(ov) || ov <= 0.0f) return false;
         if (ov < best_overlap * 0.99f) {
             best_overlap = ov;
             best_axis = (rmj_v3_dot(d, ax) >= 0.0f) ? ax : rmj_v3_neg(ax);
@@ -604,7 +619,18 @@ static bool box_vs_box_manifold(rmj_vec3 pa, rmj_quat qa, rmj_vec3 ha,
         }
     }
 
-    /* Test 9 edge-cross axes with face preference bias to avoid jitter */
+    if (best_code < 0 || best_code > 5 || !isfinite(best_overlap)) return false;
+
+    /* Test 9 edge-cross axes with scale-relative face preference bias to avoid jitter */
+    rmj_f32 min_dim = ha.x;
+    if (ha.y < min_dim) min_dim = ha.y;
+    if (ha.z < min_dim) min_dim = ha.z;
+    if (hb.x < min_dim) min_dim = hb.x;
+    if (hb.y < min_dim) min_dim = hb.y;
+    if (hb.z < min_dim) min_dim = hb.z;
+    rmj_f32 edge_tol = min_dim * 0.01f;
+    if (edge_tol > 0.002f) edge_tol = 0.002f;
+
     rmj_f32 edge_best_ov = best_overlap;
     int edge_i = -1, edge_j = -1;
     rmj_vec3 edge_axis = best_axis;
@@ -615,8 +641,8 @@ static bool box_vs_box_manifold(rmj_vec3 pa, rmj_quat qa, rmj_vec3 ha,
             if (lsq < 1e-6f) continue;
             rmj_vec3 ax = rmj_v3_scale(c, 1.0f / sqrtf(lsq));
             rmj_f32 ov = obb_project_radius(aa, ha, ax) + obb_project_radius(ab, hb, ax) - absf_safe(rmj_v3_dot(d, ax));
-            if (ov <= 0.0f) return false;
-            if (ov < edge_best_ov * 0.95f - 0.002f) {
+            if (!isfinite(ov) || ov <= 0.0f) return false;
+            if (ov < edge_best_ov * 0.95f - edge_tol) {
                 edge_best_ov = ov;
                 edge_axis = (rmj_v3_dot(d, ax) >= 0.0f) ? ax : rmj_v3_neg(ax);
                 edge_i = i; edge_j = j;
@@ -672,7 +698,12 @@ static bool box_vs_box_manifold(rmj_vec3 pa, rmj_quat qa, rmj_vec3 ha,
     }
 
     rmj_vec3 poly_a[16], poly_b[16];
+    rmj_u32 ids_a[16], ids_b[16];
     get_box_face_quad(inc_pos, inc_ax, inc_he, inc_axis, inc_sign, poly_a);
+    rmj_u32 inc_face_code = (rmj_u32)(inc_axis * 2 + (inc_sign > 0.0f ? 1 : 0));
+    for (int vi = 0; vi < 4; ++vi) {
+        ids_a[vi] = (inc_face_code << 2U) | (rmj_u32)vi;
+    }
     int poly_cnt = 4;
 
     int u_ax = (ref_axis + 1) % 3;
@@ -685,21 +716,22 @@ static bool box_vs_box_manifold(rmj_vec3 pa, rmj_quat qa, rmj_vec3 ha,
         -rmj_v3_dot(ref_pos, ref_ax[v_ax]) + ref_hes[v_ax]
     };
     for (int p = 0; p < 4 && poly_cnt > 0; ++p) {
-        poly_cnt = clip_poly_plane(poly_a, poly_cnt, side_n[p], side_d[p], poly_b, 16);
+        poly_cnt = clip_poly_plane_ids(poly_a, ids_a, poly_cnt, side_n[p], side_d[p], poly_b, ids_b, 16);
         memcpy(poly_a, poly_b, sizeof(rmj_vec3) * (rmj_usize)poly_cnt);
+        memcpy(ids_a, ids_b, sizeof(rmj_u32) * (rmj_usize)poly_cnt);
     }
 
     rmj_vec3 c_pts[16];
     rmj_f32 c_pens[16];
+    rmj_u32 c_ids[16];
     rmj_u32 c_cnt = 0U;
     for (int i = 0; i < poly_cnt; ++i) {
         rmj_f32 sep = rmj_v3_dot(poly_a[i], ref_n) - ref_face_d;
-        if (sep <= 0.005f) {
+        if (sep <= 0.0f) {
             rmj_f32 pen = -sep;
-            if (pen < 0.0f) pen = 0.0f;
-            /* Project onto reference face plane for cleaner warm-starting */
             c_pts[c_cnt] = rmj_v3_sub(poly_a[i], rmj_v3_scale(ref_n, sep * 0.5f));
-            c_pens[c_cnt] = pen > 0.0f ? pen : best_overlap;
+            c_pens[c_cnt] = pen;
+            c_ids[c_cnt] = ((rmj_u32)best_code << 16U) | (ids_a[i] & 0xFFFFU);
             c_cnt++;
         }
     }
@@ -717,7 +749,7 @@ static bool box_vs_box_manifold(rmj_vec3 pa, rmj_quat qa, rmj_vec3 ha,
         for (rmj_u32 i = 0U; i < c_cnt; ++i) {
             out_m->points[i] = c_pts[i];
             out_m->penetrations[i] = c_pens[i];
-            out_m->feature_ids[i] = (rmj_u32)(0x300 + best_code * 16 + (int)i);
+            out_m->feature_ids[i] = c_ids[i];
         }
     } else {
         /* Pick deepest, farthest from 0, farthest from segment 0-1, farthest from triangle 0-1-2 */
@@ -727,12 +759,14 @@ static bool box_vs_box_manifold(rmj_vec3 pa, rmj_quat qa, rmj_vec3 ha,
         }
         rmj_f32 max_d = -1.0f;
         for (rmj_u32 i = 0U; i < c_cnt; ++i) {
+            if (i == pick[0]) continue;
             rmj_f32 ds = rmj_v3_len_sq(rmj_v3_sub(c_pts[i], c_pts[pick[0]]));
             if (ds > max_d) { max_d = ds; pick[1] = i; }
         }
         max_d = -1.0f;
         rmj_vec3 seg = rmj_v3_sub(c_pts[pick[1]], c_pts[pick[0]]);
         for (rmj_u32 i = 0U; i < c_cnt; ++i) {
+            if (i == pick[0] || i == pick[1]) continue;
             rmj_f32 area_sq = rmj_v3_len_sq(rmj_v3_cross(seg, rmj_v3_sub(c_pts[i], c_pts[pick[0]])));
             if (area_sq > max_d) { max_d = area_sq; pick[2] = i; }
         }
@@ -750,7 +784,7 @@ static bool box_vs_box_manifold(rmj_vec3 pa, rmj_quat qa, rmj_vec3 ha,
         for (rmj_u32 i = 0U; i < 4U; ++i) {
             out_m->points[i] = c_pts[pick[i]];
             out_m->penetrations[i] = c_pens[pick[i]];
-            out_m->feature_ids[i] = (rmj_u32)(0x300 + best_code * 16 + (int)i);
+            out_m->feature_ids[i] = c_ids[pick[i]];
         }
     }
     return true;

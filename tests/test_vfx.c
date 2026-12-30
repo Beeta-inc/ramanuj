@@ -248,6 +248,12 @@ static int test_force_fields_subemitters_and_packets(void) {
     rmj_u32 rv_cnt = 0U;
     ASSERT_TRUE(rmj_result_is_ok(rmj_vfx_build_ribbon_mesh(rt, ih, 2U, rmj_v3(0, 1, 10), qverts, 64U, &rv_cnt)));
     ASSERT_TRUE(rv_cnt == (rcnt - 1U) * 6U);
+    if (rcnt >= 2U) {
+        rmj_vfx_ribbon_point tail_pts[1];
+        rmj_u32 tcnt = 0U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_vfx_get_ribbon_points(rt, ih, 2U, tail_pts, 1U, &tcnt)));
+        ASSERT_TRUE(tcnt == 1U && fabsf(tail_pts[0].pos_width.x - rpts[rcnt - 1U].pos_width.x) < 1e-4f);
+    }
 
     ASSERT_TRUE(rmj_result_is_ok(rmj_vfx_despawn(rt, ih)));
     ASSERT_TRUE(rmj_vfx_emit_burst(rt, ih, 0U, 1U) == RMJ_ERR_STALE_HANDLE);

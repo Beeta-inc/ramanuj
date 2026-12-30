@@ -178,6 +178,9 @@ typedef struct rmj_phys_contact {
 
 typedef struct rmj_phys_warm_point {
     rmj_u32 feature_id;
+    rmj_vec3 point;
+    rmj_vec3 normal;
+    rmj_vec3 tangent[2];
     rmj_f32 normal_impulse;
     rmj_f32 tangent_impulse[2];
 } rmj_phys_warm_point;
@@ -198,6 +201,8 @@ typedef struct rmj_phys_vehicle {
     rmj_phys_body_h chassis;
     rmj_phys_wheel_desc wheels[RMJ_PHYS_MAX_WHEELS];
     rmj_phys_wheel_state states[RMJ_PHYS_MAX_WHEELS];
+    rmj_f32 prev_comp[RMJ_PHYS_MAX_WHEELS];
+    bool prev_grounded[RMJ_PHYS_MAX_WHEELS];
     rmj_u32 wheel_count;
     rmj_phys_vehicle_input input;
 } rmj_phys_vehicle;
@@ -236,7 +241,8 @@ typedef struct rmj_phys_joint {
     rmj_f32 lambda_limit_min;
     rmj_f32 lambda_limit_max;
     rmj_f32 lambda_swing;
-    rmj_f32 lambda_twist;
+    rmj_f32 lambda_twist_min;
+    rmj_f32 lambda_twist_max;
     rmj_f32 lambda_motor;
     rmj_f32 cur_angle_rad;
     rmj_f32 cur_twist_rad;

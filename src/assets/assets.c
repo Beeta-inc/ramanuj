@@ -603,6 +603,18 @@ rmj_result rmj_mesh_cook_binary(
         }
     }
 
+    for (rmj_u32 ti = 0U; ti < mesh->morph_target_count; ++ti) {
+        const rmj_morph_target_payload* mt = &mesh->morph_targets[ti];
+        if (mt->vertex_count != 0U && mt->vertex_count != mesh->vertex_count) {
+            return RMJ_ERR_INVALID_ARG;
+        }
+        for (rmj_u32 v = 0U; v < mesh->vertex_count; ++v) {
+            if (mt->delta_pos && !f32s_all_finite(&mt->delta_pos[v].x, 3U)) return RMJ_ERR_INVALID_ARG;
+            if (mt->delta_normal && !f32s_all_finite(&mt->delta_normal[v].x, 3U)) return RMJ_ERR_INVALID_ARG;
+            if (mt->delta_tangent && !f32s_all_finite(&mt->delta_tangent[v].x, 3U)) return RMJ_ERR_INVALID_ARG;
+        }
+    }
+
     const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
     rmj_bin_writer w;
     rmj_result r = rmj_bin_writer_init(&w, a, 256U);
@@ -857,6 +869,12 @@ rmj_result rmj_mesh_load_cooked_binary(
                 }
                 for (int slot = 0; slot < 3; ++slot) {
                     if ((flags & (1U << slot)) == 0U || vc == 0U) continue;
+                    rmj_usize need_bytes = 0U;
+                    if (!rmj_mul_size_checked((rmj_usize)vc, 12U, &need_bytes) ||
+                        need_bytes > (rd.size - rd.cursor)) {
+                        rmj_mesh_payload_destroy(out_mesh, a);
+                        return RMJ_ERR_CORRUPT_DATA;
+                    }
                     rmj_vec3* arr = (rmj_vec3*)rmj_alloc_aligned(
                         a, sizeof(rmj_vec3) * (rmj_usize)vc, _Alignof(rmj_vec3),
                         RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);

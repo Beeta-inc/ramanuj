@@ -587,9 +587,10 @@ rmj_result rmj_audio_configure_bus(rmj_audio_engine* eng, rmj_u32 bus_id, const 
 }
 
 rmj_result rmj_audio_set_master_limiter(rmj_audio_engine* eng, const rmj_audio_limiter_desc* d) {
-    if (!eng || !d || !isfinite(d->threshold_db) || !isfinite(d->ratio) || d->ratio < 1.0f ||
+    if (!eng || !d || !isfinite(d->threshold_db) || d->threshold_db > 0.0f || d->threshold_db < -60.0f ||
+        !isfinite(d->ratio) || d->ratio < 1.0f ||
         !isfinite(d->attack_ms) || d->attack_ms <= 0.0f || !isfinite(d->release_ms) || d->release_ms <= 0.0f ||
-        !isfinite(d->makeup_db)) return RMJ_ERR_INVALID_ARG;
+        !isfinite(d->makeup_db) || d->makeup_db < -60.0f || d->makeup_db > 36.0f) return RMJ_ERR_INVALID_ARG;
     eng->limiter = *d;
     return RMJ_OK;
 }
@@ -609,10 +610,14 @@ rmj_result rmj_audio_set_reverb_zone(rmj_audio_engine* eng, rmj_u32 idx, const r
 
 rmj_result rmj_audio_clip_create(rmj_audio_engine* eng, const rmj_audio_clip_desc* d, rmj_audio_clip_h* out_clip) {
     if (!eng || !d || !out_clip || d->struct_size < sizeof(rmj_audio_clip_desc) ||
-        !d->pcm_interleaved || d->frame_count == 0U || d->sample_rate == 0U ||
+        !d->pcm_interleaved || d->frame_count == 0U || d->sample_rate < 8000U || d->sample_rate > 384000U ||
         (d->channels != 1U && d->channels != 2U)) return RMJ_ERR_INVALID_ARG;
     *out_clip = RMJ_AUDIO_CLIP_INVALID;
-    rmj_usize bytes = (rmj_usize)d->frame_count * (rmj_usize)d->channels * sizeof(rmj_f32);
+    rmj_usize samples = 0U, bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)d->frame_count, (rmj_usize)d->channels, &samples) ||
+        !rmj_mul_size_checked(samples, sizeof(rmj_f32), &bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
     rmj_handle h;
     rmj_result r = rmj_handle_pool_alloc(&eng->clip_handles, &h);
     if (!rmj_result_is_ok(r) || h.index >= eng->max_clips) {
@@ -621,7 +626,10 @@ rmj_result rmj_audio_clip_create(rmj_audio_engine* eng, const rmj_audio_clip_des
     }
     rmj_f32* pcm = (rmj_f32*)rmj_alloc_aligned(eng->alloc, bytes, _Alignof(rmj_f32), RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
     if (!pcm) { (void)rmj_handle_pool_free(&eng->clip_handles, h); return RMJ_ERR_OUT_OF_MEMORY; }
-    memcpy(pcm, d->pcm_interleaved, bytes);
+    for (rmj_usize i = 0U; i < samples; ++i) {
+        rmj_f32 s = d->pcm_interleaved[i];
+        pcm[i] = isfinite(s) ? s : 0.0f;
+    }
     audio_clip_slot* c = &eng->clips[h.index];
     memset(c, 0, sizeof(*c));
     c->active = true; c->handle = h; c->sample_rate = d->sample_rate;
@@ -689,6 +697,10 @@ rmj_result rmj_audio_voice_play(rmj_audio_engine* eng, const rmj_audio_voice_des
         return rmj_result_is_ok(r) ? RMJ_ERR_CAPACITY : r;
     }
     audio_clip_slot* c = &eng->clips[d->clip.handle.index];
+    if (c->is_stream && c->ref_count > 0U) {
+        (void)rmj_handle_pool_free(&eng->voice_handles, h);
+        return RMJ_ERR_INVALID_STATE;
+    }
     c->ref_count++;
     if (c->is_stream && c->stream_seek_zero) c->stream_seek_zero(c->stream_ud);
 
@@ -910,6 +922,10 @@ static bool sample_stream_voice(audio_voice_slot* v, const audio_clip_slot* c, r
         if (v->stream_eof && !v->looping) return false;
         bool eof = false;
         rmj_u32 got = c->stream_read(c->stream_ud, v->stream_buf, RMJ_AUDIO_STREAM_BUF_FRAMES, c->channels, v->looping, &eof);
+        if (got > RMJ_AUDIO_STREAM_BUF_FRAMES) got = RMJ_AUDIO_STREAM_BUF_FRAMES;
+        for (rmj_u32 si = 0U; si < got * c->channels; ++si) {
+            if (!isfinite(v->stream_buf[si])) v->stream_buf[si] = 0.0f;
+        }
         v->stream_buf_pos = 0U; v->stream_buf_len = got; v->stream_eof = eof;
         if (got == 0U) return false;
     }

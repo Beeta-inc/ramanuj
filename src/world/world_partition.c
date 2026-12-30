@@ -225,11 +225,19 @@ static rmj_f64 sector_min_distance(const rmj_world_partition* wp, rmj_sector_coo
         if (wp->lookahead_sec > 0.0) {
             rmj_f64 ox = a->vel_x * wp->lookahead_sec;
             rmj_f64 oz = a->vel_z * wp->lookahead_sec;
-            rmj_f64 len = hypot(ox, oz);
-            if (len > wp->max_lookahead_dist && len > 0.0) {
-                rmj_f64 s = wp->max_lookahead_dist / len;
-                ox *= s;
-                oz *= s;
+            if (!isfinite(ox) || !isfinite(oz)) {
+                ox = 0.0;
+                oz = 0.0;
+            } else {
+                rmj_f64 len = hypot(ox, oz);
+                if (!isfinite(len) || len <= 0.0) {
+                    ox = 0.0;
+                    oz = 0.0;
+                } else if (len > wp->max_lookahead_dist) {
+                    rmj_f64 s = wp->max_lookahead_dist / len;
+                    ox *= s;
+                    oz *= s;
+                }
             }
             px += ox;
             pz += oz;
@@ -241,7 +249,7 @@ static rmj_f64 sector_min_distance(const rmj_world_partition* wp, rmj_sector_coo
         if (pz < min_z) dz = min_z - pz;
         else if (pz > max_z) dz = pz - max_z;
         rmj_f64 d = hypot(dx, dz);
-        if (d < best) best = d;
+        if (isfinite(d) && d < best) best = d;
     }
     return best;
 }
@@ -305,10 +313,12 @@ static void apply_completed_job(rmj_world_partition* wp, rmj_sector_slot* s, rmj
         s->domain_data[d] = ctx->out_domain_data;
         if (d == RMJ_SECTOR_DOMAIN_CPU) {
             s->cpu_bytes = ctx->out_cpu_bytes;
-            wp->stats.cpu_bytes_used += ctx->out_cpu_bytes;
+            wp->stats.cpu_bytes_used = (UINT64_MAX - wp->stats.cpu_bytes_used < ctx->out_cpu_bytes)
+                ? UINT64_MAX : (wp->stats.cpu_bytes_used + ctx->out_cpu_bytes);
         } else if (d == RMJ_SECTOR_DOMAIN_GPU) {
             s->gpu_bytes = ctx->out_gpu_bytes;
-            wp->stats.gpu_bytes_used += ctx->out_gpu_bytes;
+            wp->stats.gpu_bytes_used = (UINT64_MAX - wp->stats.gpu_bytes_used < ctx->out_gpu_bytes)
+                ? UINT64_MAX : (wp->stats.gpu_bytes_used + ctx->out_gpu_bytes);
         }
         s->state[d] = RMJ_SECTOR_STATE_READY;
         s->last_error[d] = RMJ_OK;
@@ -411,13 +421,13 @@ static int cmp_unload_cand(const void* a, const void* b) {
 }
 
 static rmj_result start_domain_load(rmj_world_partition* wp, rmj_sector_slot* s, rmj_sector_domain d) {
-    if (s->state[d] == RMJ_SECTOR_STATE_FAILED && wp->stats.failed_count[d] > 0U) {
-        wp->stats.failed_count[d]--;
-    }
     rmj_sector_job_ctx* ctx = (rmj_sector_job_ctx*)rmj_alloc_aligned(
         wp->alloc, sizeof(rmj_sector_job_ctx), _Alignof(rmj_sector_job_ctx),
         RMJ_ALLOC_STREAMING, RMJ_MEM_WORLD);
     if (!ctx) return RMJ_ERR_OUT_OF_MEMORY;
+    if (s->state[d] == RMJ_SECTOR_STATE_FAILED && wp->stats.failed_count[d] > 0U) {
+        wp->stats.failed_count[d]--;
+    }
     memset(ctx, 0, sizeof(*ctx));
     ctx->coord = s->coord;
     ctx->id = s->id;
@@ -438,7 +448,11 @@ static rmj_result start_domain_load(rmj_world_partition* wp, rmj_sector_slot* s,
         rmj_result r = rmj_job_fence_create(wp->jobs, &fence);
         if (!rmj_result_is_ok(r)) {
             s->job_ctx[d] = NULL;
-            s->state[d] = RMJ_SECTOR_STATE_UNLOADED;
+            s->state[d] = RMJ_SECTOR_STATE_FAILED;
+            s->last_error[d] = r;
+            s->retry_at_sec[d] = wp->now_sec + wp->retry_cooldown_sec;
+            wp->stats.failed_count[d]++;
+            wp->stats.total_loads_failed++;
             if (wp->stats.in_flight_loads > 0U) wp->stats.in_flight_loads--;
             rmj_free_aligned(wp->alloc, ctx, sizeof(*ctx), RMJ_ALLOC_STREAMING, RMJ_MEM_WORLD);
             return r;
@@ -453,7 +467,11 @@ static rmj_result start_domain_load(rmj_world_partition* wp, rmj_sector_slot* s,
         if (!rmj_result_is_ok(r)) {
             (void)rmj_job_fence_release(wp->jobs, fence);
             s->job_ctx[d] = NULL;
-            s->state[d] = RMJ_SECTOR_STATE_UNLOADED;
+            s->state[d] = RMJ_SECTOR_STATE_FAILED;
+            s->last_error[d] = r;
+            s->retry_at_sec[d] = wp->now_sec + wp->retry_cooldown_sec;
+            wp->stats.failed_count[d]++;
+            wp->stats.total_loads_failed++;
             if (wp->stats.in_flight_loads > 0U) wp->stats.in_flight_loads--;
             rmj_free_aligned(wp->alloc, ctx, sizeof(*ctx), RMJ_ALLOC_STREAMING, RMJ_MEM_WORLD);
             return r;
@@ -788,6 +806,7 @@ rmj_result rmj_world_partition_tick(rmj_world_partition* wp, rmj_f64 dt_sec) {
         for (rmj_u32 d = 0U; d < RMJ_SECTOR_DOMAIN_COUNT; ++d) {
             if (s->state[d] != RMJ_SECTOR_STATE_LOADING) continue;
             if (s->pin_count[d] > 0U) continue;
+            if (d == RMJ_SECTOR_DOMAIN_CPU && cpu_has_live_dependents(s)) continue;
             if (s->last_distance > wp->unload_radius[d] && !s->cancel_requested[d]) {
                 s->cancel_requested[d] = true;
                 if (s->job_ctx[d]) {

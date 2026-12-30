@@ -1126,6 +1126,24 @@ static void test_crowd_hardening_and_parallel_determinism(void) {
     rmj_crowd_destroy(c_st);
     rmj_crowd_destroy(c_mt);
     rmj_navmesh_destroy(onav);
+
+    /* PA-022: multi-portal raycast advances cur_pt across 3 adjacent quads and stops accurately on exit */
+    rmj_vec3 rv[] = {
+        { 0, 0, 0 }, { 4, 0, 0 }, { 8, 0, 0 }, { 12, 0, 0 },
+        { 0, 0, 4 }, { 4, 0, 4 }, { 8, 0, 4 }, { 12, 0, 4 }
+    };
+    rmj_u32 r0[] = { 0, 1, 5, 4 }, r1[] = { 1, 2, 6, 5 }, r2[] = { 2, 3, 7, 6 };
+    rmj_nav_poly_desc rps[] = { { r0, 4, 1U, 1.0f }, { r1, 4, 1U, 1.0f }, { r2, 4, 1U, 1.0f } };
+    rmj_navmesh_desc rnd = RMJ_DESC_INIT(rmj_navmesh_desc);
+    rnd.vertices = rv; rnd.vertex_count = 8; rnd.polys = rps; rnd.poly_count = 3;
+    rmj_navmesh* rnav = NULL;
+    CHECK_OK(rmj_navmesh_create(&rnd, &rnav));
+    rmj_nav_ray_hit rhit = { 0 };
+    CHECK_OK(rmj_navmesh_raycast(rnav, rmj_v3(1.0f, 0.0f, 2.0f), rmj_v3(15.0f, 0.0f, 2.0f), NULL, &rhit));
+    CHECK(rhit.hit && rhit.last_poly == 2U && fabsf(rhit.point.x - 12.0f) < 1e-3f);
+    CHECK_OK(rmj_navmesh_raycast(rnav, rmj_v3(1.0f, 0.0f, 2.0f), rmj_v3(11.0f, 0.0f, 2.0f), NULL, &rhit));
+    CHECK(!rhit.hit && rhit.last_poly == 2U && fabsf(rhit.t - 1.0f) < 1e-4f);
+    rmj_navmesh_destroy(rnav);
 }
 
 int main(void) {

@@ -246,6 +246,8 @@ typedef struct rmj_vfx_stats {
 } rmj_vfx_stats;
 
 RMJ_API rmj_result rmj_vfx_system_create(const rmj_vfx_system_desc* desc, rmj_vfx_system_def** out_def);
+RMJ_API void       rmj_vfx_system_retain(const rmj_vfx_system_def* def);
+RMJ_API void       rmj_vfx_system_release(const rmj_vfx_system_def* def);
 RMJ_API void       rmj_vfx_system_destroy(rmj_vfx_system_def* def);
 RMJ_API rmj_u32    rmj_vfx_system_emitter_count(const rmj_vfx_system_def* def);
 RMJ_API rmj_result rmj_vfx_system_get_emitter_desc(const rmj_vfx_system_def* def,

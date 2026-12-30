@@ -396,9 +396,24 @@ rmj_result rmj_ragdoll_sync_to_physics(rmj_ragdoll* rd,
         rmj_transform body_w = rmj_transform_mul(bone_rigid, rd->bindings[i].body_offset);
 
         if (rd->has_prev_body[i] && dt > 1e-5f) {
-            rd->last_lin_vel[i] = rmj_v3_scale(rmj_v3_sub(body_w.pos, rd->prev_body_pos[i]), 1.0f / dt);
-            rd->last_ang_vel[i] = quat_delta_ang_vel(rd->prev_body_rot[i], body_w.rot, dt);
-        } else if (!rd->has_prev_body[i]) {
+            rmj_vec3 delta_p = rmj_v3_sub(body_w.pos, rd->prev_body_pos[i]);
+            if (rmj_v3_len_sq(delta_p) > 25.0f) {
+                /* Teleport jump (>5m/step): reset velocity instead of launching ragdoll */
+                rd->last_lin_vel[i] = rmj_v3(0.0f, 0.0f, 0.0f);
+                rd->last_ang_vel[i] = rmj_v3(0.0f, 0.0f, 0.0f);
+            } else {
+                rmj_vec3 lv = rmj_v3_scale(delta_p, 1.0f / dt);
+                rmj_vec3 av = quat_delta_ang_vel(rd->prev_body_rot[i], body_w.rot, dt);
+                rmj_f32 lmag = rmj_v3_len(lv);
+                rmj_f32 amag = rmj_v3_len(av);
+                if (!isfinite(lmag)) lv = rmj_v3(0.0f, 0.0f, 0.0f);
+                else if (lmag > 50.0f) lv = rmj_v3_scale(lv, 50.0f / lmag);
+                if (!isfinite(amag)) av = rmj_v3(0.0f, 0.0f, 0.0f);
+                else if (amag > 30.0f) av = rmj_v3_scale(av, 30.0f / amag);
+                rd->last_lin_vel[i] = lv;
+                rd->last_ang_vel[i] = av;
+            }
+        } else {
             rd->last_lin_vel[i] = rmj_v3(0.0f, 0.0f, 0.0f);
             rd->last_ang_vel[i] = rmj_v3(0.0f, 0.0f, 0.0f);
         }
@@ -408,11 +423,9 @@ rmj_result rmj_ragdoll_sync_to_physics(rmj_ragdoll* rd,
 
         rmj_result sr = rmj_physics_body_set_pose(rd->phys_world, rd->bindings[i].body, body_w.pos, body_w.rot);
         if (!rmj_result_is_ok(sr)) return sr;
-        if (dt > 1e-5f) {
-            sr = rmj_physics_body_set_velocity(rd->phys_world, rd->bindings[i].body,
-                                               rd->last_lin_vel[i], rd->last_ang_vel[i]);
-            if (!rmj_result_is_ok(sr)) return sr;
-        }
+        sr = rmj_physics_body_set_velocity(rd->phys_world, rd->bindings[i].body,
+                                           rd->last_lin_vel[i], rd->last_ang_vel[i]);
+        if (!rmj_result_is_ok(sr)) return sr;
     }
     return RMJ_OK;
 }
@@ -433,9 +446,26 @@ rmj_result rmj_ragdoll_trigger_ragdoll(rmj_ragdoll* rd,
     rmj_result vr = validate_ragdoll_live(rd, &topo, NULL);
     if (!rmj_result_is_ok(vr)) return vr;
 
+    rmj_phys_body_state saved_states[64];
+    rmj_phys_body_state* heap_states = NULL;
+    rmj_phys_body_state* prev_states = saved_states;
+    if (rd->binding_count > 64U) {
+        heap_states = (rmj_phys_body_state*)rmj_alloc_aligned(
+            rd->alloc, sizeof(rmj_phys_body_state) * (rmj_usize)rd->binding_count,
+            _Alignof(rmj_phys_body_state), RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
+        if (!heap_states) return RMJ_ERR_OUT_OF_MEMORY;
+        prev_states = heap_states;
+    }
     for (rmj_u32 i = 0U; i < rd->binding_count; ++i) {
         rmj_result tr = rmj_physics_body_get_type(rd->phys_world, rd->bindings[i].body, &rd->prev_types[i]);
-        if (!rmj_result_is_ok(tr)) return tr;
+        if (rmj_result_is_ok(tr)) tr = rmj_physics_body_get_state(rd->phys_world, rd->bindings[i].body, &prev_states[i]);
+        if (!rmj_result_is_ok(tr)) {
+            if (heap_states) {
+                rmj_free_aligned(rd->alloc, heap_states, sizeof(rmj_phys_body_state) * (rmj_usize)rd->binding_count,
+                                 RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
+            }
+            return tr;
+        }
     }
 
     rmj_ragdoll_mode prev_mode = rd->mode;
@@ -443,6 +473,8 @@ rmj_result rmj_ragdoll_trigger_ragdoll(rmj_ragdoll* rd,
            sizeof(rmj_transform) * (rmj_usize)rd->bone_count);
     (void)eval_world_from_pose(rd, topo, *character_world_tr, current_pose);
 
+    rmj_result fail_r = RMJ_OK;
+    rmj_u32 mutated = 0U;
     for (rmj_u32 i = 0U; i < rd->binding_count; ++i) {
         bool already_dynamic = (prev_mode == RMJ_RAGDOLL_SIMULATED) ||
                                (prev_mode == RMJ_RAGDOLL_BLENDING_TO_RAGDOLL) ||
@@ -454,32 +486,38 @@ rmj_result rmj_ragdoll_trigger_ragdoll(rmj_ragdoll* rd,
         rmj_u32 bone = rd->bindings[i].bone_index;
         rmj_transform bone_rigid = rigid_only(rd->world_tr[bone]);
         rmj_transform body_w = rmj_transform_mul(bone_rigid, rd->bindings[i].body_offset);
+        mutated = i + 1U;
         rmj_result sr = rmj_physics_body_set_type(rd->phys_world, rd->bindings[i].body, RMJ_PHYS_BODY_DYNAMIC, 0.0f);
-        if (!rmj_result_is_ok(sr)) {
-            for (rmj_u32 k = 0U; k < i; ++k) {
-                (void)rmj_physics_body_set_type(rd->phys_world, rd->bindings[k].body, rd->prev_types[k], 0.0f);
-            }
-            return sr;
-        }
+        if (!rmj_result_is_ok(sr)) { fail_r = sr; break; }
         sr = rmj_physics_body_set_pose(rd->phys_world, rd->bindings[i].body, body_w.pos, body_w.rot);
-        if (!rmj_result_is_ok(sr)) {
-            for (rmj_u32 k = 0U; k <= i; ++k) {
-                (void)rmj_physics_body_set_type(rd->phys_world, rd->bindings[k].body, rd->prev_types[k], 0.0f);
-            }
-            return sr;
-        }
+        if (!rmj_result_is_ok(sr)) { fail_r = sr; break; }
         rmj_vec3 lv = rd->has_prev_body[i] ? rmj_v3_scale(rd->last_lin_vel[i], velocity_scale)
                                            : rmj_v3(0.0f, 0.0f, 0.0f);
         rmj_vec3 av = rd->has_prev_body[i] ? rmj_v3_scale(rd->last_ang_vel[i], velocity_scale)
                                            : rmj_v3(0.0f, 0.0f, 0.0f);
         sr = rmj_physics_body_set_velocity(rd->phys_world, rd->bindings[i].body, lv, av);
-        if (!rmj_result_is_ok(sr)) {
-            for (rmj_u32 k = 0U; k <= i; ++k) {
-                (void)rmj_physics_body_set_type(rd->phys_world, rd->bindings[k].body, rd->prev_types[k], 0.0f);
-            }
-            return sr;
-        }
+        if (!rmj_result_is_ok(sr)) { fail_r = sr; break; }
         (void)rmj_physics_body_wake(rd->phys_world, rd->bindings[i].body);
+    }
+
+    if (!rmj_result_is_ok(fail_r)) {
+        for (rmj_u32 k = 0U; k < mutated; ++k) {
+            (void)rmj_physics_body_set_type(rd->phys_world, rd->bindings[k].body, rd->prev_types[k], 0.0f);
+            (void)rmj_physics_body_set_pose(rd->phys_world, rd->bindings[k].body,
+                                            prev_states[k].position, prev_states[k].rotation);
+            (void)rmj_physics_body_set_velocity(rd->phys_world, rd->bindings[k].body,
+                                                prev_states[k].linear_velocity, prev_states[k].angular_velocity);
+        }
+        if (heap_states) {
+            rmj_free_aligned(rd->alloc, heap_states, sizeof(rmj_phys_body_state) * (rmj_usize)rd->binding_count,
+                             RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
+        }
+        return fail_r;
+    }
+
+    if (heap_states) {
+        rmj_free_aligned(rd->alloc, heap_states, sizeof(rmj_phys_body_state) * (rmj_usize)rd->binding_count,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_ANIMATION);
     }
 
     if (blend_in_sec > 1e-6f) {
@@ -505,14 +543,17 @@ rmj_result rmj_ragdoll_set_partial_mode(rmj_ragdoll* rd) {
 
     for (rmj_u32 i = 0U; i < rd->binding_count; ++i) {
         bool dyn = (rd->bindings[i].weight > RMJ_RAGDOLL_WEIGHT_EPS);
-        rmj_result sr = rmj_physics_body_set_type(
-            rd->phys_world, rd->bindings[i].body,
-            dyn ? RMJ_PHYS_BODY_DYNAMIC : RMJ_PHYS_BODY_KINEMATIC, 0.0f);
+        rmj_phys_body_type target_t = dyn ? RMJ_PHYS_BODY_DYNAMIC : RMJ_PHYS_BODY_KINEMATIC;
+        rmj_result sr = rmj_physics_body_set_type(rd->phys_world, rd->bindings[i].body, target_t, 0.0f);
         if (!rmj_result_is_ok(sr)) {
             for (rmj_u32 k = 0U; k < i; ++k) {
                 (void)rmj_physics_body_set_type(rd->phys_world, rd->bindings[k].body, rd->prev_types[k], 0.0f);
             }
             return sr;
+        }
+        if (rd->prev_types[i] != target_t) {
+            (void)rmj_physics_body_set_velocity(rd->phys_world, rd->bindings[i].body,
+                                                rmj_v3(0.0f, 0.0f, 0.0f), rmj_v3(0.0f, 0.0f, 0.0f));
         }
         if (dyn) {
             (void)rmj_physics_body_wake(rd->phys_world, rd->bindings[i].body);
@@ -540,11 +581,17 @@ rmj_result rmj_ragdoll_set_bone_weight(rmj_ragdoll* rd, rmj_u32 bone_index, rmj_
     if (!rmj_result_is_ok(vr)) return vr;
 
     if (rd->mode == RMJ_RAGDOLL_PARTIAL) {
+        rmj_phys_body_type old_t = RMJ_PHYS_BODY_KINEMATIC;
+        rmj_result tr = rmj_physics_body_get_type(rd->phys_world, rd->bindings[bi].body, &old_t);
+        if (!rmj_result_is_ok(tr)) return tr;
         bool dyn = (weight > RMJ_RAGDOLL_WEIGHT_EPS);
-        rmj_result sr = rmj_physics_body_set_type(
-            rd->phys_world, rd->bindings[bi].body,
-            dyn ? RMJ_PHYS_BODY_DYNAMIC : RMJ_PHYS_BODY_KINEMATIC, 0.0f);
+        rmj_phys_body_type new_t = dyn ? RMJ_PHYS_BODY_DYNAMIC : RMJ_PHYS_BODY_KINEMATIC;
+        rmj_result sr = rmj_physics_body_set_type(rd->phys_world, rd->bindings[bi].body, new_t, 0.0f);
         if (!rmj_result_is_ok(sr)) return sr;
+        if (old_t != new_t) {
+            (void)rmj_physics_body_set_velocity(rd->phys_world, rd->bindings[bi].body,
+                                                rmj_v3(0.0f, 0.0f, 0.0f), rmj_v3(0.0f, 0.0f, 0.0f));
+        }
         if (dyn) {
             (void)rmj_physics_body_wake(rd->phys_world, rd->bindings[bi].body);
         } else {
@@ -796,7 +843,7 @@ rmj_result rmj_ragdoll_sync_from_physics(rmj_ragdoll* rd,
                 rmj_transform body_w = { st.position, safe_quat_norm(st.rotation), { 1.0f, 1.0f, 1.0f } };
                 rmj_transform bone_w = rmj_transform_mul(body_w, rd->inv_offsets[bi]);
                 rmj_transform phys_loc = rigid_world_to_local(p_tr, bone_w, anim_loc.scale);
-                rmj_transform target_loc = (rd->mode == RMJ_RAGDOLL_SIMULATED && bw >= 1.0f)
+                rmj_transform target_loc = (rd->mode == RMJ_RAGDOLL_SIMULATED)
                     ? phys_loc : tr_blend(anim_loc, phys_loc, bw);
                 out_loc = (rd->mode == RMJ_RAGDOLL_BLENDING_TO_RAGDOLL)
                     ? tr_blend(rd->snapshot_local[b], target_loc, alpha)

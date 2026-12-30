@@ -40,6 +40,10 @@ static void dummy_job_fn(rmj_u32 start, rmj_u32 end, void* ud, rmj_u32 worker_in
     atomic_fetch_add_explicit((_Atomic rmj_u32*)ud, 1U, memory_order_release);
 }
 
+static void dummy_sys_fn(rmj_runtime* rt, rmj_f32 dt, void* ud) {
+    (void)rt; (void)dt; (void)ud;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
 
@@ -111,8 +115,40 @@ int main(void) {
     svc = (const test_svc_iface*)rmj_module_find_service(reg, "TestGameplaySvc", 2U, &sver);
     ASSERT_TRUE(svc != NULL && svc->get_magic() == 222U);
 
-    /* Unload invalidates service, unsubscribes event bus, removes system & reflection type */
+    /* PA-008: duplicate system name rejected */
+    rmj_system_desc dup = RMJ_DESC_INIT(rmj_system_desc);
+    dup.name = "mod_test_sys"; dup.phase = RMJ_SIM_PHASE_POST_SIM; dup.fn = dummy_sys_fn;
+    ASSERT_TRUE(rmj_runtime_register_system(rt, &dup) == RMJ_ERR_INVALID_STATE);
+
+    /* PA-008: external reflected type depending on module type blocks unload and reload */
+    const rmj_type_desc* mod_td = rmj_reflect_find_by_name(refl, "ModTestComp");
+    ASSERT_TRUE(mod_td != NULL);
+    rmj_type_id mod_tid = rmj_hash_cstr_64("ModTestComp");
+    rmj_type_desc ext_td = RMJ_DESC_INIT(rmj_type_desc);
+    ext_td.name = "ExtDepComp"; ext_td.module_id = 777ULL; ext_td.kind = RMJ_TYPE_STRUCT;
+    ext_td.base_type_id = mod_tid; ext_td.size = mod_td->size; ext_td.alignment = mod_td->alignment;
+    rmj_type_id ext_tid = RMJ_TYPE_ID_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(refl, &ext_td, &ext_tid)));
+    ASSERT_TRUE(rmj_reflect_module_has_dependents(refl, 100ULL));
+    ASSERT_TRUE(rmj_module_reload(reg, mod, RMJ_MOD_V2_PATH) == RMJ_ERR_INVALID_STATE);
+    ASSERT_TRUE(rmj_module_unload(reg, mod) == RMJ_ERR_INVALID_STATE);
+    ASSERT_TRUE(rmj_reflect_unregister_module(refl, 777ULL) == 1U);
+    ASSERT_TRUE(!rmj_reflect_module_has_dependents(refl, 100ULL));
+
+    /* PA-008: replacing job fence waits on previous fence first */
+    rmj_job_fence jf1, jf2;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &jf1)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &jf2)));
+    _Atomic rmj_u32 fence_hits = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_dispatch_range(js, 1U, 1U, dummy_job_fn, &fence_hits, (rmj_job_fence){ 0 }, jf1, false)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_module_set_job_fence(reg, mod, jf1)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_module_set_job_fence(reg, mod, jf2)));
+    ASSERT_TRUE(atomic_load_explicit(&fence_hits, memory_order_acquire) == 1U);
     ASSERT_TRUE(rmj_result_is_ok(rmj_module_unload(reg, mod)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, jf1)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, jf2)));
+
+    /* Unload invalidates service, unsubscribes event bus, removes system & reflection type */
     ASSERT_TRUE(rmj_module_find_service(reg, "TestGameplaySvc", 1U, NULL) == NULL);
     ASSERT_TRUE(rmj_runtime_system_count(rt) == 0U);
     ASSERT_TRUE(rmj_reflect_find_by_name(refl, "ModTestComp") == NULL);
@@ -124,6 +160,6 @@ int main(void) {
     rmj_runtime_destroy(rt);
     ASSERT_TRUE(rmj_memory_check_leaks(true) == 0ULL);
     rmj_memory_shutdown();
-    printf("PASS: test_module_hotreload (ABI v2, hash poll, services, event-bus tracking, migration, rollback, 0 leaks)\n");
+    printf("PASS: test_module_hotreload (ABI v2, hash poll, services, event-bus tracking, migration, rollback, PA-008 guards, 0 leaks)\n");
     return 0;
 }

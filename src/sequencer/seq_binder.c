@@ -230,8 +230,13 @@ rmj_result rmj_seq_author_replace_key(rmj_seq_authoring* doc, rmj_u32 track_idx,
     if (!doc || !key || track_idx >= doc->track_count) return RMJ_ERR_INVALID_ARG;
     auth_track* t = &doc->tracks[track_idx];
     if (key_idx >= t->key_count) return RMJ_ERR_INVALID_ARG;
+    rmj_seq_key old_key = t->keys[key_idx];
     (void)rmj_seq_author_remove_key(doc, track_idx, key_idx);
-    return rmj_seq_author_insert_key(doc, track_idx, key, out_new_idx);
+    rmj_result r = rmj_seq_author_insert_key(doc, track_idx, key, out_new_idx);
+    if (!rmj_result_is_ok(r)) {
+        (void)rmj_seq_author_insert_key(doc, track_idx, &old_key, NULL);
+    }
+    return r;
 }
 
 rmj_result rmj_seq_author_remove_key(rmj_seq_authoring* doc, rmj_u32 track_idx, rmj_u32 key_idx) {

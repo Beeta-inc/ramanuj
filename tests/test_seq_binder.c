@@ -173,6 +173,13 @@ int main(void) {
 
         fk.data.facial_weight = 0.9f;
         ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_replace_key(d2, t0, 0U, &fk, NULL)));
+        /* PA-021: failed replace_key restores previous key cleanly */
+        rmj_seq_key bad_k = fk;
+        bad_k.time = NAN;
+        ASSERT_TRUE(!rmj_result_is_ok(rmj_seq_author_replace_key(d2, t0, 0U, &bad_k, NULL)));
+        rmj_seq_key kept_k = { 0 };
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_get_key(d2, t0, 0U, &kept_k)));
+        ASSERT_TRUE(fabsf(kept_k.data.facial_weight - 0.9f) < 1e-5f);
 
         rmj_u8* snap = NULL; rmj_usize snap_sz = 0U;
         ASSERT_TRUE(rmj_result_is_ok(rmj_seq_author_save_bytes(d2, &snap, &snap_sz)));

@@ -214,6 +214,12 @@ int main(void) {
         ASSERT_TRUE(so.trigger_count == 1U); /* t=0 start fired once, not twice on wrap */
         ASSERT_TRUE(rmj_result_is_ok(rmj_seq_player_step(bp, 0.2f, &so)));
         ASSERT_TRUE(so.trigger_count == 1U); /* wrapped seam fires once */
+        /* PA-021: seek(0.0f) re-arms time-0 triggers; huge dt wrap terminates cleanly */
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_player_seek(bp, 0.0f)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_player_step(bp, 0.1f, &so)));
+        ASSERT_TRUE(so.trigger_count == 1U);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_seq_player_step(bp, 1e9f, &so)));
+        ASSERT_TRUE(isfinite(rmj_seq_player_time(bp)) && rmj_seq_player_time(bp) >= 0.0f && rmj_seq_player_time(bp) <= 1.0f);
         rmj_seq_player_destroy(bp);
         rmj_seq_asset_destroy(bl);
         rmj_seq_asset_destroy(ba);

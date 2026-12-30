@@ -213,6 +213,13 @@ rmj_result rmj_vfx_system_create(const rmj_vfx_system_desc* desc, rmj_vfx_system
     return RMJ_OK;
 }
 
+void rmj_vfx_system_retain(const rmj_vfx_system_def* def) {
+    if (!def) return;
+    atomic_fetch_add_explicit(&((rmj_vfx_system_def*)(uintptr_t)def)->ref_count, 1U, memory_order_relaxed);
+}
+void rmj_vfx_system_release(const rmj_vfx_system_def* def) {
+    vfx_def_release((rmj_vfx_system_def*)(uintptr_t)def);
+}
 void rmj_vfx_system_destroy(rmj_vfx_system_def* def) { vfx_def_release(def); }
 
 rmj_u32 rmj_vfx_system_emitter_count(const rmj_vfx_system_def* def) {
@@ -627,7 +634,9 @@ rmj_result rmj_vfx_runtime_step(rmj_vfx_runtime* rt, rmj_f32 dt) {
                         rt->stats.total_deaths++;
                         push_vfx_event(rt, RMJ_VFX_EVT_DEATH, ei, prev, vel, p->color);
                         if (em->sub_emitter_on_death != RMJ_VFX_NO_SUB_EMITTER &&
-                            em->sub_emitter_on_death != ei && em->sub_spawn_count > 0U) {
+                            em->sub_emitter_on_death != ei &&
+                            em->sub_emitter_on_death < s->emitter_count &&
+                            em->sub_spawn_count > 0U) {
                             vfx_emitter_state* sub = &s->emitters[em->sub_emitter_on_death];
                             const rmj_vfx_emitter_desc* sem = &s->def->emitters[em->sub_emitter_on_death];
                             for (rmj_u32 sc = 0U; sc < em->sub_spawn_count; ++sc) {
@@ -707,7 +716,9 @@ rmj_result rmj_vfx_runtime_step(rmj_vfx_runtime* rt, rmj_f32 dt) {
                     if (collided) {
                         push_vfx_event(rt, RMJ_VFX_EVT_COLLIDE, ei, next, vel, p->color);
                         if (em->sub_emitter_on_collide != RMJ_VFX_NO_SUB_EMITTER &&
-                            em->sub_emitter_on_collide != ei && em->sub_spawn_count > 0U) {
+                            em->sub_emitter_on_collide != ei &&
+                            em->sub_emitter_on_collide < s->emitter_count &&
+                            em->sub_spawn_count > 0U) {
                             vfx_emitter_state* sub = &s->emitters[em->sub_emitter_on_collide];
                             const rmj_vfx_emitter_desc* sem = &s->def->emitters[em->sub_emitter_on_collide];
                             for (rmj_u32 sc = 0U; sc < em->sub_spawn_count; ++sc) {
@@ -787,9 +798,10 @@ rmj_result rmj_vfx_get_ribbon_points(const rmj_vfx_runtime* rt, rmj_vfx_instance
     if (!es->ribbon_ring || es->ribbon_count == 0U || max_points == 0U) { *out_count = 0U; return RMJ_OK; }
 
     rmj_u32 total = es->ribbon_count;
-    rmj_u32 start = (es->ribbon_head + es->ribbon_cap - total) % es->ribbon_cap;
+    rmj_u32 skip = (total > max_points) ? (total - max_points) : 0U;
+    rmj_u32 start = (es->ribbon_head + es->ribbon_cap - total + skip) % es->ribbon_cap;
     rmj_u32 written = 0U;
-    for (rmj_u32 i = 0U; i < total && written < max_points; ++i) {
+    for (rmj_u32 i = 0U; i < (total - skip) && written < max_points; ++i) {
         const rmj_vfx_ribbon_point* rp = &es->ribbon_ring[(start + i) % es->ribbon_cap];
         if (rp->age_life.y <= 0.0f || rp->age_life.x >= rp->age_life.y) continue;
         out_points[written++] = *rp;

@@ -401,8 +401,8 @@ rmj_result rmj_morph_bank_evaluate(const rmj_morph_bank* bank,
         if (out_normals) {
             for (rmj_u32 v = 0U; v < vc; ++v) {
                 rmj_f32 l2 = rmj_v3_dot(out_normals[v], out_normals[v]);
-                out_normals[v] = (l2 > 1e-12f) ? rmj_v3_scale(out_normals[v], 1.0f / sqrtf(l2))
-                                               : base_normals[v];
+                out_normals[v] = (isfinite(l2) && l2 > 1e-12f) ? rmj_v3_scale(out_normals[v], 1.0f / sqrtf(l2))
+                                                               : base_normals[v];
             }
         }
         if (out_tangents) {
@@ -413,7 +413,7 @@ rmj_result rmj_morph_bank_evaluate(const rmj_morph_bank* bank,
                     t = rmj_v3_sub(t, rmj_v3_scale(n, rmj_v3_dot(n, t)));
                 }
                 rmj_f32 l2 = rmj_v3_dot(t, t);
-                if (l2 > 1e-12f) {
+                if (isfinite(l2) && l2 > 1e-12f) {
                     t = rmj_v3_scale(t, 1.0f / sqrtf(l2));
                     out_tangents[v].x = t.x;
                     out_tangents[v].y = t.y;
@@ -985,7 +985,8 @@ rmj_result rmj_secondary_sim_create(const rmj_secondary_sim_desc* desc, rmj_seco
         desc->iterations > RMJ_HUMAN_MAX_ITERATIONS ||
         !v3_finite(desc->gravity) || !isfinite(desc->damping) ||
         desc->damping < 0.0f || desc->damping >= 1.0f ||
-        !isfinite(desc->max_speed) || desc->max_speed < 0.0f) {
+        !isfinite(desc->max_speed) || desc->max_speed < 0.0f ||
+        (desc->use_ground_y && !isfinite(desc->ground_y))) {
         return RMJ_ERR_INVALID_ARG;
     }
     *out_sim = NULL;
@@ -1260,7 +1261,7 @@ rmj_result rmj_groom_create(const rmj_groom_desc* desc, rmj_groom_asset** out_gr
     for (rmj_u32 s = 0U; s < desc->strand_count; ++s) {
         rmj_u32 a0 = desc->curve_offsets[s];
         rmj_u32 a1 = desc->curve_offsets[s + 1U];
-        if (a1 < a0 + 2U) return RMJ_ERR_INVALID_ARG; /* every strand needs >= 2 control points */
+        if (a1 < a0 || a1 > desc->point_count || (a1 - a0) < 2U) return RMJ_ERR_INVALID_ARG; /* every strand needs >= 2 control points */
         if (desc->root_uvs && (!isfinite(desc->root_uvs[s].x) || !isfinite(desc->root_uvs[s].y))) {
             return RMJ_ERR_INVALID_ARG;
         }

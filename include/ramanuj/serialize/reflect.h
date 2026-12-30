@@ -262,6 +262,7 @@ RMJ_API rmj_result rmj_reflect_register_enum(rmj_reflect_registry* reg, const rm
                                              rmj_type_id* out_type_id);
 RMJ_API rmj_result rmj_reflect_register(rmj_reflect_registry* reg, const rmj_type_desc* desc,
                                         rmj_type_id* out_type_id);
+RMJ_API bool       rmj_reflect_module_has_dependents(const rmj_reflect_registry* reg, rmj_module_id module_id);
 RMJ_API rmj_u32    rmj_reflect_unregister_module(rmj_reflect_registry* reg, rmj_module_id module_id);
 
 /* Queries (O(1) hash lookup) */

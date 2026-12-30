@@ -230,6 +230,13 @@ rmj_result rmj_runtime_register_system(rmj_runtime* rt, const rmj_system_desc* d
     if (rt->in_step) return RMJ_ERR_INVALID_STATE;
     if (desc->name) {
         if (strlen(desc->name) >= RMJ_SYS_NAME_CAP) return RMJ_ERR_INVALID_ARG;
+        if (desc->name[0]) {
+            for (rmj_u32 i = 0U; i < rt->system_count; ++i) {
+                if (strcmp(rt->systems[i].name, desc->name) == 0) {
+                    return RMJ_ERR_INVALID_STATE;
+                }
+            }
+        }
     }
     if (desc->read_count > RMJ_ECS_MAX_QUERY_COMPS || desc->write_count > RMJ_ECS_MAX_QUERY_COMPS) {
         return RMJ_ERR_INVALID_ARG;
@@ -514,8 +521,16 @@ void rmj_runtime_request_quit(rmj_runtime* rt) {
     if (rt) rt->should_quit = true;
 }
 
+void rmj_runtime_clear_quit(rmj_runtime* rt) {
+    if (rt) rt->should_quit = false;
+}
+
 bool rmj_runtime_should_quit(const rmj_runtime* rt) {
     return rt ? rt->should_quit : true;
+}
+
+bool rmj_runtime_is_in_step(const rmj_runtime* rt) {
+    return rt ? rt->in_step : false;
 }
 
 bool rmj_runtime_is_headless(const rmj_runtime* rt) {

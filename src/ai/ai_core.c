@@ -490,12 +490,12 @@ bool rmj_ai_perception_find_memory(const rmj_ai_perception* perc,
 bool rmj_ai_perception_get_best_threat(const rmj_ai_perception* perc, rmj_ai_memory_entry* out_entry) {
     if (!perc) return false;
     rmj_u32 best_i = UINT32_MAX;
-    rmj_f32 best_score = -1.0f;
+    rmj_f32 best_score = 0.0f;
     for (rmj_u32 i = 0U; i < perc->max_memories; ++i) {
         const rmj_ai_memory_entry* m = &perc->memories[i];
         if (!m->active) continue;
         rmj_f32 sc = m->threat_score * (0.25f + 0.75f * m->confidence);
-        if (sc > best_score) { best_score = sc; best_i = i; }
+        if (isfinite(sc) && sc > best_score) { best_score = sc; best_i = i; }
     }
     if (best_i == UINT32_MAX) return false;
     if (out_entry) *out_entry = perc->memories[best_i];

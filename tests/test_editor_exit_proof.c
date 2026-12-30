@@ -198,6 +198,46 @@ static int test_track1_exit_proof(void) {
     ASSERT_TRUE(rmj_editor_load_scene(ed2, bad_scene) == RMJ_ERR_CORRUPT_DATA);
     ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_saved); /* active scene preserved! */
 
+    /* PA-010: cyclic scene rejected without disturbing active scene */
+    const char cyclic[] = "RMJSCENE 1\nENTITY 10 11 A\nEND_ENTITY\nENTITY 11 10 B\nEND_ENTITY\n";
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_write_file_atomic(bad_scene, cyclic, sizeof(cyclic) - 1U)));
+    ASSERT_TRUE(rmj_editor_load_scene(ed2, bad_scene) == RMJ_ERR_CORRUPT_DATA);
+    ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_saved);
+
+    /* PA-010: failed open_project (corrupt catalog) leaves active project, assets, and scene intact */
+    char bad_proj_dir[320], bad_proj_file[360], bad_cat_file[360];
+    snprintf(bad_proj_dir, sizeof(bad_proj_dir), "%s/bad_proj", proj_dir);
+    snprintf(bad_proj_file, sizeof(bad_proj_file), "%s/project.rmjproj", bad_proj_dir);
+    snprintf(bad_cat_file, sizeof(bad_cat_file), "%s/assets/catalog.rmjcat", bad_proj_dir);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_mkdir_p(bad_proj_dir)));
+    char bad_assets_dir[360];
+    snprintf(bad_assets_dir, sizeof(bad_assets_dir), "%s/assets", bad_proj_dir);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_mkdir_p(bad_assets_dir)));
+    rmj_project_desc bpd;
+    rmj_project_set_defaults(&bpd, "BadProj");
+    ASSERT_TRUE(rmj_result_is_ok(rmj_project_save_file(&bpd, bad_proj_file)));
+    const char bad_cat[] = "RMJCAT 1\nGARBAGE\n";
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_write_file_atomic(bad_cat_file, bad_cat, sizeof(bad_cat) - 1U)));
+    ASSERT_TRUE(rmj_editor_open_project(ed2, bad_proj_file) == RMJ_ERR_CORRUPT_DATA);
+    ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_saved);
+    ASSERT_TRUE(rmj_editor_asset_count(ed2) == 1U);
+    ASSERT_TRUE(rmj_handle_is_valid(rmj_asset_find_by_id(rmj_editor_assets(ed2), mesh_id).handle));
+
+    /* PA-010: PIE rotated plane normal deflects falling body laterally */
+    rmj_variant v_tilt = { .type = RMJ_FIELD_QUAT,
+                           .val = { .quat = rmj_quat_from_axis_angle(rmj_v3(0.0f, 0.0f, 1.0f), -0.5f) } };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_cmd_set_property(ed2, ground, RMJ_EDITOR_COMP_TRANSFORM, "local.rot", &v_tilt)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_start(ed2)));
+    for (int f = 0; f < 120; ++f) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_step(ed2, 1.0f / 60.0f)));
+    }
+    rmj_mat4 w_tilt;
+    ASSERT_TRUE(rmj_editor_entity_get_world_matrix(ed2, root, &w_tilt));
+    ASSERT_TRUE(w_tilt.m[12] > 2.6f); /* slid down tilted plane (+X) from x=2.5 */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_stop(ed2)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_undo(ed2)));
+    ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_saved);
+
     /* Null/validation checks */
     ASSERT_TRUE(rmj_editor_pie_step(NULL, 1.0f / 60.0f) == RMJ_ERR_INVALID_ARG);
     ASSERT_TRUE(rmj_editor_pie_stop(NULL) == RMJ_ERR_INVALID_ARG);

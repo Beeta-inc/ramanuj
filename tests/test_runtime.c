@@ -203,14 +203,20 @@ int main(void) {
     sched_ctx big_ctx;
     memset(&big_ctx, 0, sizeof(big_ctx));
     for (rmj_u32 i = 0U; i < 150U; ++i) {
+        char sname[32];
+        snprintf(sname, sizeof(sname), "many_%u", i);
         rmj_system_desc sd = RMJ_DESC_INIT(rmj_system_desc);
-        sd.name = "many";
+        sd.name = sname;
         sd.phase = RMJ_SIM_PHASE_PHYSICS;
         sd.priority = (rmj_i32)(150U - i);
         sd.fn = sys_physics;
         sd.user_data = &big_ctx;
         ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_register_system(big_rt, &sd)));
     }
+    rmj_runtime_request_quit(big_rt);
+    ASSERT_TRUE(rmj_runtime_should_quit(big_rt));
+    rmj_runtime_clear_quit(big_rt);
+    ASSERT_TRUE(!rmj_runtime_should_quit(big_rt));
     ASSERT_TRUE(rmj_result_is_ok(rmj_runtime_step(big_rt, 1.0f / 60.0f)));
     ASSERT_TRUE(big_ctx.phys_ticks == 150U);
 
