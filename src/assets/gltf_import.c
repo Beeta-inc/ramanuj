@@ -19,6 +19,10 @@
 #define GLTF_MAX_TEXTURES 128U
 #define GLTF_MAX_TEX_DIM 8192U
 #define GLTF_MAX_NODES 4096U
+#define GLTF_MAX_MESHES 512U
+#define GLTF_MAX_PRIMS_PER_MESH 64U
+#define GLTF_MAX_MATERIALS 256U
+#define GLTF_MAX_SCENES 64U
 #define GLTF_MAX_SKINS 64U
 #define GLTF_MAX_JOINTS_PER_SKIN 1024U
 #define GLTF_MAX_ANIMS 256U
@@ -316,10 +320,16 @@ typedef struct gltf_prim {
     rmj_i32 mode;
     bool valid;
     gltf_morph_acc targets[RMJ_GLTF_MAX_MORPH_TARGETS];
-    char target_names[RMJ_GLTF_MAX_MORPH_TARGETS][RMJ_ASSET_NAME_CAP];
     rmj_u32 target_count;
-    rmj_u32 target_name_count;
 } gltf_prim;
+
+typedef struct gltf_mesh_parse {
+    char       name[RMJ_GLTF_NAME_CAP];
+    gltf_prim* prims;
+    rmj_u32    prim_count;
+    char       target_names[RMJ_GLTF_MAX_MORPH_TARGETS][RMJ_ASSET_NAME_CAP];
+    rmj_u32    target_name_count;
+} gltf_mesh_parse;
 
 static bool parse_buffer_views(json_cur* j, gltf_buf_view* views, rmj_u32* out_count) {
     if (!j_consume(j, '[')) return false;
@@ -616,22 +626,32 @@ static bool decode_png_memory(const rmj_u8* data, rmj_usize size, const rmj_allo
 }
 #endif
 
-static bool parse_material_obj(json_cur* j, rmj_material_payload* out_mat, gltf_mat_tex_refs* out_refs) {
+typedef struct gltf_material_parse {
+    char                 name[RMJ_GLTF_NAME_CAP];
+    rmj_material_payload mat;
+    gltf_mat_tex_refs    trefs;
+} gltf_material_parse;
+
+static bool count_json_array_items(json_cur j, rmj_u32* out_cnt);
+
+static bool parse_material_obj(json_cur* j, gltf_material_parse* out_mp) {
     if (!j_consume(j, '{')) return false;
-    memset(out_mat, 0, sizeof(*out_mat));
-    out_mat->base_color = rmj_v4(1.0f, 1.0f, 1.0f, 1.0f);
-    out_mat->metallic = 1.0f;
-    out_mat->roughness = 1.0f;
-    out_mat->normal_scale = 1.0f;
-    out_refs->albedo_tex = -1;
-    out_refs->mr_tex = -1;
-    out_refs->normal_tex = -1;
-    out_refs->emissive_tex = -1;
+    memset(out_mp, 0, sizeof(*out_mp));
+    out_mp->mat.base_color = rmj_v4(1.0f, 1.0f, 1.0f, 1.0f);
+    out_mp->mat.metallic = 1.0f;
+    out_mp->mat.roughness = 1.0f;
+    out_mp->mat.normal_scale = 1.0f;
+    out_mp->trefs.albedo_tex = -1;
+    out_mp->trefs.mr_tex = -1;
+    out_mp->trefs.normal_tex = -1;
+    out_mp->trefs.emissive_tex = -1;
     if (j_consume(j, '}')) return true;
     for (;;) {
         char key[64];
         if (!j_read_str(j, key, sizeof(key)) || !j_consume(j, ':')) return false;
-        if (strcmp(key, "pbrMetallicRoughness") == 0) {
+        if (strcmp(key, "name") == 0) {
+            if (!j_read_str(j, out_mp->name, sizeof(out_mp->name))) return false;
+        } else if (strcmp(key, "pbrMetallicRoughness") == 0) {
             if (!j_consume(j, '{')) return false;
             if (!j_consume(j, '}')) {
                 for (;;) {
@@ -646,15 +666,15 @@ static bool parse_material_obj(json_cur* j, rmj_material_payload* out_mat, gltf_
                             if (c < 3 && !j_consume(j, ',')) return false;
                         }
                         if (!j_consume(j, ']')) return false;
-                        out_mat->base_color = rmj_v4(fvals[0], fvals[1], fvals[2], fvals[3]);
+                        out_mp->mat.base_color = rmj_v4(fvals[0], fvals[1], fvals[2], fvals[3]);
                     } else if (strcmp(pk, "metallicFactor") == 0) {
-                        if (!j_read_number(j, &dv) || !json_double_to_f32(dv, &out_mat->metallic)) return false;
+                        if (!j_read_number(j, &dv) || !json_double_to_f32(dv, &out_mp->mat.metallic)) return false;
                     } else if (strcmp(pk, "roughnessFactor") == 0) {
-                        if (!j_read_number(j, &dv) || !json_double_to_f32(dv, &out_mat->roughness)) return false;
+                        if (!j_read_number(j, &dv) || !json_double_to_f32(dv, &out_mp->mat.roughness)) return false;
                     } else if (strcmp(pk, "baseColorTexture") == 0) {
-                        if (!parse_tex_info_index(j, &out_refs->albedo_tex, NULL)) return false;
+                        if (!parse_tex_info_index(j, &out_mp->trefs.albedo_tex, NULL)) return false;
                     } else if (strcmp(pk, "metallicRoughnessTexture") == 0) {
-                        if (!parse_tex_info_index(j, &out_refs->mr_tex, NULL)) return false;
+                        if (!parse_tex_info_index(j, &out_mp->trefs.mr_tex, NULL)) return false;
                     } else {
                         if (!j_skip_value(j)) return false;
                     }
@@ -663,9 +683,9 @@ static bool parse_material_obj(json_cur* j, rmj_material_payload* out_mat, gltf_
                 }
             }
         } else if (strcmp(key, "normalTexture") == 0) {
-            if (!parse_tex_info_index(j, &out_refs->normal_tex, &out_mat->normal_scale)) return false;
+            if (!parse_tex_info_index(j, &out_mp->trefs.normal_tex, &out_mp->mat.normal_scale)) return false;
         } else if (strcmp(key, "emissiveTexture") == 0) {
-            if (!parse_tex_info_index(j, &out_refs->emissive_tex, NULL)) return false;
+            if (!parse_tex_info_index(j, &out_mp->trefs.emissive_tex, NULL)) return false;
         } else if (strcmp(key, "emissiveFactor") == 0) {
             if (!j_consume(j, '[')) return false;
             rmj_f32 ev[3] = { 0.0f, 0.0f, 0.0f };
@@ -675,7 +695,7 @@ static bool parse_material_obj(json_cur* j, rmj_material_payload* out_mat, gltf_
                 if (c < 2 && !j_consume(j, ',')) return false;
             }
             if (!j_consume(j, ']')) return false;
-            out_mat->emissive = rmj_v3(ev[0], ev[1], ev[2]);
+            out_mp->mat.emissive = rmj_v3(ev[0], ev[1], ev[2]);
         } else {
             if (!j_skip_value(j)) return false;
         }
@@ -685,172 +705,229 @@ static bool parse_material_obj(json_cur* j, rmj_material_payload* out_mat, gltf_
     return true;
 }
 
-static bool parse_material_at_index(const char* json_ptr, rmj_usize json_len, rmj_i32 target_idx,
-                                    rmj_material_payload* out_mat, gltf_mat_tex_refs* out_refs,
-                                    bool* out_found) {
-    *out_found = false;
-    out_refs->albedo_tex = -1;
-    out_refs->mr_tex = -1;
-    out_refs->normal_tex = -1;
-    out_refs->emissive_tex = -1;
-    if (target_idx < 0) return true;
-    json_cur jc = { json_ptr, json_len, 0U, 0 };
-    if (!j_consume(&jc, '{')) return false;
-    if (j_consume(&jc, '}')) return false;
-    for (;;) {
-        char key[64];
-        if (!j_read_str(&jc, key, sizeof(key)) || !j_consume(&jc, ':')) return false;
-        if (strcmp(key, "materials") == 0) {
-            if (!j_consume(&jc, '[')) return false;
-            if (j_consume(&jc, ']')) return false;
-            rmj_i32 idx = 0;
-            for (;;) {
-                if (idx == target_idx) {
-                    if (!parse_material_obj(&jc, out_mat, out_refs)) return false;
-                    *out_found = true;
-                } else {
-                    if (!j_skip_value(&jc)) return false;
-                }
-                idx++;
-                if (j_consume(&jc, ']')) break;
-                if (!j_consume(&jc, ',')) return false;
-            }
-            return *out_found;
-        } else {
-            if (!j_skip_value(&jc)) return false;
-        }
-        if (j_consume(&jc, '}')) break;
-        if (!j_consume(&jc, ',')) return false;
+static bool parse_materials_array(json_cur* j, const rmj_allocator* a,
+                                  gltf_material_parse** out_mats, rmj_u32* out_count) {
+    *out_mats = NULL;
+    *out_count = 0U;
+    rmj_u32 cnt = 0U;
+    if (!count_json_array_items(*j, &cnt) || cnt > GLTF_MAX_MATERIALS) return false;
+    if (cnt == 0U) return j_consume(j, '[') && j_consume(j, ']');
+
+    rmj_usize bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)cnt, sizeof(gltf_material_parse), &bytes)) return false;
+    gltf_material_parse* mats = (gltf_material_parse*)rmj_alloc_aligned(
+        a, bytes, _Alignof(gltf_material_parse), RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    if (!mats) return false;
+    memset(mats, 0, bytes);
+
+    bool ok = j_consume(j, '[');
+    for (rmj_u32 i = 0U; ok && i < cnt; ++i) {
+        ok = parse_material_obj(j, &mats[i]);
+        if (ok && i + 1U < cnt) ok = j_consume(j, ',');
     }
-    return false;
+    if (ok) ok = j_consume(j, ']');
+    if (!ok) {
+        rmj_free_aligned(a, mats, bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+        return false;
+    }
+    *out_mats = mats;
+    *out_count = cnt;
+    return true;
 }
 
-static bool parse_first_mesh(json_cur* j, gltf_prim* out_prim) {
-    if (!j_consume(j, '[')) return false;
-    if (j_consume(j, ']')) return true;
+static void free_parsed_meshes(const rmj_allocator* a, gltf_mesh_parse* meshes, rmj_u32 count) {
+    if (!meshes) return;
+    for (rmj_u32 mi = 0U; mi < count; ++mi) {
+        if (meshes[mi].prims && meshes[mi].prim_count > 0U) {
+            rmj_free_aligned(a, meshes[mi].prims,
+                             sizeof(gltf_prim) * (rmj_usize)meshes[mi].prim_count,
+                             RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+        }
+    }
+    if (count > 0U) {
+        rmj_free_aligned(a, meshes, sizeof(gltf_mesh_parse) * (rmj_usize)count,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    }
+}
+
+static bool parse_prim_obj(json_cur* j, gltf_prim* out_prim) {
+    memset(out_prim, 0, sizeof(*out_prim));
+    out_prim->pos_acc = out_prim->norm_acc = out_prim->tangent_acc = -1;
+    out_prim->uv_acc = out_prim->uv1_acc = out_prim->col_acc = -1;
+    out_prim->joints_acc = out_prim->weights_acc = out_prim->idx_acc = out_prim->mat_idx = -1;
+    out_prim->mode = 4; /* glTF default mode: TRIANGLES */
+    out_prim->valid = true;
+
     if (!j_consume(j, '{')) return false;
-    if (!j_consume(j, '}')) {
-        for (;;) {
-            char key[64];
-            if (!j_read_str(j, key, sizeof(key)) || !j_consume(j, ':')) return false;
-            if (strcmp(key, "primitives") == 0 && !out_prim->valid) {
-                if (!j_consume(j, '[')) return false;
-                if (!j_consume(j, ']')) {
+    if (j_consume(j, '}')) return true;
+    for (;;) {
+        char pk[64];
+        if (!j_read_str(j, pk, sizeof(pk)) || !j_consume(j, ':')) return false;
+        double dv = 0.0;
+        if (strcmp(pk, "attributes") == 0) {
+            if (!j_consume(j, '{')) return false;
+            if (!j_consume(j, '}')) {
+                for (;;) {
+                    char ak[64];
+                    if (!j_read_str(j, ak, sizeof(ak)) || !j_consume(j, ':')) return false;
+                    if (!j_read_number(j, &dv)) return false;
+                    rmj_i32 ai = -1;
+                    if (!json_double_to_i32(dv, &ai)) return false;
+                    if (strcmp(ak, "POSITION") == 0) out_prim->pos_acc = ai;
+                    else if (strcmp(ak, "NORMAL") == 0) out_prim->norm_acc = ai;
+                    else if (strcmp(ak, "TANGENT") == 0) out_prim->tangent_acc = ai;
+                    else if (strcmp(ak, "TEXCOORD_0") == 0) out_prim->uv_acc = ai;
+                    else if (strcmp(ak, "TEXCOORD_1") == 0) out_prim->uv1_acc = ai;
+                    else if (strcmp(ak, "COLOR_0") == 0) out_prim->col_acc = ai;
+                    else if (strcmp(ak, "JOINTS_0") == 0) out_prim->joints_acc = ai;
+                    else if (strcmp(ak, "WEIGHTS_0") == 0) out_prim->weights_acc = ai;
+                    if (j_consume(j, '}')) break;
+                    if (!j_consume(j, ',')) return false;
+                }
+            }
+        } else if (strcmp(pk, "targets") == 0) {
+            if (!j_consume(j, '[')) return false;
+            if (!j_consume(j, ']')) {
+                for (;;) {
+                    if (out_prim->target_count >= RMJ_GLTF_MAX_MORPH_TARGETS) return false;
+                    gltf_morph_acc* mt = &out_prim->targets[out_prim->target_count++];
+                    mt->pos_acc = -1;
+                    mt->norm_acc = -1;
+                    mt->tangent_acc = -1;
                     if (!j_consume(j, '{')) return false;
-                    out_prim->valid = true;
                     if (!j_consume(j, '}')) {
                         for (;;) {
-                            char pk[64];
-                            if (!j_read_str(j, pk, sizeof(pk)) || !j_consume(j, ':')) return false;
-                            double dv = 0.0;
-                            if (strcmp(pk, "attributes") == 0) {
-                                if (!j_consume(j, '{')) return false;
-                                if (!j_consume(j, '}')) {
-                                    for (;;) {
-                                        char ak[64];
-                                        if (!j_read_str(j, ak, sizeof(ak)) || !j_consume(j, ':')) return false;
-                                        if (!j_read_number(j, &dv)) return false;
-                                        rmj_i32 ai = -1;
-                                        if (!json_double_to_i32(dv, &ai)) return false;
-                                        if (strcmp(ak, "POSITION") == 0) out_prim->pos_acc = ai;
-                                        else if (strcmp(ak, "NORMAL") == 0) out_prim->norm_acc = ai;
-                                        else if (strcmp(ak, "TANGENT") == 0) out_prim->tangent_acc = ai;
-                                        else if (strcmp(ak, "TEXCOORD_0") == 0) out_prim->uv_acc = ai;
-                                        else if (strcmp(ak, "TEXCOORD_1") == 0) out_prim->uv1_acc = ai;
-                                        else if (strcmp(ak, "COLOR_0") == 0) out_prim->col_acc = ai;
-                                        else if (strcmp(ak, "JOINTS_0") == 0) out_prim->joints_acc = ai;
-                                        else if (strcmp(ak, "WEIGHTS_0") == 0) out_prim->weights_acc = ai;
-                                        if (j_consume(j, '}')) break;
-                                        if (!j_consume(j, ',')) return false;
-                                    }
-                                }
-                            } else if (strcmp(pk, "targets") == 0) {
-                                if (!j_consume(j, '[')) return false;
-                                if (!j_consume(j, ']')) {
-                                    for (;;) {
-                                        if (out_prim->target_count >= RMJ_GLTF_MAX_MORPH_TARGETS) return false;
-                                        gltf_morph_acc* mt = &out_prim->targets[out_prim->target_count++];
-                                        mt->pos_acc = -1;
-                                        mt->norm_acc = -1;
-                                        mt->tangent_acc = -1;
-                                        if (!j_consume(j, '{')) return false;
-                                        if (!j_consume(j, '}')) {
-                                            for (;;) {
-                                                char mk[64];
-                                                if (!j_read_str(j, mk, sizeof(mk)) || !j_consume(j, ':')) return false;
-                                                if (!j_read_number(j, &dv)) return false;
-                                                rmj_i32 mai = -1;
-                                                if (!json_double_to_i32(dv, &mai)) return false;
-                                                if (strcmp(mk, "POSITION") == 0) mt->pos_acc = mai;
-                                                else if (strcmp(mk, "NORMAL") == 0) mt->norm_acc = mai;
-                                                else if (strcmp(mk, "TANGENT") == 0) mt->tangent_acc = mai;
-                                                if (j_consume(j, '}')) break;
-                                                if (!j_consume(j, ',')) return false;
-                                            }
-                                        }
-                                        if (j_consume(j, ']')) break;
-                                        if (!j_consume(j, ',')) return false;
-                                    }
-                                }
-                            } else if (strcmp(pk, "indices") == 0) {
-                                if (!j_read_number(j, &dv) || !json_double_to_i32(dv, &out_prim->idx_acc)) return false;
-                            } else if (strcmp(pk, "material") == 0) {
-                                if (!j_read_number(j, &dv) || !json_double_to_i32(dv, &out_prim->mat_idx)) return false;
-                            } else if (strcmp(pk, "mode") == 0) {
-                                if (!j_read_number(j, &dv) || !json_double_to_i32(dv, &out_prim->mode)) return false;
-                            } else {
-                                if (!j_skip_value(j)) return false;
-                            }
+                            char mk[64];
+                            if (!j_read_str(j, mk, sizeof(mk)) || !j_consume(j, ':')) return false;
+                            if (!j_read_number(j, &dv)) return false;
+                            rmj_i32 mai = -1;
+                            if (!json_double_to_i32(dv, &mai)) return false;
+                            if (strcmp(mk, "POSITION") == 0) mt->pos_acc = mai;
+                            else if (strcmp(mk, "NORMAL") == 0) mt->norm_acc = mai;
+                            else if (strcmp(mk, "TANGENT") == 0) mt->tangent_acc = mai;
                             if (j_consume(j, '}')) break;
                             if (!j_consume(j, ',')) return false;
                         }
                     }
-                    while (!j_consume(j, ']')) {
-                        if (!j_consume(j, ',')) return false;
-                        if (!j_skip_value(j)) return false;
-                    }
+                    if (j_consume(j, ']')) break;
+                    if (!j_consume(j, ',')) return false;
                 }
-            } else if (strcmp(key, "extras") == 0) {
-                if (!j_consume(j, '{')) {
-                    if (!j_skip_value(j)) return false;
-                } else if (!j_consume(j, '}')) {
-                    for (;;) {
-                        char ek[64];
-                        if (!j_read_str(j, ek, sizeof(ek)) || !j_consume(j, ':')) return false;
-                        if (strcmp(ek, "targetNames") == 0) {
-                            if (!j_consume(j, '[')) return false;
-                            if (!j_consume(j, ']')) {
-                                for (;;) {
-                                    if (out_prim->target_name_count < RMJ_GLTF_MAX_MORPH_TARGETS) {
-                                        if (!j_read_str(j, out_prim->target_names[out_prim->target_name_count++],
-                                                        RMJ_ASSET_NAME_CAP)) {
-                                            return false;
-                                        }
-                                    } else {
-                                        if (!j_read_str(j, NULL, 0U)) return false;
-                                    }
-                                    if (j_consume(j, ']')) break;
-                                    if (!j_consume(j, ',')) return false;
-                                }
-                            }
-                        } else {
-                            if (!j_skip_value(j)) return false;
-                        }
-                        if (j_consume(j, '}')) break;
-                        if (!j_consume(j, ',')) return false;
-                    }
-                }
-            } else {
-                if (!j_skip_value(j)) return false;
             }
-            if (j_consume(j, '}')) break;
-            if (!j_consume(j, ',')) return false;
+        } else if (strcmp(pk, "indices") == 0) {
+            if (!j_read_number(j, &dv) || !json_double_to_i32(dv, &out_prim->idx_acc)) return false;
+        } else if (strcmp(pk, "material") == 0) {
+            if (!j_read_number(j, &dv) || !json_double_to_i32(dv, &out_prim->mat_idx)) return false;
+        } else if (strcmp(pk, "mode") == 0) {
+            if (!j_read_number(j, &dv) || !json_double_to_i32(dv, &out_prim->mode)) return false;
+        } else {
+            if (!j_skip_value(j)) return false;
         }
-    }
-    while (!j_consume(j, ']')) {
+        if (j_consume(j, '}')) break;
         if (!j_consume(j, ',')) return false;
-        if (!j_skip_value(j)) return false;
     }
+    return true;
+}
+
+static bool parse_meshes_array(json_cur* j, const rmj_allocator* a,
+                               gltf_mesh_parse** out_meshes, rmj_u32* out_count) {
+    *out_meshes = NULL;
+    *out_count = 0U;
+    rmj_u32 mcnt = 0U;
+    if (!count_json_array_items(*j, &mcnt) || mcnt > GLTF_MAX_MESHES) return false;
+    if (mcnt == 0U) return j_consume(j, '[') && j_consume(j, ']');
+
+    rmj_usize mbytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)mcnt, sizeof(gltf_mesh_parse), &mbytes)) return false;
+    gltf_mesh_parse* meshes = (gltf_mesh_parse*)rmj_alloc_aligned(
+        a, mbytes, _Alignof(gltf_mesh_parse), RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    if (!meshes) return false;
+    memset(meshes, 0, mbytes);
+
+    bool ok = j_consume(j, '[');
+    for (rmj_u32 mi = 0U; ok && mi < mcnt; ++mi) {
+        gltf_mesh_parse* mp = &meshes[mi];
+        if (!j_consume(j, '{')) { ok = false; break; }
+        if (!j_consume(j, '}')) {
+            for (;;) {
+                char key[64];
+                if (!j_read_str(j, key, sizeof(key)) || !j_consume(j, ':')) { ok = false; break; }
+                if (strcmp(key, "name") == 0) {
+                    if (!j_read_str(j, mp->name, sizeof(mp->name))) { ok = false; break; }
+                } else if (strcmp(key, "primitives") == 0) {
+                    if (mp->prims) { ok = false; break; }
+                    rmj_u32 pcnt = 0U;
+                    if (!count_json_array_items(*j, &pcnt) || pcnt > GLTF_MAX_PRIMS_PER_MESH) {
+                        ok = false; break;
+                    }
+                    if (pcnt == 0U) {
+                        if (!j_consume(j, '[') || !j_consume(j, ']')) { ok = false; break; }
+                    } else {
+                        rmj_usize pbytes = 0U;
+                        if (!rmj_mul_size_checked((rmj_usize)pcnt, sizeof(gltf_prim), &pbytes)) {
+                            ok = false; break;
+                        }
+                        mp->prims = (gltf_prim*)rmj_alloc_aligned(
+                            a, pbytes, _Alignof(gltf_prim), RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+                        if (!mp->prims) { ok = false; break; }
+                        mp->prim_count = pcnt;
+                        memset(mp->prims, 0, pbytes);
+                        if (!j_consume(j, '[')) { ok = false; break; }
+                        for (rmj_u32 pi = 0U; ok && pi < pcnt; ++pi) {
+                            ok = parse_prim_obj(j, &mp->prims[pi]);
+                            if (ok && pi + 1U < pcnt) ok = j_consume(j, ',');
+                        }
+                        if (ok && !j_consume(j, ']')) ok = false;
+                        if (!ok) break;
+                    }
+                } else if (strcmp(key, "extras") == 0) {
+                    if (!j_consume(j, '{')) {
+                        if (!j_skip_value(j)) { ok = false; break; }
+                    } else if (!j_consume(j, '}')) {
+                        for (;;) {
+                            char ek[64];
+                            if (!j_read_str(j, ek, sizeof(ek)) || !j_consume(j, ':')) { ok = false; break; }
+                            if (strcmp(ek, "targetNames") == 0) {
+                                if (!j_consume(j, '[')) { ok = false; break; }
+                                if (!j_consume(j, ']')) {
+                                    for (;;) {
+                                        if (mp->target_name_count < RMJ_GLTF_MAX_MORPH_TARGETS) {
+                                            if (!j_read_str(j, mp->target_names[mp->target_name_count++],
+                                                            RMJ_ASSET_NAME_CAP)) {
+                                                ok = false; break;
+                                            }
+                                        } else {
+                                            if (!j_read_str(j, NULL, 0U)) { ok = false; break; }
+                                        }
+                                        if (j_consume(j, ']')) break;
+                                        if (!j_consume(j, ',')) { ok = false; break; }
+                                    }
+                                    if (!ok) break;
+                                }
+                            } else {
+                                if (!j_skip_value(j)) { ok = false; break; }
+                            }
+                            if (j_consume(j, '}')) break;
+                            if (!j_consume(j, ',')) { ok = false; break; }
+                        }
+                        if (!ok) break;
+                    }
+                } else {
+                    if (!j_skip_value(j)) { ok = false; break; }
+                }
+                if (j_consume(j, '}')) break;
+                if (!j_consume(j, ',')) { ok = false; break; }
+            }
+        }
+        if (!ok) break;
+        if (mi + 1U < mcnt && !j_consume(j, ',')) { ok = false; break; }
+    }
+    if (ok && !j_consume(j, ']')) ok = false;
+    if (!ok) {
+        free_parsed_meshes(a, meshes, mcnt);
+        return false;
+    }
+    *out_meshes = meshes;
+    *out_count = mcnt;
     return true;
 }
 
@@ -944,6 +1021,8 @@ static void decode_gltf_tex_slot(
 typedef struct gltf_node_info {
     char          name[RMJ_GLTF_NAME_CAP];
     rmj_i32       parent;
+    rmj_i32       mesh;
+    rmj_i32       skin;
     rmj_transform local_trs;
     bool          has_trs;
     bool          has_matrix;
@@ -1039,6 +1118,8 @@ static bool parse_nodes_array(json_cur* j, const rmj_allocator* a,
     memset(nodes, 0, nbytes);
     for (rmj_u32 i = 0U; i < cnt; ++i) {
         nodes[i].parent = -1;
+        nodes[i].mesh = -1;
+        nodes[i].skin = -1;
         nodes[i].local_trs = rmj_transform_id();
     }
 
@@ -1051,6 +1132,22 @@ static bool parse_nodes_array(json_cur* j, const rmj_allocator* a,
                 if (!j_read_str(j, key, sizeof(key)) || !j_consume(j, ':')) { ok = false; break; }
                 if (strcmp(key, "name") == 0) {
                     if (!j_read_str(j, nodes[ni].name, sizeof(nodes[ni].name))) { ok = false; break; }
+                } else if (strcmp(key, "mesh") == 0) {
+                    double dv = 0.0;
+                    rmj_i32 mi = -1;
+                    if (nodes[ni].mesh != -1 || !j_read_number(j, &dv) ||
+                        !json_double_to_i32(dv, &mi) || mi < 0) {
+                        ok = false; break;
+                    }
+                    nodes[ni].mesh = mi;
+                } else if (strcmp(key, "skin") == 0) {
+                    double dv = 0.0;
+                    rmj_i32 si = -1;
+                    if (nodes[ni].skin != -1 || !j_read_number(j, &dv) ||
+                        !json_double_to_i32(dv, &si) || si < 0) {
+                        ok = false; break;
+                    }
+                    nodes[ni].skin = si;
                 } else if (strcmp(key, "translation") == 0) {
                     rmj_f32 t[3];
                     if (nodes[ni].has_matrix || !parse_f32_array(j, t, 3U)) { ok = false; break; }
@@ -1831,6 +1928,429 @@ static rmj_result parse_animations_pass(
     return RMJ_OK;
 }
 
+static bool clone_texture_payload(const rmj_texture_payload* src, bool is_srgb,
+                                  const rmj_allocator* a, rmj_texture_payload* out_tex) {
+    memset(out_tex, 0, sizeof(*out_tex));
+    if (!src || !src->pixels || src->width == 0U || src->height == 0U) return false;
+    rmj_usize row = 0U, total = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)src->width, 4U, &row) ||
+        !rmj_mul_size_checked(row, (rmj_usize)src->height, &total)) {
+        return false;
+    }
+    rmj_u8* px = (rmj_u8*)rmj_alloc_aligned(a, total, 16U, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    if (!px) return false;
+    memcpy(px, src->pixels, total);
+    out_tex->pixels = px;
+    out_tex->width = src->width;
+    out_tex->height = src->height;
+    out_tex->is_srgb = is_srgb;
+    return true;
+}
+
+static rmj_result parse_scenes_pass(const char* json_ptr, rmj_usize json_len,
+                                    rmj_i32 scene_idx, rmj_u32 node_cnt,
+                                    const rmj_allocator* a,
+                                    rmj_i32** out_roots, rmj_u32* out_root_count) {
+    *out_roots = NULL;
+    *out_root_count = 0U;
+    json_cur jc = { json_ptr, json_len, 0U, 0 };
+    if (!j_consume(&jc, '{')) return RMJ_ERR_CORRUPT_DATA;
+    if (j_consume(&jc, '}')) return RMJ_OK;
+
+    for (;;) {
+        char key[64];
+        if (!j_read_str(&jc, key, sizeof(key)) || !j_consume(&jc, ':')) {
+            return RMJ_ERR_CORRUPT_DATA;
+        }
+        if (strcmp(key, "scenes") == 0) {
+            rmj_u32 scnt = 0U;
+            if (!count_json_array_items(jc, &scnt) || scnt > GLTF_MAX_SCENES) {
+                return RMJ_ERR_CORRUPT_DATA;
+            }
+            if (scnt == 0U) {
+                return (j_consume(&jc, '[') && j_consume(&jc, ']')) ? RMJ_OK : RMJ_ERR_CORRUPT_DATA;
+            }
+            if (scene_idx < 0 || (rmj_u32)scene_idx >= scnt) return RMJ_ERR_CORRUPT_DATA;
+            if (!j_consume(&jc, '[')) return RMJ_ERR_CORRUPT_DATA;
+            for (rmj_u32 si = 0U; si < scnt; ++si) {
+                if ((rmj_i32)si != scene_idx) {
+                    if (!j_skip_value(&jc)) return RMJ_ERR_CORRUPT_DATA;
+                } else {
+                    if (!j_consume(&jc, '{')) return RMJ_ERR_CORRUPT_DATA;
+                    if (!j_consume(&jc, '}')) {
+                        for (;;) {
+                            char sk[64];
+                            if (!j_read_str(&jc, sk, sizeof(sk)) || !j_consume(&jc, ':')) {
+                                return RMJ_ERR_CORRUPT_DATA;
+                            }
+                            if (strcmp(sk, "nodes") == 0) {
+                                if (*out_roots) return RMJ_ERR_CORRUPT_DATA;
+                                rmj_u32 rcnt = 0U;
+                                if (!count_json_array_items(jc, &rcnt) || rcnt > GLTF_MAX_NODES) {
+                                    return RMJ_ERR_CORRUPT_DATA;
+                                }
+                                if (rcnt == 0U) {
+                                    if (!j_consume(&jc, '[') || !j_consume(&jc, ']')) return RMJ_ERR_CORRUPT_DATA;
+                                } else {
+                                    rmj_usize rbytes = 0U;
+                                    if (!rmj_mul_size_checked((rmj_usize)rcnt, sizeof(rmj_i32), &rbytes)) {
+                                        return RMJ_ERR_CAPACITY;
+                                    }
+                                    rmj_i32* roots = (rmj_i32*)rmj_alloc_aligned(
+                                        a, rbytes, _Alignof(rmj_i32), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                                    if (!roots) return RMJ_ERR_OUT_OF_MEMORY;
+                                    *out_roots = roots;
+                                    *out_root_count = rcnt;
+                                    if (!j_consume(&jc, '[')) return RMJ_ERR_CORRUPT_DATA;
+                                    for (rmj_u32 ri = 0U; ri < rcnt; ++ri) {
+                                        double dv = 0.0;
+                                        if (!j_read_number(&jc, &dv) || !json_double_to_i32(dv, &roots[ri]) ||
+                                            roots[ri] < 0 || (rmj_u32)roots[ri] >= node_cnt) {
+                                            return RMJ_ERR_CORRUPT_DATA;
+                                        }
+                                        if (ri + 1U < rcnt && !j_consume(&jc, ',')) return RMJ_ERR_CORRUPT_DATA;
+                                    }
+                                    if (!j_consume(&jc, ']')) return RMJ_ERR_CORRUPT_DATA;
+                                }
+                            } else {
+                                if (!j_skip_value(&jc)) return RMJ_ERR_CORRUPT_DATA;
+                            }
+                            if (j_consume(&jc, '}')) break;
+                            if (!j_consume(&jc, ',')) return RMJ_ERR_CORRUPT_DATA;
+                        }
+                    }
+                }
+                if (si + 1U < scnt && !j_consume(&jc, ',')) return RMJ_ERR_CORRUPT_DATA;
+            }
+            if (!j_consume(&jc, ']')) return RMJ_ERR_CORRUPT_DATA;
+            return RMJ_OK;
+        } else {
+            if (!j_skip_value(&jc)) return RMJ_ERR_CORRUPT_DATA;
+        }
+        if (j_consume(&jc, '}')) break;
+        if (!j_consume(&jc, ',')) return RMJ_ERR_CORRUPT_DATA;
+    }
+    return RMJ_OK;
+}
+
+static void compute_node_world(rmj_gltf_node_payload* out_nodes, rmj_u8* visited, rmj_u32 idx) {
+    if (visited[idx]) return;
+    rmj_mat4 local = rmj_transform_to_mat4(out_nodes[idx].local_transform);
+    rmj_i32 p = out_nodes[idx].parent_index;
+    if (p >= 0) {
+        compute_node_world(out_nodes, visited, (rmj_u32)p);
+        out_nodes[idx].world_matrix = rmj_mat4_mul(out_nodes[(rmj_u32)p].world_matrix, local);
+    } else {
+        out_nodes[idx].world_matrix = local;
+    }
+    visited[idx] = 1U;
+}
+
+static rmj_result decode_gltf_primitive(
+    const gltf_prim* prim,
+    const gltf_mesh_parse* owner_mesh,
+    const rmj_u8* bin_ptr, rmj_usize bin_len,
+    const gltf_buf_view* views, rmj_u32 view_cnt,
+    const gltf_accessor* accs, rmj_u32 acc_cnt,
+    rmj_u32 mat_cnt,
+    const rmj_allocator* a,
+    rmj_gltf_primitive_payload* out_prim
+) {
+    memset(out_prim, 0, sizeof(*out_prim));
+    out_prim->material_index = prim->mat_idx;
+    out_prim->mode = prim->mode;
+    if (!prim->valid || prim->mode != 4 || prim->pos_acc < 0 || (rmj_u32)prim->pos_acc >= acc_cnt) {
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+    if (prim->mat_idx >= 0 && (rmj_u32)prim->mat_idx >= mat_cnt) {
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+    const gltf_accessor* p_acc = &accs[prim->pos_acc];
+    rmj_u32 vc = p_acc->count;
+    bool attrs_valid = (vc > 0U && vc <= 1048576U &&
+                        !p_acc->is_sparse && !p_acc->normalized &&
+                        p_acc->component_type == 5126U && strcmp(p_acc->type, "VEC3") == 0);
+    if (attrs_valid && prim->idx_acc >= 0) {
+        if ((rmj_u32)prim->idx_acc >= acc_cnt || accs[prim->idx_acc].is_sparse ||
+            accs[prim->idx_acc].normalized || strcmp(accs[prim->idx_acc].type, "SCALAR") != 0) {
+            attrs_valid = false;
+        }
+    }
+    if (attrs_valid && prim->norm_acc >= 0) {
+        if ((rmj_u32)prim->norm_acc >= acc_cnt || accs[prim->norm_acc].count != vc ||
+            accs[prim->norm_acc].is_sparse || accs[prim->norm_acc].normalized ||
+            accs[prim->norm_acc].component_type != 5126U || strcmp(accs[prim->norm_acc].type, "VEC3") != 0) {
+            attrs_valid = false;
+        }
+    }
+    if (attrs_valid && prim->tangent_acc >= 0) {
+        if ((rmj_u32)prim->tangent_acc >= acc_cnt || accs[prim->tangent_acc].count != vc ||
+            accs[prim->tangent_acc].is_sparse || accs[prim->tangent_acc].normalized ||
+            accs[prim->tangent_acc].component_type != 5126U || strcmp(accs[prim->tangent_acc].type, "VEC4") != 0) {
+            attrs_valid = false;
+        }
+    }
+    if (attrs_valid && prim->uv_acc >= 0) {
+        if ((rmj_u32)prim->uv_acc >= acc_cnt || accs[prim->uv_acc].count != vc ||
+            accs[prim->uv_acc].is_sparse || accs[prim->uv_acc].normalized ||
+            accs[prim->uv_acc].component_type != 5126U || strcmp(accs[prim->uv_acc].type, "VEC2") != 0) {
+            attrs_valid = false;
+        }
+    }
+    if (attrs_valid && prim->uv1_acc >= 0) {
+        if ((rmj_u32)prim->uv1_acc >= acc_cnt || accs[prim->uv1_acc].count != vc ||
+            accs[prim->uv1_acc].is_sparse || accs[prim->uv1_acc].normalized ||
+            accs[prim->uv1_acc].component_type != 5126U || strcmp(accs[prim->uv1_acc].type, "VEC2") != 0) {
+            attrs_valid = false;
+        }
+    }
+    if (attrs_valid && prim->col_acc >= 0) {
+        if ((rmj_u32)prim->col_acc >= acc_cnt || accs[prim->col_acc].count != vc ||
+            accs[prim->col_acc].is_sparse || accs[prim->col_acc].normalized ||
+            accs[prim->col_acc].component_type != 5126U ||
+            (strcmp(accs[prim->col_acc].type, "VEC3") != 0 && strcmp(accs[prim->col_acc].type, "VEC4") != 0)) {
+            attrs_valid = false;
+        }
+    }
+    if (attrs_valid && prim->joints_acc >= 0) {
+        if ((rmj_u32)prim->joints_acc >= acc_cnt || accs[prim->joints_acc].count != vc ||
+            accs[prim->joints_acc].is_sparse || accs[prim->joints_acc].normalized ||
+            strcmp(accs[prim->joints_acc].type, "VEC4") != 0 ||
+            (accs[prim->joints_acc].component_type != 5121U && accs[prim->joints_acc].component_type != 5123U)) {
+            attrs_valid = false;
+        }
+    }
+    if (attrs_valid && prim->weights_acc >= 0) {
+        if ((rmj_u32)prim->weights_acc >= acc_cnt || accs[prim->weights_acc].count != vc ||
+            accs[prim->weights_acc].is_sparse || accs[prim->weights_acc].normalized ||
+            accs[prim->weights_acc].component_type != 5126U || strcmp(accs[prim->weights_acc].type, "VEC4") != 0) {
+            attrs_valid = false;
+        }
+    }
+    for (rmj_u32 mt = 0U; attrs_valid && mt < prim->target_count; ++mt) {
+        const gltf_morph_acc* ma = &prim->targets[mt];
+        if (ma->pos_acc >= 0) {
+            if ((rmj_u32)ma->pos_acc >= acc_cnt || accs[ma->pos_acc].count != vc ||
+                accs[ma->pos_acc].is_sparse || accs[ma->pos_acc].normalized ||
+                accs[ma->pos_acc].component_type != 5126U || strcmp(accs[ma->pos_acc].type, "VEC3") != 0) {
+                attrs_valid = false;
+            }
+        }
+        if (ma->norm_acc >= 0) {
+            if ((rmj_u32)ma->norm_acc >= acc_cnt || accs[ma->norm_acc].count != vc ||
+                accs[ma->norm_acc].is_sparse || accs[ma->norm_acc].normalized ||
+                accs[ma->norm_acc].component_type != 5126U || strcmp(accs[ma->norm_acc].type, "VEC3") != 0) {
+                attrs_valid = false;
+            }
+        }
+        if (ma->tangent_acc >= 0) {
+            if ((rmj_u32)ma->tangent_acc >= acc_cnt || accs[ma->tangent_acc].count != vc ||
+                accs[ma->tangent_acc].is_sparse || accs[ma->tangent_acc].normalized ||
+                accs[ma->tangent_acc].component_type != 5126U || strcmp(accs[ma->tangent_acc].type, "VEC3") != 0) {
+                attrs_valid = false;
+            }
+        }
+    }
+    if (!attrs_valid) return RMJ_ERR_CORRUPT_DATA;
+
+    rmj_u32 ic = (prim->idx_acc >= 0) ? accs[prim->idx_acc].count : vc;
+    if (ic == 0U || ic > 3145728U || (ic % 3U) != 0U) return RMJ_ERR_CORRUPT_DATA;
+
+    rmj_vertex* verts = (rmj_vertex*)rmj_alloc_aligned(
+        a, sizeof(rmj_vertex) * (rmj_usize)vc, _Alignof(rmj_vertex), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    rmj_u32* idxs = (rmj_u32*)rmj_alloc_aligned(
+        a, sizeof(rmj_u32) * (rmj_usize)ic, _Alignof(rmj_u32), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    if (!verts || !idxs) {
+        if (verts) rmj_free_aligned(a, verts, sizeof(rmj_vertex) * (rmj_usize)vc, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        if (idxs) rmj_free_aligned(a, idxs, sizeof(rmj_u32) * (rmj_usize)ic, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    memset(verts, 0, sizeof(rmj_vertex) * (rmj_usize)vc);
+
+    bool data_ok = true;
+    bool morph_oom = false;
+    for (rmj_u32 i = 0U; i < vc; ++i) {
+        verts[i].color = rmj_v4(1.0f, 1.0f, 1.0f, 1.0f);
+        verts[i].normal = rmj_v3(0.0f, 1.0f, 0.0f);
+        verts[i].tangent = rmj_v4(1.0f, 0.0f, 0.0f, 1.0f);
+        const rmj_u8* pp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, p_acc, i, NULL);
+        if (!pp) { data_ok = false; break; }
+        verts[i].pos = rmj_v3(read_f32_le(pp), read_f32_le(pp + 4), read_f32_le(pp + 8));
+        if (!f32s_finite(&verts[i].pos.x, 3U)) { data_ok = false; break; }
+
+        if (prim->norm_acc >= 0) {
+            const rmj_u8* np = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[prim->norm_acc], i, NULL);
+            if (!np) { data_ok = false; break; }
+            verts[i].normal = rmj_v3(read_f32_le(np), read_f32_le(np + 4), read_f32_le(np + 8));
+            if (!f32s_finite(&verts[i].normal.x, 3U)) { data_ok = false; break; }
+        }
+        if (prim->tangent_acc >= 0) {
+            const rmj_u8* tp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[prim->tangent_acc], i, NULL);
+            if (!tp) { data_ok = false; break; }
+            verts[i].tangent = rmj_v4(read_f32_le(tp), read_f32_le(tp + 4), read_f32_le(tp + 8), read_f32_le(tp + 12));
+            if (!f32s_finite(&verts[i].tangent.x, 4U)) { data_ok = false; break; }
+        }
+        if (prim->uv_acc >= 0) {
+            const rmj_u8* up = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[prim->uv_acc], i, NULL);
+            if (!up) { data_ok = false; break; }
+            verts[i].uv = rmj_v2(read_f32_le(up), read_f32_le(up + 4));
+            if (!f32s_finite(&verts[i].uv.x, 2U)) { data_ok = false; break; }
+        }
+        if (prim->uv1_acc >= 0) {
+            const rmj_u8* u1p = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[prim->uv1_acc], i, NULL);
+            if (!u1p) { data_ok = false; break; }
+            verts[i].uv1 = rmj_v2(read_f32_le(u1p), read_f32_le(u1p + 4));
+            if (!f32s_finite(&verts[i].uv1.x, 2U)) { data_ok = false; break; }
+        }
+        if (prim->col_acc >= 0) {
+            const gltf_accessor* ca = &accs[prim->col_acc];
+            const rmj_u8* cp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ca, i, NULL);
+            if (!cp) { data_ok = false; break; }
+            if (strcmp(ca->type, "VEC4") == 0) {
+                verts[i].color = rmj_v4(read_f32_le(cp), read_f32_le(cp + 4), read_f32_le(cp + 8), read_f32_le(cp + 12));
+            } else {
+                verts[i].color = rmj_v4(read_f32_le(cp), read_f32_le(cp + 4), read_f32_le(cp + 8), 1.0f);
+            }
+            if (!f32s_finite(&verts[i].color.x, 4U)) { data_ok = false; break; }
+        }
+        if (prim->joints_acc >= 0) {
+            const gltf_accessor* ja = &accs[prim->joints_acc];
+            const rmj_u8* jp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ja, i, NULL);
+            if (!jp) { data_ok = false; break; }
+            if (ja->component_type == 5121U) {
+                for (int k = 0; k < 4; ++k) verts[i].joints[k] = (rmj_u16)jp[k];
+            } else {
+                for (int k = 0; k < 4; ++k) verts[i].joints[k] = read_u16_le(jp + (rmj_usize)k * 2U);
+            }
+        }
+        if (prim->weights_acc >= 0) {
+            const rmj_u8* wp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[prim->weights_acc], i, NULL);
+            if (!wp) { data_ok = false; break; }
+            for (int k = 0; k < 4; ++k) verts[i].weights[k] = read_f32_le(wp + (rmj_usize)k * 4U);
+            if (!f32s_finite(verts[i].weights, 4U)) { data_ok = false; break; }
+        }
+    }
+
+    if (data_ok) {
+        if (prim->idx_acc >= 0) {
+            const gltf_accessor* ia = &accs[prim->idx_acc];
+            for (rmj_u32 i = 0U; i < ic; ++i) {
+                const rmj_u8* ip = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ia, i, NULL);
+                if (!ip) { data_ok = false; break; }
+                rmj_u32 val = 0U;
+                if (ia->component_type == 5121U) val = ip[0];
+                else if (ia->component_type == 5123U) val = read_u16_le(ip);
+                else if (ia->component_type == 5125U) val = read_u32_le(ip);
+                else { data_ok = false; break; }
+                if (val >= vc) { data_ok = false; break; }
+                idxs[i] = val;
+            }
+        } else {
+            for (rmj_u32 i = 0U; i < ic; ++i) idxs[i] = i;
+        }
+    }
+
+    if (!data_ok) {
+        rmj_free_aligned(a, verts, sizeof(rmj_vertex) * (rmj_usize)vc, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        rmj_free_aligned(a, idxs, sizeof(rmj_u32) * (rmj_usize)ic, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+
+    out_prim->mesh.vertices = verts;
+    out_prim->mesh.vertex_count = vc;
+    out_prim->mesh.indices = idxs;
+    out_prim->mesh.index_count = ic;
+
+    if (prim->norm_acc < 0) {
+        for (rmj_u32 i = 0U; i < vc; ++i) verts[i].normal = rmj_v3(0.0f, 0.0f, 0.0f);
+        for (rmj_u32 t = 0U; t + 2U < ic; t += 3U) {
+            rmj_vec3 p0 = verts[idxs[t]].pos;
+            rmj_vec3 p1 = verts[idxs[t + 1U]].pos;
+            rmj_vec3 p2 = verts[idxs[t + 2U]].pos;
+            rmj_vec3 fn = rmj_v3_cross(rmj_v3_sub(p1, p0), rmj_v3_sub(p2, p0));
+            verts[idxs[t]].normal = rmj_v3_add(verts[idxs[t]].normal, fn);
+            verts[idxs[t + 1U]].normal = rmj_v3_add(verts[idxs[t + 1U]].normal, fn);
+            verts[idxs[t + 2U]].normal = rmj_v3_add(verts[idxs[t + 2U]].normal, fn);
+        }
+        for (rmj_u32 i = 0U; i < vc; ++i) {
+            verts[i].normal = rmj_v3_norm_fallback(verts[i].normal, rmj_v3(0.0f, 1.0f, 0.0f));
+        }
+    }
+    if (prim->tangent_acc < 0) {
+        for (rmj_u32 i = 0U; i < vc; ++i) {
+            rmj_vec3 n = verts[i].normal;
+            rmj_vec3 ref = (fabsf(n.x) > 0.9f) ? rmj_v3(0.0f, 1.0f, 0.0f) : rmj_v3(1.0f, 0.0f, 0.0f);
+            rmj_vec3 t = rmj_v3_norm_fallback(rmj_v3_cross(ref, n), rmj_v3(1.0f, 0.0f, 0.0f));
+            verts[i].tangent = rmj_v4(t.x, t.y, t.z, 1.0f);
+        }
+    }
+
+    if (prim->target_count > 0U) {
+        rmj_usize mt_bytes = sizeof(rmj_morph_target_payload) * (rmj_usize)prim->target_count;
+        rmj_morph_target_payload* mts = (rmj_morph_target_payload*)rmj_alloc_aligned(
+            a, mt_bytes, _Alignof(rmj_morph_target_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        if (!mts) {
+            data_ok = false;
+            morph_oom = true;
+        } else {
+            memset(mts, 0, mt_bytes);
+            out_prim->mesh.morph_targets = mts;
+            out_prim->mesh.morph_target_count = prim->target_count;
+            for (rmj_u32 mt = 0U; data_ok && mt < prim->target_count; ++mt) {
+                const gltf_morph_acc* ma = &prim->targets[mt];
+                mts[mt].vertex_count = vc;
+                if (owner_mesh && mt < owner_mesh->target_name_count &&
+                    owner_mesh->target_names[mt][0] != '\0') {
+                    memcpy(mts[mt].name, owner_mesh->target_names[mt], RMJ_ASSET_NAME_CAP);
+                } else {
+                    snprintf(mts[mt].name, RMJ_ASSET_NAME_CAP, "target_%u", mt);
+                }
+                rmj_usize v3_bytes = sizeof(rmj_vec3) * (rmj_usize)vc;
+                if (ma->pos_acc >= 0) {
+                    mts[mt].delta_pos = (rmj_vec3*)rmj_alloc_aligned(
+                        a, v3_bytes, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    if (!mts[mt].delta_pos) { data_ok = false; morph_oom = true; break; }
+                    for (rmj_u32 i = 0U; i < vc; ++i) {
+                        const rmj_u8* dp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[ma->pos_acc], i, NULL);
+                        if (!dp) { data_ok = false; break; }
+                        mts[mt].delta_pos[i] = rmj_v3(read_f32_le(dp), read_f32_le(dp + 4), read_f32_le(dp + 8));
+                        if (!f32s_finite(&mts[mt].delta_pos[i].x, 3U)) { data_ok = false; break; }
+                    }
+                }
+                if (data_ok && ma->norm_acc >= 0) {
+                    mts[mt].delta_normal = (rmj_vec3*)rmj_alloc_aligned(
+                        a, v3_bytes, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    if (!mts[mt].delta_normal) { data_ok = false; morph_oom = true; break; }
+                    for (rmj_u32 i = 0U; i < vc; ++i) {
+                        const rmj_u8* dn = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[ma->norm_acc], i, NULL);
+                        if (!dn) { data_ok = false; break; }
+                        mts[mt].delta_normal[i] = rmj_v3(read_f32_le(dn), read_f32_le(dn + 4), read_f32_le(dn + 8));
+                        if (!f32s_finite(&mts[mt].delta_normal[i].x, 3U)) { data_ok = false; break; }
+                    }
+                }
+                if (data_ok && ma->tangent_acc >= 0) {
+                    mts[mt].delta_tangent = (rmj_vec3*)rmj_alloc_aligned(
+                        a, v3_bytes, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    if (!mts[mt].delta_tangent) { data_ok = false; morph_oom = true; break; }
+                    for (rmj_u32 i = 0U; i < vc; ++i) {
+                        const rmj_u8* dt = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[ma->tangent_acc], i, NULL);
+                        if (!dt) { data_ok = false; break; }
+                        mts[mt].delta_tangent[i] = rmj_v3(read_f32_le(dt), read_f32_le(dt + 4), read_f32_le(dt + 8));
+                        if (!f32s_finite(&mts[mt].delta_tangent[i].x, 3U)) { data_ok = false; break; }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!data_ok) {
+        rmj_mesh_payload_destroy(&out_prim->mesh, a);
+        return morph_oom ? RMJ_ERR_OUT_OF_MEMORY : RMJ_ERR_CORRUPT_DATA;
+    }
+    rmj_mesh_payload_recompute_bounds(&out_prim->mesh);
+    return RMJ_OK;
+}
+
 rmj_result rmj_gltf_import_glb_memory(
     const rmj_u8* glb_data,
     rmj_usize glb_size,
@@ -1903,14 +2423,17 @@ rmj_result rmj_gltf_import_glb_memory(
     rmj_u32 view_cnt = 0U, acc_cnt = 0U, img_cnt = 0U, tex_cnt = 0U;
     gltf_node_info* nodes = NULL;
     rmj_u32 node_cnt = 0U;
+    gltf_mesh_parse* parsed_meshes = NULL;
+    rmj_u32 mesh_cnt = 0U;
+    gltf_material_parse* parsed_mats = NULL;
+    rmj_u32 mat_cnt = 0U;
+    bool has_meshes_key = false;
+    bool has_mats_key = false;
     bool has_skins_key = false;
     bool has_anims_key = false;
-    gltf_prim prim;
-    memset(&prim, 0, sizeof(prim));
-    prim.pos_acc = prim.norm_acc = prim.tangent_acc = prim.uv_acc = prim.uv1_acc = -1;
-    prim.col_acc = prim.joints_acc = prim.weights_acc = prim.idx_acc = prim.mat_idx = -1;
-    prim.mode = 4; /* mode defaults to 4 (TRIANGLES) */
-    gltf_mat_tex_refs trefs = { -1, -1, -1, -1 };
+    bool has_scenes_key = false;
+    bool has_scene_idx = false;
+    rmj_i32 scene_idx = 0;
     json_cur jc = { json_ptr, json_len, 0U, 0 };
 
     rmj_result res = RMJ_ERR_CORRUPT_DATA;
@@ -1924,10 +2447,25 @@ rmj_result rmj_gltf_import_glb_memory(
                 else if (strcmp(key, "accessors") == 0) ok = parse_accessors(&jc, accs, &acc_cnt);
                 else if (strcmp(key, "images") == 0) ok = parse_images(&jc, imgs, &img_cnt);
                 else if (strcmp(key, "textures") == 0) ok = parse_textures(&jc, texs, &tex_cnt);
-                else if (strcmp(key, "meshes") == 0) ok = parse_first_mesh(&jc, &prim);
-                else if (strcmp(key, "nodes") == 0) {
-                    if (nodes) { ok = false; }
+                else if (strcmp(key, "materials") == 0) {
+                    if (has_mats_key) ok = false;
+                    else { has_mats_key = true; ok = parse_materials_array(&jc, a, &parsed_mats, &mat_cnt); }
+                } else if (strcmp(key, "meshes") == 0) {
+                    if (has_meshes_key) ok = false;
+                    else { has_meshes_key = true; ok = parse_meshes_array(&jc, a, &parsed_meshes, &mesh_cnt); }
+                } else if (strcmp(key, "nodes") == 0) {
+                    if (nodes) ok = false;
                     else ok = parse_nodes_array(&jc, a, &nodes, &node_cnt);
+                } else if (strcmp(key, "scene") == 0) {
+                    double dv = 0.0;
+                    if (has_scene_idx || !j_read_number(&jc, &dv) || !json_double_to_i32(dv, &scene_idx) || scene_idx < 0) {
+                        ok = false;
+                    } else {
+                        has_scene_idx = true;
+                    }
+                } else if (strcmp(key, "scenes") == 0) {
+                    if (has_scenes_key) ok = false;
+                    else { has_scenes_key = true; ok = j_skip_value(&jc); }
                 } else if (strcmp(key, "skins") == 0) {
                     if (has_skins_key) ok = false;
                     else { has_skins_key = true; ok = j_skip_value(&jc); }
@@ -1944,322 +2482,160 @@ rmj_result rmj_gltf_import_glb_memory(
             j_ws(&jc);
             if (jc.pos != jc.len) ok = false;
         }
-        if (ok && prim.valid && prim.mode == 4 && prim.pos_acc >= 0 && (rmj_u32)prim.pos_acc < acc_cnt) {
-            const gltf_accessor* p_acc = &accs[prim.pos_acc];
-            rmj_u32 vc = p_acc->count;
-            bool attrs_valid = (vc > 0U && vc <= 1048576U &&
-                                !p_acc->is_sparse && !p_acc->normalized &&
-                                p_acc->component_type == 5126U && strcmp(p_acc->type, "VEC3") == 0);
-            if (attrs_valid && prim.idx_acc >= 0) {
-                if ((rmj_u32)prim.idx_acc >= acc_cnt || accs[prim.idx_acc].is_sparse ||
-                    accs[prim.idx_acc].normalized || strcmp(accs[prim.idx_acc].type, "SCALAR") != 0) {
-                    attrs_valid = false;
-                }
-            }
-            if (attrs_valid && prim.norm_acc >= 0) {
-                if ((rmj_u32)prim.norm_acc >= acc_cnt || accs[prim.norm_acc].count != vc ||
-                    accs[prim.norm_acc].is_sparse || accs[prim.norm_acc].normalized ||
-                    accs[prim.norm_acc].component_type != 5126U || strcmp(accs[prim.norm_acc].type, "VEC3") != 0) {
-                    attrs_valid = false;
-                }
-            }
-            if (attrs_valid && prim.tangent_acc >= 0) {
-                if ((rmj_u32)prim.tangent_acc >= acc_cnt || accs[prim.tangent_acc].count != vc ||
-                    accs[prim.tangent_acc].is_sparse || accs[prim.tangent_acc].normalized ||
-                    accs[prim.tangent_acc].component_type != 5126U || strcmp(accs[prim.tangent_acc].type, "VEC4") != 0) {
-                    attrs_valid = false;
-                }
-            }
-            if (attrs_valid && prim.uv_acc >= 0) {
-                if ((rmj_u32)prim.uv_acc >= acc_cnt || accs[prim.uv_acc].count != vc ||
-                    accs[prim.uv_acc].is_sparse || accs[prim.uv_acc].normalized ||
-                    accs[prim.uv_acc].component_type != 5126U || strcmp(accs[prim.uv_acc].type, "VEC2") != 0) {
-                    attrs_valid = false;
-                }
-            }
-            if (attrs_valid && prim.uv1_acc >= 0) {
-                if ((rmj_u32)prim.uv1_acc >= acc_cnt || accs[prim.uv1_acc].count != vc ||
-                    accs[prim.uv1_acc].is_sparse || accs[prim.uv1_acc].normalized ||
-                    accs[prim.uv1_acc].component_type != 5126U || strcmp(accs[prim.uv1_acc].type, "VEC2") != 0) {
-                    attrs_valid = false;
-                }
-            }
-            if (attrs_valid && prim.col_acc >= 0) {
-                if ((rmj_u32)prim.col_acc >= acc_cnt || accs[prim.col_acc].count != vc ||
-                    accs[prim.col_acc].is_sparse || accs[prim.col_acc].normalized ||
-                    accs[prim.col_acc].component_type != 5126U ||
-                    (strcmp(accs[prim.col_acc].type, "VEC3") != 0 && strcmp(accs[prim.col_acc].type, "VEC4") != 0)) {
-                    attrs_valid = false;
-                }
-            }
-            if (attrs_valid && prim.joints_acc >= 0) {
-                if ((rmj_u32)prim.joints_acc >= acc_cnt || accs[prim.joints_acc].count != vc ||
-                    accs[prim.joints_acc].is_sparse || accs[prim.joints_acc].normalized ||
-                    strcmp(accs[prim.joints_acc].type, "VEC4") != 0 ||
-                    (accs[prim.joints_acc].component_type != 5121U && accs[prim.joints_acc].component_type != 5123U)) {
-                    attrs_valid = false;
-                }
-            }
-            if (attrs_valid && prim.weights_acc >= 0) {
-                if ((rmj_u32)prim.weights_acc >= acc_cnt || accs[prim.weights_acc].count != vc ||
-                    accs[prim.weights_acc].is_sparse || accs[prim.weights_acc].normalized ||
-                    accs[prim.weights_acc].component_type != 5126U || strcmp(accs[prim.weights_acc].type, "VEC4") != 0) {
-                    attrs_valid = false;
-                }
-            }
-            for (rmj_u32 mt = 0U; attrs_valid && mt < prim.target_count; ++mt) {
-                const gltf_morph_acc* ma = &prim.targets[mt];
-                if (ma->pos_acc >= 0) {
-                    if ((rmj_u32)ma->pos_acc >= acc_cnt || accs[ma->pos_acc].count != vc ||
-                        accs[ma->pos_acc].is_sparse || accs[ma->pos_acc].normalized ||
-                        accs[ma->pos_acc].component_type != 5126U || strcmp(accs[ma->pos_acc].type, "VEC3") != 0) {
-                        attrs_valid = false;
-                    }
-                }
-                if (ma->norm_acc >= 0) {
-                    if ((rmj_u32)ma->norm_acc >= acc_cnt || accs[ma->norm_acc].count != vc ||
-                        accs[ma->norm_acc].is_sparse || accs[ma->norm_acc].normalized ||
-                        accs[ma->norm_acc].component_type != 5126U || strcmp(accs[ma->norm_acc].type, "VEC3") != 0) {
-                        attrs_valid = false;
-                    }
-                }
-                if (ma->tangent_acc >= 0) {
-                    if ((rmj_u32)ma->tangent_acc >= acc_cnt || accs[ma->tangent_acc].count != vc ||
-                        accs[ma->tangent_acc].is_sparse || accs[ma->tangent_acc].normalized ||
-                        accs[ma->tangent_acc].component_type != 5126U || strcmp(accs[ma->tangent_acc].type, "VEC3") != 0) {
-                        attrs_valid = false;
-                    }
-                }
-            }
-            if (attrs_valid && prim.mat_idx >= 0) {
-                if (!parse_material_at_index(json_ptr, json_len, prim.mat_idx,
-                                             &out_result->material, &trefs, &out_result->has_material)) {
-                    attrs_valid = false;
-                }
-            }
-            if (attrs_valid) {
-                rmj_u32 ic = (prim.idx_acc >= 0) ? accs[prim.idx_acc].count : vc;
-                if (ic == 0U || ic > 3145728U || (ic % 3U) != 0U) {
-                    res = RMJ_ERR_CORRUPT_DATA;
-                } else {
-                    rmj_vertex* verts = (rmj_vertex*)rmj_alloc_aligned(
-                        a, sizeof(rmj_vertex) * (rmj_usize)vc, _Alignof(rmj_vertex),
-                        RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS
-                    );
-                    rmj_u32* idxs = (rmj_u32*)rmj_alloc_aligned(
-                        a, sizeof(rmj_u32) * (rmj_usize)ic, _Alignof(rmj_u32),
-                        RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS
-                    );
-                    if (!verts || !idxs) {
-                        if (verts) rmj_free_aligned(a, verts, sizeof(rmj_vertex) * (rmj_usize)vc, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-                        if (idxs) rmj_free_aligned(a, idxs, sizeof(rmj_u32) * (rmj_usize)ic, RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-                        res = RMJ_ERR_OUT_OF_MEMORY;
-                    } else {
-                        memset(verts, 0, sizeof(rmj_vertex) * (rmj_usize)vc);
-                        bool data_ok = true;
-                        bool morph_oom = false;
-                        for (rmj_u32 i = 0U; i < vc; ++i) {
-                            verts[i].color = rmj_v4(1.0f, 1.0f, 1.0f, 1.0f);
-                            verts[i].normal = rmj_v3(0.0f, 1.0f, 0.0f);
-                            verts[i].tangent = rmj_v4(1.0f, 0.0f, 0.0f, 1.0f);
-                            const rmj_u8* pp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, p_acc, i, NULL);
-                            if (!pp) { data_ok = false; break; }
-                            verts[i].pos = rmj_v3(read_f32_le(pp), read_f32_le(pp + 4), read_f32_le(pp + 8));
-                            if (!f32s_finite(&verts[i].pos.x, 3U)) { data_ok = false; break; }
+        if (ok && has_scene_idx && !has_scenes_key) ok = false;
 
-                            if (prim.norm_acc >= 0) {
-                                const gltf_accessor* na = &accs[prim.norm_acc];
-                                const rmj_u8* np = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, na, i, NULL);
-                                if (!np) { data_ok = false; break; }
-                                verts[i].normal = rmj_v3(read_f32_le(np), read_f32_le(np + 4), read_f32_le(np + 8));
-                                if (!f32s_finite(&verts[i].normal.x, 3U)) { data_ok = false; break; }
-                            }
-                            if (prim.tangent_acc >= 0) {
-                                const gltf_accessor* ta = &accs[prim.tangent_acc];
-                                const rmj_u8* tp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ta, i, NULL);
-                                if (!tp) { data_ok = false; break; }
-                                verts[i].tangent = rmj_v4(read_f32_le(tp), read_f32_le(tp + 4), read_f32_le(tp + 8), read_f32_le(tp + 12));
-                                if (!f32s_finite(&verts[i].tangent.x, 4U)) { data_ok = false; break; }
-                            }
-                            if (prim.uv_acc >= 0) {
-                                const gltf_accessor* ua = &accs[prim.uv_acc];
-                                const rmj_u8* up = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ua, i, NULL);
-                                if (!up) { data_ok = false; break; }
-                                verts[i].uv = rmj_v2(read_f32_le(up), read_f32_le(up + 4));
-                                if (!f32s_finite(&verts[i].uv.x, 2U)) { data_ok = false; break; }
-                            }
-                            if (prim.uv1_acc >= 0) {
-                                const gltf_accessor* u1a = &accs[prim.uv1_acc];
-                                const rmj_u8* u1p = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, u1a, i, NULL);
-                                if (!u1p) { data_ok = false; break; }
-                                verts[i].uv1 = rmj_v2(read_f32_le(u1p), read_f32_le(u1p + 4));
-                                if (!f32s_finite(&verts[i].uv1.x, 2U)) { data_ok = false; break; }
-                            }
-                            if (prim.col_acc >= 0) {
-                                const gltf_accessor* ca = &accs[prim.col_acc];
-                                const rmj_u8* cp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ca, i, NULL);
-                                if (!cp) { data_ok = false; break; }
-                                if (strcmp(ca->type, "VEC4") == 0) {
-                                    verts[i].color = rmj_v4(read_f32_le(cp), read_f32_le(cp + 4), read_f32_le(cp + 8), read_f32_le(cp + 12));
-                                } else {
-                                    verts[i].color = rmj_v4(read_f32_le(cp), read_f32_le(cp + 4), read_f32_le(cp + 8), 1.0f);
-                                }
-                                if (!f32s_finite(&verts[i].color.x, 4U)) { data_ok = false; break; }
-                            }
-                            if (prim.joints_acc >= 0) {
-                                const gltf_accessor* ja = &accs[prim.joints_acc];
-                                const rmj_u8* jp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ja, i, NULL);
-                                if (!jp) { data_ok = false; break; }
-                                if (ja->component_type == 5121U) {
-                                    for (int k = 0; k < 4; ++k) verts[i].joints[k] = (rmj_u16)jp[k];
-                                } else {
-                                    for (int k = 0; k < 4; ++k) {
-                                        verts[i].joints[k] = read_u16_le(jp + (rmj_usize)k * 2U);
-                                    }
-                                }
-                            }
-                            if (prim.weights_acc >= 0) {
-                                const gltf_accessor* wa = &accs[prim.weights_acc];
-                                const rmj_u8* wp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, wa, i, NULL);
-                                if (!wp) { data_ok = false; break; }
-                                for (int k = 0; k < 4; ++k) verts[i].weights[k] = read_f32_le(wp + (rmj_usize)k * 4U);
-                                if (!f32s_finite(verts[i].weights, 4U)) { data_ok = false; break; }
-                            }
-                        }
-
-                        if (data_ok) {
-                            if (prim.idx_acc >= 0) {
-                                const gltf_accessor* ia = &accs[prim.idx_acc];
-                                for (rmj_u32 i = 0U; i < ic; ++i) {
-                                    const rmj_u8* ip = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, ia, i, NULL);
-                                    if (!ip) { data_ok = false; break; }
-                                    rmj_u32 val = 0U;
-                                    if (ia->component_type == 5121U) val = ip[0];
-                                    else if (ia->component_type == 5123U) val = read_u16_le(ip);
-                                    else if (ia->component_type == 5125U) val = read_u32_le(ip);
-                                    else { data_ok = false; break; }
-                                    if (val >= vc) { data_ok = false; break; }
-                                    idxs[i] = val;
-                                }
-                            } else {
-                                for (rmj_u32 i = 0U; i < ic; ++i) idxs[i] = i;
-                            }
-                        }
-
-                        if (data_ok) {
-                            out_result->mesh.vertices = verts;
-                            out_result->mesh.vertex_count = vc;
-                            out_result->mesh.indices = idxs;
-                            out_result->mesh.index_count = ic;
-                            if (prim.norm_acc < 0) {
-                                for (rmj_u32 i = 0U; i < vc; ++i) verts[i].normal = rmj_v3(0.0f, 0.0f, 0.0f);
-                                for (rmj_u32 t = 0U; t + 2U < ic; t += 3U) {
-                                    rmj_vec3 p0 = verts[idxs[t]].pos;
-                                    rmj_vec3 p1 = verts[idxs[t + 1U]].pos;
-                                    rmj_vec3 p2 = verts[idxs[t + 2U]].pos;
-                                    rmj_vec3 fn = rmj_v3_cross(rmj_v3_sub(p1, p0), rmj_v3_sub(p2, p0));
-                                    verts[idxs[t]].normal = rmj_v3_add(verts[idxs[t]].normal, fn);
-                                    verts[idxs[t + 1U]].normal = rmj_v3_add(verts[idxs[t + 1U]].normal, fn);
-                                    verts[idxs[t + 2U]].normal = rmj_v3_add(verts[idxs[t + 2U]].normal, fn);
-                                }
-                                for (rmj_u32 i = 0U; i < vc; ++i) {
-                                    verts[i].normal = rmj_v3_norm_fallback(verts[i].normal, rmj_v3(0.0f, 1.0f, 0.0f));
-                                }
-                            }
-                            if (prim.tangent_acc < 0) {
-                                for (rmj_u32 i = 0U; i < vc; ++i) {
-                                    rmj_vec3 n = verts[i].normal;
-                                    rmj_vec3 ref = (fabsf(n.x) > 0.9f) ? rmj_v3(0.0f, 1.0f, 0.0f) : rmj_v3(1.0f, 0.0f, 0.0f);
-                                    rmj_vec3 t = rmj_v3_norm_fallback(rmj_v3_cross(ref, n), rmj_v3(1.0f, 0.0f, 0.0f));
-                                    verts[i].tangent = rmj_v4(t.x, t.y, t.z, 1.0f);
-                                }
-                            }
-
-                            /* Decode optional glTF morph targets into out_result->mesh.morph_targets. */
-                            if (prim.target_count > 0U) {
-                                rmj_usize mt_bytes = sizeof(rmj_morph_target_payload) * (rmj_usize)prim.target_count;
-                                rmj_morph_target_payload* mts = (rmj_morph_target_payload*)rmj_alloc_aligned(
-                                    a, mt_bytes, _Alignof(rmj_morph_target_payload),
-                                    RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-                                if (!mts) {
-                                    data_ok = false;
-                                    morph_oom = true;
-                                } else {
-                                    memset(mts, 0, mt_bytes);
-                                    out_result->mesh.morph_targets = mts;
-                                    out_result->mesh.morph_target_count = prim.target_count;
-                                    for (rmj_u32 mt = 0U; data_ok && mt < prim.target_count; ++mt) {
-                                        const gltf_morph_acc* ma = &prim.targets[mt];
-                                        mts[mt].vertex_count = vc;
-                                        if (mt < prim.target_name_count && prim.target_names[mt][0] != '\0') {
-                                            memcpy(mts[mt].name, prim.target_names[mt], RMJ_ASSET_NAME_CAP);
-                                        } else {
-                                            snprintf(mts[mt].name, RMJ_ASSET_NAME_CAP, "target_%u", mt);
-                                        }
-                                        rmj_usize v3_bytes = sizeof(rmj_vec3) * (rmj_usize)vc;
-                                        if (ma->pos_acc >= 0) {
-                                            mts[mt].delta_pos = (rmj_vec3*)rmj_alloc_aligned(
-                                                a, v3_bytes, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-                                            if (!mts[mt].delta_pos) { data_ok = false; morph_oom = true; break; }
-                                            for (rmj_u32 i = 0U; i < vc; ++i) {
-                                                const rmj_u8* dp = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[ma->pos_acc], i, NULL);
-                                                if (!dp) { data_ok = false; break; }
-                                                mts[mt].delta_pos[i] = rmj_v3(read_f32_le(dp), read_f32_le(dp + 4), read_f32_le(dp + 8));
-                                                if (!f32s_finite(&mts[mt].delta_pos[i].x, 3U)) { data_ok = false; break; }
-                                            }
-                                        }
-                                        if (data_ok && ma->norm_acc >= 0) {
-                                            mts[mt].delta_normal = (rmj_vec3*)rmj_alloc_aligned(
-                                                a, v3_bytes, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-                                            if (!mts[mt].delta_normal) { data_ok = false; morph_oom = true; break; }
-                                            for (rmj_u32 i = 0U; i < vc; ++i) {
-                                                const rmj_u8* dn = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[ma->norm_acc], i, NULL);
-                                                if (!dn) { data_ok = false; break; }
-                                                mts[mt].delta_normal[i] = rmj_v3(read_f32_le(dn), read_f32_le(dn + 4), read_f32_le(dn + 8));
-                                                if (!f32s_finite(&mts[mt].delta_normal[i].x, 3U)) { data_ok = false; break; }
-                                            }
-                                        }
-                                        if (data_ok && ma->tangent_acc >= 0) {
-                                            mts[mt].delta_tangent = (rmj_vec3*)rmj_alloc_aligned(
-                                                a, v3_bytes, _Alignof(rmj_vec3), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-                                            if (!mts[mt].delta_tangent) { data_ok = false; morph_oom = true; break; }
-                                            for (rmj_u32 i = 0U; i < vc; ++i) {
-                                                const rmj_u8* dt = get_accessor_elem(bin_ptr, bin_len, views, view_cnt, &accs[ma->tangent_acc], i, NULL);
-                                                if (!dt) { data_ok = false; break; }
-                                                mts[mt].delta_tangent[i] = rmj_v3(read_f32_le(dt), read_f32_le(dt + 4), read_f32_le(dt + 8));
-                                                if (!f32s_finite(&mts[mt].delta_tangent[i].x, 3U)) { data_ok = false; break; }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if (data_ok) {
-                            rmj_mesh_payload_recompute_bounds(&out_result->mesh);
-                            if (out_result->has_material) {
-                                decode_gltf_tex_slot(bin_ptr, bin_len, views, view_cnt, imgs, img_cnt, texs, tex_cnt,
-                                                     trefs.albedo_tex, true, a, &out_result->albedo_tex, &out_result->has_albedo_tex);
-                                decode_gltf_tex_slot(bin_ptr, bin_len, views, view_cnt, imgs, img_cnt, texs, tex_cnt,
-                                                     trefs.normal_tex, false, a, &out_result->normal_tex, &out_result->has_normal_tex);
-                                decode_gltf_tex_slot(bin_ptr, bin_len, views, view_cnt, imgs, img_cnt, texs, tex_cnt,
-                                                     trefs.mr_tex, false, a, &out_result->mr_tex, &out_result->has_mr_tex);
-                                decode_gltf_tex_slot(bin_ptr, bin_len, views, view_cnt, imgs, img_cnt, texs, tex_cnt,
-                                                     trefs.emissive_tex, true, a, &out_result->emissive_tex, &out_result->has_emissive_tex);
-                            }
-                            out_result->has_mesh = true;
-                            res = RMJ_OK;
-                        } else {
-                            rmj_mesh_payload_destroy(&out_result->mesh, a);
-                            res = morph_oom ? RMJ_ERR_OUT_OF_MEMORY : RMJ_ERR_CORRUPT_DATA;
-                        }
-                    }
-                }
-            }
-        } else if (ok && !prim.valid && (has_skins_key || has_anims_key)) {
+        if (ok) {
             res = RMJ_OK;
         }
 
+        /* 1) Copy material metadata & decode every referenced embedded texture once */
+        if (ok && rmj_result_is_ok(res) && mat_cnt > 0U) {
+            rmj_usize mbytes = sizeof(rmj_gltf_material_payload) * (rmj_usize)mat_cnt;
+            out_result->materials = (rmj_gltf_material_payload*)rmj_alloc_aligned(
+                a, mbytes, _Alignof(rmj_gltf_material_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+            if (!out_result->materials) {
+                res = RMJ_ERR_OUT_OF_MEMORY;
+            } else {
+                memset(out_result->materials, 0, mbytes);
+                out_result->material_count = mat_cnt;
+                for (rmj_u32 mi = 0U; mi < mat_cnt; ++mi) {
+                    rmj_gltf_material_payload* dm = &out_result->materials[mi];
+                    memcpy(dm->name, parsed_mats[mi].name, RMJ_GLTF_NAME_CAP);
+                    dm->material = parsed_mats[mi].mat;
+                    dm->albedo_tex_index = parsed_mats[mi].trefs.albedo_tex;
+                    dm->normal_tex_index = parsed_mats[mi].trefs.normal_tex;
+                    dm->mr_tex_index = parsed_mats[mi].trefs.mr_tex;
+                    dm->emissive_tex_index = parsed_mats[mi].trefs.emissive_tex;
+                }
+            }
+        }
+        if (ok && rmj_result_is_ok(res) && tex_cnt > 0U && mat_cnt > 0U) {
+            rmj_usize tbytes = sizeof(rmj_gltf_texture_payload) * (rmj_usize)tex_cnt;
+            out_result->textures = (rmj_gltf_texture_payload*)rmj_alloc_aligned(
+                a, tbytes, _Alignof(rmj_gltf_texture_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+            rmj_u8* tex_used = (rmj_u8*)rmj_alloc_aligned(
+                a, (rmj_usize)tex_cnt, 1U, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+            if (!out_result->textures || !tex_used) {
+                if (tex_used) rmj_free_aligned(a, tex_used, (rmj_usize)tex_cnt, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+                res = RMJ_ERR_OUT_OF_MEMORY;
+            } else {
+                memset(out_result->textures, 0, tbytes);
+                memset(tex_used, 0, (rmj_usize)tex_cnt);
+                out_result->texture_count = tex_cnt;
+                for (rmj_u32 mi = 0U; mi < mat_cnt; ++mi) {
+                    const gltf_mat_tex_refs* tr = &parsed_mats[mi].trefs;
+                    if (tr->albedo_tex >= 0 && (rmj_u32)tr->albedo_tex < tex_cnt) tex_used[tr->albedo_tex] |= 3U;
+                    if (tr->emissive_tex >= 0 && (rmj_u32)tr->emissive_tex < tex_cnt) tex_used[tr->emissive_tex] |= 3U;
+                    if (tr->normal_tex >= 0 && (rmj_u32)tr->normal_tex < tex_cnt) tex_used[tr->normal_tex] |= 1U;
+                    if (tr->mr_tex >= 0 && (rmj_u32)tr->mr_tex < tex_cnt) tex_used[tr->mr_tex] |= 1U;
+                }
+                for (rmj_u32 ti = 0U; ti < tex_cnt; ++ti) {
+                    if (tex_used[ti] == 0U) continue;
+                    bool srgb = (tex_used[ti] & 2U) != 0U;
+                    decode_gltf_tex_slot(bin_ptr, bin_len, views, view_cnt, imgs, img_cnt, texs, tex_cnt,
+                                         (rmj_i32)ti, srgb, a,
+                                         &out_result->textures[ti].texture,
+                                         &out_result->textures[ti].decoded);
+                }
+                rmj_free_aligned(a, tex_used, (rmj_usize)tex_cnt, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+            }
+        }
+
+        /* 2) Decode every mesh and every primitive */
+        rmj_u32 max_morph_targets = 0U;
+        if (ok && rmj_result_is_ok(res) && mesh_cnt > 0U) {
+            rmj_usize mbytes = sizeof(rmj_gltf_mesh_payload) * (rmj_usize)mesh_cnt;
+            out_result->meshes = (rmj_gltf_mesh_payload*)rmj_alloc_aligned(
+                a, mbytes, _Alignof(rmj_gltf_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+            if (!out_result->meshes) {
+                res = RMJ_ERR_OUT_OF_MEMORY;
+            } else {
+                memset(out_result->meshes, 0, mbytes);
+                out_result->mesh_count = mesh_cnt;
+                for (rmj_u32 mi = 0U; rmj_result_is_ok(res) && mi < mesh_cnt; ++mi) {
+                    const gltf_mesh_parse* src_m = &parsed_meshes[mi];
+                    rmj_gltf_mesh_payload* dst_m = &out_result->meshes[mi];
+                    memcpy(dst_m->name, src_m->name, RMJ_GLTF_NAME_CAP);
+                    if (src_m->prim_count == 0U) continue;
+                    rmj_usize pbytes = sizeof(rmj_gltf_primitive_payload) * (rmj_usize)src_m->prim_count;
+                    dst_m->primitives = (rmj_gltf_primitive_payload*)rmj_alloc_aligned(
+                        a, pbytes, _Alignof(rmj_gltf_primitive_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                    if (!dst_m->primitives) {
+                        res = RMJ_ERR_OUT_OF_MEMORY;
+                        break;
+                    }
+                    memset(dst_m->primitives, 0, pbytes);
+                    dst_m->primitive_count = src_m->prim_count;
+                    for (rmj_u32 pi = 0U; pi < src_m->prim_count; ++pi) {
+                        rmj_result pr = decode_gltf_primitive(
+                            &src_m->prims[pi], src_m,
+                            bin_ptr, bin_len, views, view_cnt, accs, acc_cnt,
+                            mat_cnt, a, &dst_m->primitives[pi]);
+                        if (!rmj_result_is_ok(pr)) {
+                            res = pr;
+                            break;
+                        }
+                        if (dst_m->primitives[pi].mesh.morph_target_count > max_morph_targets) {
+                            max_morph_targets = dst_m->primitives[pi].mesh.morph_target_count;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 3) Mirror meshes[0].primitives[0] into legacy single-primitive fields */
+        if (ok && rmj_result_is_ok(res) && out_result->mesh_count > 0U &&
+            out_result->meshes[0].primitive_count > 0U) {
+            const rmj_gltf_primitive_payload* p0 = &out_result->meshes[0].primitives[0];
+            out_result->mesh = p0->mesh; /* non-owning alias; freed via out_result->meshes */
+            out_result->has_mesh = true;
+            if (p0->material_index >= 0 && (rmj_u32)p0->material_index < out_result->material_count) {
+                const rmj_gltf_material_payload* m0 = &out_result->materials[p0->material_index];
+                out_result->material = m0->material;
+                out_result->has_material = true;
+                if (m0->albedo_tex_index >= 0 && (rmj_u32)m0->albedo_tex_index < out_result->texture_count &&
+                    out_result->textures[m0->albedo_tex_index].decoded) {
+                    if (!clone_texture_payload(&out_result->textures[m0->albedo_tex_index].texture, true, a,
+                                               &out_result->albedo_tex)) {
+                        res = RMJ_ERR_OUT_OF_MEMORY;
+                    } else {
+                        out_result->has_albedo_tex = true;
+                    }
+                }
+                if (rmj_result_is_ok(res) && m0->normal_tex_index >= 0 &&
+                    (rmj_u32)m0->normal_tex_index < out_result->texture_count &&
+                    out_result->textures[m0->normal_tex_index].decoded) {
+                    if (!clone_texture_payload(&out_result->textures[m0->normal_tex_index].texture, false, a,
+                                               &out_result->normal_tex)) {
+                        res = RMJ_ERR_OUT_OF_MEMORY;
+                    } else {
+                        out_result->has_normal_tex = true;
+                    }
+                }
+                if (rmj_result_is_ok(res) && m0->mr_tex_index >= 0 &&
+                    (rmj_u32)m0->mr_tex_index < out_result->texture_count &&
+                    out_result->textures[m0->mr_tex_index].decoded) {
+                    if (!clone_texture_payload(&out_result->textures[m0->mr_tex_index].texture, false, a,
+                                               &out_result->mr_tex)) {
+                        res = RMJ_ERR_OUT_OF_MEMORY;
+                    } else {
+                        out_result->has_mr_tex = true;
+                    }
+                }
+                if (rmj_result_is_ok(res) && m0->emissive_tex_index >= 0 &&
+                    (rmj_u32)m0->emissive_tex_index < out_result->texture_count &&
+                    out_result->textures[m0->emissive_tex_index].decoded) {
+                    if (!clone_texture_payload(&out_result->textures[m0->emissive_tex_index].texture, true, a,
+                                               &out_result->emissive_tex)) {
+                        res = RMJ_ERR_OUT_OF_MEMORY;
+                    } else {
+                        out_result->has_emissive_tex = true;
+                    }
+                }
+            }
+        }
+
+        /* 4) Parse skins & animations */
         if (ok && rmj_result_is_ok(res) && has_skins_key) {
             res = parse_skins_pass(json_ptr, json_len, bin_ptr, bin_len,
                                    views, view_cnt, accs, acc_cnt,
@@ -2271,10 +2647,59 @@ rmj_result rmj_gltf_import_glb_memory(
                 (out_result->skin_count > 0U) ? &out_result->skins[0] : NULL;
             res = parse_animations_pass(json_ptr, json_len, bin_ptr, bin_len,
                                         views, view_cnt, accs, acc_cnt,
-                                        node_cnt, out_result->mesh.morph_target_count,
+                                        node_cnt, max_morph_targets,
                                         skin0, a,
                                         &out_result->animations, &out_result->animation_count);
         }
+
+        /* 5) Populate node hierarchy payloads with validated mesh/skin refs and world matrices */
+        if (ok && rmj_result_is_ok(res) && node_cnt > 0U) {
+            for (rmj_u32 ni = 0U; ni < node_cnt; ++ni) {
+                if (nodes[ni].mesh >= 0 && (rmj_u32)nodes[ni].mesh >= out_result->mesh_count) {
+                    res = RMJ_ERR_CORRUPT_DATA;
+                    break;
+                }
+                if (nodes[ni].skin >= 0 && (rmj_u32)nodes[ni].skin >= out_result->skin_count) {
+                    res = RMJ_ERR_CORRUPT_DATA;
+                    break;
+                }
+            }
+            if (rmj_result_is_ok(res)) {
+                rmj_usize nbytes = sizeof(rmj_gltf_node_payload) * (rmj_usize)node_cnt;
+                out_result->nodes = (rmj_gltf_node_payload*)rmj_alloc_aligned(
+                    a, nbytes, _Alignof(rmj_gltf_node_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                rmj_u8* visited = (rmj_u8*)rmj_alloc_aligned(
+                    a, (rmj_usize)node_cnt, 1U, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+                if (!out_result->nodes || !visited) {
+                    if (visited) rmj_free_aligned(a, visited, (rmj_usize)node_cnt, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+                    res = RMJ_ERR_OUT_OF_MEMORY;
+                } else {
+                    memset(out_result->nodes, 0, nbytes);
+                    memset(visited, 0, (rmj_usize)node_cnt);
+                    out_result->node_count = node_cnt;
+                    for (rmj_u32 ni = 0U; ni < node_cnt; ++ni) {
+                        rmj_gltf_node_payload* dn = &out_result->nodes[ni];
+                        memcpy(dn->name, nodes[ni].name, RMJ_GLTF_NAME_CAP);
+                        dn->parent_index = nodes[ni].parent;
+                        dn->local_transform = nodes[ni].local_trs;
+                        dn->world_matrix = rmj_mat4_id();
+                        dn->mesh_index = nodes[ni].mesh;
+                        dn->skin_index = nodes[ni].skin;
+                    }
+                    for (rmj_u32 ni = 0U; ni < node_cnt; ++ni) {
+                        compute_node_world(out_result->nodes, visited, ni);
+                    }
+                    rmj_free_aligned(a, visited, (rmj_usize)node_cnt, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+                }
+            }
+        }
+
+        /* 6) Parse default scene root node list */
+        if (ok && rmj_result_is_ok(res) && has_scenes_key) {
+            res = parse_scenes_pass(json_ptr, json_len, scene_idx, node_cnt, a,
+                                    &out_result->scene_root_nodes, &out_result->scene_root_count);
+        }
+
         if (rmj_result_is_ok(res) && !out_result->has_mesh &&
             out_result->skin_count == 0U && out_result->animation_count == 0U) {
             res = RMJ_ERR_CORRUPT_DATA;
@@ -2283,6 +2708,11 @@ rmj_result rmj_gltf_import_glb_memory(
 
     if (!rmj_result_is_ok(res)) {
         rmj_gltf_import_result_destroy(out_result, a);
+    }
+    if (parsed_meshes) free_parsed_meshes(a, parsed_meshes, mesh_cnt);
+    if (parsed_mats && mat_cnt > 0U) {
+        rmj_free_aligned(a, parsed_mats, sizeof(gltf_material_parse) * (rmj_usize)mat_cnt,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
     }
     if (nodes) {
         rmj_free_aligned(a, nodes, sizeof(gltf_node_info) * (rmj_usize)node_cnt,
@@ -2326,7 +2756,55 @@ rmj_result rmj_gltf_import_glb_file(
 void rmj_gltf_import_result_destroy(rmj_gltf_import_result* res, const rmj_allocator* alloc) {
     if (!res) return;
     const rmj_allocator* a = alloc ? alloc : rmj_memory_default_allocator();
-    rmj_mesh_payload_destroy(&res->mesh, a);
+    if (res->meshes) {
+        for (rmj_u32 mi = 0U; mi < res->mesh_count; ++mi) {
+            rmj_gltf_mesh_payload* mp = &res->meshes[mi];
+            if (mp->primitives) {
+                for (rmj_u32 pi = 0U; pi < mp->primitive_count; ++pi) {
+                    rmj_mesh_payload_destroy(&mp->primitives[pi].mesh, a);
+                }
+                if (mp->primitive_count > 0U) {
+                    rmj_free_aligned(a, mp->primitives,
+                                     sizeof(rmj_gltf_primitive_payload) * (rmj_usize)mp->primitive_count,
+                                     RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+                }
+            }
+        }
+        if (res->mesh_count > 0U) {
+            rmj_free_aligned(a, res->meshes,
+                             sizeof(rmj_gltf_mesh_payload) * (rmj_usize)res->mesh_count,
+                             RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        }
+    } else {
+        rmj_mesh_payload_destroy(&res->mesh, a);
+    }
+    if (res->materials && res->material_count > 0U) {
+        rmj_free_aligned(a, res->materials,
+                         sizeof(rmj_gltf_material_payload) * (rmj_usize)res->material_count,
+                         RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    }
+    if (res->textures) {
+        for (rmj_u32 ti = 0U; ti < res->texture_count; ++ti) {
+            if (res->textures[ti].decoded) {
+                rmj_texture_payload_destroy(&res->textures[ti].texture, a);
+            }
+        }
+        if (res->texture_count > 0U) {
+            rmj_free_aligned(a, res->textures,
+                             sizeof(rmj_gltf_texture_payload) * (rmj_usize)res->texture_count,
+                             RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        }
+    }
+    if (res->nodes && res->node_count > 0U) {
+        rmj_free_aligned(a, res->nodes,
+                         sizeof(rmj_gltf_node_payload) * (rmj_usize)res->node_count,
+                         RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    }
+    if (res->scene_root_nodes && res->scene_root_count > 0U) {
+        rmj_free_aligned(a, res->scene_root_nodes,
+                         sizeof(rmj_i32) * (rmj_usize)res->scene_root_count,
+                         RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    }
     rmj_texture_payload_destroy(&res->albedo_tex, a);
     rmj_texture_payload_destroy(&res->normal_tex, a);
     rmj_texture_payload_destroy(&res->mr_tex, a);

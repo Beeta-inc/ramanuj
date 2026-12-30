@@ -11,14 +11,22 @@ extern "C" {
  * Zero-dependency glTF 2.0 Binary (.glb) Importer.
  *
  * Decodes:
- *  - First mesh primitive attributes (POSITION, NORMAL, TANGENT, TEXCOORD_0/1,
- *    COLOR_0, JOINTS_0, WEIGHTS_0, indices U8/U16/U32)
- *  - PBR metallic-roughness material factors and (with libpng) embedded PNGs
- *  - Node hierarchies (TRS or column-major matrix), skins (joint lists, derived
- *    parent indices within each skin, non-joint ancestor transform baking, MAT4
- *    inverseBindMatrices), morph targets (POSITION/NORMAL/TANGENT deltas and
- *    extras.targetNames), and animations (STEP / LINEAR / CUBICSPLINE translation,
- *    rotation, scale, and morph weights)
+ *  - All meshes and primitives (POSITION, NORMAL, TANGENT, TEXCOORD_0/1,
+ *    COLOR_0, JOINTS_0, WEIGHTS_0, indices U8/U16/U32, morph targets &
+ *    extras.targetNames) with per-primitive material indices
+ *  - All PBR metallic-roughness materials and (with libpng) embedded PNG textures
+ *  - Full node hierarchies (TRS or column-major matrix, parent links, computed
+ *    world matrices, mesh/skin attachments) and default scene root node lists
+ *  - Skins (joint lists, derived parent indices within each skin, non-joint
+ *    ancestor transform baking, MAT4 inverseBindMatrices) and animations (STEP /
+ *    LINEAR / CUBICSPLINE translation, rotation, scale, and morph weights)
+ *
+ * Legacy fields (`mesh`, `material`, `albedo_tex`, `normal_tex`, `mr_tex`,
+ * `emissive_tex`) remain populated from meshes[0].primitives[0] for backwards
+ * compatibility. When `mesh_count > 0`, `mesh` is a non-owning alias of
+ * `meshes[0].primitives[0].mesh`; legacy `*_tex` buffers are independently owned
+ * copies with exact per-slot `is_srgb` metadata. Always release via
+ * `rmj_gltf_import_result_destroy`.
  *
  * All outputs are caller-owned pure CPU payloads with zero dependency on Vulkan,
  * Qt, or rmj_animation. Meshless skin/animation-only GLBs are accepted.
@@ -92,7 +100,43 @@ typedef struct rmj_gltf_anim_clip_payload {
     rmj_u32                        channel_count;
 } rmj_gltf_anim_clip_payload;
 
+typedef struct rmj_gltf_texture_payload {
+    rmj_texture_payload texture;
+    bool                decoded;
+} rmj_gltf_texture_payload;
+
+typedef struct rmj_gltf_material_payload {
+    char                 name[RMJ_GLTF_NAME_CAP];
+    rmj_material_payload material;
+    rmj_i32              albedo_tex_index;   /* Index into textures[], or -1 */
+    rmj_i32              normal_tex_index;   /* Index into textures[], or -1 */
+    rmj_i32              mr_tex_index;       /* Index into textures[], or -1 */
+    rmj_i32              emissive_tex_index; /* Index into textures[], or -1 */
+} rmj_gltf_material_payload;
+
+typedef struct rmj_gltf_primitive_payload {
+    rmj_mesh_payload mesh;
+    rmj_i32          material_index; /* Index into materials[], or -1 */
+    rmj_i32          mode;           /* glTF primitive mode (4 = TRIANGLES) */
+} rmj_gltf_primitive_payload;
+
+typedef struct rmj_gltf_mesh_payload {
+    char                        name[RMJ_GLTF_NAME_CAP];
+    rmj_gltf_primitive_payload* primitives;
+    rmj_u32                     primitive_count;
+} rmj_gltf_mesh_payload;
+
+typedef struct rmj_gltf_node_payload {
+    char          name[RMJ_GLTF_NAME_CAP];
+    rmj_i32       parent_index;    /* Index into nodes[], or -1 for root(s) */
+    rmj_transform local_transform; /* Local TRS (or decomposed matrix) */
+    rmj_mat4      world_matrix;    /* Accumulated column-major world matrix */
+    rmj_i32       mesh_index;      /* Index into meshes[], or -1 */
+    rmj_i32       skin_index;      /* Index into skins[], or -1 */
+} rmj_gltf_node_payload;
+
 typedef struct rmj_gltf_import_result {
+    /* Legacy single-primitive view (mirrors meshes[0].primitives[0] when present). */
     rmj_mesh_payload            mesh;
     bool                        has_mesh;
     rmj_material_payload        material;
@@ -105,6 +149,17 @@ typedef struct rmj_gltf_import_result {
     bool                        has_mr_tex;
     rmj_texture_payload         emissive_tex;
     bool                        has_emissive_tex;
+    /* Full multi-primitive scene arrays. */
+    rmj_gltf_mesh_payload*      meshes;
+    rmj_u32                     mesh_count;
+    rmj_gltf_material_payload*  materials;
+    rmj_u32                     material_count;
+    rmj_gltf_texture_payload*   textures;
+    rmj_u32                     texture_count;
+    rmj_gltf_node_payload*      nodes;
+    rmj_u32                     node_count;
+    rmj_i32*                    scene_root_nodes;
+    rmj_u32                     scene_root_count;
     rmj_gltf_skin_payload*      skins;
     rmj_u32                     skin_count;
     rmj_gltf_anim_clip_payload* animations;

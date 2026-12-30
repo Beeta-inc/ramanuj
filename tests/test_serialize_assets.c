@@ -485,6 +485,147 @@ static int test_texture_cook_and_gltf_png_import(void) {
     return 0;
 }
 
+static int test_multiprim_gltf_scene(void) {
+    /* Binary buffer: 3 triangle vertices (36B) + 3 u16 indices (6B) + 2B pad = 44B */
+    rmj_u8 bin[44];
+    memset(bin, 0, sizeof(bin));
+    const rmj_f32 pos[9] = {
+        0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f
+    };
+    memcpy(bin, pos, sizeof(pos));
+    const rmj_u16 idx[3] = { 0U, 1U, 2U };
+    memcpy(bin + 36U, idx, sizeof(idx));
+
+    const char* json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}"
+        "],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+        "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+        "],"
+        "\"materials\":["
+        "{\"name\":\"RedMat\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1],\"metallicFactor\":0.1,\"roughnessFactor\":0.8}},"
+        "{\"name\":\"BlueMat\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,1,1],\"metallicFactor\":0.9,\"roughnessFactor\":0.2}}"
+        "],"
+        "\"meshes\":["
+        "{\"name\":\"Body\",\"primitives\":["
+        "{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0},"
+        "{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":1}"
+        "]},"
+        "{\"name\":\"Hat\",\"primitives\":["
+        "{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":1}"
+        "]}"
+        "],"
+        "\"nodes\":["
+        "{\"name\":\"Root\",\"translation\":[10,0,0],\"children\":[1]},"
+        "{\"name\":\"BodyNode\",\"translation\":[0,2,0],\"mesh\":0,\"children\":[2]},"
+        "{\"name\":\"HatNode\",\"translation\":[0,1,0],\"scale\":[2,2,2],\"mesh\":1}"
+        "]}";
+
+    rmj_usize jlen = strlen(json);
+    rmj_usize jpad = (jlen + 3U) & ~3U;
+    rmj_usize total = 12U + 8U + jpad + 8U + sizeof(bin);
+    rmj_u8 glb[1536];
+    ASSERT_TRUE(total <= sizeof(glb));
+    memset(glb, 0, total);
+    write_u32_le(glb + 0, 0x46546C67U);
+    write_u32_le(glb + 4, 2U);
+    write_u32_le(glb + 8, (rmj_u32)total);
+    write_u32_le(glb + 12, (rmj_u32)jpad);
+    write_u32_le(glb + 16, 0x4E4F534AU);
+    memcpy(glb + 20, json, jlen);
+    for (rmj_usize i = jlen; i < jpad; ++i) glb[20 + i] = ' ';
+    rmj_usize boff = 20U + jpad;
+    write_u32_le(glb + boff, (rmj_u32)sizeof(bin));
+    write_u32_le(glb + boff + 4, 0x004E4942U);
+    memcpy(glb + boff + 8, bin, sizeof(bin));
+
+    rmj_gltf_import_result imp;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_gltf_import_glb_memory(glb, total, NULL, &imp)));
+    ASSERT_TRUE(imp.mesh_count == 2U && strcmp(imp.meshes[0].name, "Body") == 0 && strcmp(imp.meshes[1].name, "Hat") == 0);
+    ASSERT_TRUE(imp.meshes[0].primitive_count == 2U && imp.meshes[1].primitive_count == 1U);
+    ASSERT_TRUE(imp.meshes[0].primitives[0].material_index == 0);
+    ASSERT_TRUE(imp.meshes[0].primitives[1].material_index == 1);
+    ASSERT_TRUE(imp.meshes[1].primitives[0].material_index == 1);
+    ASSERT_TRUE(imp.material_count == 2U);
+    ASSERT_TRUE(strcmp(imp.materials[0].name, "RedMat") == 0 && strcmp(imp.materials[1].name, "BlueMat") == 0);
+    ASSERT_TRUE(rmj_approx_eqf(imp.materials[0].material.base_color.x, 1.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(imp.materials[1].material.base_color.z, 1.0f, 1e-5f));
+    /* Legacy single-primitive alias matches meshes[0].primitives[0] & material 0 */
+    ASSERT_TRUE(imp.has_mesh && imp.mesh.vertex_count == 3U && imp.has_material &&
+                rmj_approx_eqf(imp.material.base_color.x, 1.0f, 1e-5f));
+    /* Scene roots & node hierarchy world transforms */
+    ASSERT_TRUE(imp.scene_root_count == 1U && imp.scene_root_nodes[0] == 0);
+    ASSERT_TRUE(imp.node_count == 3U);
+    ASSERT_TRUE(imp.nodes[0].parent_index == -1 && imp.nodes[0].mesh_index == -1);
+    ASSERT_TRUE(imp.nodes[1].parent_index == 0 && imp.nodes[1].mesh_index == 0);
+    ASSERT_TRUE(imp.nodes[2].parent_index == 1 && imp.nodes[2].mesh_index == 1);
+    ASSERT_TRUE(rmj_approx_eqf(imp.nodes[1].world_matrix.m[12], 10.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(imp.nodes[1].world_matrix.m[13], 2.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(imp.nodes[2].world_matrix.m[12], 10.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(imp.nodes[2].world_matrix.m[13], 3.0f, 1e-5f));
+    ASSERT_TRUE(rmj_approx_eqf(imp.nodes[2].world_matrix.m[0], 2.0f, 1e-5f));
+    rmj_gltf_import_result_destroy(&imp, NULL);
+
+    /* Reject out-of-range node.mesh reference */
+    const char* bad_node_json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],"
+        "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],"
+        "\"nodes\":[{\"mesh\":5}]}";
+    rmj_usize bjlen = strlen(bad_node_json);
+    rmj_usize bjpad = (bjlen + 3U) & ~3U;
+    rmj_usize btotal = 12U + 8U + bjpad + 8U + sizeof(bin);
+    ASSERT_TRUE(btotal <= sizeof(glb));
+    memset(glb, 0, btotal);
+    write_u32_le(glb + 0, 0x46546C67U);
+    write_u32_le(glb + 4, 2U);
+    write_u32_le(glb + 8, (rmj_u32)btotal);
+    write_u32_le(glb + 12, (rmj_u32)bjpad);
+    write_u32_le(glb + 16, 0x4E4F534AU);
+    memcpy(glb + 20, bad_node_json, bjlen);
+    for (rmj_usize i = bjlen; i < bjpad; ++i) glb[20 + i] = ' ';
+    boff = 20U + bjpad;
+    write_u32_le(glb + boff, (rmj_u32)sizeof(bin));
+    write_u32_le(glb + boff + 4, 0x004E4942U);
+    memcpy(glb + boff + 8, bin, sizeof(bin));
+    ASSERT_TRUE(rmj_gltf_import_glb_memory(glb, btotal, NULL, &imp) == RMJ_ERR_CORRUPT_DATA);
+
+    /* Reject out-of-range primitive.material reference */
+    const char* bad_mat_json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],"
+        "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],"
+        "\"materials\":[{\"name\":\"Only\"}],"
+        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"material\":3}]}]}";
+    bjlen = strlen(bad_mat_json);
+    bjpad = (bjlen + 3U) & ~3U;
+    btotal = 12U + 8U + bjpad + 8U + sizeof(bin);
+    ASSERT_TRUE(btotal <= sizeof(glb));
+    memset(glb, 0, btotal);
+    write_u32_le(glb + 0, 0x46546C67U);
+    write_u32_le(glb + 4, 2U);
+    write_u32_le(glb + 8, (rmj_u32)btotal);
+    write_u32_le(glb + 12, (rmj_u32)bjpad);
+    write_u32_le(glb + 16, 0x4E4F534AU);
+    memcpy(glb + 20, bad_mat_json, bjlen);
+    for (rmj_usize i = bjlen; i < bjpad; ++i) glb[20 + i] = ' ';
+    boff = 20U + bjpad;
+    write_u32_le(glb + boff, (rmj_u32)sizeof(bin));
+    write_u32_le(glb + boff + 4, 0x004E4942U);
+    memcpy(glb + boff + 8, bin, sizeof(bin));
+    ASSERT_TRUE(rmj_gltf_import_glb_memory(glb, btotal, NULL, &imp) == RMJ_ERR_CORRUPT_DATA);
+
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -500,6 +641,9 @@ int main(void) {
 
     ASSERT_TRUE(test_texture_cook_and_gltf_png_import() == 0);
     printf("[PASS] .rmjtex v1 cook/load & embedded glTF PNG PBR texture decoding\n");
+
+    ASSERT_TRUE(test_multiprim_gltf_scene() == 0);
+    printf("[PASS] ENG-010 multi-primitive glTF scene (meshes, materials, node world hierarchy, roots)\n");
 
     ASSERT_TRUE(rmj_crc32("123456789", 9U) == 0xCBF43926U);
     ASSERT_TRUE(rmj_crc32("", 0U) == 0x00000000U);
