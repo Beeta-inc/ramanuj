@@ -186,9 +186,19 @@ else()
     set(RMJ_HAVE_LIBPNG OFF)
 endif()
 
+find_path(RMJ_ZSTD_INCLUDE_DIR zstd.h)
+find_library(RMJ_ZSTD_LIB NAMES zstd)
+if(RMJ_ZSTD_INCLUDE_DIR AND RMJ_ZSTD_LIB)
+    set(RMJ_HAVE_ZSTD ON)
+else()
+    set(RMJ_HAVE_ZSTD OFF)
+endif()
+
 add_library(rmj_assets ${RMJ_LIB_TYPE}
     src/assets/assets.c
     src/assets/gltf_import.c
+    src/assets/texture_ktx2.c
+    src/assets/asset_db.c
 )
 add_library(ramanuj::assets ALIAS rmj_assets)
 list(APPEND RMJ_EXPORT_TARGETS rmj_assets)
@@ -196,13 +206,22 @@ list(APPEND RMJ_EXPORT_TARGETS rmj_assets)
 target_link_libraries(rmj_assets
     PUBLIC
         ramanuj::core
+        ramanuj::jobs
         ramanuj::serialize
     PRIVATE
         $<BUILD_INTERFACE:rmj_internal_flags>
 )
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_assets PRIVATE m)
+endif()
 if(RMJ_HAVE_LIBPNG)
     target_compile_definitions(rmj_assets PRIVATE RMJ_HAVE_LIBPNG=1)
     target_link_libraries(rmj_assets PRIVATE PNG::PNG)
+endif()
+if(RMJ_HAVE_ZSTD)
+    target_compile_definitions(rmj_assets PRIVATE RMJ_HAVE_ZSTD=1)
+    target_include_directories(rmj_assets PRIVATE "${RMJ_ZSTD_INCLUDE_DIR}")
+    target_link_libraries(rmj_assets PRIVATE "${RMJ_ZSTD_LIB}")
 endif()
 set_target_properties(rmj_assets PROPERTIES
     EXPORT_NAME assets
@@ -803,6 +822,16 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_serialize_assets PRIVATE m)
     endif()
     add_test(NAME serialize_assets.unit COMMAND rmj_test_serialize_assets)
+
+    add_executable(rmj_test_asset_pipeline_b1 tests/test_asset_pipeline_b1.c)
+    target_link_libraries(rmj_test_asset_pipeline_b1 PRIVATE ramanuj::assets ramanuj::jobs rmj_internal_flags)
+    if(RMJ_HAVE_ZSTD)
+        target_compile_definitions(rmj_test_asset_pipeline_b1 PRIVATE RMJ_HAVE_ZSTD=1)
+    endif()
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_asset_pipeline_b1 PRIVATE m)
+    endif()
+    add_test(NAME asset_pipeline_b1.unit COMMAND rmj_test_asset_pipeline_b1)
 
     add_executable(rmj_test_world_partition tests/test_world_partition.c)
     target_link_libraries(rmj_test_world_partition PRIVATE ramanuj::world rmj_internal_flags)
