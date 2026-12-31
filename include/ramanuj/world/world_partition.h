@@ -112,6 +112,12 @@ typedef rmj_result (*rmj_sector_load_fn)(rmj_sector_load_request* req, void* use
 typedef void       (*rmj_sector_unload_fn)(rmj_sector_coord coord, rmj_sector_id id,
                                            rmj_sector_domain domain, void* domain_data,
                                            void* user_data);
+/*
+ * Optional pre-load byte estimator used to reserve in-flight CPU/GPU budget before
+ * submitting a load job (ENG-006). Called on the caller/sim thread.
+ */
+typedef rmj_u64    (*rmj_sector_estimate_fn)(rmj_sector_coord coord, rmj_sector_id id,
+                                             rmj_sector_domain domain, void* user_data);
 
 typedef struct rmj_sector_loader_vtable {
     rmj_sector_load_fn   load_fn;
@@ -137,6 +143,10 @@ typedef struct rmj_world_partition_desc {
     rmj_u64                  gpu_budget_bytes;   /* 0 = unlimited */
     rmj_f64                  retry_cooldown_sec; /* 0 = 5.0 */
     rmj_sector_loader_vtable loader;
+    /* Optional B2/ENG-006 in-flight reservation estimates (0 / NULL = reserve 0). */
+    rmj_sector_estimate_fn   estimate_fn;
+    rmj_u64                  est_cpu_bytes_per_sector;
+    rmj_u64                  est_gpu_bytes_per_sector;
 } rmj_world_partition_desc;
 
 typedef struct rmj_sector_info {
@@ -148,7 +158,10 @@ typedef struct rmj_sector_info {
     rmj_u32          pin_count[RMJ_SECTOR_DOMAIN_COUNT];
     rmj_u64          cpu_bytes;
     rmj_u64          gpu_bytes;
+    rmj_u64          reserved_cpu_bytes;
+    rmj_u64          reserved_gpu_bytes;
     rmj_f64          last_distance;
+    rmj_f64          last_load_ms;
 } rmj_sector_info;
 
 typedef struct rmj_world_partition_stats {
@@ -159,13 +172,22 @@ typedef struct rmj_world_partition_stats {
     rmj_u32 pinned_sectors;
     rmj_u64 cpu_bytes_used;
     rmj_u64 gpu_bytes_used;
+    rmj_u64 cpu_bytes_reserved;
+    rmj_u64 gpu_bytes_reserved;
+    rmj_u64 cpu_bytes_peak;
+    rmj_u64 gpu_bytes_peak;
     rmj_u64 evictions_blocked_by_pin;
     rmj_u64 budget_deferred_loads;
+    rmj_u64 budget_evictions;
+    rmj_u64 budget_overshoots;
     rmj_u64 cancelled_loads;
     rmj_u64 total_loads_started;
     rmj_u64 total_loads_completed;
     rmj_u64 total_loads_failed;
     rmj_u64 total_unloads_completed;
+    rmj_f64 total_load_time_ms;
+    rmj_f64 max_load_time_ms;
+    rmj_u64 origin_rebase_count;
 } rmj_world_partition_stats;
 
 /* Deterministic bijective ID <-> coordinate conversion & origin-safe floor cell lookup. */
@@ -173,6 +195,11 @@ RMJ_API rmj_sector_id    rmj_world_sector_id_from_coord(rmj_sector_coord coord);
 RMJ_API rmj_sector_coord rmj_world_coord_from_sector_id(rmj_sector_id id);
 RMJ_API rmj_result       rmj_world_coord_from_pos(rmj_f64 cell_size, rmj_f64 x, rmj_f64 z,
                                                   rmj_sector_coord* out_coord);
+/* Convert local-space (x, z) relative to floating origin (origin_x, origin_z) into sector coord. */
+RMJ_API rmj_result       rmj_world_coord_from_pos_origin(rmj_f64 cell_size,
+                                                         rmj_f64 origin_x, rmj_f64 origin_z,
+                                                         rmj_f64 local_x, rmj_f64 local_z,
+                                                         rmj_sector_coord* out_coord);
 
 RMJ_API rmj_result rmj_world_partition_create(const rmj_world_partition_desc* desc,
                                               rmj_world_partition** out_wp);
@@ -186,9 +213,33 @@ RMJ_API rmj_result rmj_world_unregister_sector(rmj_world_partition* wp, rmj_sect
 RMJ_API bool       rmj_world_find_sector(const rmj_world_partition* wp, rmj_sector_coord coord,
                                          rmj_sector_h* out_handle);
 
+/* Anchors are supplied in current local-origin space (world = local + origin). */
 RMJ_API rmj_result rmj_world_set_anchors(rmj_world_partition* wp,
                                          const rmj_streaming_anchor* anchors,
                                          rmj_u32 count);
+
+/*
+ * Floating-origin management (double-precision world = local + origin).
+ * Rebase shifts origin += (dx, dy, dz) and anchors -= (dx, dz) so world distances
+ * remain invariant with zero streaming thrash.
+ * Terrain contract: callers pairing rmj_terrain_sector with rmj_world_partition must
+ * keep wp->cell_size == (grid_size - 1) * cell_size_x == (grid_size - 1) * cell_size_z.
+ */
+RMJ_API void       rmj_world_get_origin(const rmj_world_partition* wp,
+                                        rmj_f64* out_ox, rmj_f64* out_oy, rmj_f64* out_oz);
+RMJ_API bool       rmj_world_can_rebase_origin(const rmj_world_partition* wp,
+                                               rmj_f64 dx, rmj_f64 dy, rmj_f64 dz);
+RMJ_API rmj_result rmj_world_rebase_origin(rmj_world_partition* wp,
+                                           rmj_f64 dx, rmj_f64 dy, rmj_f64 dz);
+/* Compute sector min-corner in current local space using f64 subtraction before f32 cast. */
+RMJ_API rmj_result rmj_world_sector_local_origin(const rmj_world_partition* wp,
+                                                 rmj_sector_coord coord,
+                                                 rmj_f64* out_lx, rmj_f64* out_ly, rmj_f64* out_lz);
+/* Return true if local (x, y, z) exceeds threshold distance from origin and output shift toward origin. */
+RMJ_API bool       rmj_world_check_rebase(const rmj_world_partition* wp,
+                                          rmj_f64 local_x, rmj_f64 local_y, rmj_f64 local_z,
+                                          rmj_f64 threshold,
+                                          rmj_f64* out_dx, rmj_f64* out_dy, rmj_f64* out_dz);
 
 /* Pin/unpin specific domain bits (must be non-zero subset of RMJ_SECTOR_MASK_ALL). */
 RMJ_API rmj_result rmj_world_sector_pin(rmj_world_partition* wp, rmj_sector_h handle, rmj_u32 domain_mask);
@@ -196,8 +247,8 @@ RMJ_API rmj_result rmj_world_sector_unpin(rmj_world_partition* wp, rmj_sector_h 
 
 /*
  * Advance sector streaming:
- *  1) Poll completed async load jobs (applying ready state or unloading cancelled results).
- *  2) Cancel in-flight loads outside unload_radius (or when budget-evicted).
+ *  1) Poll completed async load jobs (reconciling reservations and applying state).
+ *  2) Cancel in-flight loads outside unload_radius.
  *  3) Unload farthest unpinned domains outside unload_radius (and over-budget evictions).
  *  4) Start highest-priority (nearest predicted anchor) loads up to max_loads_per_tick and budgets.
  */

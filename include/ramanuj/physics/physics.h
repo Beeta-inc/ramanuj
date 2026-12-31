@@ -290,6 +290,9 @@ RMJ_API rmj_result rmj_physics_body_set_filter(rmj_physics_world* world, rmj_phy
 
 /* Fixed-step simulation & diagnostics */
 RMJ_API rmj_result rmj_physics_step(rmj_physics_world* world, rmj_f32 fixed_dt);
+/* Pre-validate and shift all body poses, BVH nodes, cached contacts, and events by -delta. */
+RMJ_API bool       rmj_physics_can_shift_origin(const rmj_physics_world* world, rmj_vec3 delta);
+RMJ_API rmj_result rmj_physics_shift_origin(rmj_physics_world* world, rmj_vec3 delta);
 RMJ_API void       rmj_physics_get_stats(const rmj_physics_world* world, rmj_physics_stats* out_stats);
 RMJ_API rmj_u32    rmj_physics_get_contact_events(const rmj_physics_world* world,
                                                   const rmj_phys_contact_event** out_events);

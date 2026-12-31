@@ -55,6 +55,7 @@ static rmj_result dbvt_grow(rmj_dbvt* tree, rmj_u32 need) {
         nn[i].child[0] = RMJ_DBVT_NULL;
         nn[i].child[1] = RMJ_DBVT_NULL;
         nn[i].user_id = RMJ_DBVT_NULL;
+        nn[i].height = -1;
     }
     tree->free_head = tree->cap;
     tree->nodes = nn;
@@ -232,6 +233,15 @@ void rmj_dbvt_update(rmj_dbvt* tree, rmj_u32 proxy, rmj_aabb tight_box, rmj_vec3
             tree->root = proxy;
             tree->nodes[proxy].parent = RMJ_DBVT_NULL;
         }
+    }
+}
+
+void rmj_dbvt_shift(rmj_dbvt* tree, rmj_vec3 delta) {
+    if (!tree || !tree->nodes) return;
+    for (rmj_u32 i = 0U; i < tree->cap; ++i) {
+        if (tree->nodes[i].height < 0) continue;
+        tree->nodes[i].box.min = rmj_v3_sub(tree->nodes[i].box.min, delta);
+        tree->nodes[i].box.max = rmj_v3_sub(tree->nodes[i].box.max, delta);
     }
 }
 

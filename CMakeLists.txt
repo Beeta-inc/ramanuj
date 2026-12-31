@@ -240,9 +240,11 @@ set_target_properties(rmj_assets PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
-# World Partition & Asynchronous Sector Streaming (T2.1, zero GPU/Qt/OS headers)
+# World Partition, Terrain Payloads, Sector Deltas & Streaming (T2.1 / B2, zero GPU/Qt/OS headers)
 add_library(rmj_world ${RMJ_LIB_TYPE}
     src/world/world_partition.c
+    src/world/terrain.c
+    src/world/sector_delta.c
 )
 add_library(ramanuj::world ALIAS rmj_world)
 list(APPEND RMJ_EXPORT_TARGETS rmj_world)
@@ -251,6 +253,7 @@ target_link_libraries(rmj_world
     PUBLIC
         ramanuj::core
         ramanuj::jobs
+        ramanuj::serialize
     PRIVATE
         $<BUILD_INTERFACE:rmj_internal_flags>
 )
@@ -259,6 +262,31 @@ if(UNIX AND NOT APPLE)
 endif()
 set_target_properties(rmj_world PROPERTIES
     EXPORT_NAME world
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
+# World <-> Assets/Physics/ECS Bridge (B2, keeps rmj_world pure)
+add_library(rmj_world_bridge ${RMJ_LIB_TYPE}
+    src/world/world_bridge.c
+)
+add_library(ramanuj::world_bridge ALIAS rmj_world_bridge)
+list(APPEND RMJ_EXPORT_TARGETS rmj_world_bridge)
+
+target_link_libraries(rmj_world_bridge
+    PUBLIC
+        ramanuj::world
+        ramanuj::assets
+        ramanuj::ecs
+        ramanuj::physics
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_world_bridge PRIVATE m)
+endif()
+set_target_properties(rmj_world_bridge PROPERTIES
+    EXPORT_NAME world_bridge
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden
 )
@@ -853,6 +881,13 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_world_partition PRIVATE m)
     endif()
     add_test(NAME world.unit COMMAND rmj_test_world_partition)
+
+    add_executable(rmj_test_world_b2 tests/test_world_b2.c)
+    target_link_libraries(rmj_test_world_b2 PRIVATE ramanuj::world_bridge rmj_internal_flags)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_world_b2 PRIVATE m)
+    endif()
+    add_test(NAME world_b2.unit COMMAND rmj_test_world_b2)
 
     add_executable(rmj_test_skeleton tests/test_skeleton.c)
     target_link_libraries(rmj_test_skeleton PRIVATE ramanuj::animation ramanuj::jobs rmj_internal_flags)

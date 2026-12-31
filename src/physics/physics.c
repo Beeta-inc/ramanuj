@@ -2719,3 +2719,130 @@ rmj_result rmj_physics_sync_to_ecs(const rmj_physics_world* w, rmj_ecs_world* ec
     rmj_ecs_query_end(&it);
     return rmj_ecs_propagate_transforms(ecs);
 }
+
+static bool dbvt_can_shift(const rmj_dbvt* tree, rmj_vec3 delta) {
+    if (!tree || !tree->nodes) return true;
+    for (rmj_u32 i = 0U; i < tree->cap; ++i) {
+        if (tree->nodes[i].height < 0) continue;
+        if (!v3_finite(rmj_v3_sub(tree->nodes[i].box.min, delta)) ||
+            !v3_finite(rmj_v3_sub(tree->nodes[i].box.max, delta))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool body_is_standalone_plane(const rmj_phys_body* b) {
+    return b->root_shape_type == RMJ_PHYS_SHAPE_PLANE &&
+           b->leaf_count == 1U && b->leaves &&
+           b->leaves[0].type == RMJ_PHYS_SHAPE_PLANE;
+}
+
+bool rmj_physics_can_shift_origin(const rmj_physics_world* w, rmj_vec3 delta) {
+    if (!w || !v3_finite(delta)) return false;
+    if (delta.x == 0.0f && delta.y == 0.0f && delta.z == 0.0f) return true;
+
+    for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
+        const rmj_phys_body* b = &w->bodies[i];
+        if (!b->active) continue;
+        if (body_is_standalone_plane(b)) {
+            const rmj_phys_shape_owned* leaf = &b->leaves[0];
+            rmj_vec3 wn = rmj_quat_rotate_v3(rmj_quat_mul(b->rotation, leaf->local_rot), leaf->plane_normal);
+            if (!isfinite(leaf->plane_distance - rmj_v3_dot(wn, delta))) return false;
+            continue;
+        }
+        if (!v3_finite(rmj_v3_sub(b->position, delta)) ||
+            !v3_finite(rmj_v3_sub(b->prev_position, delta))) {
+            return false;
+        }
+        if (!b->unbounded) {
+            if (!v3_finite(rmj_v3_sub(b->world_aabb.min, delta)) ||
+                !v3_finite(rmj_v3_sub(b->world_aabb.max, delta))) {
+                return false;
+            }
+        }
+    }
+    if (!dbvt_can_shift(&w->dynamic_bvh, delta) || !dbvt_can_shift(&w->static_bvh, delta)) {
+        return false;
+    }
+    for (rmj_u32 i = 0U; i < w->contact_count; ++i) {
+        if (!v3_finite(rmj_v3_sub(w->contacts[i].point, delta))) return false;
+    }
+    for (rmj_u32 i = 0U; i < w->prev_pair_count; ++i) {
+        const rmj_phys_pair_prev* p = &w->prev_pairs[i];
+        for (rmj_u32 k = 0U; k < p->warm_count; ++k) {
+            if (!v3_finite(rmj_v3_sub(p->warm[k].point, delta))) return false;
+        }
+    }
+    for (rmj_u32 i = 0U; i < w->event_count; ++i) {
+        if (w->events[i].phase != RMJ_PHYS_CONTACT_EXIT &&
+            !v3_finite(rmj_v3_sub(w->events[i].point, delta))) {
+            return false;
+        }
+    }
+    for (rmj_u32 i = 0U; i < w->destruct_count; ++i) {
+        if (!v3_finite(rmj_v3_sub(w->destruct_events[i].point, delta))) return false;
+    }
+    for (rmj_u32 i = 0U; i < w->max_vehicles; ++i) {
+        const rmj_phys_vehicle* v = &w->vehicles[i];
+        if (!v->active) continue;
+        for (rmj_u32 k = 0U; k < v->wheel_count; ++k) {
+            if (v->states[k].grounded &&
+                !v3_finite(rmj_v3_sub(v->states[k].contact_point, delta))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+rmj_result rmj_physics_shift_origin(rmj_physics_world* w, rmj_vec3 delta) {
+    if (!rmj_physics_can_shift_origin(w, delta)) return RMJ_ERR_INVALID_ARG;
+    if (delta.x == 0.0f && delta.y == 0.0f && delta.z == 0.0f) return RMJ_OK;
+
+    for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
+        rmj_phys_body* b = &w->bodies[i];
+        if (!b->active) continue;
+        if (body_is_standalone_plane(b)) {
+            rmj_phys_shape_owned* leaf = &b->leaves[0];
+            rmj_vec3 wn = rmj_quat_rotate_v3(rmj_quat_mul(b->rotation, leaf->local_rot), leaf->plane_normal);
+            leaf->plane_distance -= rmj_v3_dot(wn, delta);
+            continue;
+        }
+        b->position = rmj_v3_sub(b->position, delta);
+        b->prev_position = rmj_v3_sub(b->prev_position, delta);
+        if (!b->unbounded) {
+            b->world_aabb = rmj_phys_compute_body_aabb(b, &b->unbounded);
+        }
+    }
+    rmj_dbvt_shift(&w->dynamic_bvh, delta);
+    rmj_dbvt_shift(&w->static_bvh, delta);
+
+    for (rmj_u32 i = 0U; i < w->contact_count; ++i) {
+        w->contacts[i].point = rmj_v3_sub(w->contacts[i].point, delta);
+    }
+    for (rmj_u32 i = 0U; i < w->prev_pair_count; ++i) {
+        rmj_phys_pair_prev* p = &w->prev_pairs[i];
+        for (rmj_u32 k = 0U; k < p->warm_count; ++k) {
+            p->warm[k].point = rmj_v3_sub(p->warm[k].point, delta);
+        }
+    }
+    for (rmj_u32 i = 0U; i < w->event_count; ++i) {
+        if (w->events[i].phase != RMJ_PHYS_CONTACT_EXIT) {
+            w->events[i].point = rmj_v3_sub(w->events[i].point, delta);
+        }
+    }
+    for (rmj_u32 i = 0U; i < w->destruct_count; ++i) {
+        w->destruct_events[i].point = rmj_v3_sub(w->destruct_events[i].point, delta);
+    }
+    for (rmj_u32 i = 0U; i < w->max_vehicles; ++i) {
+        rmj_phys_vehicle* v = &w->vehicles[i];
+        if (!v->active) continue;
+        for (rmj_u32 k = 0U; k < v->wheel_count; ++k) {
+            if (v->states[k].grounded) {
+                v->states[k].contact_point = rmj_v3_sub(v->states[k].contact_point, delta);
+            }
+        }
+    }
+    return RMJ_OK;
+}

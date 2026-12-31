@@ -78,6 +78,7 @@ void       rmj_dbvt_destroy(rmj_dbvt* tree);
 rmj_u32    rmj_dbvt_insert(rmj_dbvt* tree, rmj_aabb tight_box, rmj_u32 user_id);
 void       rmj_dbvt_remove(rmj_dbvt* tree, rmj_u32 proxy);
 void       rmj_dbvt_update(rmj_dbvt* tree, rmj_u32 proxy, rmj_aabb tight_box, rmj_vec3 disp);
+void       rmj_dbvt_shift(rmj_dbvt* tree, rmj_vec3 delta);
 void       rmj_dbvt_query_aabb(const rmj_dbvt* tree, rmj_aabb query, rmj_dbvt_visit_fn fn, void* ctx);
 void       rmj_dbvt_query_ray(const rmj_dbvt* tree, rmj_ray ray, rmj_f32 max_t, rmj_dbvt_visit_fn fn, void* ctx);
 

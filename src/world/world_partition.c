@@ -1,5 +1,6 @@
 #include "ramanuj/world/world_partition.h"
 #include "ramanuj/core/log.h"
+#include "ramanuj/core/platform.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -15,6 +16,7 @@ typedef struct rmj_sector_job_ctx {
     rmj_sector_domain domain;
     const void*       cpu_payload;
     rmj_sector_loader_vtable loader;
+    rmj_f64           elapsed_ms;
     _Atomic bool      cancel_flag;
     rmj_result        result;
     void*             out_domain_data;
@@ -35,9 +37,13 @@ typedef struct rmj_sector_slot {
     rmj_job_fence       load_fence[RMJ_SECTOR_DOMAIN_COUNT];
     rmj_sector_job_ctx* job_ctx[RMJ_SECTOR_DOMAIN_COUNT];
     bool                cancel_requested[RMJ_SECTOR_DOMAIN_COUNT];
+    bool                evicted_this_tick[RMJ_SECTOR_DOMAIN_COUNT];
     rmj_u64             cpu_bytes;
     rmj_u64             gpu_bytes;
+    rmj_u64             reserved_cpu_bytes;
+    rmj_u64             reserved_gpu_bytes;
     rmj_f64             last_distance;
+    rmj_f64             last_load_ms;
 } rmj_sector_slot;
 
 typedef struct rmj_stream_candidate {
@@ -63,7 +69,13 @@ struct rmj_world_partition {
     rmj_u64                  gpu_budget_bytes;
     rmj_f64                  retry_cooldown_sec;
     rmj_f64                  now_sec;
+    rmj_f64                  origin_x;
+    rmj_f64                  origin_y;
+    rmj_f64                  origin_z;
     rmj_sector_loader_vtable loader;
+    rmj_sector_estimate_fn   estimate_fn;
+    rmj_u64                  est_cpu_bytes_per_sector;
+    rmj_u64                  est_gpu_bytes_per_sector;
 
     rmj_handle_pool          handles;
     rmj_sector_slot*         slots;
@@ -136,6 +148,82 @@ rmj_result rmj_world_coord_from_pos(rmj_f64 cell_size, rmj_f64 x, rmj_f64 z,
     return RMJ_OK;
 }
 
+rmj_result rmj_world_coord_from_pos_origin(rmj_f64 cell_size,
+                                            rmj_f64 origin_x, rmj_f64 origin_z,
+                                            rmj_f64 local_x, rmj_f64 local_z,
+                                            rmj_sector_coord* out_coord) {
+    if (!isfinite(origin_x) || !isfinite(origin_z) || !isfinite(local_x) || !isfinite(local_z)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    return rmj_world_coord_from_pos(cell_size, local_x + origin_x, local_z + origin_z, out_coord);
+}
+
+static rmj_u64 add_sat_u64(rmj_u64 a, rmj_u64 b) {
+    return (UINT64_MAX - a < b) ? UINT64_MAX : (a + b);
+}
+
+static void recompute_byte_totals(rmj_world_partition* wp) {
+    rmj_u64 cpu_u = 0ULL, gpu_u = 0ULL, cpu_r = 0ULL, gpu_r = 0ULL;
+    for (rmj_u32 i = 0U; i < wp->max_sectors; ++i) {
+        const rmj_sector_slot* s = &wp->slots[i];
+        if (!s->active) continue;
+        if (s->state[RMJ_SECTOR_DOMAIN_CPU] == RMJ_SECTOR_STATE_READY) cpu_u = add_sat_u64(cpu_u, s->cpu_bytes);
+        if (s->state[RMJ_SECTOR_DOMAIN_GPU] == RMJ_SECTOR_STATE_READY) gpu_u = add_sat_u64(gpu_u, s->gpu_bytes);
+        if (s->state[RMJ_SECTOR_DOMAIN_CPU] == RMJ_SECTOR_STATE_LOADING) cpu_r = add_sat_u64(cpu_r, s->reserved_cpu_bytes);
+        if (s->state[RMJ_SECTOR_DOMAIN_GPU] == RMJ_SECTOR_STATE_LOADING) gpu_r = add_sat_u64(gpu_r, s->reserved_gpu_bytes);
+    }
+    wp->stats.cpu_bytes_used = cpu_u;
+    wp->stats.gpu_bytes_used = gpu_u;
+    wp->stats.cpu_bytes_reserved = cpu_r;
+    wp->stats.gpu_bytes_reserved = gpu_r;
+}
+
+static void update_byte_peaks(rmj_world_partition* wp) {
+    rmj_u64 cpu_tot = add_sat_u64(wp->stats.cpu_bytes_used, wp->stats.cpu_bytes_reserved);
+    rmj_u64 gpu_tot = add_sat_u64(wp->stats.gpu_bytes_used, wp->stats.gpu_bytes_reserved);
+    if (cpu_tot > wp->stats.cpu_bytes_peak) wp->stats.cpu_bytes_peak = cpu_tot;
+    if (gpu_tot > wp->stats.gpu_bytes_peak) wp->stats.gpu_bytes_peak = gpu_tot;
+}
+
+static rmj_u64 estimate_domain_bytes(const rmj_world_partition* wp, const rmj_sector_slot* s,
+                                     rmj_sector_domain d) {
+    if (d != RMJ_SECTOR_DOMAIN_CPU && d != RMJ_SECTOR_DOMAIN_GPU) return 0ULL;
+    if (wp->estimate_fn) {
+        return wp->estimate_fn(s->coord, s->id, d, wp->loader.user_data);
+    }
+    return (d == RMJ_SECTOR_DOMAIN_CPU) ? wp->est_cpu_bytes_per_sector : wp->est_gpu_bytes_per_sector;
+}
+
+static void release_domain_reservation(rmj_world_partition* wp, rmj_sector_slot* s, rmj_sector_domain d) {
+    if (d == RMJ_SECTOR_DOMAIN_CPU) {
+        bool was_sat = (wp->stats.cpu_bytes_reserved == UINT64_MAX);
+        if (wp->stats.cpu_bytes_reserved >= s->reserved_cpu_bytes) {
+            wp->stats.cpu_bytes_reserved -= s->reserved_cpu_bytes;
+        } else {
+            wp->stats.cpu_bytes_reserved = 0ULL;
+        }
+        s->reserved_cpu_bytes = 0ULL;
+        if (was_sat) recompute_byte_totals(wp);
+    } else if (d == RMJ_SECTOR_DOMAIN_GPU) {
+        bool was_sat = (wp->stats.gpu_bytes_reserved == UINT64_MAX);
+        if (wp->stats.gpu_bytes_reserved >= s->reserved_gpu_bytes) {
+            wp->stats.gpu_bytes_reserved -= s->reserved_gpu_bytes;
+        } else {
+            wp->stats.gpu_bytes_reserved = 0ULL;
+        }
+        s->reserved_gpu_bytes = 0ULL;
+        if (was_sat) recompute_byte_totals(wp);
+    }
+}
+
+static bool domain_budget_allows(rmj_u64 budget, rmj_u64 used, rmj_u64 reserved, rmj_u64 est) {
+    if (budget == 0ULL) return true;
+    rmj_u64 total = add_sat_u64(used, reserved);
+    if (total > budget) return false;
+    if (est == 0ULL) return total < budget;
+    return est <= (budget - total);
+}
+
 static bool hash_find_slot(const rmj_world_partition* wp, rmj_u64 key, rmj_u32* out_slot) {
     rmj_u32 mask = wp->hash_cap - 1U;
     rmj_u32 idx = (rmj_u32)(hash_u64(key) & (rmj_u64)mask);
@@ -161,6 +249,7 @@ static rmj_result hash_insert_slot(rmj_world_partition* wp, rmj_u64 key, rmj_u32
             rmj_u32 dst = (first_tomb != UINT32_MAX) ? first_tomb : idx;
             wp->hash_keys[dst] = key;
             wp->hash_vals[dst] = slot_idx;
+            if (first_tomb != UINT32_MAX && wp->tomb_count > 0U) wp->tomb_count--;
             return RMJ_OK;
         }
         if (val == RMJ_WORLD_HASH_TOMB) {
@@ -220,8 +309,9 @@ static rmj_f64 sector_min_distance(const rmj_world_partition* wp, rmj_sector_coo
 
     for (rmj_u32 i = 0U; i < wp->anchor_count; ++i) {
         const rmj_streaming_anchor* a = &wp->anchors[i];
-        rmj_f64 px = a->x;
-        rmj_f64 pz = a->z;
+        /* Convert local anchor to f64 world space so rebasing keeps distances exact */
+        rmj_f64 px = a->x + wp->origin_x;
+        rmj_f64 pz = a->z + wp->origin_z;
         if (wp->lookahead_sec > 0.0) {
             rmj_f64 ox = a->vel_x * wp->lookahead_sec;
             rmj_f64 oz = a->vel_z * wp->lookahead_sec;
@@ -272,7 +362,10 @@ static void sector_job_entry(void* user_data, rmj_u32 worker_index) {
     req.cpu_payload = ctx->cpu_payload;
     req.cancel_flag = &ctx->cancel_flag;
 
+    rmj_u64 t0 = rmj_platform_time_ns();
     rmj_result r = ctx->loader.load_fn(&req, ctx->loader.user_data);
+    rmj_u64 t1 = rmj_platform_time_ns();
+    ctx->elapsed_ms = (t1 >= t0) ? ((rmj_f64)(t1 - t0) * 1e-6) : 0.0;
     ctx->result = r;
     if (rmj_result_is_ok(r)) {
         ctx->out_domain_data = req.out_domain_data;
@@ -289,6 +382,7 @@ static void apply_completed_job(rmj_world_partition* wp, rmj_sector_slot* s, rmj
     rmj_sector_job_ctx* ctx = s->job_ctx[d];
     s->job_ctx[d] = NULL;
     if (wp->stats.in_flight_loads > 0U) wp->stats.in_flight_loads--;
+    release_domain_reservation(wp, s, d);
     if (rmj_handle_is_valid(s->load_fence[d].handle)) {
         (void)rmj_job_fence_release(wp->jobs, s->load_fence[d]);
         s->load_fence[d] = RMJ_JOB_FENCE_INVALID;
@@ -310,16 +404,36 @@ static void apply_completed_job(rmj_world_partition* wp, rmj_sector_slot* s, rmj
         s->last_error[d] = RMJ_OK;
         wp->stats.cancelled_loads++;
     } else if (rmj_result_is_ok(ctx->result)) {
+        s->last_load_ms = ctx->elapsed_ms;
+        wp->stats.total_load_time_ms += ctx->elapsed_ms;
+        if (ctx->elapsed_ms > wp->stats.max_load_time_ms) {
+            wp->stats.max_load_time_ms = ctx->elapsed_ms;
+        }
         s->domain_data[d] = ctx->out_domain_data;
         if (d == RMJ_SECTOR_DOMAIN_CPU) {
             s->cpu_bytes = ctx->out_cpu_bytes;
-            wp->stats.cpu_bytes_used = (UINT64_MAX - wp->stats.cpu_bytes_used < ctx->out_cpu_bytes)
-                ? UINT64_MAX : (wp->stats.cpu_bytes_used + ctx->out_cpu_bytes);
+            wp->stats.cpu_bytes_used = add_sat_u64(wp->stats.cpu_bytes_used, ctx->out_cpu_bytes);
+            if (wp->cpu_budget_bytes > 0ULL &&
+                add_sat_u64(wp->stats.cpu_bytes_used, wp->stats.cpu_bytes_reserved) > wp->cpu_budget_bytes) {
+                wp->stats.budget_overshoots++;
+                RMJ_LOGW("world", "CPU budget overshoot after load (%llu+%llu > %llu) sector (%d,%d)",
+                         (unsigned long long)wp->stats.cpu_bytes_used,
+                         (unsigned long long)wp->stats.cpu_bytes_reserved,
+                         (unsigned long long)wp->cpu_budget_bytes, s->coord.x, s->coord.z);
+            }
         } else if (d == RMJ_SECTOR_DOMAIN_GPU) {
             s->gpu_bytes = ctx->out_gpu_bytes;
-            wp->stats.gpu_bytes_used = (UINT64_MAX - wp->stats.gpu_bytes_used < ctx->out_gpu_bytes)
-                ? UINT64_MAX : (wp->stats.gpu_bytes_used + ctx->out_gpu_bytes);
+            wp->stats.gpu_bytes_used = add_sat_u64(wp->stats.gpu_bytes_used, ctx->out_gpu_bytes);
+            if (wp->gpu_budget_bytes > 0ULL &&
+                add_sat_u64(wp->stats.gpu_bytes_used, wp->stats.gpu_bytes_reserved) > wp->gpu_budget_bytes) {
+                wp->stats.budget_overshoots++;
+                RMJ_LOGW("world", "GPU budget overshoot after load (%llu+%llu > %llu) sector (%d,%d)",
+                         (unsigned long long)wp->stats.gpu_bytes_used,
+                         (unsigned long long)wp->stats.gpu_bytes_reserved,
+                         (unsigned long long)wp->gpu_budget_bytes, s->coord.x, s->coord.z);
+            }
         }
+        update_byte_peaks(wp);
         s->state[d] = RMJ_SECTOR_STATE_READY;
         s->last_error[d] = RMJ_OK;
         s->retry_at_sec[d] = 0.0;
@@ -344,13 +458,17 @@ static void unload_ready_domain(rmj_world_partition* wp, rmj_sector_slot* s, rmj
     }
     s->domain_data[d] = NULL;
     if (d == RMJ_SECTOR_DOMAIN_CPU) {
+        bool was_sat = (wp->stats.cpu_bytes_used == UINT64_MAX);
         if (wp->stats.cpu_bytes_used >= s->cpu_bytes) wp->stats.cpu_bytes_used -= s->cpu_bytes;
         else wp->stats.cpu_bytes_used = 0ULL;
         s->cpu_bytes = 0ULL;
+        if (was_sat) recompute_byte_totals(wp);
     } else if (d == RMJ_SECTOR_DOMAIN_GPU) {
+        bool was_sat = (wp->stats.gpu_bytes_used == UINT64_MAX);
         if (wp->stats.gpu_bytes_used >= s->gpu_bytes) wp->stats.gpu_bytes_used -= s->gpu_bytes;
         else wp->stats.gpu_bytes_used = 0ULL;
         s->gpu_bytes = 0ULL;
+        if (was_sat) recompute_byte_totals(wp);
     }
     if (wp->stats.ready_count[d] > 0U) wp->stats.ready_count[d]--;
     s->state[d] = RMJ_SECTOR_STATE_UNLOADED;
@@ -420,7 +538,8 @@ static int cmp_unload_cand(const void* a, const void* b) {
     return 0;
 }
 
-static rmj_result start_domain_load(rmj_world_partition* wp, rmj_sector_slot* s, rmj_sector_domain d) {
+static rmj_result start_domain_load(rmj_world_partition* wp, rmj_sector_slot* s,
+                                    rmj_sector_domain d, rmj_u64 est_bytes) {
     rmj_sector_job_ctx* ctx = (rmj_sector_job_ctx*)rmj_alloc_aligned(
         wp->alloc, sizeof(rmj_sector_job_ctx), _Alignof(rmj_sector_job_ctx),
         RMJ_ALLOC_STREAMING, RMJ_MEM_WORLD);
@@ -436,6 +555,15 @@ static rmj_result start_domain_load(rmj_world_partition* wp, rmj_sector_slot* s,
     ctx->loader = wp->loader;
     atomic_init(&ctx->cancel_flag, false);
 
+    if (d == RMJ_SECTOR_DOMAIN_CPU) {
+        s->reserved_cpu_bytes = est_bytes;
+        wp->stats.cpu_bytes_reserved = add_sat_u64(wp->stats.cpu_bytes_reserved, est_bytes);
+    } else if (d == RMJ_SECTOR_DOMAIN_GPU) {
+        s->reserved_gpu_bytes = est_bytes;
+        wp->stats.gpu_bytes_reserved = add_sat_u64(wp->stats.gpu_bytes_reserved, est_bytes);
+    }
+    update_byte_peaks(wp);
+
     s->job_ctx[d] = ctx;
     s->cancel_requested[d] = false;
     s->state[d] = RMJ_SECTOR_STATE_LOADING;
@@ -447,6 +575,7 @@ static rmj_result start_domain_load(rmj_world_partition* wp, rmj_sector_slot* s,
         rmj_job_fence fence = RMJ_JOB_FENCE_INVALID;
         rmj_result r = rmj_job_fence_create(wp->jobs, &fence);
         if (!rmj_result_is_ok(r)) {
+            release_domain_reservation(wp, s, d);
             s->job_ctx[d] = NULL;
             s->state[d] = RMJ_SECTOR_STATE_FAILED;
             s->last_error[d] = r;
@@ -466,6 +595,7 @@ static rmj_result start_domain_load(rmj_world_partition* wp, rmj_sector_slot* s,
         r = rmj_job_submit(wp->jobs, &jd);
         if (!rmj_result_is_ok(r)) {
             (void)rmj_job_fence_release(wp->jobs, fence);
+            release_domain_reservation(wp, s, d);
             s->job_ctx[d] = NULL;
             s->state[d] = RMJ_SECTOR_STATE_FAILED;
             s->last_error[d] = r;
@@ -550,6 +680,9 @@ rmj_result rmj_world_partition_create(const rmj_world_partition_desc* desc,
     wp->gpu_budget_bytes = desc->gpu_budget_bytes;
     wp->retry_cooldown_sec = retry_cd;
     wp->loader = desc->loader;
+    wp->estimate_fn = desc->estimate_fn;
+    wp->est_cpu_bytes_per_sector = desc->est_cpu_bytes_per_sector;
+    wp->est_gpu_bytes_per_sector = desc->est_gpu_bytes_per_sector;
     wp->hash_cap = hash_cap;
     wp->cands_cap = cands_cap;
 
@@ -728,6 +861,99 @@ rmj_result rmj_world_set_anchors(rmj_world_partition* wp,
     return RMJ_OK;
 }
 
+void rmj_world_get_origin(const rmj_world_partition* wp,
+                          rmj_f64* out_ox, rmj_f64* out_oy, rmj_f64* out_oz) {
+    if (!wp) {
+        if (out_ox) *out_ox = 0.0;
+        if (out_oy) *out_oy = 0.0;
+        if (out_oz) *out_oz = 0.0;
+        return;
+    }
+    if (out_ox) *out_ox = wp->origin_x;
+    if (out_oy) *out_oy = wp->origin_y;
+    if (out_oz) *out_oz = wp->origin_z;
+}
+
+bool rmj_world_can_rebase_origin(const rmj_world_partition* wp,
+                                 rmj_f64 dx, rmj_f64 dy, rmj_f64 dz) {
+    if (!wp || !isfinite(dx) || !isfinite(dy) || !isfinite(dz)) {
+        return false;
+    }
+    if (!isfinite(wp->origin_x + dx) || !isfinite(wp->origin_y + dy) || !isfinite(wp->origin_z + dz)) {
+        return false;
+    }
+    for (rmj_u32 i = 0U; i < wp->anchor_count; ++i) {
+        if (!isfinite(wp->anchors[i].x - dx) || !isfinite(wp->anchors[i].z - dz)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+rmj_result rmj_world_rebase_origin(rmj_world_partition* wp,
+                                   rmj_f64 dx, rmj_f64 dy, rmj_f64 dz) {
+    if (!rmj_world_can_rebase_origin(wp, dx, dy, dz)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (dx == 0.0 && dy == 0.0 && dz == 0.0) return RMJ_OK;
+    wp->origin_x += dx;
+    wp->origin_y += dy;
+    wp->origin_z += dz;
+    for (rmj_u32 i = 0U; i < wp->anchor_count; ++i) {
+        wp->anchors[i].x -= dx;
+        wp->anchors[i].z -= dz;
+    }
+    for (rmj_u32 i = 0U; i < wp->max_sectors; ++i) {
+        if (wp->slots[i].active) {
+            wp->slots[i].last_distance = sector_min_distance(wp, wp->slots[i].coord);
+        }
+    }
+    wp->stats.origin_rebase_count++;
+    return RMJ_OK;
+}
+
+rmj_result rmj_world_sector_local_origin(const rmj_world_partition* wp,
+                                         rmj_sector_coord coord,
+                                         rmj_f64* out_lx, rmj_f64* out_ly, rmj_f64* out_lz) {
+    if (!wp || !out_lx || !out_ly || !out_lz) return RMJ_ERR_INVALID_ARG;
+    rmj_f64 wx = (rmj_f64)coord.x * wp->cell_size;
+    rmj_f64 wz = (rmj_f64)coord.z * wp->cell_size;
+    rmj_f64 lx = wx - wp->origin_x;
+    rmj_f64 ly = -wp->origin_y;
+    rmj_f64 lz = wz - wp->origin_z;
+    if (!isfinite(lx) || !isfinite(ly) || !isfinite(lz)) return RMJ_ERR_INVALID_ARG;
+    *out_lx = lx;
+    *out_ly = ly;
+    *out_lz = lz;
+    return RMJ_OK;
+}
+
+bool rmj_world_check_rebase(const rmj_world_partition* wp,
+                            rmj_f64 local_x, rmj_f64 local_y, rmj_f64 local_z,
+                            rmj_f64 threshold,
+                            rmj_f64* out_dx, rmj_f64* out_dy, rmj_f64* out_dz) {
+    if (!wp || !isfinite(local_x) || !isfinite(local_y) || !isfinite(local_z) ||
+        !isfinite(threshold) || threshold <= 0.0) {
+        return false;
+    }
+    rmj_f64 d = hypot(hypot(local_x, local_y), local_z);
+    if (!isfinite(d) || d <= threshold) return false;
+    /* Use trunc() so snapping always moves strictly toward origin (no oscillation on negatives) */
+    rmj_f64 dx = trunc(local_x / wp->cell_size) * wp->cell_size;
+    rmj_f64 dy = local_y;
+    rmj_f64 dz = trunc(local_z / wp->cell_size) * wp->cell_size;
+    if (!isfinite(dx)) dx = local_x;
+    if (!isfinite(dz)) dz = local_z;
+    if (dx == 0.0 && dz == 0.0) {
+        dx = local_x;
+        dz = local_z;
+    }
+    if (out_dx) *out_dx = dx;
+    if (out_dy) *out_dy = dy;
+    if (out_dz) *out_dz = dz;
+    return true;
+}
+
 rmj_result rmj_world_sector_pin(rmj_world_partition* wp, rmj_sector_h handle, rmj_u32 domain_mask) {
     if (!wp || !is_valid_domain_mask(domain_mask)) return RMJ_ERR_INVALID_ARG;
     rmj_result vr = rmj_handle_pool_validate(&wp->handles, handle.handle);
@@ -735,12 +961,15 @@ rmj_result rmj_world_sector_pin(rmj_world_partition* wp, rmj_sector_h handle, rm
     rmj_sector_slot* s = &wp->slots[handle.handle.index];
     if (!s->active) return RMJ_ERR_STALE_HANDLE;
 
+    /* Pre-check all masked domains before mutating so overflow never leaves partial pins */
+    for (rmj_u32 d = 0U; d < RMJ_SECTOR_DOMAIN_COUNT; ++d) {
+        if ((domain_mask & (1U << d)) != 0U && s->pin_count[d] == UINT32_MAX) {
+            return RMJ_ERR_CAPACITY;
+        }
+    }
     bool was_pinned = sector_has_any_pin(s);
     for (rmj_u32 d = 0U; d < RMJ_SECTOR_DOMAIN_COUNT; ++d) {
-        if ((domain_mask & (1U << d)) != 0U) {
-            if (s->pin_count[d] == UINT32_MAX) return RMJ_ERR_CAPACITY;
-            s->pin_count[d]++;
-        }
+        if ((domain_mask & (1U << d)) != 0U) s->pin_count[d]++;
     }
     if (!was_pinned) wp->stats.pinned_sectors++;
     return RMJ_OK;
@@ -781,14 +1010,32 @@ rmj_result rmj_world_sector_retry_failed(rmj_world_partition* wp, rmj_sector_h h
     return RMJ_OK;
 }
 
+static bool can_evict_cpu_sector(const rmj_sector_slot* s) {
+    if (s->cpu_bytes == 0ULL || s->state[RMJ_SECTOR_DOMAIN_CPU] != RMJ_SECTOR_STATE_READY ||
+        s->pin_count[RMJ_SECTOR_DOMAIN_CPU] > 0U) {
+        return false;
+    }
+    for (rmj_u32 dep = RMJ_SECTOR_DOMAIN_PHYSICS; dep < RMJ_SECTOR_DOMAIN_COUNT; ++dep) {
+        if (s->pin_count[dep] > 0U ||
+            s->state[dep] == RMJ_SECTOR_STATE_LOADING ||
+            s->state[dep] == RMJ_SECTOR_STATE_UNLOADING) {
+            return false;
+        }
+    }
+    return true;
+}
+
 rmj_result rmj_world_partition_tick(rmj_world_partition* wp, rmj_f64 dt_sec) {
-    if (!wp || !isfinite(dt_sec) || dt_sec < 0.0) return RMJ_ERR_INVALID_ARG;
+    if (!wp || !isfinite(dt_sec) || dt_sec < 0.0 || !isfinite(wp->now_sec + dt_sec)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
     wp->now_sec += dt_sec;
 
-    /* Step 1: Poll completed async jobs and update distances */
+    /* Step 1: Poll completed async jobs, clear per-tick eviction flags, update distances */
     for (rmj_u32 i = 0U; i < wp->max_sectors; ++i) {
         rmj_sector_slot* s = &wp->slots[i];
         if (!s->active) continue;
+        memset(s->evicted_this_tick, 0, sizeof(s->evicted_this_tick));
         s->last_distance = sector_min_distance(wp, s->coord);
         for (rmj_u32 d = 0U; d < RMJ_SECTOR_DOMAIN_COUNT; ++d) {
             if (s->state[d] == RMJ_SECTOR_STATE_LOADING && wp->jobs &&
@@ -852,70 +1099,95 @@ rmj_result rmj_world_partition_tick(rmj_world_partition* wp, rmj_f64 dt_sec) {
         }
     }
 
-    /* Step 3b: Memory budget eviction (over budget, or full budget with hot sector waiting inside load_radius) */
+    /* Step 3b: Memory budget eviction accounting for used + in-flight reserved bytes */
     bool hot_cpu_waiting = false;
     bool hot_gpu_waiting = false;
-    if (wp->cpu_budget_bytes > 0ULL && wp->stats.cpu_bytes_used >= wp->cpu_budget_bytes) {
+    rmj_u64 hot_cpu_est = UINT64_MAX;
+    rmj_u64 hot_gpu_est = UINT64_MAX;
+    if (wp->cpu_budget_bytes > 0ULL) {
         for (rmj_u32 i = 0U; i < wp->max_sectors; ++i) {
             const rmj_sector_slot* s = &wp->slots[i];
             if (s->active && s->last_distance <= wp->load_radius[RMJ_SECTOR_DOMAIN_CPU] &&
                 can_start_load_domain(wp, s, RMJ_SECTOR_DOMAIN_CPU)) {
-                hot_cpu_waiting = true;
-                break;
+                rmj_u64 est = estimate_domain_bytes(wp, s, RMJ_SECTOR_DOMAIN_CPU);
+                if (!domain_budget_allows(wp->cpu_budget_bytes, wp->stats.cpu_bytes_used,
+                                          wp->stats.cpu_bytes_reserved, est) &&
+                    est <= wp->cpu_budget_bytes) {
+                    hot_cpu_waiting = true;
+                    if (est < hot_cpu_est) hot_cpu_est = est;
+                }
             }
         }
     }
-    if (wp->gpu_budget_bytes > 0ULL && wp->stats.gpu_bytes_used >= wp->gpu_budget_bytes) {
+    if (wp->gpu_budget_bytes > 0ULL) {
         for (rmj_u32 i = 0U; i < wp->max_sectors; ++i) {
             const rmj_sector_slot* s = &wp->slots[i];
             if (s->active && s->last_distance <= wp->load_radius[RMJ_SECTOR_DOMAIN_GPU] &&
                 can_start_load_domain(wp, s, RMJ_SECTOR_DOMAIN_GPU)) {
-                hot_gpu_waiting = true;
-                break;
+                rmj_u64 est = estimate_domain_bytes(wp, s, RMJ_SECTOR_DOMAIN_GPU);
+                if (!domain_budget_allows(wp->gpu_budget_bytes, wp->stats.gpu_bytes_used,
+                                          wp->stats.gpu_bytes_reserved, est) &&
+                    est <= wp->gpu_budget_bytes) {
+                    hot_gpu_waiting = true;
+                    if (est < hot_gpu_est) hot_gpu_est = est;
+                }
             }
         }
     }
+    rmj_u64 cpu_total = add_sat_u64(wp->stats.cpu_bytes_used, wp->stats.cpu_bytes_reserved);
+    rmj_u64 gpu_total = add_sat_u64(wp->stats.gpu_bytes_used, wp->stats.gpu_bytes_reserved);
     bool evict_cpu = (wp->cpu_budget_bytes > 0ULL) &&
-                     (wp->stats.cpu_bytes_used > wp->cpu_budget_bytes || hot_cpu_waiting);
+                     (cpu_total > wp->cpu_budget_bytes || hot_cpu_waiting);
     bool evict_gpu = (wp->gpu_budget_bytes > 0ULL) &&
-                     (wp->stats.gpu_bytes_used > wp->gpu_budget_bytes || hot_gpu_waiting);
+                     (gpu_total > wp->gpu_budget_bytes || hot_gpu_waiting);
     if (evict_cpu || evict_gpu) {
         rmj_u32 ecount = 0U;
         for (rmj_u32 i = 0U; i < wp->max_sectors; ++i) {
             rmj_sector_slot* s = &wp->slots[i];
             if (!s->active) continue;
-            bool cpu_cand = evict_cpu && (s->last_distance > wp->load_radius[RMJ_SECTOR_DOMAIN_CPU]);
-            bool gpu_cand = evict_gpu && (s->last_distance > wp->load_radius[RMJ_SECTOR_DOMAIN_GPU]);
-            if (gpu_cand && can_unload_domain(s, RMJ_SECTOR_DOMAIN_GPU)) {
+            bool cpu_cand = evict_cpu && (s->last_distance > wp->load_radius[RMJ_SECTOR_DOMAIN_CPU]) &&
+                            can_evict_cpu_sector(s);
+            bool gpu_cand = evict_gpu && (s->last_distance > wp->load_radius[RMJ_SECTOR_DOMAIN_GPU]) &&
+                            s->gpu_bytes > 0ULL && can_unload_domain(s, RMJ_SECTOR_DOMAIN_GPU);
+            if (gpu_cand) {
                 cands[ecount++] = (rmj_stream_candidate){ i, RMJ_SECTOR_DOMAIN_GPU, s->last_distance, s->coord };
             }
             if (cpu_cand) {
-                /* Enqueue unpinned dependents first so CPU memory can actually be reclaimed */
+                /* All dependents are guaranteed unpinned and idle; enqueue them before CPU */
                 for (rmj_u32 dep = RMJ_SECTOR_DOMAIN_PHYSICS; dep < RMJ_SECTOR_DOMAIN_COUNT; ++dep) {
                     if (dep == RMJ_SECTOR_DOMAIN_GPU && gpu_cand) continue;
                     if (can_unload_domain(s, (rmj_sector_domain)dep)) {
                         cands[ecount++] = (rmj_stream_candidate){ i, (rmj_sector_domain)dep, s->last_distance, s->coord };
                     }
                 }
-                if (s->state[RMJ_SECTOR_DOMAIN_CPU] == RMJ_SECTOR_STATE_READY &&
-                    s->pin_count[RMJ_SECTOR_DOMAIN_CPU] == 0U) {
-                    cands[ecount++] = (rmj_stream_candidate){ i, RMJ_SECTOR_DOMAIN_CPU, s->last_distance, s->coord };
-                }
+                cands[ecount++] = (rmj_stream_candidate){ i, RMJ_SECTOR_DOMAIN_CPU, s->last_distance, s->coord };
             }
         }
         if (ecount > 1U) qsort(cands, (size_t)ecount, sizeof(*cands), cmp_unload_cand);
         for (rmj_u32 k = 0U; k < ecount && unloads_done < wp->max_unloads_per_tick; ++k) {
             rmj_sector_domain d = cands[k].domain;
+            cpu_total = add_sat_u64(wp->stats.cpu_bytes_used, wp->stats.cpu_bytes_reserved);
+            gpu_total = add_sat_u64(wp->stats.gpu_bytes_used, wp->stats.gpu_bytes_reserved);
             bool need_gpu = (wp->gpu_budget_bytes > 0ULL) &&
-                            (wp->stats.gpu_bytes_used > wp->gpu_budget_bytes ||
-                             (hot_gpu_waiting && wp->stats.gpu_bytes_used >= wp->gpu_budget_bytes));
+                            (gpu_total > wp->gpu_budget_bytes ||
+                             (hot_gpu_waiting && !domain_budget_allows(wp->gpu_budget_bytes,
+                                                                       wp->stats.gpu_bytes_used,
+                                                                       wp->stats.gpu_bytes_reserved,
+                                                                       hot_gpu_est)));
             bool need_cpu = (wp->cpu_budget_bytes > 0ULL) &&
-                            (wp->stats.cpu_bytes_used > wp->cpu_budget_bytes ||
-                             (hot_cpu_waiting && wp->stats.cpu_bytes_used >= wp->cpu_budget_bytes));
+                            (cpu_total > wp->cpu_budget_bytes ||
+                             (hot_cpu_waiting && !domain_budget_allows(wp->cpu_budget_bytes,
+                                                                       wp->stats.cpu_bytes_used,
+                                                                       wp->stats.cpu_bytes_reserved,
+                                                                       hot_cpu_est)));
             if (!need_gpu && !need_cpu) break;
             rmj_sector_slot* s = &wp->slots[cands[k].slot_idx];
             if (can_unload_domain(s, d)) {
+                rmj_u64 freed = (d == RMJ_SECTOR_DOMAIN_CPU) ? s->cpu_bytes
+                              : (d == RMJ_SECTOR_DOMAIN_GPU) ? s->gpu_bytes : 0ULL;
                 unload_ready_domain(wp, s, d);
+                s->evicted_this_tick[d] = true;
+                if (freed > 0ULL) wp->stats.budget_evictions++;
                 unloads_done++;
             }
         }
@@ -927,6 +1199,7 @@ rmj_result rmj_world_partition_tick(rmj_world_partition* wp, rmj_f64 dt_sec) {
         rmj_sector_slot* s = &wp->slots[i];
         if (!s->active) continue;
         for (rmj_u32 d = 0U; d < RMJ_SECTOR_DOMAIN_COUNT; ++d) {
+            if (s->evicted_this_tick[d]) continue;
             if (s->last_distance > wp->load_radius[d]) continue;
             if (!can_start_load_domain(wp, s, (rmj_sector_domain)d)) continue;
             cands[lcount++] = (rmj_stream_candidate){ i, (rmj_sector_domain)d, s->last_distance, s->coord };
@@ -938,18 +1211,21 @@ rmj_result rmj_world_partition_tick(rmj_world_partition* wp, rmj_f64 dt_sec) {
     rmj_result first_err = RMJ_OK;
     for (rmj_u32 k = 0U; k < lcount && loads_started < wp->max_loads_per_tick; ++k) {
         rmj_sector_domain d = cands[k].domain;
-        if (d == RMJ_SECTOR_DOMAIN_CPU && wp->cpu_budget_bytes > 0ULL &&
-            wp->stats.cpu_bytes_used >= wp->cpu_budget_bytes) {
-            wp->stats.budget_deferred_loads++;
-            continue;
-        }
-        if (d == RMJ_SECTOR_DOMAIN_GPU && wp->gpu_budget_bytes > 0ULL &&
-            wp->stats.gpu_bytes_used >= wp->gpu_budget_bytes) {
-            wp->stats.budget_deferred_loads++;
-            continue;
-        }
         rmj_sector_slot* s = &wp->slots[cands[k].slot_idx];
-        rmj_result lr = start_domain_load(wp, s, d);
+        rmj_u64 est_bytes = estimate_domain_bytes(wp, s, d);
+        if (d == RMJ_SECTOR_DOMAIN_CPU &&
+            !domain_budget_allows(wp->cpu_budget_bytes, wp->stats.cpu_bytes_used,
+                                  wp->stats.cpu_bytes_reserved, est_bytes)) {
+            wp->stats.budget_deferred_loads++;
+            continue;
+        }
+        if (d == RMJ_SECTOR_DOMAIN_GPU &&
+            !domain_budget_allows(wp->gpu_budget_bytes, wp->stats.gpu_bytes_used,
+                                  wp->stats.gpu_bytes_reserved, est_bytes)) {
+            wp->stats.budget_deferred_loads++;
+            continue;
+        }
+        rmj_result lr = start_domain_load(wp, s, d, est_bytes);
         if (!rmj_result_is_ok(lr)) {
             if (rmj_result_is_ok(first_err)) first_err = lr;
             continue;
@@ -989,7 +1265,10 @@ rmj_result rmj_world_sector_get_info(const rmj_world_partition* wp, rmj_sector_h
     memcpy(out_info->pin_count, s->pin_count, sizeof(s->pin_count));
     out_info->cpu_bytes = s->cpu_bytes;
     out_info->gpu_bytes = s->gpu_bytes;
+    out_info->reserved_cpu_bytes = s->reserved_cpu_bytes;
+    out_info->reserved_gpu_bytes = s->reserved_gpu_bytes;
     out_info->last_distance = s->last_distance;
+    out_info->last_load_ms = s->last_load_ms;
     return RMJ_OK;
 }
 
@@ -1024,7 +1303,10 @@ rmj_u32 rmj_world_copy_sectors(const rmj_world_partition* wp, rmj_sector_info* o
         memcpy(dst->pin_count, s->pin_count, sizeof(s->pin_count));
         dst->cpu_bytes = s->cpu_bytes;
         dst->gpu_bytes = s->gpu_bytes;
+        dst->reserved_cpu_bytes = s->reserved_cpu_bytes;
+        dst->reserved_gpu_bytes = s->reserved_gpu_bytes;
         dst->last_distance = s->last_distance;
+        dst->last_load_ms = s->last_load_ms;
     }
     return n;
 }
