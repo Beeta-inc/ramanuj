@@ -180,6 +180,7 @@ typedef struct rmj_world_partition_stats {
     rmj_u64 budget_deferred_loads;
     rmj_u64 budget_evictions;
     rmj_u64 budget_overshoots;
+    rmj_u64 projected_overshoots;
     rmj_u64 cancelled_loads;
     rmj_u64 total_loads_started;
     rmj_u64 total_loads_completed;

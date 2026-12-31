@@ -649,6 +649,98 @@ static int test_audit_regressions(const rmj_allocator* alloc) {
     rmj_terrain_sector_destroy(tc);
     rmj_terrain_sector_destroy(tb);
     rmj_terrain_sector_destroy(ta);
+
+    /* 4. O(N) hash compaction stress test (4096 terrain height edits -> 64 unique cells) */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_log_create(alloc, (rmj_sector_coord){ 0, 0 }, &log)));
+    for (rmj_u32 i = 0U; i < 4096U; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_add_terrain_height(
+            log, (rmj_u16)(i & 7U), (rmj_u16)((i >> 3U) & 7U), 0.25f)));
+    }
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_compact(log)));
+    ASSERT_TRUE(log->count == 64U);
+    ASSERT_TRUE(approx(log->records[0].data.terrain_height.delta_height, 16.0f, 1e-5f));
+    rmj_sector_delta_log_destroy(log);
+
+    /* 5. Terrain sculpting brush (raise/flatten/smooth/hole) + async terrain disk pager (RMJH + RMJS + mesh) */
+    char tdir_tmpl[] = "/tmp/rmj_b2_terr_XXXXXX";
+    char ddir_tmpl[] = "/tmp/rmj_b2_tdlt_XXXXXX";
+    char* tdir = mkdtemp(tdir_tmpl);
+    char* ddir = mkdtemp(ddir_tmpl);
+    ASSERT_TRUE(tdir != NULL && ddir != NULL);
+
+    rmj_terrain_sector_desc pd = RMJ_DESC_INIT(rmj_terrain_sector_desc);
+    pd.coord = (rmj_sector_coord){ 1, -1 };
+    pd.grid_size = 9U;
+    pd.cell_size_x = 4.0f;
+    pd.cell_size_z = 4.0f;
+    pd.height_scale = 1.0f;
+    rmj_terrain_sector* base_t = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_terrain_sector_create(alloc, &pd, &base_t)));
+    ASSERT_TRUE(rmj_terrain_matches_cell_size(base_t, 32.0));
+    ASSERT_TRUE(!rmj_terrain_matches_cell_size(base_t, 64.0));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_terrain_sector_save_dir(base_t, tdir)));
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_log_create(alloc, pd.coord, &log)));
+    rmj_terrain_brush_desc brush = {
+        .mode = RMJ_TERRAIN_BRUSH_RAISE, .center_x = 16.0f, .center_z = 16.0f,
+        .radius = 10.0f, .strength = 8.0f, .target_height = 0.0f
+    };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(base_t, &brush, log)));
+    ASSERT_TRUE(approx(base_t->heights[4U * 9U + 4U], 8.0f, 1e-4f));
+    brush.mode = RMJ_TERRAIN_BRUSH_SET_HOLE;
+    brush.center_x = 6.0f; brush.center_z = 6.0f; brush.radius = 3.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(base_t, &brush, log)));
+    ASSERT_TRUE(rmj_terrain_sector_is_hole(base_t, 1U, 1U));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_compact(log)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_save_dir(log, ddir)));
+    rmj_sector_delta_log_destroy(log);
+    rmj_terrain_sector_destroy(base_t);
+
+    /* Stream sculpted terrain + delta overlay + staging GPU mesh via worker thread pager */
+    rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
+    jd.alloc = alloc; jd.worker_count = 2U;
+    rmj_job_system* js = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_job_system_create(&jd, &js)));
+
+    rmj_world_terrain_pager_desc pgd = RMJ_DESC_INIT(rmj_world_terrain_pager_desc);
+    pgd.alloc = alloc; pgd.terrain_dir = tdir; pgd.delta_dir = ddir;
+    pgd.expected_cell_size = 32.0; pgd.gpu_lod_step = 1U;
+    rmj_world_terrain_pager* pager = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_terrain_pager_create(&pgd, &pager)));
+
+    rmj_world_partition_desc pwd = RMJ_DESC_INIT(rmj_world_partition_desc);
+    pwd.alloc = alloc; pwd.jobs = js; pwd.cell_size = 32.0;
+    pwd.enabled_domains = RMJ_SECTOR_MASK_CPU | RMJ_SECTOR_MASK_GPU;
+    pwd.load_radius[RMJ_SECTOR_DOMAIN_CPU] = 100.0;
+    pwd.load_radius[RMJ_SECTOR_DOMAIN_GPU] = 100.0;
+    rmj_world_terrain_pager_bind(pager, &pwd);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_partition_create(&pwd, &wp)));
+    rmj_sector_h hp;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_register_sector(wp, pd.coord, &hp)));
+    a = (rmj_streaming_anchor){ 48.0, -16.0, 0.0, 0.0 };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_set_anchors(wp, &a, 1U)));
+    for (int i = 0; i < 200 && !rmj_world_sector_is_ready(wp, hp, RMJ_SECTOR_MASK_CPU | RMJ_SECTOR_MASK_GPU); ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_world_partition_tick(wp, 0.016)));
+        rmj_platform_sleep_ms(1U);
+    }
+    ASSERT_TRUE(rmj_world_sector_is_ready(wp, hp, RMJ_SECTOR_MASK_CPU | RMJ_SECTOR_MASK_GPU));
+    const rmj_terrain_sector* loaded_t = (const rmj_terrain_sector*)rmj_world_sector_get_domain_data(wp, hp, RMJ_SECTOR_DOMAIN_CPU);
+    const rmj_mesh_payload* loaded_m = (const rmj_mesh_payload*)rmj_world_sector_get_domain_data(wp, hp, RMJ_SECTOR_DOMAIN_GPU);
+    ASSERT_TRUE(loaded_t != NULL && loaded_m != NULL);
+    ASSERT_TRUE(approx(loaded_t->heights[4U * 9U + 4U], 8.0f, 1e-4f));
+    ASSERT_TRUE(rmj_terrain_sector_is_hole(loaded_t, 1U, 1U));
+    ASSERT_TRUE(loaded_m->index_count == (8U * 8U - 1U) * 6U);
+
+    rmj_world_partition_destroy(wp);
+    rmj_world_terrain_pager_destroy(pager);
+    rmj_job_system_destroy(js);
+
+    char pbuf[RMJ_TERRAIN_PATH_CAP];
+    rmj_sector_id pid = rmj_world_sector_id_from_coord(pd.coord);
+    if (rmj_result_is_ok(rmj_terrain_sector_format_path(tdir, pid, pbuf, sizeof(pbuf)))) (void)unlink(pbuf);
+    if (rmj_result_is_ok(rmj_sector_delta_format_path(ddir, pid, pbuf, sizeof(pbuf)))) (void)unlink(pbuf);
+    (void)rmdir(tdir);
+    (void)rmdir(ddir);
     return 0;
 }
 

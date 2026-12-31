@@ -1,7 +1,10 @@
 #include "ramanuj/world/terrain.h"
+#include "ramanuj/core/platform.h"
 #include "ramanuj/serialize/codec.h"
 
+#include <inttypes.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 static bool f32_all_finite(const rmj_f32* arr, rmj_usize n) {
@@ -554,4 +557,79 @@ rmj_result rmj_terrain_sector_deserialize(const rmj_allocator* alloc,
     if (splats) rmj_free_aligned(a, splats, s_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
     if (holes) rmj_free_aligned(a, holes, hole_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
     return r;
+}
+
+rmj_result rmj_terrain_sector_format_path(const char* terrain_dir, rmj_sector_id id,
+                                          char* out_path, rmj_usize out_cap) {
+    if (!terrain_dir || !terrain_dir[0] || !out_path || out_cap == 0U) return RMJ_ERR_INVALID_ARG;
+    int n = snprintf(out_path, out_cap, "%s/terrain_%016" PRIx64 ".rmjterrain", terrain_dir, id.value);
+    if (n < 0 || (rmj_usize)n >= out_cap) return RMJ_ERR_CAPACITY;
+    return RMJ_OK;
+}
+
+rmj_result rmj_terrain_sector_save_file(const rmj_terrain_sector* sector, const char* path) {
+    if (!sector || !path || !path[0]) return RMJ_ERR_INVALID_ARG;
+    const rmj_allocator* a = sector->alloc ? sector->alloc : rmj_memory_default_allocator();
+    rmj_u8* buf = NULL;
+    rmj_usize sz = 0U;
+    rmj_result r = rmj_terrain_sector_serialize(a, sector, &buf, &sz);
+    if (!rmj_result_is_ok(r)) return r;
+    r = rmj_platform_write_file_atomic(path, buf, sz);
+    rmj_free_aligned(a, buf, sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    return r;
+}
+
+rmj_result rmj_terrain_sector_load_file(const rmj_allocator* alloc, const char* path,
+                                        rmj_terrain_sector** out_sector) {
+    if (!path || !path[0] || !out_sector) return RMJ_ERR_INVALID_ARG;
+    *out_sector = NULL;
+    rmj_u8* raw = NULL;
+    rmj_usize raw_sz = 0U;
+    rmj_result r = rmj_platform_read_file_all(path, RMJ_TERRAIN_MAX_BYTES, &raw, &raw_sz);
+    if (!rmj_result_is_ok(r)) return r;
+    const rmj_allocator* def = rmj_memory_default_allocator();
+    if (!raw || raw_sz == 0U) {
+        if (raw) rmj_free_aligned(def, raw, raw_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+    r = rmj_terrain_sector_deserialize(alloc, raw, raw_sz, out_sector);
+    rmj_free_aligned(def, raw, raw_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    return r;
+}
+
+rmj_result rmj_terrain_sector_save_dir(const rmj_terrain_sector* sector, const char* terrain_dir) {
+    if (!sector || !terrain_dir || !terrain_dir[0]) return RMJ_ERR_INVALID_ARG;
+    char path[RMJ_TERRAIN_PATH_CAP];
+    rmj_result r = rmj_terrain_sector_format_path(terrain_dir, sector->id, path, sizeof(path));
+    if (!rmj_result_is_ok(r)) return r;
+    r = rmj_platform_mkdir_p(terrain_dir);
+    if (!rmj_result_is_ok(r)) return r;
+    return rmj_terrain_sector_save_file(sector, path);
+}
+
+rmj_result rmj_terrain_sector_load_dir(const rmj_allocator* alloc, const char* terrain_dir,
+                                       rmj_sector_coord coord, rmj_terrain_sector** out_sector) {
+    if (!terrain_dir || !terrain_dir[0] || !out_sector) return RMJ_ERR_INVALID_ARG;
+    *out_sector = NULL;
+    rmj_sector_id id = rmj_world_sector_id_from_coord(coord);
+    char path[RMJ_TERRAIN_PATH_CAP];
+    rmj_result r = rmj_terrain_sector_format_path(terrain_dir, id, path, sizeof(path));
+    if (!rmj_result_is_ok(r)) return r;
+    r = rmj_terrain_sector_load_file(alloc, path, out_sector);
+    if (rmj_result_is_ok(r) && (*out_sector)->id.value != id.value) {
+        rmj_terrain_sector_destroy(*out_sector);
+        *out_sector = NULL;
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+    return r;
+}
+
+bool rmj_terrain_matches_cell_size(const rmj_terrain_sector* sector, rmj_f64 cell_size) {
+    if (!sector || sector->grid_size < 2U || !isfinite(cell_size) || cell_size <= 0.0) {
+        return false;
+    }
+    rmj_f64 span_x = (rmj_f64)(sector->grid_size - 1U) * (rmj_f64)sector->cell_size_x;
+    rmj_f64 span_z = (rmj_f64)(sector->grid_size - 1U) * (rmj_f64)sector->cell_size_z;
+    rmj_f64 tol = 1e-4 * cell_size;
+    return fabs(span_x - cell_size) <= tol && fabs(span_z - cell_size) <= tol;
 }

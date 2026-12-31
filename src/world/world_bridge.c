@@ -378,3 +378,152 @@ rmj_result rmj_world_rebase_all(rmj_world_partition* wp,
     if (ecs) (void)rmj_world_rebase_ecs(ecs, fdelta);
     return RMJ_OK;
 }
+
+/* ---- Async Terrain Disk Pager (RMJH + RMJS + GPU staging mesh) ---- */
+
+struct rmj_world_terrain_pager {
+    const rmj_allocator* alloc;
+    char                 terrain_dir[RMJ_TERRAIN_PATH_CAP];
+    char                 delta_dir[RMJ_SECTOR_DELTA_PATH_CAP];
+    bool                 has_delta_dir;
+    rmj_f64              expected_cell_size;
+    rmj_u32              gpu_lod_step;
+    rmj_u64              est_cpu_bytes;
+    rmj_u64              est_gpu_bytes;
+};
+
+static rmj_u64 terrain_pager_estimate(rmj_sector_coord coord, rmj_sector_id id,
+                                      rmj_sector_domain domain, void* user_data) {
+    (void)coord; (void)id;
+    const rmj_world_terrain_pager* p = (const rmj_world_terrain_pager*)user_data;
+    if (!p) return 0ULL;
+    if (domain == RMJ_SECTOR_DOMAIN_CPU) return p->est_cpu_bytes;
+    if (domain == RMJ_SECTOR_DOMAIN_GPU) return p->est_gpu_bytes;
+    return 0ULL;
+}
+
+static rmj_result terrain_pager_load(rmj_sector_load_request* req, void* user_data) {
+    const rmj_world_terrain_pager* p = (const rmj_world_terrain_pager*)user_data;
+    if (!req || !p) return RMJ_ERR_INVALID_ARG;
+    if (req->cancel_flag && atomic_load_explicit(req->cancel_flag, memory_order_acquire)) {
+        return RMJ_ERR_INVALID_STATE;
+    }
+
+    if (req->domain == RMJ_SECTOR_DOMAIN_CPU) {
+        rmj_terrain_sector* t = NULL;
+        rmj_result r = rmj_terrain_sector_load_dir(p->alloc, p->terrain_dir, req->coord, &t);
+        if (!rmj_result_is_ok(r)) return r;
+        if (p->expected_cell_size > 0.0 && !rmj_terrain_matches_cell_size(t, p->expected_cell_size)) {
+            rmj_terrain_sector_destroy(t);
+            return RMJ_ERR_CORRUPT_DATA;
+        }
+        if (p->has_delta_dir) {
+            rmj_sector_delta_log* log = NULL;
+            r = rmj_sector_delta_load_dir(p->alloc, p->delta_dir, req->coord, &log);
+            if (!rmj_result_is_ok(r)) {
+                rmj_terrain_sector_destroy(t);
+                return r;
+            }
+            if (log->count > 0U) {
+                r = rmj_sector_delta_apply_to_terrain(log, t);
+            }
+            rmj_sector_delta_log_destroy(log);
+            if (!rmj_result_is_ok(r)) {
+                rmj_terrain_sector_destroy(t);
+                return r;
+            }
+        }
+        req->out_domain_data = t;
+        req->out_cpu_bytes = rmj_terrain_sector_byte_size(t);
+        return RMJ_OK;
+    }
+
+    if (req->domain == RMJ_SECTOR_DOMAIN_GPU) {
+        const rmj_terrain_sector* t = (const rmj_terrain_sector*)req->cpu_payload;
+        if (!t) return RMJ_ERR_INVALID_STATE;
+        rmj_mesh_payload* mesh = (rmj_mesh_payload*)rmj_alloc_aligned(
+            p->alloc, sizeof(*mesh), _Alignof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        if (!mesh) return RMJ_ERR_OUT_OF_MEMORY;
+        rmj_result r = rmj_world_terrain_build_mesh(t, p->alloc, p->gpu_lod_step, mesh);
+        if (!rmj_result_is_ok(r)) {
+            rmj_free_aligned(p->alloc, mesh, sizeof(*mesh), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+            return r;
+        }
+        req->out_domain_data = mesh;
+        req->out_gpu_bytes = (rmj_u64)mesh->vertex_count * (rmj_u64)sizeof(rmj_vertex) +
+                             (rmj_u64)mesh->index_count * (rmj_u64)sizeof(rmj_u32);
+        return RMJ_OK;
+    }
+
+    /* PHYSICS / AI domain consumer handles caller-thread attachment via cpu_payload */
+    req->out_domain_data = NULL;
+    return RMJ_OK;
+}
+
+static void terrain_pager_unload(rmj_sector_coord coord, rmj_sector_id id,
+                                 rmj_sector_domain domain, void* domain_data,
+                                 void* user_data) {
+    (void)coord; (void)id;
+    const rmj_world_terrain_pager* p = (const rmj_world_terrain_pager*)user_data;
+    if (!p || !domain_data) return;
+    if (domain == RMJ_SECTOR_DOMAIN_CPU) {
+        rmj_terrain_sector_destroy((rmj_terrain_sector*)domain_data);
+    } else if (domain == RMJ_SECTOR_DOMAIN_GPU) {
+        rmj_mesh_payload* mesh = (rmj_mesh_payload*)domain_data;
+        rmj_mesh_payload_destroy(mesh, p->alloc);
+        rmj_free_aligned(p->alloc, mesh, sizeof(*mesh), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    }
+}
+
+rmj_result rmj_world_terrain_pager_create(const rmj_world_terrain_pager_desc* desc,
+                                          rmj_world_terrain_pager** out_pager) {
+    if (!desc || !out_pager || desc->struct_size < sizeof(rmj_world_terrain_pager_desc) ||
+        !desc->terrain_dir || !desc->terrain_dir[0]) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    *out_pager = NULL;
+    rmj_usize tlen = strlen(desc->terrain_dir);
+    if (tlen >= RMJ_TERRAIN_PATH_CAP - 36U) return RMJ_ERR_CAPACITY;
+    if (!isfinite(desc->expected_cell_size) || desc->expected_cell_size < 0.0) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    rmj_usize dlen = 0U;
+    if (desc->delta_dir && desc->delta_dir[0]) {
+        dlen = strlen(desc->delta_dir);
+        if (dlen >= RMJ_SECTOR_DELTA_PATH_CAP - 36U) return RMJ_ERR_CAPACITY;
+    }
+
+    const rmj_allocator* a = desc->alloc ? desc->alloc : rmj_memory_default_allocator();
+    rmj_world_terrain_pager* p = (rmj_world_terrain_pager*)rmj_alloc_aligned(
+        a, sizeof(*p), _Alignof(rmj_world_terrain_pager), RMJ_ALLOC_PERSISTENT, RMJ_MEM_WORLD);
+    if (!p) return RMJ_ERR_OUT_OF_MEMORY;
+    memset(p, 0, sizeof(*p));
+    p->alloc = a;
+    memcpy(p->terrain_dir, desc->terrain_dir, tlen + 1U);
+    if (dlen > 0U) {
+        memcpy(p->delta_dir, desc->delta_dir, dlen + 1U);
+        p->has_delta_dir = true;
+    }
+    p->expected_cell_size = desc->expected_cell_size;
+    p->gpu_lod_step = (desc->gpu_lod_step == 0U) ? 1U : desc->gpu_lod_step;
+    p->est_cpu_bytes = desc->est_cpu_bytes;
+    p->est_gpu_bytes = desc->est_gpu_bytes;
+    *out_pager = p;
+    return RMJ_OK;
+}
+
+void rmj_world_terrain_pager_destroy(rmj_world_terrain_pager* pager) {
+    if (!pager) return;
+    rmj_free_aligned(pager->alloc, pager, sizeof(*pager), RMJ_ALLOC_PERSISTENT, RMJ_MEM_WORLD);
+}
+
+void rmj_world_terrain_pager_bind(rmj_world_terrain_pager* pager,
+                                  rmj_world_partition_desc* wp_desc) {
+    if (!pager || !wp_desc) return;
+    wp_desc->loader.load_fn = terrain_pager_load;
+    wp_desc->loader.unload_fn = terrain_pager_unload;
+    wp_desc->loader.user_data = pager;
+    wp_desc->estimate_fn = terrain_pager_estimate;
+    wp_desc->est_cpu_bytes_per_sector = pager->est_cpu_bytes;
+    wp_desc->est_gpu_bytes_per_sector = pager->est_gpu_bytes;
+}

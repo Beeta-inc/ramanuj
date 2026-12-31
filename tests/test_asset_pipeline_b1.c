@@ -783,6 +783,61 @@ static int test_bc_block_encoders(void) {
                 RMJ_ERR_CORRUPT_DATA);
 
     rmj_tex_image_destroy(&rgba_img, NULL);
+
+    /* Distinct BC1_RGB_UNORM preserves VkFormat 131 and uses opaque 4-color mode */
+    rmj_u8 rgb_px[16 * 4];
+    for (int i = 0; i < 16; ++i) {
+        rgb_px[i * 4 + 0] = (rmj_u8)(i * 16);
+        rgb_px[i * 4 + 1] = 128U;
+        rgb_px[i * 4 + 2] = 64U;
+        rgb_px[i * 4 + 3] = 0U; /* alpha ignored in BC1_RGB */
+    }
+    rmj_tex_image rgb_img = { 0 }, rgb_enc = { 0 };
+    rgb_img.format = RMJ_TEX_FMT_RGBA8_UNORM;
+    rgb_img.width = 4U;
+    rgb_img.height = 4U;
+    rgb_img.mip_count = 1U;
+    rgb_img.data = rgb_px;
+    rgb_img.data_size = sizeof(rgb_px);
+    rgb_img.mips[0].width = 4U;
+    rgb_img.mips[0].height = 4U;
+    rgb_img.mips[0].data_offset = 0U;
+    rgb_img.mips[0].data_size = sizeof(rgb_px);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_encode_rgba8(NULL, &rgb_img, RMJ_TEX_FMT_BC1_RGB_UNORM, &rgb_enc)));
+    ASSERT_TRUE(rmj_tex_format_to_vk(rgb_enc.format) == 131U);
+    ASSERT_TRUE(rmj_tex_format_from_vk(131U) == RMJ_TEX_FMT_BC1_RGB_UNORM);
+    rmj_u16 c0 = (rmj_u16)rgb_enc.data[0] | ((rmj_u16)rgb_enc.data[1] << 8U);
+    rmj_u16 c1 = (rmj_u16)rgb_enc.data[2] | ((rmj_u16)rgb_enc.data[3] << 8U);
+    ASSERT_TRUE(c0 > c1); /* opaque 4-color block */
+    rmj_tex_image_destroy(&rgb_enc, NULL);
+    return 0;
+}
+
+static int test_ddc_cross_session_lru(void) {
+    char dir[256];
+    make_temp_dir(dir, "xsession");
+
+    rmj_ddc_desc d = RMJ_DESC_INIT(rmj_ddc_desc);
+    d.cache_dir = dir;
+    d.max_bytes = 200ULL;
+    rmj_ddc* ddc = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_create(&d, &ddc)));
+    rmj_ddc_key k1 = rmj_ddc_compute_key(1ULL, 1U, 1U, 0ULL);
+    rmj_ddc_key k2 = rmj_ddc_compute_key(2ULL, 1U, 1U, 0ULL);
+    rmj_u8 p1[64], p2[64];
+    memset(p1, 0x11, sizeof(p1));
+    memset(p2, 0x22, sizeof(p2));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_put(ddc, k1, p1, sizeof(p1))));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_put(ddc, k2, p2, sizeof(p2))));
+    rmj_ddc_destroy(ddc);
+
+    /* Reopen with tighter budget (100B): startup scan must index both and evict down <= 100B */
+    d.max_bytes = 100ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_create(&d, &ddc)));
+    rmj_ddc_stats st;
+    rmj_ddc_get_stats(ddc, &st);
+    ASSERT_TRUE(st.entry_count == 1U && st.total_bytes_stored <= 100ULL);
+    rmj_ddc_destroy(ddc);
     return 0;
 }
 
@@ -792,6 +847,7 @@ int main(void) {
     if (test_bc_block_encoders() != 0) return 1;
     if (test_ktx2_containers() != 0) return 1;
     if (test_ddc_cache() != 0) return 1;
+    if (test_ddc_cross_session_lru() != 0) return 1;
     if (test_asset_db() != 0) return 1;
     if (test_bg_import_queue() != 0) return 1;
     ASSERT_TRUE(rmj_memory_check_leaks(true) == 0ULL);

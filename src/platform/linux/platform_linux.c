@@ -4,6 +4,7 @@
 #include "ramanuj/core/platform.h"
 #include "ramanuj/core/alloc.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -463,4 +464,43 @@ rmj_result rmj_platform_read_file_all(
     *out_data = buf;
     *out_size = usz;
     return RMJ_OK;
+}
+
+rmj_result rmj_platform_list_dir(
+    const char* dirpath,
+    rmj_dir_visit_fn visit_fn,
+    void* user_data
+) {
+    if (!dirpath || !dirpath[0] || !visit_fn) return RMJ_ERR_INVALID_ARG;
+    DIR* dir = opendir(dirpath);
+    if (!dir) return (errno == ENOENT) ? RMJ_ERR_NOT_FOUND : RMJ_ERR_IO;
+
+    rmj_result res = RMJ_OK;
+    struct dirent* ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        char full[1024];
+        int n = snprintf(full, sizeof(full), "%s/%s", dirpath, ent->d_name);
+        if (n <= 0 || (rmj_usize)n >= sizeof(full)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0) continue;
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) continue;
+
+        rmj_dir_entry de;
+        de.name = ent->d_name;
+        de.is_dir = S_ISDIR(st.st_mode);
+        de.size_bytes = S_ISREG(st.st_mode) && st.st_size >= 0 ? (rmj_u64)st.st_size : 0ULL;
+        de.mtime_ns = 0ULL;
+        if (st.st_mtim.tv_sec >= 0 && st.st_mtim.tv_nsec >= 0) {
+            rmj_u64 sec = (rmj_u64)st.st_mtim.tv_sec;
+            if (sec <= (UINT64_MAX / 1000000000ULL) - 1ULL) {
+                de.mtime_ns = sec * 1000000000ULL + (rmj_u64)st.st_mtim.tv_nsec;
+            }
+        }
+        if (!visit_fn(&de, user_data)) break;
+    }
+    closedir(dir);
+    return res;
 }

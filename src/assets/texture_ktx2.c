@@ -63,6 +63,8 @@ bool rmj_tex_format_is_block_compressed(rmj_tex_format fmt) {
     switch (fmt) {
         case RMJ_TEX_FMT_BC1_UNORM:
         case RMJ_TEX_FMT_BC1_SRGB:
+        case RMJ_TEX_FMT_BC1_RGB_UNORM:
+        case RMJ_TEX_FMT_BC1_RGB_SRGB:
         case RMJ_TEX_FMT_BC3_UNORM:
         case RMJ_TEX_FMT_BC3_SRGB:
         case RMJ_TEX_FMT_BC4_UNORM:
@@ -83,6 +85,7 @@ bool rmj_tex_format_is_srgb(rmj_tex_format fmt) {
     switch (fmt) {
         case RMJ_TEX_FMT_RGBA8_SRGB:
         case RMJ_TEX_FMT_BC1_SRGB:
+        case RMJ_TEX_FMT_BC1_RGB_SRGB:
         case RMJ_TEX_FMT_BC3_SRGB:
         case RMJ_TEX_FMT_BC7_SRGB:
         case RMJ_TEX_FMT_ASTC_4X4_SRGB:
@@ -97,6 +100,8 @@ rmj_u32 rmj_tex_format_block_bytes(rmj_tex_format fmt) {
     switch (fmt) {
         case RMJ_TEX_FMT_BC1_UNORM:
         case RMJ_TEX_FMT_BC1_SRGB:
+        case RMJ_TEX_FMT_BC1_RGB_UNORM:
+        case RMJ_TEX_FMT_BC1_RGB_SRGB:
         case RMJ_TEX_FMT_BC4_UNORM:
             return 8U;
         case RMJ_TEX_FMT_BC3_UNORM:
@@ -123,6 +128,8 @@ rmj_u32 rmj_tex_format_to_vk(rmj_tex_format fmt) {
         case RMJ_TEX_FMT_RGBA8_SRGB:       return RMJ_VK_FMT_R8G8B8A8_SRGB;
         case RMJ_TEX_FMT_BC1_UNORM:        return RMJ_VK_FMT_BC1_RGBA_UNORM;
         case RMJ_TEX_FMT_BC1_SRGB:         return RMJ_VK_FMT_BC1_RGBA_SRGB;
+        case RMJ_TEX_FMT_BC1_RGB_UNORM:    return 131U;
+        case RMJ_TEX_FMT_BC1_RGB_SRGB:     return 132U;
         case RMJ_TEX_FMT_BC3_UNORM:        return RMJ_VK_FMT_BC3_UNORM;
         case RMJ_TEX_FMT_BC3_SRGB:         return RMJ_VK_FMT_BC3_SRGB;
         case RMJ_TEX_FMT_BC4_UNORM:        return RMJ_VK_FMT_BC4_UNORM;
@@ -141,9 +148,9 @@ rmj_tex_format rmj_tex_format_from_vk(rmj_u32 vk_format) {
     switch (vk_format) {
         case RMJ_VK_FMT_R8G8B8A8_UNORM:      return RMJ_TEX_FMT_RGBA8_UNORM;
         case RMJ_VK_FMT_R8G8B8A8_SRGB:       return RMJ_TEX_FMT_RGBA8_SRGB;
-        case 131U: /* BC1_RGB_UNORM */
+        case 131U:                           return RMJ_TEX_FMT_BC1_RGB_UNORM;
         case RMJ_VK_FMT_BC1_RGBA_UNORM:      return RMJ_TEX_FMT_BC1_UNORM;
-        case 132U: /* BC1_RGB_SRGB */
+        case 132U:                           return RMJ_TEX_FMT_BC1_RGB_SRGB;
         case RMJ_VK_FMT_BC1_RGBA_SRGB:       return RMJ_TEX_FMT_BC1_SRGB;
         case RMJ_VK_FMT_BC3_UNORM:           return RMJ_TEX_FMT_BC3_UNORM;
         case RMJ_VK_FMT_BC3_SRGB:            return RMJ_TEX_FMT_BC3_SRGB;
@@ -690,6 +697,8 @@ rmj_result rmj_tex_encode_rgba8(const rmj_allocator* alloc, const rmj_tex_image*
     switch (target_fmt) {
         case RMJ_TEX_FMT_BC1_UNORM:
         case RMJ_TEX_FMT_BC1_SRGB:
+        case RMJ_TEX_FMT_BC1_RGB_UNORM:
+        case RMJ_TEX_FMT_BC1_RGB_SRGB:
         case RMJ_TEX_FMT_BC3_UNORM:
         case RMJ_TEX_FMT_BC3_SRGB:
         case RMJ_TEX_FMT_BC4_UNORM:
@@ -762,6 +771,10 @@ rmj_result rmj_tex_encode_rgba8(const rmj_allocator* alloc, const rmj_tex_image*
                     case RMJ_TEX_FMT_BC1_UNORM:
                     case RMJ_TEX_FMT_BC1_SRGB:
                         bc1_encode_block(block, true, bo);
+                        break;
+                    case RMJ_TEX_FMT_BC1_RGB_UNORM:
+                    case RMJ_TEX_FMT_BC1_RGB_SRGB:
+                        bc1_encode_block(block, false, bo);
                         break;
                     case RMJ_TEX_FMT_BC3_UNORM:
                     case RMJ_TEX_FMT_BC3_SRGB:
@@ -1236,7 +1249,9 @@ static rmj_u32 ktx2_color_model(rmj_tex_format fmt) {
         case RMJ_TEX_FMT_RGBA8_UNORM:
         case RMJ_TEX_FMT_RGBA8_SRGB:       return 1U;   /* KHR_DF_MODEL_RGBSDA */
         case RMJ_TEX_FMT_BC1_UNORM:
-        case RMJ_TEX_FMT_BC1_SRGB:         return 128U; /* KHR_DF_MODEL_BC1A */
+        case RMJ_TEX_FMT_BC1_SRGB:
+        case RMJ_TEX_FMT_BC1_RGB_UNORM:
+        case RMJ_TEX_FMT_BC1_RGB_SRGB:     return 128U; /* KHR_DF_MODEL_BC1A */
         case RMJ_TEX_FMT_BC3_UNORM:
         case RMJ_TEX_FMT_BC3_SRGB:         return 130U; /* KHR_DF_MODEL_BC3 */
         case RMJ_TEX_FMT_BC4_UNORM:        return 131U; /* KHR_DF_MODEL_BC4 */

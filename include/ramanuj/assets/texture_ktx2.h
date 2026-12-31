@@ -34,8 +34,10 @@ typedef enum rmj_tex_format {
     RMJ_TEX_FMT_UNKNOWN = 0,
     RMJ_TEX_FMT_RGBA8_UNORM,
     RMJ_TEX_FMT_RGBA8_SRGB,
-    RMJ_TEX_FMT_BC1_UNORM,       /* DXT1 RGB/A1 (4x4, 8B/block) */
+    RMJ_TEX_FMT_BC1_UNORM,       /* DXT1 RGBA1  (4x4, 8B/block) */
     RMJ_TEX_FMT_BC1_SRGB,
+    RMJ_TEX_FMT_BC1_RGB_UNORM,   /* DXT1 RGB    (4x4, 8B/block, no alpha punchthrough) */
+    RMJ_TEX_FMT_BC1_RGB_SRGB,
     RMJ_TEX_FMT_BC3_UNORM,       /* DXT5 RGBA   (4x4, 16B/block) */
     RMJ_TEX_FMT_BC3_SRGB,
     RMJ_TEX_FMT_BC4_UNORM,       /* RGTC1 R     (4x4, 8B/block) */

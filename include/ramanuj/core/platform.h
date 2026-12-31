@@ -115,6 +115,23 @@ RMJ_API rmj_result rmj_platform_read_file_all(
     rmj_usize* out_size
 );
 
+/* Platform-neutral directory enumeration (skips "." and ".."). */
+typedef struct rmj_dir_entry {
+    const char* name;
+    bool        is_dir;
+    rmj_u64     size_bytes;
+    rmj_u64     mtime_ns;
+} rmj_dir_entry;
+
+/* Return false from callback to stop iteration early. */
+typedef bool (*rmj_dir_visit_fn)(const rmj_dir_entry* entry, void* user_data);
+
+RMJ_API rmj_result rmj_platform_list_dir(
+    const char* dirpath,
+    rmj_dir_visit_fn visit_fn,
+    void* user_data
+);
+
 #ifdef __cplusplus
 }
 #endif

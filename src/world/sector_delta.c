@@ -199,46 +199,120 @@ rmj_result rmj_sector_delta_add_terrain_hole(rmj_sector_delta_log* log,
     return push_record(log, &rec);
 }
 
+static rmj_u64 compact_hash_u64(rmj_u64 x) {
+    x ^= x >> 30U;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27U;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31U;
+    return x;
+}
+
+typedef struct compact_slot {
+    rmj_u64 key;
+    rmj_u32 tag;     /* 0 = empty, 1..4 = entity record groups, 5 = height, 6 = hole, 7 = removed marker */
+    rmj_u32 rec_idx; /* index in log->records */
+} compact_slot;
+
+static rmj_u32 compact_next_pow2(rmj_u32 v) {
+    if (v <= 16U) return 16U;
+    v--;
+    v |= v >> 1U;
+    v |= v >> 2U;
+    v |= v >> 4U;
+    v |= v >> 8U;
+    v |= v >> 16U;
+    return v + 1U;
+}
+
+static bool compact_ht_find(const compact_slot* ht, rmj_u32 mask, rmj_u32 tag, rmj_u64 key, rmj_u32* out_pos) {
+    rmj_u32 idx = (rmj_u32)(compact_hash_u64(key ^ ((rmj_u64)tag * 0x9e3779b97f4a7c15ULL)) & (rmj_u64)mask);
+    for (rmj_u32 p = 0U; p <= mask; ++p) {
+        if (ht[idx].tag == 0U) {
+            if (out_pos) *out_pos = idx;
+            return false;
+        }
+        if (ht[idx].tag == tag && ht[idx].key == key) {
+            if (out_pos) *out_pos = idx;
+            return true;
+        }
+        idx = (idx + 1U) & mask;
+    }
+    return false;
+}
+
 rmj_result rmj_sector_delta_compact(rmj_sector_delta_log* log) {
     if (!log) return RMJ_ERR_INVALID_ARG;
     if (log->count == 0U) return RMJ_OK;
 
+    rmj_u32 ht_cap = compact_next_pow2(log->count * 2U + 16U);
+    rmj_usize ht_bytes = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)ht_cap, sizeof(compact_slot), &ht_bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
+    compact_slot* ht = (compact_slot*)rmj_alloc_aligned(log->alloc, ht_bytes, _Alignof(compact_slot),
+                                                        RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
     rmj_u8* drop = (rmj_u8*)rmj_alloc_aligned(log->alloc, (rmj_usize)log->count, 16U,
                                               RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
-    if (!drop) return RMJ_ERR_OUT_OF_MEMORY;
+    if (!ht || !drop) {
+        if (ht) rmj_free_aligned(log->alloc, ht, ht_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
+        if (drop) rmj_free_aligned(log->alloc, drop, (rmj_usize)log->count, RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    memset(ht, 0, ht_bytes);
     memset(drop, 0, (rmj_usize)log->count);
+    rmj_u32 mask = ht_cap - 1U;
 
-    /* Backward pass: keep latest per key, drop superseded entity records, sum terrain height deltas */
+    /* Single backward O(N) pass: keep latest per key, drop superseded entity records, sum heights */
     for (rmj_u32 i = log->count; i > 0U; --i) {
         rmj_u32 idx = i - 1U;
-        if (drop[idx]) continue;
         rmj_sector_delta_record* cur = &log->records[idx];
-        for (rmj_u32 j = idx; j > 0U; --j) {
-            rmj_u32 prev_idx = j - 1U;
-            if (drop[prev_idx]) continue;
-            rmj_sector_delta_record* prev = &log->records[prev_idx];
-            if (cur->type == RMJ_SECTOR_DELTA_ENTITY_REMOVED &&
-                prev->persistent_id == cur->persistent_id &&
-                cur->persistent_id != 0ULL) {
-                drop[prev_idx] = 1U;
-            } else if (cur->type == RMJ_SECTOR_DELTA_TERRAIN_HEIGHT &&
-                       prev->type == RMJ_SECTOR_DELTA_TERRAIN_HEIGHT &&
-                       prev->data.terrain_height.gx == cur->data.terrain_height.gx &&
-                       prev->data.terrain_height.gz == cur->data.terrain_height.gz) {
-                rmj_f32 summed = cur->data.terrain_height.delta_height +
-                                 prev->data.terrain_height.delta_height;
-                if (isfinite(summed)) {
-                    cur->data.terrain_height.delta_height = summed;
-                    drop[prev_idx] = 1U;
+        rmj_u32 pos = 0U;
+
+        if (cur->persistent_id != 0ULL) {
+            if (compact_ht_find(ht, mask, 7U, cur->persistent_id, NULL)) {
+                drop[idx] = 1U;
+                continue;
+            }
+            if (cur->type == RMJ_SECTOR_DELTA_ENTITY_REMOVED) {
+                if (!compact_ht_find(ht, mask, 7U, cur->persistent_id, &pos)) {
+                    ht[pos].key = cur->persistent_id;
+                    ht[pos].tag = 7U;
+                    ht[pos].rec_idx = idx;
                 }
-            } else if (cur->type == RMJ_SECTOR_DELTA_TERRAIN_HOLE &&
-                       prev->type == RMJ_SECTOR_DELTA_TERRAIN_HOLE &&
-                       prev->data.terrain_hole.cx == cur->data.terrain_hole.cx &&
-                       prev->data.terrain_hole.cz == cur->data.terrain_hole.cz) {
-                drop[prev_idx] = 1U;
-            } else if (cur->type == prev->type && cur->persistent_id != 0ULL &&
-                       cur->persistent_id == prev->persistent_id) {
-                drop[prev_idx] = 1U;
+                continue;
+            }
+            rmj_u32 gtag = (rmj_u32)cur->type;
+            if (compact_ht_find(ht, mask, gtag, cur->persistent_id, &pos)) {
+                drop[idx] = 1U;
+            } else {
+                ht[pos].key = cur->persistent_id;
+                ht[pos].tag = gtag;
+                ht[pos].rec_idx = idx;
+            }
+        } else if (cur->type == RMJ_SECTOR_DELTA_TERRAIN_HEIGHT) {
+            rmj_u64 tkey = ((rmj_u64)cur->data.terrain_height.gx << 16U) | (rmj_u64)cur->data.terrain_height.gz;
+            if (compact_ht_find(ht, mask, 5U, tkey, &pos)) {
+                rmj_sector_delta_record* latest = &log->records[ht[pos].rec_idx];
+                rmj_f32 summed = latest->data.terrain_height.delta_height +
+                                 cur->data.terrain_height.delta_height;
+                if (isfinite(summed)) {
+                    latest->data.terrain_height.delta_height = summed;
+                    drop[idx] = 1U;
+                }
+            } else {
+                ht[pos].key = tkey;
+                ht[pos].tag = 5U;
+                ht[pos].rec_idx = idx;
+            }
+        } else if (cur->type == RMJ_SECTOR_DELTA_TERRAIN_HOLE) {
+            rmj_u64 hkey = ((rmj_u64)cur->data.terrain_hole.cx << 16U) | (rmj_u64)cur->data.terrain_hole.cz;
+            if (compact_ht_find(ht, mask, 6U, hkey, &pos)) {
+                drop[idx] = 1U;
+            } else {
+                ht[pos].key = hkey;
+                ht[pos].tag = 6U;
+                ht[pos].rec_idx = idx;
             }
         }
     }
@@ -254,6 +328,7 @@ rmj_result rmj_sector_delta_compact(rmj_sector_delta_log* log) {
         if (dst != i) log->records[dst] = log->records[i];
         dst++;
     }
+    rmj_free_aligned(log->alloc, ht, ht_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
     rmj_free_aligned(log->alloc, drop, (rmj_usize)log->count, RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
     if (dst != log->count) {
         log->count = dst;
@@ -346,6 +421,154 @@ rmj_result rmj_sector_delta_apply_to_terrain(const rmj_sector_delta_log* log,
         }
     }
     if (changed) terrain->revision++;
+    return RMJ_OK;
+}
+
+rmj_result rmj_sector_delta_apply_brush(rmj_terrain_sector* terrain,
+                                        const rmj_terrain_brush_desc* brush,
+                                        rmj_sector_delta_log* out_log) {
+    if (!terrain || !terrain->heights || terrain->grid_size < 2U || !brush) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    if (!isfinite(brush->center_x) || !isfinite(brush->center_z) ||
+        !isfinite(brush->radius) || brush->radius <= 0.0f ||
+        !isfinite(brush->strength) || !isfinite(brush->target_height)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+
+    rmj_u32 g = terrain->grid_size;
+    rmj_f32 r_sq = brush->radius * brush->radius;
+
+    if (brush->mode == RMJ_TERRAIN_BRUSH_SET_HOLE || brush->mode == RMJ_TERRAIN_BRUSH_CLEAR_HOLE) {
+        bool set_hole = (brush->mode == RMJ_TERRAIN_BRUSH_SET_HOLE);
+        rmj_u32 cells = g - 1U;
+        rmj_u32 change_count = 0U;
+        for (rmj_u32 cz = 0U; cz < cells; ++cz) {
+            rmj_f32 pz = ((rmj_f32)cz + 0.5f) * terrain->cell_size_z;
+            rmj_f32 dz = pz - brush->center_z;
+            for (rmj_u32 cx = 0U; cx < cells; ++cx) {
+                rmj_f32 px = ((rmj_f32)cx + 0.5f) * terrain->cell_size_x;
+                rmj_f32 dx = px - brush->center_x;
+                if (dx * dx + dz * dz > r_sq) continue;
+                bool cur = rmj_terrain_sector_is_hole(terrain, cx, cz);
+                if (cur != set_hole) change_count++;
+            }
+        }
+        if (change_count == 0U) return RMJ_OK;
+        if (out_log) {
+            rmj_result cr = ensure_record_cap(out_log, out_log->count + change_count);
+            if (!rmj_result_is_ok(cr)) return cr;
+        }
+        if (set_hole && !terrain->holes) {
+            const rmj_allocator* ta = terrain->alloc ? terrain->alloc : rmj_memory_default_allocator();
+            rmj_usize n_cells = (rmj_usize)cells * (rmj_usize)cells;
+            terrain->holes = (rmj_u8*)rmj_alloc_aligned(ta, n_cells, 16U, RMJ_ALLOC_ASSET, RMJ_MEM_WORLD);
+            if (!terrain->holes) return RMJ_ERR_OUT_OF_MEMORY;
+            memset(terrain->holes, 0, n_cells);
+            terrain->hole_count = 0U;
+        }
+        for (rmj_u32 cz = 0U; cz < cells; ++cz) {
+            rmj_f32 pz = ((rmj_f32)cz + 0.5f) * terrain->cell_size_z;
+            rmj_f32 dz = pz - brush->center_z;
+            for (rmj_u32 cx = 0U; cx < cells; ++cx) {
+                rmj_f32 px = ((rmj_f32)cx + 0.5f) * terrain->cell_size_x;
+                rmj_f32 dx = px - brush->center_x;
+                if (dx * dx + dz * dz > r_sq) continue;
+                bool cur = rmj_terrain_sector_is_hole(terrain, cx, cz);
+                if (cur == set_hole) continue;
+                (void)rmj_terrain_sector_set_hole(terrain, cx, cz, set_hole);
+                if (out_log) {
+                    (void)rmj_sector_delta_add_terrain_hole(out_log, (rmj_u16)cx, (rmj_u16)cz, set_hole);
+                }
+            }
+        }
+        return RMJ_OK;
+    }
+
+    if (brush->mode != RMJ_TERRAIN_BRUSH_RAISE && brush->mode != RMJ_TERRAIN_BRUSH_LOWER &&
+        brush->mode != RMJ_TERRAIN_BRUSH_FLATTEN && brush->mode != RMJ_TERRAIN_BRUSH_SMOOTH) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+
+    const rmj_allocator* sa = terrain->alloc ? terrain->alloc : rmj_memory_default_allocator();
+    rmj_usize n_verts = (rmj_usize)g * (rmj_usize)g;
+    rmj_usize h_bytes = n_verts * sizeof(rmj_f32);
+    rmj_f32* next_h = (rmj_f32*)rmj_alloc_aligned(sa, h_bytes, _Alignof(rmj_f32), RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
+    if (!next_h) return RMJ_ERR_OUT_OF_MEMORY;
+    memcpy(next_h, terrain->heights, h_bytes);
+
+    rmj_u32 mod_count = 0U;
+    rmj_f32 alpha_clamped = brush->strength;
+    if (alpha_clamped < 0.0f) alpha_clamped = 0.0f;
+    if (alpha_clamped > 1.0f) alpha_clamped = 1.0f;
+
+    for (rmj_u32 gz = 0U; gz < g; ++gz) {
+        rmj_f32 pz = (rmj_f32)gz * terrain->cell_size_z;
+        rmj_f32 dz = pz - brush->center_z;
+        for (rmj_u32 gx = 0U; gx < g; ++gx) {
+            rmj_f32 px = (rmj_f32)gx * terrain->cell_size_x;
+            rmj_f32 dx = px - brush->center_x;
+            rmj_f32 dsq = dx * dx + dz * dz;
+            if (dsq >= r_sq) continue;
+            rmj_f32 dist = sqrtf(dsq);
+            rmj_f32 w = 0.5f * (1.0f + cosf(RMJ_PI * (dist / brush->radius)));
+            rmj_usize idx = (rmj_usize)gz * (rmj_usize)g + (rmj_usize)gx;
+            rmj_f32 cur = terrain->heights[idx];
+            rmj_f32 tgt = cur;
+
+            if (brush->mode == RMJ_TERRAIN_BRUSH_RAISE) {
+                tgt = cur + brush->strength * w;
+            } else if (brush->mode == RMJ_TERRAIN_BRUSH_LOWER) {
+                tgt = cur - brush->strength * w;
+            } else if (brush->mode == RMJ_TERRAIN_BRUSH_FLATTEN) {
+                tgt = cur + (brush->target_height - cur) * (alpha_clamped * w);
+            } else { /* SMOOTH: symmetric 4-neighbor kernel from pre-brush heights */
+                rmj_f32 sum = cur;
+                rmj_f32 cnt = 1.0f;
+                if (gx > 0U)      { sum += terrain->heights[idx - 1U]; cnt += 1.0f; }
+                if (gx + 1U < g)  { sum += terrain->heights[idx + 1U]; cnt += 1.0f; }
+                if (gz > 0U)      { sum += terrain->heights[idx - g];  cnt += 1.0f; }
+                if (gz + 1U < g)  { sum += terrain->heights[idx + g];  cnt += 1.0f; }
+                rmj_f32 avg = sum / cnt;
+                tgt = cur + (avg - cur) * (alpha_clamped * w);
+            }
+            rmj_f32 delta = tgt - cur;
+            if (!isfinite(tgt) || !isfinite(delta) ||
+                !isfinite(terrain->base_y + tgt * terrain->height_scale)) {
+                rmj_free_aligned(sa, next_h, h_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
+                return RMJ_ERR_INVALID_ARG;
+            }
+            if (delta != 0.0f) {
+                next_h[idx] = tgt;
+                mod_count++;
+            }
+        }
+    }
+
+    if (mod_count == 0U) {
+        rmj_free_aligned(sa, next_h, h_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
+        return RMJ_OK;
+    }
+    if (out_log) {
+        rmj_result cr = ensure_record_cap(out_log, out_log->count + mod_count);
+        if (!rmj_result_is_ok(cr)) {
+            rmj_free_aligned(sa, next_h, h_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
+            return cr;
+        }
+        for (rmj_u32 gz = 0U; gz < g; ++gz) {
+            for (rmj_u32 gx = 0U; gx < g; ++gx) {
+                rmj_usize idx = (rmj_usize)gz * (rmj_usize)g + (rmj_usize)gx;
+                rmj_f32 delta = next_h[idx] - terrain->heights[idx];
+                if (delta != 0.0f) {
+                    (void)rmj_sector_delta_add_terrain_height(out_log, (rmj_u16)gx, (rmj_u16)gz, delta);
+                }
+            }
+        }
+    }
+    memcpy(terrain->heights, next_h, h_bytes);
+    rmj_free_aligned(sa, next_h, h_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_WORLD);
+    terrain->revision++;
+    rmj_terrain_sector_recompute_bounds(terrain);
     return RMJ_OK;
 }
 

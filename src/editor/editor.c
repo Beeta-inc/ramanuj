@@ -2610,8 +2610,68 @@ static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path
     rmj_result dbr = record_gltf_asset_db(ed, glb_path, logical_key, source_hash, imp,
                                           tex_ids, mat_ids, prim_ids, prim_mat_ids);
     if (!rmj_result_is_ok(dbr)) {
-        RMJ_LOGW("editor", "asset DB update warning for '%s': %s",
+        RMJ_LOGW("editor", "asset DB update failed for '%s': %s",
                  logical_key, rmj_result_str(dbr));
+        r = dbr;
+    }
+
+    /* Prune stale #tex, #mat, and #m<idx>_p<idx> sub-assets left by a prior import under logical_key */
+    if (rmj_result_is_ok(r)) {
+        rmj_usize key_len = strlen(logical_key);
+        for (rmj_u32 ci = ed->cat_count; ci > 0U; --ci) {
+            rmj_u32 idx = ci - 1U;
+            const char* k = ed->catalog[idx].logical_key;
+            if (strncmp(k, logical_key, key_len) != 0 || k[key_len] != '#') continue;
+            const char* suf = k + key_len + 1U;
+            bool is_sub = (strncmp(suf, "tex", 3U) == 0) ||
+                          (strncmp(suf, "mat", 3U) == 0) ||
+                          (suf[0] == 'm' && suf[1] >= '0' && suf[1] <= '9');
+            if (!is_sub) continue;
+
+            rmj_asset_id cid = ed->catalog[idx].id;
+            bool keep = false;
+            for (rmj_u32 ti = 0U; !keep && ti < imp->texture_count; ++ti) {
+                if (tex_ids[ti].value == cid.value) keep = true;
+            }
+            for (rmj_u32 mi = 0U; !keep && mi < imp->material_count; ++mi) {
+                if (mat_ids[mi].value == cid.value) keep = true;
+            }
+            for (rmj_u32 pi = 0U; !keep && pi < total_prims; ++pi) {
+                if (prim_ids[pi].value == cid.value) keep = true;
+            }
+            if (keep) continue;
+
+            /* Refuse to drop assets still referenced by live scene entities */
+            bool in_scene = false;
+            rmj_ecs_world* ecs = rmj_runtime_ecs(ed->rt);
+            if (ed->cid_mesh != RMJ_COMP_INVALID) {
+                for (rmj_u32 ei = 0U; ei < ed->ent_count && !in_scene; ++ei) {
+                    if (!ed->entities[ei].active) continue;
+                    const rmj_editor_mesh_comp* mr =
+                        (const rmj_editor_mesh_comp*)rmj_ecs_get_const(ecs, ed->entities[ei].entity, ed->cid_mesh);
+                    if (mr && (mr->mesh_id.value == cid.value || mr->material_id.value == cid.value)) {
+                        in_scene = true;
+                    }
+                }
+            }
+            if (in_scene) continue;
+
+            rmj_asset_h ah = rmj_asset_find_by_id(ed->assets, cid);
+            if (rmj_handle_is_valid(ah.handle)) {
+                (void)rmj_asset_unload(ed->assets, ah);
+            }
+            if (ed->catalog[idx].cooked_rel_path[0]) {
+                char full[RMJ_EDITOR_PATH_CAP];
+                if (join_path(full, sizeof(full), ed->project_dir, ed->catalog[idx].cooked_rel_path)) {
+                    (void)remove(full);
+                }
+            }
+            if (ed->asset_db) (void)rmj_asset_db_remove(ed->asset_db, cid);
+            if (idx + 1U < ed->cat_count) {
+                ed->catalog[idx] = ed->catalog[ed->cat_count - 1U];
+            }
+            ed->cat_count--;
+        }
     }
 
     if (out_summary) {

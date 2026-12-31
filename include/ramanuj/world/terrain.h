@@ -118,6 +118,20 @@ RMJ_API rmj_result rmj_terrain_sector_deserialize(const rmj_allocator* alloc,
                                                   const rmj_u8* buf, rmj_usize buf_size,
                                                   rmj_terrain_sector** out_sector);
 
+/* Atomic disk persistence ("RMJH" v1, <terrain_dir>/terrain_<hex16>.rmjterrain). */
+#define RMJ_TERRAIN_PATH_CAP 512U
+RMJ_API rmj_result rmj_terrain_sector_format_path(const char* terrain_dir, rmj_sector_id id,
+                                                  char* out_path, rmj_usize out_cap);
+RMJ_API rmj_result rmj_terrain_sector_save_file(const rmj_terrain_sector* sector, const char* path);
+RMJ_API rmj_result rmj_terrain_sector_load_file(const rmj_allocator* alloc, const char* path,
+                                                rmj_terrain_sector** out_sector);
+RMJ_API rmj_result rmj_terrain_sector_save_dir(const rmj_terrain_sector* sector, const char* terrain_dir);
+RMJ_API rmj_result rmj_terrain_sector_load_dir(const rmj_allocator* alloc, const char* terrain_dir,
+                                               rmj_sector_coord coord, rmj_terrain_sector** out_sector);
+
+/* Verify wp->cell_size matches terrain X/Z world span within relative tolerance. */
+RMJ_API bool rmj_terrain_matches_cell_size(const rmj_terrain_sector* sector, rmj_f64 cell_size);
+
 #ifdef __cplusplus
 }
 #endif

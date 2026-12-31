@@ -45,6 +45,7 @@ struct rmj_ddc {
     rmj_mutex            lock;
     char                 cache_dir[RMJ_DDC_PATH_CAP];
     rmj_u64              max_bytes;
+    rmj_u64              clock_seq;
     rmj_ddc_stats        stats;
     ddc_entry            entries[RMJ_DDC_MAX_INDEX];
 };
@@ -134,6 +135,50 @@ static void ddc_evict_locked(rmj_ddc* ddc, rmj_u64 incoming_size) {
     }
 }
 
+typedef struct ddc_scan_ctx {
+    rmj_ddc* ddc;
+    char     bucket_dir[RMJ_DDC_PATH_CAP];
+} ddc_scan_ctx;
+
+static bool parse_hex16_filename(const char* name, rmj_u64* out_key) {
+    if (!name || strlen(name) != 23U) return false; /* 16 hex + ".rmjddc" (7) */
+    if (strcmp(name + 16U, ".rmjddc") != 0) return false;
+    rmj_u64 v = 0ULL;
+    for (int i = 0; i < 16; ++i) {
+        char c = name[i];
+        rmj_u64 d = 0ULL;
+        if (c >= '0' && c <= '9') d = (rmj_u64)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (rmj_u64)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (rmj_u64)(c - 'A' + 10);
+        else return false;
+        v = (v << 4U) | d;
+    }
+    if (v == 0ULL) return false;
+    *out_key = v;
+    return true;
+}
+
+static bool ddc_scan_file_cb(const rmj_dir_entry* entry, void* ud) {
+    ddc_scan_ctx* ctx = (ddc_scan_ctx*)ud;
+    if (!entry || entry->is_dir) return true;
+    rmj_u64 key = 0ULL;
+    if (!parse_hex16_filename(entry->name, &key)) return true;
+    /* Keep index bounded; skip only if already tracked */
+    ddc_track_locked(ctx->ddc, key, entry->size_bytes, entry->mtime_ns);
+    return true;
+}
+
+static bool ddc_scan_bucket_cb(const rmj_dir_entry* entry, void* ud) {
+    rmj_ddc* ddc = (rmj_ddc*)ud;
+    if (!entry || !entry->is_dir || strlen(entry->name) != 2U) return true;
+    ddc_scan_ctx ctx;
+    ctx.ddc = ddc;
+    int n = snprintf(ctx.bucket_dir, sizeof(ctx.bucket_dir), "%s/%s", ddc->cache_dir, entry->name);
+    if (n <= 0 || (rmj_usize)n >= sizeof(ctx.bucket_dir)) return true;
+    (void)rmj_platform_list_dir(ctx.bucket_dir, ddc_scan_file_cb, &ctx);
+    return true;
+}
+
 rmj_result rmj_ddc_create(const rmj_ddc_desc* desc, rmj_ddc** out_ddc) {
     if (!desc || !out_ddc || desc->struct_size < sizeof(rmj_ddc_desc) ||
         !desc->cache_dir || !desc->cache_dir[0] ||
@@ -156,6 +201,32 @@ rmj_result rmj_ddc_create(const rmj_ddc_desc* desc, rmj_ddc** out_ddc) {
     if (!rmj_result_is_ok(lr)) {
         rmj_free_aligned(a, ddc, sizeof(*ddc), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ASSETS);
         return lr;
+    }
+    /* Cross-session LRU indexing of existing .rmjddc entries */
+    (void)rmj_platform_list_dir(ddc->cache_dir, ddc_scan_bucket_cb, ddc);
+    /* Normalize wall-clock mtime_ns into monotonic ranks [1..count] so live ops always sort newer */
+    rmj_u32 active_n = 0U;
+    rmj_u32 ranked[RMJ_DDC_MAX_INDEX];
+    for (rmj_u32 i = 0U; i < RMJ_DDC_MAX_INDEX; ++i) {
+        if (ddc->entries[i].active) ranked[active_n++] = i;
+    }
+    /* Simple selection/insertion sort by (mtime_ns, key) — RMJ_DDC_MAX_INDEX <= 2048, runs once on open */
+    for (rmj_u32 i = 1U; i < active_n; ++i) {
+        rmj_u32 cur = ranked[i];
+        rmj_u64 mt = ddc->entries[cur].last_used_ns;
+        rmj_u32 j = i;
+        while (j > 0U && ddc->entries[ranked[j - 1U]].last_used_ns > mt) {
+            ranked[j] = ranked[j - 1U];
+            j--;
+        }
+        ranked[j] = cur;
+    }
+    for (rmj_u32 i = 0U; i < active_n; ++i) {
+        ddc->entries[ranked[i]].last_used_ns = (rmj_u64)(i + 1U);
+    }
+    ddc->clock_seq = (rmj_u64)active_n;
+    if (ddc->max_bytes > 0ULL && ddc->stats.total_bytes_stored > ddc->max_bytes) {
+        ddc_evict_locked(ddc, 0ULL);
     }
     *out_ddc = ddc;
     return RMJ_OK;
@@ -201,7 +272,7 @@ rmj_result rmj_ddc_put(rmj_ddc* ddc, rmj_ddc_key key, const void* data, rmj_usiz
         r = rmj_platform_write_file_atomic(file, packed, packed_sz);
     }
     if (rmj_result_is_ok(r)) {
-        ddc_track_locked(ddc, key.hash, (rmj_u64)packed_sz, rmj_platform_time_ns());
+        ddc_track_locked(ddc, key.hash, (rmj_u64)packed_sz, ++ddc->clock_seq);
         ddc->stats.puts++;
     }
     rmj_mutex_unlock(&ddc->lock);
@@ -256,7 +327,7 @@ rmj_result rmj_ddc_get(rmj_ddc* ddc, rmj_ddc_key key, rmj_u8** out_data, rmj_usi
         }
         memcpy(out, rd.data, rd.size);
     }
-    ddc_track_locked(ddc, key.hash, (rmj_u64)raw_sz, rmj_platform_time_ns());
+    ddc_track_locked(ddc, key.hash, (rmj_u64)raw_sz, ++ddc->clock_seq);
     ddc->stats.hits++;
     rmj_mutex_unlock(&ddc->lock);
     rmj_free_aligned(NULL, raw, raw_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);

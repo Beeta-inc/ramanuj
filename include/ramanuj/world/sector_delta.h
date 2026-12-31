@@ -131,6 +131,34 @@ RMJ_API rmj_result rmj_sector_delta_compact(rmj_sector_delta_log* log);
 RMJ_API rmj_result rmj_sector_delta_apply_to_terrain(const rmj_sector_delta_log* log,
                                                      rmj_terrain_sector* terrain);
 
+/* ---- Terrain Sculpting Brush (atomic, emits exact delta records when log != NULL) ---- */
+typedef enum rmj_terrain_brush_mode {
+    RMJ_TERRAIN_BRUSH_RAISE = 0,
+    RMJ_TERRAIN_BRUSH_LOWER,
+    RMJ_TERRAIN_BRUSH_FLATTEN,
+    RMJ_TERRAIN_BRUSH_SMOOTH,
+    RMJ_TERRAIN_BRUSH_SET_HOLE,
+    RMJ_TERRAIN_BRUSH_CLEAR_HOLE
+} rmj_terrain_brush_mode;
+
+typedef struct rmj_terrain_brush_desc {
+    rmj_terrain_brush_mode mode;
+    rmj_f32                center_x;      /* sector-local meters */
+    rmj_f32                center_z;      /* sector-local meters */
+    rmj_f32                radius;        /* > 0, sector-local meters */
+    rmj_f32                strength;      /* raise/lower delta (raw) or [0..1] blend for flatten/smooth */
+    rmj_f32                target_height; /* raw target height for FLATTEN */
+} rmj_terrain_brush_desc;
+
+/*
+ * Apply a smooth cosine-falloff sculpting brush atomically to terrain.
+ * If out_log != NULL, appends exact TERRAIN_HEIGHT / TERRAIN_HOLE delta records for
+ * every modified sample/cell so the sculpt survives unload/reload.
+ */
+RMJ_API rmj_result rmj_sector_delta_apply_brush(rmj_terrain_sector* terrain,
+                                                const rmj_terrain_brush_desc* brush,
+                                                rmj_sector_delta_log* out_log);
+
 /* ---- Serialization & Disk Persistence (caller frees *out_buf with PERSISTENT/SERIALIZATION) ---- */
 RMJ_API rmj_result rmj_sector_delta_serialize(const rmj_allocator* alloc,
                                               const rmj_sector_delta_log* log,

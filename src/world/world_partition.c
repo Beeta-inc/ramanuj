@@ -413,24 +413,30 @@ static void apply_completed_job(rmj_world_partition* wp, rmj_sector_slot* s, rmj
         if (d == RMJ_SECTOR_DOMAIN_CPU) {
             s->cpu_bytes = ctx->out_cpu_bytes;
             wp->stats.cpu_bytes_used = add_sat_u64(wp->stats.cpu_bytes_used, ctx->out_cpu_bytes);
-            if (wp->cpu_budget_bytes > 0ULL &&
-                add_sat_u64(wp->stats.cpu_bytes_used, wp->stats.cpu_bytes_reserved) > wp->cpu_budget_bytes) {
-                wp->stats.budget_overshoots++;
-                RMJ_LOGW("world", "CPU budget overshoot after load (%llu+%llu > %llu) sector (%d,%d)",
-                         (unsigned long long)wp->stats.cpu_bytes_used,
-                         (unsigned long long)wp->stats.cpu_bytes_reserved,
-                         (unsigned long long)wp->cpu_budget_bytes, s->coord.x, s->coord.z);
+            if (wp->cpu_budget_bytes > 0ULL) {
+                if (wp->stats.cpu_bytes_used > wp->cpu_budget_bytes) {
+                    wp->stats.budget_overshoots++;
+                    RMJ_LOGW("world", "CPU budget overshoot after load (%llu > %llu) sector (%d,%d)",
+                             (unsigned long long)wp->stats.cpu_bytes_used,
+                             (unsigned long long)wp->cpu_budget_bytes, s->coord.x, s->coord.z);
+                } else if (add_sat_u64(wp->stats.cpu_bytes_used, wp->stats.cpu_bytes_reserved) >
+                           wp->cpu_budget_bytes) {
+                    wp->stats.projected_overshoots++;
+                }
             }
         } else if (d == RMJ_SECTOR_DOMAIN_GPU) {
             s->gpu_bytes = ctx->out_gpu_bytes;
             wp->stats.gpu_bytes_used = add_sat_u64(wp->stats.gpu_bytes_used, ctx->out_gpu_bytes);
-            if (wp->gpu_budget_bytes > 0ULL &&
-                add_sat_u64(wp->stats.gpu_bytes_used, wp->stats.gpu_bytes_reserved) > wp->gpu_budget_bytes) {
-                wp->stats.budget_overshoots++;
-                RMJ_LOGW("world", "GPU budget overshoot after load (%llu+%llu > %llu) sector (%d,%d)",
-                         (unsigned long long)wp->stats.gpu_bytes_used,
-                         (unsigned long long)wp->stats.gpu_bytes_reserved,
-                         (unsigned long long)wp->gpu_budget_bytes, s->coord.x, s->coord.z);
+            if (wp->gpu_budget_bytes > 0ULL) {
+                if (wp->stats.gpu_bytes_used > wp->gpu_budget_bytes) {
+                    wp->stats.budget_overshoots++;
+                    RMJ_LOGW("world", "GPU budget overshoot after load (%llu > %llu) sector (%d,%d)",
+                             (unsigned long long)wp->stats.gpu_bytes_used,
+                             (unsigned long long)wp->gpu_budget_bytes, s->coord.x, s->coord.z);
+                } else if (add_sat_u64(wp->stats.gpu_bytes_used, wp->stats.gpu_bytes_reserved) >
+                           wp->gpu_budget_bytes) {
+                    wp->stats.projected_overshoots++;
+                }
             }
         }
         update_byte_peaks(wp);
