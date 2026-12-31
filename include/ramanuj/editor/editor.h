@@ -96,8 +96,19 @@ RMJ_API rmj_result rmj_editor_new_project(rmj_editor* ed, const char* project_di
 RMJ_API rmj_result rmj_editor_open_project(rmj_editor* ed, const char* project_file);
 RMJ_API rmj_result rmj_editor_save_project(rmj_editor* ed);
 RMJ_API rmj_result rmj_editor_load_scene(rmj_editor* ed, const char* scene_file);
+typedef struct rmj_editor_gltf_import_summary {
+    rmj_asset_id    primary_mesh_id;
+    rmj_u32         meshes_imported;    /* Count of cooked mesh primitives registered in catalog */
+    rmj_u32         materials_imported;
+    rmj_u32         textures_imported;
+    rmj_u32         entities_spawned;
+    rmj_entity_uuid root_entity_uuid;   /* First root node entity UUID if spawned */
+} rmj_editor_gltf_import_summary;
+
 RMJ_API rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, const char* logical_key,
                                          rmj_asset_id* out_asset_id);
+RMJ_API rmj_result rmj_editor_import_glb_scene(rmj_editor* ed, const char* glb_path, const char* logical_key,
+                                               bool spawn_entities, rmj_editor_gltf_import_summary* out_summary);
 
 /* ---- Authoring Commands (Undo/Redo-tracked; rejected while PIE is active) ---- */
 RMJ_API rmj_result rmj_editor_cmd_create_entity(rmj_editor* ed, const char* name,

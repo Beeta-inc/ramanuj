@@ -251,12 +251,132 @@ static int test_track1_exit_proof(void) {
     return 0;
 }
 
+static int test_multiprim_editor_scene_import(void) {
+    char proj_dir[256], proj_file[320], glb_file[320];
+    snprintf(proj_dir, sizeof(proj_dir), "rmj_ed_mp_%llu", (unsigned long long)rmj_platform_time_ns());
+    snprintf(proj_file, sizeof(proj_file), "%s/project.rmjproj", proj_dir);
+    snprintf(glb_file, sizeof(glb_file), "%s/assets/scene.glb", proj_dir);
+
+    rmj_editor* ed = NULL;
+    rmj_editor_desc d = RMJ_DESC_INIT(rmj_editor_desc);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_create(&d, &ed)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_new_project(ed, proj_dir, "MultiPrimProj")));
+
+    /* 2 meshes (3 primitives total), 2 materials, 3-node hierarchy (child listed before parent!) */
+    rmj_u8 bin[44];
+    memset(bin, 0, sizeof(bin));
+    const rmj_f32 pos[9] = { 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+    const rmj_u16 idx[3] = { 0U, 1U, 2U };
+    memcpy(bin, pos, sizeof(pos));
+    memcpy(bin + 36U, idx, sizeof(idx));
+    const char* json =
+        "{\"asset\":{\"version\":\"2.0\"},"
+        "\"scene\":0,\"scenes\":[{\"nodes\":[1]}],"
+        "\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},"
+        "{\"buffer\":0,\"byteOffset\":36,\"byteLength\":6}"
+        "],"
+        "\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+        "{\"bufferView\":1,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}"
+        "],"
+        "\"materials\":["
+        "{\"name\":\"MatA\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1]}},"
+        "{\"name\":\"MatB\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,1,0,1]}}"
+        "],"
+        "\"meshes\":["
+        "{\"name\":\"Body\",\"primitives\":["
+        "{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0},"
+        "{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":1}"
+        "]},"
+        "{\"name\":\"Cap\",\"primitives\":["
+        "{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":1}"
+        "]}"
+        "],"
+        "\"nodes\":["
+        "{\"name\":\"CapNode\",\"translation\":[0,2,0],\"mesh\":1},"
+        "{\"name\":\"RootNode\",\"translation\":[5,0,0],\"children\":[2]},"
+        "{\"name\":\"BodyNode\",\"translation\":[0,1,0],\"mesh\":0,\"children\":[0]}"
+        "]}";
+
+    rmj_usize jlen = strlen(json);
+    rmj_usize jpad = (jlen + 3U) & ~3U;
+    rmj_usize total = 12U + 8U + jpad + 8U + sizeof(bin);
+    rmj_u8 glb[1536];
+    ASSERT_TRUE(total <= sizeof(glb));
+    memset(glb, 0, total);
+    write_u32_le(glb + 0, 0x46546C67U);
+    write_u32_le(glb + 4, 2U);
+    write_u32_le(glb + 8, (rmj_u32)total);
+    write_u32_le(glb + 12, (rmj_u32)jpad);
+    write_u32_le(glb + 16, 0x4E4F534AU);
+    memcpy(glb + 20, json, jlen);
+    for (rmj_usize i = jlen; i < jpad; ++i) glb[20 + i] = ' ';
+    rmj_usize boff = 20U + jpad;
+    write_u32_le(glb + boff, (rmj_u32)sizeof(bin));
+    write_u32_le(glb + boff + 4, 0x004E4942U);
+    memcpy(glb + boff + 8, bin, sizeof(bin));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_write_file_atomic(glb_file, glb, total)));
+
+    rmj_editor_gltf_import_summary sum;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_import_glb_scene(ed, glb_file, "scenes/bot.rmjmesh", true, &sum)));
+    ASSERT_TRUE(sum.meshes_imported == 3U && sum.materials_imported == 2U && sum.textures_imported == 0U);
+    /* 3 nodes + 1 extra primitive child (Body_p1) = 4 entities */
+    ASSERT_TRUE(sum.entities_spawned == 4U && rmj_editor_entity_count(ed) == 4U);
+    ASSERT_TRUE(rmj_editor_asset_count(ed) == 5U); /* 2 materials + 3 mesh primitives */
+    ASSERT_TRUE(sum.primary_mesh_id.value == rmj_asset_id_from_key("scenes/bot.rmjmesh").value);
+
+    /* Verify child-before-parent wiring & accumulated world transform: Root(5,0,0) -> Body(0,1,0) -> Cap(0,2,0) */
+    rmj_entity_uuid cap_u = RMJ_ENTITY_UUID_INVALID, body_u = RMJ_ENTITY_UUID_INVALID, body_p1_u = RMJ_ENTITY_UUID_INVALID;
+    for (rmj_u32 i = 0U; i < rmj_editor_entity_count(ed); ++i) {
+        rmj_entity_uuid u = rmj_editor_entity_uuid_at(ed, i);
+        const char* nm = rmj_editor_entity_name(ed, u);
+        if (strcmp(nm, "CapNode") == 0) cap_u = u;
+        else if (strcmp(nm, "BodyNode") == 0) body_u = u;
+        else if (strcmp(nm, "BodyNode_p1") == 0) body_p1_u = u;
+    }
+    ASSERT_TRUE(cap_u != 0ULL && body_u != 0ULL && body_p1_u != 0ULL);
+    ASSERT_TRUE(rmj_editor_entity_parent(ed, body_u) == sum.root_entity_uuid);
+    ASSERT_TRUE(rmj_editor_entity_parent(ed, cap_u) == body_u);
+    ASSERT_TRUE(rmj_editor_entity_parent(ed, body_p1_u) == body_u);
+    rmj_mat4 w_cap;
+    ASSERT_TRUE(rmj_editor_entity_get_world_matrix(ed, cap_u, &w_cap));
+    ASSERT_TRUE(fabsf(w_cap.m[12] - 5.0f) < 1e-4f && fabsf(w_cap.m[13] - 3.0f) < 1e-4f);
+
+    /* Verify distinct material assignments survived into cooked meshes and entities */
+    rmj_asset_id m0_id = rmj_asset_id_from_key("scenes/bot.rmjmesh#mat0");
+    rmj_asset_id m1_id = rmj_asset_id_from_key("scenes/bot.rmjmesh#mat1");
+    rmj_variant vb = { 0 }, vp1 = { 0 };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_entity_get_property(ed, body_u, RMJ_EDITOR_COMP_MESH, "material_id", &vb)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_entity_get_property(ed, body_p1_u, RMJ_EDITOR_COMP_MESH, "material_id", &vp1)));
+    ASSERT_TRUE(vb.val.u64 == m0_id.value && vp1.val.u64 == m1_id.value);
+
+    /* Save & reload preserves all 5 catalog assets and 4 scene entities */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_save_project(ed)));
+    rmj_u64 h_mp = rmj_editor_world_hash(ed);
+    rmj_editor_destroy(ed);
+
+    rmj_editor* ed2 = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_create(&d, &ed2)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_open_project(ed2, proj_file)));
+    ASSERT_TRUE(rmj_editor_asset_count(ed2) == 5U && rmj_editor_entity_count(ed2) == 4U);
+    ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_mp);
+    rmj_editor_destroy(ed2);
+
+    char cmd[384];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", proj_dir);
+    ASSERT_TRUE(system(cmd) == 0);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
 
     ASSERT_TRUE(test_track1_exit_proof() == 0);
     printf("[PASS] Track 1 Exit Proof + deep-scan regressions: .rmjproj -> .glb -> Undo/Redo -> Save/Reload -> PIE rollback -> deterministic replay -> slot reuse -> EOF/corrupt guards\n");
+    ASSERT_TRUE(test_multiprim_editor_scene_import() == 0);
+    printf("[PASS] ENG-010 editor multi-primitive glTF scene cook -> hierarchy spawn -> save/reload\n");
 
     rmj_u64 val_errs = rmj_memory_validation_errors();
     rmj_u64 leaks = rmj_memory_check_leaks(true);

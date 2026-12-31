@@ -905,6 +905,18 @@ bool rmj_reflect_module_has_dependents(const rmj_reflect_registry* reg, rmj_modu
     return false;
 }
 
+rmj_u32 rmj_reflect_module_entry_count(const rmj_reflect_registry* reg, rmj_module_id module_id) {
+    if (!reg || module_id == 0ULL) return 0U;
+    rmj_u32 count = 0U;
+    for (rmj_u32 i = 0U; i < reg->type_count; ++i) {
+        if (reg->types[i].alive && reg->types[i].module_id == module_id) count++;
+    }
+    for (rmj_u32 i = 0U; i < reg->enum_count; ++i) {
+        if (reg->enums[i].alive && reg->enums[i].module_id == module_id) count++;
+    }
+    return count;
+}
+
 rmj_u32 rmj_reflect_unregister_module(rmj_reflect_registry* reg, rmj_module_id module_id) {
     if (!reg || module_id == 0ULL) return 0U;
 

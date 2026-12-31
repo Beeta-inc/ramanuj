@@ -260,11 +260,18 @@ static rmj_result cleanup_slot_registrations(rmj_module_registry* reg, mod_slot*
     }
     slot->tracked_sys_count = kept_sys;
     if (reg->reflect && slot->host.module_id > RMJ_MODULE_ENGINE) {
+        rmj_u32 expected = rmj_reflect_module_entry_count(reg->reflect, slot->host.module_id);
         if (rmj_reflect_module_has_dependents(reg->reflect, slot->host.module_id)) {
             RMJ_LOGE("module", "reflect_unregister_module blocked by live dependents for '%s'", slot->name);
             if (rmj_result_is_ok(first_err)) first_err = RMJ_ERR_INVALID_STATE;
         } else {
-            (void)rmj_reflect_unregister_module(reg->reflect, slot->host.module_id);
+            rmj_u32 removed = rmj_reflect_unregister_module(reg->reflect, slot->host.module_id);
+            rmj_u32 remaining = rmj_reflect_module_entry_count(reg->reflect, slot->host.module_id);
+            if (removed != expected || remaining != 0U) {
+                RMJ_LOGE("module", "reflect_unregister_module incomplete for '%s' (expected=%u removed=%u remaining=%u)",
+                         slot->name, expected, removed, remaining);
+                if (rmj_result_is_ok(first_err)) first_err = RMJ_ERR_INVALID_STATE;
+            }
         }
     }
     if (rmj_result_is_ok(first_err)) {
@@ -513,45 +520,50 @@ rmj_result rmj_module_registry_create(const rmj_module_registry_desc* desc,
     return RMJ_OK;
 }
 
-static rmj_result unload_slot_internal(rmj_module_registry* reg, mod_slot* slot, bool force_destroy) {
+static rmj_result unload_slot_internal(rmj_module_registry* reg, mod_slot* slot) {
     if (!slot->active) return RMJ_OK;
     drain_slot_jobs(reg, slot);
     rmj_result cr = cleanup_slot_registrations(reg, slot);
-    if (!rmj_result_is_ok(cr) && !force_destroy) {
+    if (!rmj_result_is_ok(cr)) {
         slot->last_error = cr;
+        RMJ_LOGE("module", "Aborting unload for '%s' because cleanup failed (%d); keeping slot active & mapped",
+                 slot->name, (int)cr);
         return cr;
     }
     drain_slot_jobs(reg, slot);
     if (slot->api && slot->api->on_unload) slot->api->on_unload(&slot->host, slot->state);
     slot->state = NULL;
-    if (rmj_result_is_ok(cr)) {
-        rmj_dynlib_close(&slot->lib);
-        if (slot->shadow_path[0]) { (void)remove(slot->shadow_path); slot->shadow_path[0] = '\0'; }
-    } else {
-        RMJ_LOGE("module", "Leaving '%s' mapped during destroy because cleanup failed (%d)",
-                 slot->name, (int)cr);
-    }
+    rmj_dynlib_close(&slot->lib);
+    if (slot->shadow_path[0]) { (void)remove(slot->shadow_path); slot->shadow_path[0] = '\0'; }
     slot->api = NULL;
     slot->active = false;
-    return cr;
+    return RMJ_OK;
 }
 
 void rmj_module_registry_destroy(rmj_module_registry* reg) {
     if (!reg) return;
+    bool any_stuck = false;
     if (reg->slots) {
         /* Unload dependents before dependencies (multi-pass reverse tear-down) */
         for (rmj_u32 pass = 0U; pass < reg->max_modules; ++pass) {
             bool any = false;
             for (rmj_u32 i = 0U; i < reg->max_modules; ++i) {
                 if (reg->slots[i].active && !has_dependents(reg, reg->slots[i].host.module_id)) {
-                    (void)unload_slot_internal(reg, &reg->slots[i], true);
-                    any = true;
+                    if (rmj_result_is_ok(unload_slot_internal(reg, &reg->slots[i]))) {
+                        any = true;
+                    }
                 }
             }
             if (!any) break;
         }
         for (rmj_u32 i = 0U; i < reg->max_modules; ++i) {
-            if (reg->slots[i].active) (void)unload_slot_internal(reg, &reg->slots[i], true);
+            if (reg->slots[i].active && !rmj_result_is_ok(unload_slot_internal(reg, &reg->slots[i]))) {
+                any_stuck = true;
+            }
+        }
+        if (any_stuck) {
+            RMJ_LOGE("module", "Retaining module registry memory because one or more modules failed cleanup");
+            return;
         }
         rmj_free_aligned(reg->alloc, reg->slots, sizeof(mod_slot) * (rmj_usize)reg->max_modules,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_SCRIPT);
@@ -623,6 +635,7 @@ rmj_result rmj_module_load(rmj_module_registry* reg, const char* so_path, rmj_mo
         } else {
             RMJ_LOGE("module", "on_load failed (%d) and cleanup failed (%d) for '%s'; keeping module mapped",
                      (int)r, (int)cr, slot->name);
+            slot->state = mod_state;
             slot->last_error = cr;
         }
         return r;
@@ -755,18 +768,19 @@ rmj_result rmj_module_reload(rmj_module_registry* reg, rmj_module_h handle, cons
             RMJ_LOGE("module", "Rollback on_load failed (%d) for '%s'; unloading slot", (int)rr, slot->name);
             rmj_result rcr_cl = cleanup_slot_registrations(reg, slot);
             drain_slot_jobs(reg, slot);
-            if (restored_old) old_api->on_unload(&slot->host, restored_old);
-            slot->state = NULL;
-            slot->tracked_comp_count = 0U;
             if (rmj_result_is_ok(rcr_cl)) {
+                if (restored_old) old_api->on_unload(&slot->host, restored_old);
+                slot->state = NULL;
+                slot->tracked_comp_count = 0U;
                 rmj_dynlib_close(&slot->lib);
                 if (slot->shadow_path[0]) { (void)remove(slot->shadow_path); slot->shadow_path[0] = '\0'; }
                 slot->api = NULL;
                 slot->active = false;
                 (void)rmj_handle_pool_free(&reg->handles, slot->handle);
             } else {
-                RMJ_LOGE("module", "Rollback cleanup failed (%d) for '%s'; keeping module mapped",
+                RMJ_LOGE("module", "Rollback cleanup failed (%d) for '%s'; keeping module active & mapped",
                          (int)rcr_cl, slot->name);
+                slot->state = restored_old;
             }
             slot->failed_reload_count++;
             slot->last_error = r;
@@ -847,7 +861,7 @@ rmj_result rmj_module_unload(rmj_module_registry* reg, rmj_module_h handle) {
         (reg->reflect && rmj_reflect_module_has_dependents(reg->reflect, slot->host.module_id))) {
         return RMJ_ERR_INVALID_STATE;
     }
-    rmj_result ur = unload_slot_internal(reg, slot, false);
+    rmj_result ur = unload_slot_internal(reg, slot);
     if (!rmj_result_is_ok(ur)) return ur;
     return rmj_handle_pool_free(&reg->handles, handle.handle);
 }

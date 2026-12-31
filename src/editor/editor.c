@@ -1581,13 +1581,13 @@ static rmj_result register_or_replace_tex(rmj_editor* ed, const char* base_key, 
     return RMJ_OK;
 }
 
-static rmj_result register_or_replace_mat(rmj_editor* ed, const char* base_key,
+static rmj_result register_or_replace_mat(rmj_editor* ed, const char* base_key, const char* suffix,
                                           const rmj_material_payload* src, rmj_asset_id* out_id,
                                           imp_rollback_rec* out_rb) {
     *out_id = RMJ_ASSET_ID_INVALID;
     if (out_rb) memset(out_rb, 0, sizeof(*out_rb));
     char key[RMJ_ASSET_NAME_CAP];
-    int kn = snprintf(key, sizeof(key), "%s#mat", base_key);
+    int kn = snprintf(key, sizeof(key), "%s%s", base_key, suffix);
     if (kn < 0 || (rmj_usize)kn >= sizeof(key)) return RMJ_ERR_CAPACITY;
     rmj_asset_id mid = rmj_asset_id_from_key(key);
     if (mid.value == 0ULL) return RMJ_ERR_INVALID_ARG;
@@ -1666,22 +1666,168 @@ static rmj_result register_or_replace_mat(rmj_editor* ed, const char* base_key,
     return RMJ_OK;
 }
 
-rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, const char* logical_key,
-                                 rmj_asset_id* out_asset_id) {
+static rmj_result register_or_replace_mesh(rmj_editor* ed, const char* base_key, const char* suffix,
+                                           const rmj_mesh_payload* src, rmj_asset_id* out_id,
+                                           rmj_aabb* out_bounds, imp_rollback_rec* out_rb) {
+    *out_id = RMJ_ASSET_ID_INVALID;
+    if (out_rb) memset(out_rb, 0, sizeof(*out_rb));
+    char key[RMJ_ASSET_NAME_CAP];
+    int kn = snprintf(key, sizeof(key), "%s%s", base_key, suffix);
+    if (kn < 0 || (rmj_usize)kn >= sizeof(key)) return RMJ_ERR_CAPACITY;
+    rmj_asset_id id = rmj_asset_id_from_key(key);
+    if (id.value == 0ULL) return RMJ_ERR_INVALID_ARG;
+
+    rmj_asset_h existing = rmj_asset_find_by_id(ed->assets, id);
+    if (rmj_handle_is_valid(existing.handle)) {
+        if (rmj_asset_get_type(ed->assets, existing) != RMJ_ASSET_MESH ||
+            rmj_asset_get_ref_count(ed->assets, existing) > 0U) {
+            return RMJ_ERR_INVALID_STATE;
+        }
+    } else if (ed->cat_count >= ed->cat_cap) {
+        return RMJ_ERR_CAPACITY;
+    }
+
+    rmj_u8* cooked = NULL;
+    rmj_usize cooked_sz = 0U;
+    rmj_result r = rmj_mesh_cook_binary(src, ed->alloc, &cooked, &cooked_sz);
+    if (!rmj_result_is_ok(r)) return r;
+
+    const char* cdir = (ed->proj.cooked_dir[0] && is_safe_rel_path(ed->proj.cooked_dir))
+        ? ed->proj.cooked_dir : "cooked";
+    char cooked_name[64];
+    int rn = snprintf(cooked_name, sizeof(cooked_name), "%016llx.rmjmesh", (unsigned long long)id.value);
+    char rel_cooked[RMJ_EDITOR_PATH_CAP];
+    char full_cooked[RMJ_EDITOR_PATH_CAP];
+    if (rn < 0 || (rmj_usize)rn >= sizeof(cooked_name) ||
+        !join_path(rel_cooked, sizeof(rel_cooked), cdir, cooked_name) ||
+        !join_path(full_cooked, sizeof(full_cooked), ed->project_dir, rel_cooked)) {
+        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        return RMJ_ERR_CAPACITY;
+    }
+
+    /* Validate cooked payload round-trip in RAM before overwriting disk */
+    rmj_mesh_payload* mesh = (rmj_mesh_payload*)rmj_alloc_aligned(
+        ed->alloc, sizeof(rmj_mesh_payload), _Alignof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+    if (!mesh) {
+        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+    r = rmj_mesh_load_cooked_binary(cooked, cooked_sz, ed->alloc, mesh);
+    if (!rmj_result_is_ok(r)) {
+        rmj_free_aligned(ed->alloc, mesh, sizeof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
+        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        return r;
+    }
+
+    r = rmj_platform_write_file_atomic(full_cooked, cooked, cooked_sz);
+    rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    if (!rmj_result_is_ok(r)) {
+        free_mesh_cb(mesh, ed->alloc);
+        return r;
+    }
+
+    if (out_bounds) *out_bounds = mesh->bounds;
+    if (rmj_handle_is_valid(existing.handle)) {
+        r = rmj_asset_set_payload(ed->assets, existing, mesh, free_mesh_cb);
+        if (!rmj_result_is_ok(r)) {
+            free_mesh_cb(mesh, ed->alloc);
+            return r;
+        }
+    } else {
+        rmj_asset_h ah;
+        r = rmj_asset_register(ed->assets, id, RMJ_ASSET_MESH, key, &ah);
+        if (!rmj_result_is_ok(r)) {
+            (void)remove(full_cooked);
+            free_mesh_cb(mesh, ed->alloc);
+            return r;
+        }
+        r = rmj_asset_set_payload(ed->assets, ah, mesh, free_mesh_cb);
+        if (!rmj_result_is_ok(r)) {
+            (void)rmj_asset_unload(ed->assets, ah);
+            (void)remove(full_cooked);
+            free_mesh_cb(mesh, ed->alloc);
+            return r;
+        }
+        rmj_editor_asset_info* ci = &ed->catalog[ed->cat_count++];
+        memset(ci, 0, sizeof(*ci));
+        ci->id = id;
+        ci->type = RMJ_ASSET_MESH;
+        copy_str(ci->logical_key, sizeof(ci->logical_key), key);
+        copy_str(ci->cooked_rel_path, sizeof(ci->cooked_rel_path), rel_cooked);
+        if (out_rb) {
+            out_rb->id = id;
+            copy_str(out_rb->path, sizeof(out_rb->path), full_cooked);
+            out_rb->added_entry = true;
+        }
+    }
+    *out_id = id;
+    return RMJ_OK;
+}
+
+static rmj_ed_ent_rec* alloc_ent_slot(rmj_editor* ed);
+
+static rmj_u32 count_free_ent_slots(const rmj_editor* ed) {
+    rmj_u32 free_n = 0U;
+    for (rmj_u32 i = 0U; i < ed->ent_count; ++i) {
+        if (!ed->entities[i].active) free_n++;
+    }
+    if (ed->ent_cap > ed->ent_count) free_n += (ed->ent_cap - ed->ent_count);
+    return free_n;
+}
+
+static rmj_result spawn_imported_mesh_entity(rmj_editor* ed, const char* name,
+                                             rmj_entity_uuid parent_uuid, rmj_transform local_trs,
+                                             rmj_asset_id mesh_id, rmj_asset_id mat_id,
+                                             rmj_aabb bounds, bool attach_mesh,
+                                             rmj_entity_uuid* out_uuid) {
+    if (ed->next_uuid == 0ULL || ed->next_uuid == UINT64_MAX) return RMJ_ERR_CAPACITY;
+    rmj_ed_ent_rec* slot = alloc_ent_slot(ed);
+    if (!slot) return RMJ_ERR_CAPACITY;
+    rmj_ecs_world* ecs = rmj_runtime_ecs(ed->rt);
+    rmj_entity e;
+    rmj_result r = rmj_ecs_entity_create(ecs, &e);
+    if (rmj_result_is_ok(r)) r = rmj_ecs_set_local_transform(ecs, e, local_trs);
+    if (rmj_result_is_ok(r) && parent_uuid != RMJ_ENTITY_UUID_INVALID) {
+        rmj_ed_ent_rec* pr = find_ent_rec(ed, parent_uuid);
+        if (!pr) r = RMJ_ERR_NOT_FOUND;
+        else r = rmj_ecs_set_parent(ecs, e, pr->entity);
+    }
+    if (rmj_result_is_ok(r) && attach_mesh) {
+        rmj_editor_mesh_comp mc;
+        r = rmj_reflect_construct_default(ed->reflect, ed->tid_mesh, &mc);
+        if (rmj_result_is_ok(r)) {
+            mc.mesh_id = mesh_id;
+            mc.material_id = mat_id;
+            mc.local_bounds = bounds;
+            r = rmj_ecs_add(ecs, e, ed->cid_mesh, &mc);
+        }
+    }
+    if (!rmj_result_is_ok(r)) {
+        if (rmj_ecs_entity_is_alive(ecs, e)) (void)rmj_ecs_entity_destroy(ecs, e);
+        return r;
+    }
+    rmj_entity_uuid uuid = ed->next_uuid++;
+    memset(slot, 0, sizeof(*slot));
+    slot->uuid = uuid;
+    slot->entity = e;
+    slot->parent_uuid = parent_uuid;
+    copy_str(slot->name, sizeof(slot->name), (name && name[0]) ? name : "Node");
+    slot->active = true;
+    if (out_uuid) *out_uuid = uuid;
+    return RMJ_OK;
+}
+
+rmj_result rmj_editor_import_glb_scene(rmj_editor* ed, const char* glb_path, const char* logical_key,
+                                       bool spawn_entities, rmj_editor_gltf_import_summary* out_summary) {
+    if (out_summary) memset(out_summary, 0, sizeof(*out_summary));
     if (!ed || !glb_path || !glb_path[0] || !logical_key || !logical_key[0]) {
         return RMJ_ERR_INVALID_ARG;
     }
     if (!ed->has_project || ed->pie_active) return RMJ_ERR_INVALID_STATE;
     if (strlen(logical_key) >= RMJ_ASSET_NAME_CAP) return RMJ_ERR_INVALID_ARG;
 
-    rmj_asset_id id = rmj_asset_id_from_key(logical_key);
-    if (id.value == 0ULL) return RMJ_ERR_INVALID_ARG;
-
-    rmj_asset_h existing = rmj_asset_find_by_id(ed->assets, id);
-    if (rmj_handle_is_valid(existing.handle)) {
-        if (rmj_asset_get_type(ed->assets, existing) != RMJ_ASSET_MESH) return RMJ_ERR_INVALID_STATE;
-        if (rmj_asset_get_ref_count(ed->assets, existing) > 0U) return RMJ_ERR_INVALID_STATE;
-    }
+    rmj_asset_id primary_check_id = rmj_asset_id_from_key(logical_key);
+    if (primary_check_id.value == 0ULL) return RMJ_ERR_INVALID_ARG;
 
     const char* cdir = (ed->proj.cooked_dir[0] && is_safe_rel_path(ed->proj.cooked_dir))
         ? ed->proj.cooked_dir : "cooked";
@@ -1696,137 +1842,293 @@ rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, const cha
     rmj_result r = rmj_gltf_import_glb_file(glb_path, ed->alloc, &imp);
     if (!rmj_result_is_ok(r)) return r;
 
-    /* Upfront capacity & key/type/refcount validation for mesh + optional material + 4 textures */
+    rmj_u32 total_prims = 0U;
+    rmj_u32 decoded_tex_count = 0U;
+    for (rmj_u32 mi = 0U; mi < imp.mesh_count; ++mi) {
+        total_prims += imp.meshes[mi].primitive_count;
+    }
+    for (rmj_u32 ti = 0U; ti < imp.texture_count; ++ti) {
+        if (imp.textures[ti].decoded) decoded_tex_count++;
+    }
+    if (total_prims == 0U) {
+        rmj_gltf_import_result_destroy(&imp, ed->alloc);
+        return RMJ_ERR_INVALID_ARG;
+    }
+
+    /* Upfront capacity & key/type/refcount validation across EVERY texture, material & primitive */
     rmj_u32 new_slots = 0U;
-    r = check_asset_slot(ed, logical_key, "", RMJ_ASSET_MESH, &new_slots);
-    if (rmj_result_is_ok(r) && imp.has_material) {
-        if (imp.has_albedo_tex) r = check_asset_slot(ed, logical_key, "#albedo", RMJ_ASSET_TEXTURE, &new_slots);
-        if (rmj_result_is_ok(r) && imp.has_normal_tex) r = check_asset_slot(ed, logical_key, "#normal", RMJ_ASSET_TEXTURE, &new_slots);
-        if (rmj_result_is_ok(r) && imp.has_mr_tex) r = check_asset_slot(ed, logical_key, "#mr", RMJ_ASSET_TEXTURE, &new_slots);
-        if (rmj_result_is_ok(r) && imp.has_emissive_tex) r = check_asset_slot(ed, logical_key, "#emissive", RMJ_ASSET_TEXTURE, &new_slots);
-        if (rmj_result_is_ok(r)) r = check_asset_slot(ed, logical_key, "#mat", RMJ_ASSET_MATERIAL, &new_slots);
+    char sfx[48];
+    for (rmj_u32 ti = 0U; rmj_result_is_ok(r) && ti < imp.texture_count; ++ti) {
+        if (!imp.textures[ti].decoded) continue;
+        snprintf(sfx, sizeof(sfx), "#tex%u", ti);
+        r = check_asset_slot(ed, logical_key, sfx, RMJ_ASSET_TEXTURE, &new_slots);
+    }
+    for (rmj_u32 mi = 0U; rmj_result_is_ok(r) && mi < imp.material_count; ++mi) {
+        if (imp.material_count == 1U) copy_str(sfx, sizeof(sfx), "#mat");
+        else snprintf(sfx, sizeof(sfx), "#mat%u", mi);
+        r = check_asset_slot(ed, logical_key, sfx, RMJ_ASSET_MATERIAL, &new_slots);
+    }
+    for (rmj_u32 mi = 0U; rmj_result_is_ok(r) && mi < imp.mesh_count; ++mi) {
+        for (rmj_u32 pi = 0U; rmj_result_is_ok(r) && pi < imp.meshes[mi].primitive_count; ++pi) {
+            if (mi == 0U && pi == 0U) sfx[0] = '\0';
+            else snprintf(sfx, sizeof(sfx), "#m%u_p%u", mi, pi);
+            r = check_asset_slot(ed, logical_key, sfx, RMJ_ASSET_MESH, &new_slots);
+        }
     }
     if (rmj_result_is_ok(r) && (ed->cat_count + new_slots > ed->cat_cap)) {
         r = RMJ_ERR_CAPACITY;
     }
+
+    rmj_u32 ents_needed = 0U;
+    if (rmj_result_is_ok(r) && spawn_entities) {
+        if (imp.node_count > 0U) {
+            ents_needed = imp.node_count;
+            for (rmj_u32 ni = 0U; ni < imp.node_count; ++ni) {
+                rmj_i32 mi = imp.nodes[ni].mesh_index;
+                if (mi >= 0 && (rmj_u32)mi < imp.mesh_count && imp.meshes[mi].primitive_count > 1U) {
+                    ents_needed += (imp.meshes[mi].primitive_count - 1U);
+                }
+            }
+        } else {
+            ents_needed = total_prims;
+        }
+        if (ents_needed > count_free_ent_slots(ed)) r = RMJ_ERR_CAPACITY;
+    }
     if (!rmj_result_is_ok(r)) {
         rmj_gltf_import_result_destroy(&imp, ed->alloc);
         return r;
     }
 
-    imp_rollback_rec rbs[6];
+    rmj_u32 max_rbs = decoded_tex_count + imp.material_count + total_prims;
+    imp_rollback_rec* rbs = (imp_rollback_rec*)rmj_alloc_aligned(
+        ed->alloc, sizeof(imp_rollback_rec) * (rmj_usize)max_rbs,
+        _Alignof(imp_rollback_rec), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    rmj_asset_id* tex_ids = (imp.texture_count > 0U)
+        ? (rmj_asset_id*)rmj_alloc_aligned(ed->alloc, sizeof(rmj_asset_id) * (rmj_usize)imp.texture_count,
+                                           _Alignof(rmj_asset_id), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR)
+        : NULL;
+    rmj_asset_id* mat_ids = (imp.material_count > 0U)
+        ? (rmj_asset_id*)rmj_alloc_aligned(ed->alloc, sizeof(rmj_asset_id) * (rmj_usize)imp.material_count,
+                                           _Alignof(rmj_asset_id), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR)
+        : NULL;
+    rmj_u32* mesh_prim_base = (rmj_u32*)rmj_alloc_aligned(
+        ed->alloc, sizeof(rmj_u32) * (rmj_usize)imp.mesh_count,
+        _Alignof(rmj_u32), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    rmj_asset_id* prim_ids = (rmj_asset_id*)rmj_alloc_aligned(
+        ed->alloc, sizeof(rmj_asset_id) * (rmj_usize)total_prims,
+        _Alignof(rmj_asset_id), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    rmj_asset_id* prim_mat_ids = (rmj_asset_id*)rmj_alloc_aligned(
+        ed->alloc, sizeof(rmj_asset_id) * (rmj_usize)total_prims,
+        _Alignof(rmj_asset_id), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    rmj_aabb* prim_bounds = (rmj_aabb*)rmj_alloc_aligned(
+        ed->alloc, sizeof(rmj_aabb) * (rmj_usize)total_prims,
+        _Alignof(rmj_aabb), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    if (!rbs || (imp.texture_count > 0U && !tex_ids) || (imp.material_count > 0U && !mat_ids) ||
+        !mesh_prim_base || !prim_ids || !prim_mat_ids || !prim_bounds) {
+        r = RMJ_ERR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+
     rmj_u32 rb_count = 0U;
+    rmj_u32 tex_cooked = 0U, mat_cooked = 0U, mesh_cooked = 0U;
+    for (rmj_u32 ti = 0U; ti < imp.texture_count; ++ti) tex_ids[ti] = RMJ_ASSET_ID_INVALID;
+    for (rmj_u32 mi = 0U; mi < imp.material_count; ++mi) mat_ids[mi] = RMJ_ASSET_ID_INVALID;
 
-    imp.mesh.material_id = RMJ_ASSET_ID_INVALID;
-    if (imp.has_material) {
-        rmj_material_payload mat = imp.material;
-        rmj_asset_id tid = RMJ_ASSET_ID_INVALID;
-        if (rmj_result_is_ok(r) && imp.has_albedo_tex) {
-            r = register_or_replace_tex(ed, logical_key, "#albedo", &imp.albedo_tex, &tid, &rbs[rb_count]);
-            if (rmj_result_is_ok(r)) { mat.albedo_tex = tid; if (rbs[rb_count].added_entry) rb_count++; }
-        }
-        if (rmj_result_is_ok(r) && imp.has_normal_tex) {
-            r = register_or_replace_tex(ed, logical_key, "#normal", &imp.normal_tex, &tid, &rbs[rb_count]);
-            if (rmj_result_is_ok(r)) { mat.normal_tex = tid; if (rbs[rb_count].added_entry) rb_count++; }
-        }
-        if (rmj_result_is_ok(r) && imp.has_mr_tex) {
-            r = register_or_replace_tex(ed, logical_key, "#mr", &imp.mr_tex, &tid, &rbs[rb_count]);
-            if (rmj_result_is_ok(r)) { mat.mr_tex = tid; if (rbs[rb_count].added_entry) rb_count++; }
-        }
-        if (rmj_result_is_ok(r) && imp.has_emissive_tex) {
-            r = register_or_replace_tex(ed, logical_key, "#emissive", &imp.emissive_tex, &tid, &rbs[rb_count]);
-            if (rmj_result_is_ok(r)) { mat.emissive_tex = tid; if (rbs[rb_count].added_entry) rb_count++; }
-        }
+    /* 1) Cook every unique decoded texture once */
+    for (rmj_u32 ti = 0U; rmj_result_is_ok(r) && ti < imp.texture_count; ++ti) {
+        if (!imp.textures[ti].decoded) continue;
+        snprintf(sfx, sizeof(sfx), "#tex%u", ti);
+        r = register_or_replace_tex(ed, logical_key, sfx, &imp.textures[ti].texture,
+                                    &tex_ids[ti], &rbs[rb_count]);
         if (rmj_result_is_ok(r)) {
-            rmj_asset_id mid = RMJ_ASSET_ID_INVALID;
-            r = register_or_replace_mat(ed, logical_key, &mat, &mid, &rbs[rb_count]);
-            if (rmj_result_is_ok(r)) { imp.mesh.material_id = mid; if (rbs[rb_count].added_entry) rb_count++; }
+            tex_cooked++;
+            if (rbs[rb_count].added_entry) rb_count++;
         }
     }
-    if (!rmj_result_is_ok(r)) {
-        rollback_import(ed, rbs, rb_count);
-        rmj_gltf_import_result_destroy(&imp, ed->alloc);
-        return r;
+
+    /* 2) Cook every material pointing to its deduplicated texture IDs */
+    for (rmj_u32 mi = 0U; rmj_result_is_ok(r) && mi < imp.material_count; ++mi) {
+        const rmj_gltf_material_payload* sm = &imp.materials[mi];
+        rmj_material_payload mat = sm->material;
+        mat.albedo_tex = (sm->albedo_tex_index >= 0 && (rmj_u32)sm->albedo_tex_index < imp.texture_count)
+            ? tex_ids[sm->albedo_tex_index] : RMJ_ASSET_ID_INVALID;
+        mat.normal_tex = (sm->normal_tex_index >= 0 && (rmj_u32)sm->normal_tex_index < imp.texture_count)
+            ? tex_ids[sm->normal_tex_index] : RMJ_ASSET_ID_INVALID;
+        mat.mr_tex = (sm->mr_tex_index >= 0 && (rmj_u32)sm->mr_tex_index < imp.texture_count)
+            ? tex_ids[sm->mr_tex_index] : RMJ_ASSET_ID_INVALID;
+        mat.emissive_tex = (sm->emissive_tex_index >= 0 && (rmj_u32)sm->emissive_tex_index < imp.texture_count)
+            ? tex_ids[sm->emissive_tex_index] : RMJ_ASSET_ID_INVALID;
+        if (imp.material_count == 1U) copy_str(sfx, sizeof(sfx), "#mat");
+        else snprintf(sfx, sizeof(sfx), "#mat%u", mi);
+        r = register_or_replace_mat(ed, logical_key, sfx, &mat, &mat_ids[mi], &rbs[rb_count]);
+        if (rmj_result_is_ok(r)) {
+            mat_cooked++;
+            if (rbs[rb_count].added_entry) rb_count++;
+        }
     }
 
-    rmj_u8* cooked = NULL;
-    rmj_usize cooked_sz = 0U;
-    r = rmj_mesh_cook_binary(&imp.mesh, ed->alloc, &cooked, &cooked_sz);
+    /* 3) Cook every mesh primitive pointing to its material ID */
+    rmj_u32 p_flat = 0U;
+    rmj_asset_id primary_mesh_id = RMJ_ASSET_ID_INVALID;
+    for (rmj_u32 mi = 0U; rmj_result_is_ok(r) && mi < imp.mesh_count; ++mi) {
+        mesh_prim_base[mi] = p_flat;
+        for (rmj_u32 pi = 0U; rmj_result_is_ok(r) && pi < imp.meshes[mi].primitive_count; ++pi) {
+            const rmj_gltf_primitive_payload* sp = &imp.meshes[mi].primitives[pi];
+            rmj_mesh_payload mp = sp->mesh;
+            rmj_asset_id mid = (sp->material_index >= 0 && (rmj_u32)sp->material_index < imp.material_count)
+                ? mat_ids[sp->material_index] : RMJ_ASSET_ID_INVALID;
+            mp.material_id = mid;
+            if (mi == 0U && pi == 0U) sfx[0] = '\0';
+            else snprintf(sfx, sizeof(sfx), "#m%u_p%u", mi, pi);
+            r = register_or_replace_mesh(ed, logical_key, sfx, &mp,
+                                         &prim_ids[p_flat], &prim_bounds[p_flat], &rbs[rb_count]);
+            if (rmj_result_is_ok(r)) {
+                prim_mat_ids[p_flat] = mid;
+                if (mi == 0U && pi == 0U) primary_mesh_id = prim_ids[p_flat];
+                if (rbs[rb_count].added_entry) rb_count++;
+                mesh_cooked++;
+                p_flat++;
+            }
+        }
+    }
+
+    if (!rmj_result_is_ok(r)) {
+        rollback_import(ed, rbs, rb_count);
+        goto cleanup;
+    }
+
+    /* 4) Optional Undo-tracked entity hierarchy spawning */
+    rmj_u32 spawned = 0U;
+    rmj_entity_uuid root_uuid = RMJ_ENTITY_UUID_INVALID;
+    if (spawn_entities) {
+        char* before = NULL;
+        rmj_usize blen = 0U;
+        r = serialize_scene_text(ed, &before, &blen);
+        if (!rmj_result_is_ok(r)) {
+            rollback_import(ed, rbs, rb_count);
+            goto cleanup;
+        }
+        rmj_ecs_world* ecs = rmj_runtime_ecs(ed->rt);
+        if (imp.node_count > 0U) {
+            rmj_entity_uuid* node_uuids = (rmj_entity_uuid*)rmj_alloc_aligned(
+                ed->alloc, sizeof(rmj_entity_uuid) * (rmj_usize)imp.node_count,
+                _Alignof(rmj_entity_uuid), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+            if (!node_uuids) {
+                rmj_free_aligned(ed->alloc, before, blen + 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
+                rollback_import(ed, rbs, rb_count);
+                r = RMJ_ERR_OUT_OF_MEMORY;
+                goto cleanup;
+            }
+            for (rmj_u32 ni = 0U; ni < imp.node_count; ++ni) node_uuids[ni] = RMJ_ENTITY_UUID_INVALID;
+
+            /* Pass A: create all node entities with local transforms & primitive 0 */
+            for (rmj_u32 ni = 0U; rmj_result_is_ok(r) && ni < imp.node_count; ++ni) {
+                const rmj_gltf_node_payload* nd = &imp.nodes[ni];
+                char ename[RMJ_EDITOR_NAME_CAP];
+                if (nd->name[0]) copy_str(ename, sizeof(ename), nd->name);
+                else snprintf(ename, sizeof(ename), "Node_%u", ni);
+
+                bool has_p0 = (nd->mesh_index >= 0 && (rmj_u32)nd->mesh_index < imp.mesh_count &&
+                               imp.meshes[nd->mesh_index].primitive_count > 0U);
+                rmj_u32 bidx = has_p0 ? mesh_prim_base[nd->mesh_index] : 0U;
+                r = spawn_imported_mesh_entity(
+                    ed, ename, RMJ_ENTITY_UUID_INVALID, nd->local_transform,
+                    has_p0 ? prim_ids[bidx] : RMJ_ASSET_ID_INVALID,
+                    has_p0 ? prim_mat_ids[bidx] : RMJ_ASSET_ID_INVALID,
+                    has_p0 ? prim_bounds[bidx] : rmj_aabb_empty(),
+                    has_p0, &node_uuids[ni]);
+                if (rmj_result_is_ok(r)) spawned++;
+            }
+
+            /* Pass B: wire parent hierarchy (order-independent) & spawn extra primitive children */
+            for (rmj_u32 ni = 0U; rmj_result_is_ok(r) && ni < imp.node_count; ++ni) {
+                const rmj_gltf_node_payload* nd = &imp.nodes[ni];
+                rmj_ed_ent_rec* cr = find_ent_rec(ed, node_uuids[ni]);
+                if (nd->parent_index >= 0 && (rmj_u32)nd->parent_index < imp.node_count) {
+                    rmj_ed_ent_rec* pr = find_ent_rec(ed, node_uuids[nd->parent_index]);
+                    if (!cr || !pr) r = RMJ_ERR_INVALID_STATE;
+                    else {
+                        r = rmj_ecs_set_parent(ecs, cr->entity, pr->entity);
+                        if (rmj_result_is_ok(r)) cr->parent_uuid = pr->uuid;
+                    }
+                } else if (root_uuid == RMJ_ENTITY_UUID_INVALID) {
+                    root_uuid = node_uuids[ni];
+                }
+                if (rmj_result_is_ok(r) && nd->mesh_index >= 0 && (rmj_u32)nd->mesh_index < imp.mesh_count) {
+                    const rmj_gltf_mesh_payload* gm = &imp.meshes[nd->mesh_index];
+                    for (rmj_u32 pi = 1U; rmj_result_is_ok(r) && pi < gm->primitive_count; ++pi) {
+                        rmj_u32 pidx = mesh_prim_base[nd->mesh_index] + pi;
+                        char pname[RMJ_EDITOR_NAME_CAP];
+                        snprintf(pname, sizeof(pname), "%.112s_p%u",
+                                 nd->name[0] ? nd->name : "Node", pi);
+                        r = spawn_imported_mesh_entity(
+                            ed, pname, node_uuids[ni], rmj_transform_id(),
+                            prim_ids[pidx], prim_mat_ids[pidx], prim_bounds[pidx], true, NULL);
+                        if (rmj_result_is_ok(r)) spawned++;
+                    }
+                }
+            }
+            if (rmj_result_is_ok(r) && imp.scene_root_count > 0U &&
+                imp.scene_root_nodes[0] >= 0 && (rmj_u32)imp.scene_root_nodes[0] < imp.node_count) {
+                root_uuid = node_uuids[imp.scene_root_nodes[0]];
+            }
+            rmj_free_aligned(ed->alloc, node_uuids, sizeof(rmj_entity_uuid) * (rmj_usize)imp.node_count,
+                             RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+        } else {
+            for (rmj_u32 i = 0U; rmj_result_is_ok(r) && i < total_prims; ++i) {
+                char ename[RMJ_EDITOR_NAME_CAP];
+                snprintf(ename, sizeof(ename), "Prim_%u", i);
+                rmj_entity_uuid eu = RMJ_ENTITY_UUID_INVALID;
+                r = spawn_imported_mesh_entity(
+                    ed, ename, RMJ_ENTITY_UUID_INVALID, rmj_transform_id(),
+                    prim_ids[i], prim_mat_ids[i], prim_bounds[i], true, &eu);
+                if (rmj_result_is_ok(r)) {
+                    if (root_uuid == RMJ_ENTITY_UUID_INVALID) root_uuid = eu;
+                    spawned++;
+                }
+            }
+        }
+        if (rmj_result_is_ok(r)) r = rmj_ecs_propagate_transforms(ecs);
+        if (!rmj_result_is_ok(r)) {
+            (void)load_scene_from_text(ed, before, blen);
+            rmj_free_aligned(ed->alloc, before, blen + 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
+            rollback_import(ed, rbs, rb_count);
+            goto cleanup;
+        }
+        r = push_tx(ed, "Import glTF Scene", before, blen);
+        if (!rmj_result_is_ok(r)) {
+            rollback_import(ed, rbs, rb_count);
+            goto cleanup;
+        }
+    }
+
+    if (out_summary) {
+        out_summary->primary_mesh_id = primary_mesh_id;
+        out_summary->meshes_imported = mesh_cooked;
+        out_summary->materials_imported = mat_cooked;
+        out_summary->textures_imported = tex_cooked;
+        out_summary->entities_spawned = spawned;
+        out_summary->root_entity_uuid = root_uuid;
+    }
+
+cleanup:
+    if (prim_bounds) rmj_free_aligned(ed->alloc, prim_bounds, sizeof(rmj_aabb) * (rmj_usize)total_prims, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    if (prim_mat_ids) rmj_free_aligned(ed->alloc, prim_mat_ids, sizeof(rmj_asset_id) * (rmj_usize)total_prims, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    if (prim_ids) rmj_free_aligned(ed->alloc, prim_ids, sizeof(rmj_asset_id) * (rmj_usize)total_prims, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    if (mesh_prim_base) rmj_free_aligned(ed->alloc, mesh_prim_base, sizeof(rmj_u32) * (rmj_usize)imp.mesh_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    if (mat_ids) rmj_free_aligned(ed->alloc, mat_ids, sizeof(rmj_asset_id) * (rmj_usize)imp.material_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    if (tex_ids) rmj_free_aligned(ed->alloc, tex_ids, sizeof(rmj_asset_id) * (rmj_usize)imp.texture_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    if (rbs) rmj_free_aligned(ed->alloc, rbs, sizeof(imp_rollback_rec) * (rmj_usize)max_rbs, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
     rmj_gltf_import_result_destroy(&imp, ed->alloc);
-    if (!rmj_result_is_ok(r)) {
-        rollback_import(ed, rbs, rb_count);
-        return r;
-    }
+    return r;
+}
 
-    char cooked_name[64];
-    int rn = snprintf(cooked_name, sizeof(cooked_name), "%016llx.rmjmesh", (unsigned long long)id.value);
-    char rel_cooked[RMJ_EDITOR_PATH_CAP];
-    char full_cooked[RMJ_EDITOR_PATH_CAP];
-    if (rn < 0 || (rmj_usize)rn >= sizeof(cooked_name) ||
-        !join_path(rel_cooked, sizeof(rel_cooked), cdir, cooked_name) ||
-        !join_path(full_cooked, sizeof(full_cooked), ed->project_dir, rel_cooked)) {
-        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
-        rollback_import(ed, rbs, rb_count);
-        return RMJ_ERR_CAPACITY;
-    }
-
-    /* Validate cooked payload round-trip in RAM before overwriting disk */
-    rmj_mesh_payload* mesh = (rmj_mesh_payload*)rmj_alloc_aligned(
-        ed->alloc, sizeof(rmj_mesh_payload), _Alignof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-    if (!mesh) {
-        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
-        rollback_import(ed, rbs, rb_count);
-        return RMJ_ERR_OUT_OF_MEMORY;
-    }
-    r = rmj_mesh_load_cooked_binary(cooked, cooked_sz, ed->alloc, mesh);
-    if (!rmj_result_is_ok(r)) {
-        rmj_free_aligned(ed->alloc, mesh, sizeof(rmj_mesh_payload), RMJ_ALLOC_ASSET, RMJ_MEM_ASSETS);
-        rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
-        rollback_import(ed, rbs, rb_count);
-        return r;
-    }
-
-    r = rmj_platform_write_file_atomic(full_cooked, cooked, cooked_sz);
-    rmj_free_aligned(ed->alloc, cooked, cooked_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
-    if (!rmj_result_is_ok(r)) {
-        free_mesh_cb(mesh, ed->alloc);
-        rollback_import(ed, rbs, rb_count);
-        return r;
-    }
-
-    if (rmj_handle_is_valid(existing.handle)) {
-        r = rmj_asset_set_payload(ed->assets, existing, mesh, free_mesh_cb);
-        if (!rmj_result_is_ok(r)) {
-            free_mesh_cb(mesh, ed->alloc);
-            rollback_import(ed, rbs, rb_count);
-            return r;
-        }
-    } else {
-        rmj_asset_h ah;
-        r = rmj_asset_register(ed->assets, id, RMJ_ASSET_MESH, logical_key, &ah);
-        if (!rmj_result_is_ok(r)) {
-            (void)remove(full_cooked);
-            free_mesh_cb(mesh, ed->alloc);
-            rollback_import(ed, rbs, rb_count);
-            return r;
-        }
-        r = rmj_asset_set_payload(ed->assets, ah, mesh, free_mesh_cb);
-        if (!rmj_result_is_ok(r)) {
-            (void)rmj_asset_unload(ed->assets, ah);
-            (void)remove(full_cooked);
-            free_mesh_cb(mesh, ed->alloc);
-            rollback_import(ed, rbs, rb_count);
-            return r;
-        }
-        rmj_editor_asset_info* ci = &ed->catalog[ed->cat_count++];
-        memset(ci, 0, sizeof(*ci));
-        ci->id = id;
-        ci->type = RMJ_ASSET_MESH;
-        copy_str(ci->logical_key, sizeof(ci->logical_key), logical_key);
-        copy_str(ci->cooked_rel_path, sizeof(ci->cooked_rel_path), rel_cooked);
-    }
-    if (out_asset_id) *out_asset_id = id;
-    return RMJ_OK;
+rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, const char* logical_key,
+                                 rmj_asset_id* out_asset_id) {
+    rmj_editor_gltf_import_summary sum;
+    rmj_result r = rmj_editor_import_glb_scene(ed, glb_path, logical_key, false, &sum);
+    if (rmj_result_is_ok(r) && out_asset_id) *out_asset_id = sum.primary_mesh_id;
+    return r;
 }
 
 static rmj_ed_ent_rec* alloc_ent_slot(rmj_editor* ed) {

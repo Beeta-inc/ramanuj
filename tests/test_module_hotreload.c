@@ -129,10 +129,12 @@ int main(void) {
     ext_td.base_type_id = mod_tid; ext_td.size = mod_td->size; ext_td.alignment = mod_td->alignment;
     rmj_type_id ext_tid = RMJ_TYPE_ID_INVALID;
     ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(refl, &ext_td, &ext_tid)));
+    ASSERT_TRUE(rmj_reflect_module_entry_count(refl, 777ULL) == 1U);
     ASSERT_TRUE(rmj_reflect_module_has_dependents(refl, 100ULL));
     ASSERT_TRUE(rmj_module_reload(reg, mod, RMJ_MOD_V2_PATH) == RMJ_ERR_INVALID_STATE);
     ASSERT_TRUE(rmj_module_unload(reg, mod) == RMJ_ERR_INVALID_STATE);
     ASSERT_TRUE(rmj_reflect_unregister_module(refl, 777ULL) == 1U);
+    ASSERT_TRUE(rmj_reflect_module_entry_count(refl, 777ULL) == 0U);
     ASSERT_TRUE(!rmj_reflect_module_has_dependents(refl, 100ULL));
 
     /* PA-008: replacing job fence waits on previous fence first */

@@ -451,10 +451,21 @@ void MainWindow::onImportGlb() {
     if (file.isEmpty()) return;
     const QString baseName = QFileInfo(file).baseName();
     const QString key = QString("meshes/%1.rmjmesh").arg(baseName);
-    rmj_asset_id id = RMJ_ASSET_ID_INVALID;
-    const rmj_result r = rmj_editor_import_glb(m_ed, file.toUtf8().constData(), key.toUtf8().constData(), &id);
-    if (!rmj_result_is_ok(r)) QMessageBox::warning(this, "Import Failed", rmj_result_str(r));
-    else appendLogLine(QString("Imported %1 -> 0x%2").arg(key).arg(id.value, 16, 16, QChar('0')));
+    rmj_editor_gltf_import_summary sum{};
+    const rmj_result r = rmj_editor_import_glb_scene(
+        m_ed, file.toUtf8().constData(), key.toUtf8().constData(), true, &sum);
+    if (!rmj_result_is_ok(r)) {
+        QMessageBox::warning(this, "Import Failed", rmj_result_str(r));
+    } else {
+        if (sum.root_entity_uuid != RMJ_ENTITY_UUID_INVALID) m_selected = sum.root_entity_uuid;
+        appendLogLine(QString("Imported %1 -> 0x%2 (meshes=%3 mats=%4 tex=%5 entities=%6)")
+                          .arg(key)
+                          .arg(sum.primary_mesh_id.value, 16, 16, QChar('0'))
+                          .arg(sum.meshes_imported)
+                          .arg(sum.materials_imported)
+                          .arg(sum.textures_imported)
+                          .arg(sum.entities_spawned));
+    }
     refreshAll();
 }
 
