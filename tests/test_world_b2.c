@@ -7,6 +7,7 @@
 
 #include <math.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,22 @@
         return 1;                                                        \
     }                                                                    \
 } while (0)
+
+static bool rm_tree_visit(const rmj_dir_entry* e, void* ud);
+static void rm_tree(const char* path) {
+    if (!path || !path[0]) return;
+    (void)rmj_platform_list_dir(path, rm_tree_visit, (void*)(uintptr_t)path);
+    (void)rmdir(path);
+}
+static bool rm_tree_visit(const rmj_dir_entry* e, void* ud) {
+    const char* parent = (const char*)ud;
+    char child[512];
+    int n = snprintf(child, sizeof(child), "%s/%s", parent, e->name);
+    if (n <= 0 || (rmj_usize)n >= sizeof(child)) return true;
+    if (e->is_dir) rm_tree(child);
+    else (void)unlink(child);
+    return true;
+}
 
 static bool approx(rmj_f32 a, rmj_f32 b, rmj_f32 eps) {
     return fabsf(a - b) <= eps;
@@ -438,7 +455,33 @@ static int test_inflight_budget_reservations(const rmj_allocator* alloc) {
     ASSERT_TRUE(st.cpu_bytes_reserved == 0ULL);
     ASSERT_TRUE(st.cpu_bytes_used == 1500ULL);
     ASSERT_TRUE(st.budget_overshoots == 1U);
+    ASSERT_TRUE(st.projected_overshoots == 0U);
+    rmj_world_partition_destroy(wp);
 
+    /* Projected overshoot test: est=1000 each, budget=2000, actual=1500 -> after #1 finishes used(1500)<=2000 & used+res(2500)>2000 */
+    ctx.actual_cpu_bytes = 1500ULL;
+    wd.cpu_budget_bytes = 2000ULL;
+    wd.max_loads_per_tick = 2U;
+    atomic_store_explicit(&ctx.started, 0U, memory_order_release);
+    atomic_store_explicit(&ctx.release, false, memory_order_release);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_partition_create(&wd, &wp)));
+    rmj_sector_h hp0, hp1;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_register_sector(wp, (rmj_sector_coord){ 0, 0 }, &hp0)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_register_sector(wp, (rmj_sector_coord){ 1, 0 }, &hp1)));
+    a = (rmj_streaming_anchor){ 10.0, 5.0, 0.0, 0.0 };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_set_anchors(wp, &a, 1U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_partition_tick(wp, 0.016)));
+    for (int i = 0; i < 200 && atomic_load_explicit(&ctx.started, memory_order_acquire) < 2U; ++i) {
+        rmj_platform_sleep_ms(1U);
+    }
+    atomic_store_explicit(&ctx.release, true, memory_order_release);
+    for (int i = 0; i < 200; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_world_partition_tick(wp, 0.016)));
+        rmj_world_get_stats(wp, &st);
+        if (st.total_loads_completed >= 2U) break;
+        rmj_platform_sleep_ms(1U);
+    }
+    ASSERT_TRUE(st.projected_overshoots == 1U && st.budget_overshoots == 1U);
     rmj_world_partition_destroy(wp);
     rmj_job_system_destroy(js);
     return 0;
@@ -658,10 +701,21 @@ static int test_audit_regressions(const rmj_allocator* alloc) {
     }
     ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_compact(log)));
     ASSERT_TRUE(log->count == 64U);
-    ASSERT_TRUE(approx(log->records[0].data.terrain_height.delta_height, 16.0f, 1e-5f));
+    for (rmj_u32 i = 0U; i < log->count; ++i) {
+        ASSERT_TRUE(approx(log->records[i].data.terrain_height.delta_height, 16.0f, 1e-5f));
+    }
+    /* STATE blob dedup & height overflow non-merge */
+    static const rmj_u8 b1[3] = { 1, 2, 3 };
+    static const rmj_u8 b2[5] = { 4, 5, 6, 7, 8 };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_add_state(log, 777ULL, 1U, 10ULL, b1, sizeof(b1))));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_add_state(log, 777ULL, 1U, 11ULL, b2, sizeof(b2))));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_add_terrain_height(log, 15U, 15U, 2.5e38f)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_add_terrain_height(log, 15U, 15U, 2.5e38f)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_compact(log)));
+    ASSERT_TRUE(log->count == 67U); /* 64 + 1 deduped STATE + 2 unmerged overflowing height deltas */
     rmj_sector_delta_log_destroy(log);
 
-    /* 5. Terrain sculpting brush (raise/flatten/smooth/hole) + async terrain disk pager (RMJH + RMJS + mesh) */
+    /* 5. Terrain sculpting brush (all 6 modes + edge cases) + async terrain disk pager */
     char tdir_tmpl[] = "/tmp/rmj_b2_terr_XXXXXX";
     char ddir_tmpl[] = "/tmp/rmj_b2_tdlt_XXXXXX";
     char* tdir = mkdtemp(tdir_tmpl);
@@ -675,22 +729,79 @@ static int test_audit_regressions(const rmj_allocator* alloc) {
     pd.cell_size_z = 4.0f;
     pd.height_scale = 1.0f;
     rmj_terrain_sector* base_t = NULL;
+    rmj_terrain_sector* expected_t = NULL;
     ASSERT_TRUE(rmj_result_is_ok(rmj_terrain_sector_create(alloc, &pd, &base_t)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_terrain_sector_create(alloc, &pd, &expected_t)));
     ASSERT_TRUE(rmj_terrain_matches_cell_size(base_t, 32.0));
     ASSERT_TRUE(!rmj_terrain_matches_cell_size(base_t, 64.0));
     ASSERT_TRUE(rmj_result_is_ok(rmj_terrain_sector_save_dir(base_t, tdir)));
 
-    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_log_create(alloc, pd.coord, &log)));
+    /* format_path truncation & mismatched sector_id rejection */
+    char tiny_path[8];
+    rmj_sector_id pid = rmj_world_sector_id_from_coord(pd.coord);
+    ASSERT_TRUE(!rmj_result_is_ok(rmj_terrain_sector_format_path(tdir, pid, tiny_path, sizeof(tiny_path))));
+    rmj_sector_delta_log* wrong_log = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_log_create(alloc, (rmj_sector_coord){ 9, 9 }, &wrong_log)));
     rmj_terrain_brush_desc brush = {
         .mode = RMJ_TERRAIN_BRUSH_RAISE, .center_x = 16.0f, .center_z = 16.0f,
         .radius = 10.0f, .strength = 8.0f, .target_height = 0.0f
     };
-    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(base_t, &brush, log)));
-    ASSERT_TRUE(approx(base_t->heights[4U * 9U + 4U], 8.0f, 1e-4f));
+    ASSERT_TRUE(rmj_sector_delta_apply_brush(expected_t, &brush, wrong_log) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_sector_delta_apply_to_terrain(wrong_log, expected_t) == RMJ_ERR_INVALID_ARG);
+    rmj_sector_delta_log_destroy(wrong_log);
+
+    /* Apply all 6 brush modes on expected_t and emit into log */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_log_create(alloc, pd.coord, &log)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(expected_t, &brush, log))); /* RAISE */
+    ASSERT_TRUE(approx(expected_t->heights[4U * 9U + 4U], 8.0f, 1e-4f));
+    brush.mode = RMJ_TERRAIN_BRUSH_LOWER;
+    brush.strength = 2.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(expected_t, &brush, log))); /* LOWER */
+    ASSERT_TRUE(approx(expected_t->heights[4U * 9U + 4U], 6.0f, 1e-4f));
+    brush.mode = RMJ_TERRAIN_BRUSH_FLATTEN;
+    brush.target_height = 3.0f;
+    brush.strength = 1.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(expected_t, &brush, log))); /* FLATTEN */
+    ASSERT_TRUE(approx(expected_t->heights[4U * 9U + 4U], 3.0f, 1e-4f));
+    brush.mode = RMJ_TERRAIN_BRUSH_SMOOTH;
+    brush.strength = 1.0f;
+    rmj_f32 pre_smooth = expected_t->heights[4U * 9U + 4U];
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(expected_t, &brush, log))); /* SMOOTH */
+    ASSERT_TRUE(expected_t->heights[4U * 9U + 4U] != pre_smooth);
+    /* Tiny radius (1e-25f) still hits exact center vertex (16, 16) */
+    brush.mode = RMJ_TERRAIN_BRUSH_RAISE;
+    brush.radius = 1e-25f;
+    brush.strength = 0.5f;
+    rmj_f32 pre_tiny = expected_t->heights[4U * 9U + 4U];
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(expected_t, &brush, log)));
+    ASSERT_TRUE(approx(expected_t->heights[4U * 9U + 4U], pre_tiny + 0.5f, 1e-5f));
+    /* SET_HOLE + CLEAR_HOLE */
     brush.mode = RMJ_TERRAIN_BRUSH_SET_HOLE;
-    brush.center_x = 6.0f; brush.center_z = 6.0f; brush.radius = 3.0f;
-    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(base_t, &brush, log)));
-    ASSERT_TRUE(rmj_terrain_sector_is_hole(base_t, 1U, 1U));
+    brush.center_x = 6.0f; brush.center_z = 6.0f; brush.radius = 6.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(expected_t, &brush, log)));
+    ASSERT_TRUE(rmj_terrain_sector_is_hole(expected_t, 1U, 1U));
+    brush.mode = RMJ_TERRAIN_BRUSH_CLEAR_HOLE;
+    brush.center_x = 10.0f; brush.center_z = 6.0f; brush.radius = 2.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(expected_t, &brush, log)));
+    ASSERT_TRUE(!rmj_terrain_sector_is_hole(expected_t, 2U, 1U));
+    ASSERT_TRUE(rmj_terrain_sector_is_hole(expected_t, 1U, 1U));
+
+    /* SMOOTH on near-FLT_MAX heights accumulates in f64 without overflow */
+    rmj_f32 huge_h[4] = { 2.5e38f, 2.5e38f, 2.5e38f, 2.5e38f };
+    rmj_terrain_sector_desc hd = RMJ_DESC_INIT(rmj_terrain_sector_desc);
+    hd.coord = (rmj_sector_coord){ 0, 0 };
+    hd.grid_size = 2U; hd.cell_size_x = 1.0f; hd.cell_size_z = 1.0f; hd.height_scale = 1.0f;
+    hd.heights = huge_h;
+    rmj_terrain_sector* ht = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_terrain_sector_create(alloc, &hd, &ht)));
+    rmj_terrain_brush_desc hbrush = {
+        .mode = RMJ_TERRAIN_BRUSH_SMOOTH, .center_x = 0.0f, .center_z = 0.0f,
+        .radius = 2.0f, .strength = 0.5f, .target_height = 0.0f
+    };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_apply_brush(ht, &hbrush, NULL)));
+    ASSERT_TRUE(isfinite(ht->heights[0]));
+    rmj_terrain_sector_destroy(ht);
+
     ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_compact(log)));
     ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_save_dir(log, ddir)));
     rmj_sector_delta_log_destroy(log);
@@ -707,6 +818,12 @@ static int test_audit_regressions(const rmj_allocator* alloc) {
     pgd.expected_cell_size = 32.0; pgd.gpu_lod_step = 1U;
     rmj_world_terrain_pager* pager = NULL;
     ASSERT_TRUE(rmj_result_is_ok(rmj_world_terrain_pager_create(&pgd, &pager)));
+
+    /* Bind must reject mismatched wp_desc->cell_size */
+    rmj_world_partition_desc bad_pwd = RMJ_DESC_INIT(rmj_world_partition_desc);
+    bad_pwd.alloc = alloc; bad_pwd.jobs = js; bad_pwd.cell_size = 64.0;
+    rmj_world_terrain_pager_bind(pager, &bad_pwd);
+    ASSERT_TRUE(bad_pwd.loader.load_fn == NULL);
 
     rmj_world_partition_desc pwd = RMJ_DESC_INIT(rmj_world_partition_desc);
     pwd.alloc = alloc; pwd.jobs = js; pwd.cell_size = 32.0;
@@ -727,20 +844,49 @@ static int test_audit_regressions(const rmj_allocator* alloc) {
     const rmj_terrain_sector* loaded_t = (const rmj_terrain_sector*)rmj_world_sector_get_domain_data(wp, hp, RMJ_SECTOR_DOMAIN_CPU);
     const rmj_mesh_payload* loaded_m = (const rmj_mesh_payload*)rmj_world_sector_get_domain_data(wp, hp, RMJ_SECTOR_DOMAIN_GPU);
     ASSERT_TRUE(loaded_t != NULL && loaded_m != NULL);
-    ASSERT_TRUE(approx(loaded_t->heights[4U * 9U + 4U], 8.0f, 1e-4f));
-    ASSERT_TRUE(rmj_terrain_sector_is_hole(loaded_t, 1U, 1U));
-    ASSERT_TRUE(loaded_m->index_count == (8U * 8U - 1U) * 6U);
+    /* Full-array parity check across all vertices & cells */
+    for (rmj_u32 i = 0U; i < 9U * 9U; ++i) {
+        ASSERT_TRUE(approx(loaded_t->heights[i], expected_t->heights[i], 1e-4f));
+    }
+    rmj_u32 exp_holes = 0U;
+    for (rmj_u32 cz = 0U; cz < 8U; ++cz) {
+        for (rmj_u32 cx = 0U; cx < 8U; ++cx) {
+            bool eh = rmj_terrain_sector_is_hole(expected_t, cx, cz);
+            ASSERT_TRUE(rmj_terrain_sector_is_hole(loaded_t, cx, cz) == eh);
+            if (eh) exp_holes++;
+        }
+    }
+    ASSERT_TRUE(loaded_m->index_count == (8U * 8U - exp_holes) * 6U);
 
+    /* Missing terrain & corrupt delta fail cleanly via pager */
+    rmj_sector_h hm, hc;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_register_sector(wp, (rmj_sector_coord){ 5, 5 }, &hm)));
+    char cp[RMJ_TERRAIN_PATH_CAP];
+    rmj_terrain_sector* csec = NULL;
+    rmj_terrain_sector_desc cd = pd; cd.coord = (rmj_sector_coord){ 6, 6 };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_terrain_sector_create(alloc, &cd, &csec)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_terrain_sector_save_dir(csec, tdir)));
+    rmj_terrain_sector_destroy(csec);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_sector_delta_format_path(
+        ddir, rmj_world_sector_id_from_coord(cd.coord), cp, sizeof(cp))));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_write_file_atomic(cp, "corrupt", 7U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_register_sector(wp, cd.coord, &hc)));
+    a = (rmj_streaming_anchor){ 192.0, 192.0, 0.0, 0.0 };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_world_set_anchors(wp, &a, 1U)));
+    for (int i = 0; i < 60; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_world_partition_tick(wp, 0.016)));
+        rmj_platform_sleep_ms(1U);
+    }
+    ASSERT_TRUE(!rmj_world_sector_is_ready(wp, hm, RMJ_SECTOR_MASK_CPU));
+    ASSERT_TRUE(!rmj_world_sector_is_ready(wp, hc, RMJ_SECTOR_MASK_CPU));
+
+    rmj_terrain_sector_destroy(expected_t);
     rmj_world_partition_destroy(wp);
     rmj_world_terrain_pager_destroy(pager);
     rmj_job_system_destroy(js);
 
-    char pbuf[RMJ_TERRAIN_PATH_CAP];
-    rmj_sector_id pid = rmj_world_sector_id_from_coord(pd.coord);
-    if (rmj_result_is_ok(rmj_terrain_sector_format_path(tdir, pid, pbuf, sizeof(pbuf)))) (void)unlink(pbuf);
-    if (rmj_result_is_ok(rmj_sector_delta_format_path(ddir, pid, pbuf, sizeof(pbuf)))) (void)unlink(pbuf);
-    (void)rmdir(tdir);
-    (void)rmdir(ddir);
+    rm_tree(tdir);
+    rm_tree(ddir);
     return 0;
 }
 

@@ -36,8 +36,6 @@ typedef enum rmj_tex_format {
     RMJ_TEX_FMT_RGBA8_SRGB,
     RMJ_TEX_FMT_BC1_UNORM,       /* DXT1 RGBA1  (4x4, 8B/block) */
     RMJ_TEX_FMT_BC1_SRGB,
-    RMJ_TEX_FMT_BC1_RGB_UNORM,   /* DXT1 RGB    (4x4, 8B/block, no alpha punchthrough) */
-    RMJ_TEX_FMT_BC1_RGB_SRGB,
     RMJ_TEX_FMT_BC3_UNORM,       /* DXT5 RGBA   (4x4, 16B/block) */
     RMJ_TEX_FMT_BC3_SRGB,
     RMJ_TEX_FMT_BC4_UNORM,       /* RGTC1 R     (4x4, 8B/block) */
@@ -47,7 +45,10 @@ typedef enum rmj_tex_format {
     RMJ_TEX_FMT_ASTC_4X4_UNORM,  /* ASTC 4x4    (4x4, 16B/block) */
     RMJ_TEX_FMT_ASTC_4X4_SRGB,
     RMJ_TEX_FMT_ETC2_RGBA8_UNORM,/* ETC2 RGBA8  (4x4, 16B/block) */
-    RMJ_TEX_FMT_ETC2_RGBA8_SRGB
+    RMJ_TEX_FMT_ETC2_RGBA8_SRGB,
+    /* Append-only: serialized directly in .rmjtex v2 headers. */
+    RMJ_TEX_FMT_BC1_RGB_UNORM,   /* DXT1 RGB    (4x4, 8B/block, no alpha punchthrough) */
+    RMJ_TEX_FMT_BC1_RGB_SRGB
 } rmj_tex_format;
 
 typedef enum rmj_ktx2_supercomp {

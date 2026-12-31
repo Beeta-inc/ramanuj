@@ -56,7 +56,8 @@ RMJ_API rmj_result rmj_world_terrain_create_physics_body(rmj_physics_world* phys
  *  - CPU domain: loads <terrain_dir>/terrain_<id>.rmjterrain, validates cell_size,
  *    loads & applies optional <delta_dir>/sector_<id>.rmjsdelta atomically.
  *  - GPU domain: builds staging rmj_mesh_payload* (caller uploads to Vulkan on render thread).
- *  - Thread-safe across worker threads (read-only filesystem reads on load_fn).
+ *  - Thread-safe across worker threads (read-only filesystem reads on load_fn; custom
+ *    desc->alloc, if provided, must be thread-safe).
  */
 typedef struct rmj_world_terrain_pager rmj_world_terrain_pager;
 

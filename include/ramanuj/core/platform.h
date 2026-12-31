@@ -115,7 +115,11 @@ RMJ_API rmj_result rmj_platform_read_file_all(
     rmj_usize* out_size
 );
 
-/* Platform-neutral directory enumeration (skips "." and ".."). */
+/*
+ * Platform-neutral directory enumeration (skips ".", "..", symlinks, non-regular/non-dir
+ * entries, and paths exceeding the platform buffer limit).
+ * rmj_dir_entry::name is only valid for the duration of the visit_fn callback.
+ */
 typedef struct rmj_dir_entry {
     const char* name;
     bool        is_dir;

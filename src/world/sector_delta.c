@@ -340,7 +340,8 @@ rmj_result rmj_sector_delta_compact(rmj_sector_delta_log* log) {
 
 rmj_result rmj_sector_delta_apply_to_terrain(const rmj_sector_delta_log* log,
                                              rmj_terrain_sector* terrain) {
-    if (!log || !terrain || !terrain->heights || terrain->grid_size < 2U) {
+    if (!log || !terrain || !terrain->heights || terrain->grid_size < 2U ||
+        log->sector_id.value != terrain->id.value) {
         return RMJ_ERR_INVALID_ARG;
     }
     bool need_holes = false;
@@ -430,6 +431,9 @@ rmj_result rmj_sector_delta_apply_brush(rmj_terrain_sector* terrain,
     if (!terrain || !terrain->heights || terrain->grid_size < 2U || !brush) {
         return RMJ_ERR_INVALID_ARG;
     }
+    if (out_log && out_log->sector_id.value != terrain->id.value) {
+        return RMJ_ERR_INVALID_ARG;
+    }
     if (!isfinite(brush->center_x) || !isfinite(brush->center_z) ||
         !isfinite(brush->radius) || brush->radius <= 0.0f ||
         !isfinite(brush->strength) || !isfinite(brush->target_height)) {
@@ -437,18 +441,19 @@ rmj_result rmj_sector_delta_apply_brush(rmj_terrain_sector* terrain,
     }
 
     rmj_u32 g = terrain->grid_size;
-    rmj_f32 r_sq = brush->radius * brush->radius;
+    rmj_f64 r_d = (rmj_f64)brush->radius;
+    rmj_f64 r_sq = r_d * r_d;
 
     if (brush->mode == RMJ_TERRAIN_BRUSH_SET_HOLE || brush->mode == RMJ_TERRAIN_BRUSH_CLEAR_HOLE) {
         bool set_hole = (brush->mode == RMJ_TERRAIN_BRUSH_SET_HOLE);
         rmj_u32 cells = g - 1U;
         rmj_u32 change_count = 0U;
         for (rmj_u32 cz = 0U; cz < cells; ++cz) {
-            rmj_f32 pz = ((rmj_f32)cz + 0.5f) * terrain->cell_size_z;
-            rmj_f32 dz = pz - brush->center_z;
+            rmj_f64 pz = ((rmj_f64)cz + 0.5) * (rmj_f64)terrain->cell_size_z;
+            rmj_f64 dz = pz - (rmj_f64)brush->center_z;
             for (rmj_u32 cx = 0U; cx < cells; ++cx) {
-                rmj_f32 px = ((rmj_f32)cx + 0.5f) * terrain->cell_size_x;
-                rmj_f32 dx = px - brush->center_x;
+                rmj_f64 px = ((rmj_f64)cx + 0.5) * (rmj_f64)terrain->cell_size_x;
+                rmj_f64 dx = px - (rmj_f64)brush->center_x;
                 if (dx * dx + dz * dz > r_sq) continue;
                 bool cur = rmj_terrain_sector_is_hole(terrain, cx, cz);
                 if (cur != set_hole) change_count++;
@@ -468,11 +473,11 @@ rmj_result rmj_sector_delta_apply_brush(rmj_terrain_sector* terrain,
             terrain->hole_count = 0U;
         }
         for (rmj_u32 cz = 0U; cz < cells; ++cz) {
-            rmj_f32 pz = ((rmj_f32)cz + 0.5f) * terrain->cell_size_z;
-            rmj_f32 dz = pz - brush->center_z;
+            rmj_f64 pz = ((rmj_f64)cz + 0.5) * (rmj_f64)terrain->cell_size_z;
+            rmj_f64 dz = pz - (rmj_f64)brush->center_z;
             for (rmj_u32 cx = 0U; cx < cells; ++cx) {
-                rmj_f32 px = ((rmj_f32)cx + 0.5f) * terrain->cell_size_x;
-                rmj_f32 dx = px - brush->center_x;
+                rmj_f64 px = ((rmj_f64)cx + 0.5) * (rmj_f64)terrain->cell_size_x;
+                rmj_f64 dx = px - (rmj_f64)brush->center_x;
                 if (dx * dx + dz * dz > r_sq) continue;
                 bool cur = rmj_terrain_sector_is_hole(terrain, cx, cz);
                 if (cur == set_hole) continue;
@@ -503,15 +508,15 @@ rmj_result rmj_sector_delta_apply_brush(rmj_terrain_sector* terrain,
     if (alpha_clamped > 1.0f) alpha_clamped = 1.0f;
 
     for (rmj_u32 gz = 0U; gz < g; ++gz) {
-        rmj_f32 pz = (rmj_f32)gz * terrain->cell_size_z;
-        rmj_f32 dz = pz - brush->center_z;
+        rmj_f64 pz = (rmj_f64)gz * (rmj_f64)terrain->cell_size_z;
+        rmj_f64 dz = pz - (rmj_f64)brush->center_z;
         for (rmj_u32 gx = 0U; gx < g; ++gx) {
-            rmj_f32 px = (rmj_f32)gx * terrain->cell_size_x;
-            rmj_f32 dx = px - brush->center_x;
-            rmj_f32 dsq = dx * dx + dz * dz;
+            rmj_f64 px = (rmj_f64)gx * (rmj_f64)terrain->cell_size_x;
+            rmj_f64 dx = px - (rmj_f64)brush->center_x;
+            rmj_f64 dsq = dx * dx + dz * dz;
             if (dsq >= r_sq) continue;
-            rmj_f32 dist = sqrtf(dsq);
-            rmj_f32 w = 0.5f * (1.0f + cosf(RMJ_PI * (dist / brush->radius)));
+            rmj_f64 dist = sqrt(dsq);
+            rmj_f32 w = (rmj_f32)(0.5 * (1.0 + cos((rmj_f64)RMJ_PI * (dist / r_d))));
             rmj_usize idx = (rmj_usize)gz * (rmj_usize)g + (rmj_usize)gx;
             rmj_f32 cur = terrain->heights[idx];
             rmj_f32 tgt = cur;
@@ -522,14 +527,14 @@ rmj_result rmj_sector_delta_apply_brush(rmj_terrain_sector* terrain,
                 tgt = cur - brush->strength * w;
             } else if (brush->mode == RMJ_TERRAIN_BRUSH_FLATTEN) {
                 tgt = cur + (brush->target_height - cur) * (alpha_clamped * w);
-            } else { /* SMOOTH: symmetric 4-neighbor kernel from pre-brush heights */
-                rmj_f32 sum = cur;
-                rmj_f32 cnt = 1.0f;
-                if (gx > 0U)      { sum += terrain->heights[idx - 1U]; cnt += 1.0f; }
-                if (gx + 1U < g)  { sum += terrain->heights[idx + 1U]; cnt += 1.0f; }
-                if (gz > 0U)      { sum += terrain->heights[idx - g];  cnt += 1.0f; }
-                if (gz + 1U < g)  { sum += terrain->heights[idx + g];  cnt += 1.0f; }
-                rmj_f32 avg = sum / cnt;
+            } else { /* SMOOTH: symmetric 4-neighbor kernel from pre-brush heights (f64 sum) */
+                rmj_f64 sum = (rmj_f64)cur;
+                rmj_f64 cnt = 1.0;
+                if (gx > 0U)      { sum += (rmj_f64)terrain->heights[idx - 1U]; cnt += 1.0; }
+                if (gx + 1U < g)  { sum += (rmj_f64)terrain->heights[idx + 1U]; cnt += 1.0; }
+                if (gz > 0U)      { sum += (rmj_f64)terrain->heights[idx - g];  cnt += 1.0; }
+                if (gz + 1U < g)  { sum += (rmj_f64)terrain->heights[idx + g];  cnt += 1.0; }
+                rmj_f32 avg = (rmj_f32)(sum / cnt);
                 tgt = cur + (avg - cur) * (alpha_clamped * w);
             }
             rmj_f32 delta = tgt - cur;

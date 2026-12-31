@@ -1,4 +1,5 @@
 #include "ramanuj/world/world_bridge.h"
+#include "ramanuj/core/log.h"
 
 #include <math.h>
 #include <string.h>
@@ -413,6 +414,10 @@ static rmj_result terrain_pager_load(rmj_sector_load_request* req, void* user_da
         rmj_terrain_sector* t = NULL;
         rmj_result r = rmj_terrain_sector_load_dir(p->alloc, p->terrain_dir, req->coord, &t);
         if (!rmj_result_is_ok(r)) return r;
+        if (req->cancel_flag && atomic_load_explicit(req->cancel_flag, memory_order_acquire)) {
+            rmj_terrain_sector_destroy(t);
+            return RMJ_ERR_INVALID_STATE;
+        }
         if (p->expected_cell_size > 0.0 && !rmj_terrain_matches_cell_size(t, p->expected_cell_size)) {
             rmj_terrain_sector_destroy(t);
             return RMJ_ERR_CORRUPT_DATA;
@@ -423,6 +428,11 @@ static rmj_result terrain_pager_load(rmj_sector_load_request* req, void* user_da
             if (!rmj_result_is_ok(r)) {
                 rmj_terrain_sector_destroy(t);
                 return r;
+            }
+            if (req->cancel_flag && atomic_load_explicit(req->cancel_flag, memory_order_acquire)) {
+                rmj_sector_delta_log_destroy(log);
+                rmj_terrain_sector_destroy(t);
+                return RMJ_ERR_INVALID_STATE;
             }
             if (log->count > 0U) {
                 r = rmj_sector_delta_apply_to_terrain(log, t);
@@ -520,6 +530,15 @@ void rmj_world_terrain_pager_destroy(rmj_world_terrain_pager* pager) {
 void rmj_world_terrain_pager_bind(rmj_world_terrain_pager* pager,
                                   rmj_world_partition_desc* wp_desc) {
     if (!pager || !wp_desc) return;
+    if (pager->expected_cell_size > 0.0 && wp_desc->cell_size > 0.0) {
+        rmj_f64 tol = 1e-6 * fmax(1.0, pager->expected_cell_size);
+        if (fabs(wp_desc->cell_size - pager->expected_cell_size) > tol) {
+            RMJ_LOGE("world", "terrain pager expected_cell_size (%.6f) != partition cell_size (%.6f)",
+                     pager->expected_cell_size, wp_desc->cell_size);
+            wp_desc->loader.load_fn = NULL;
+            return;
+        }
+    }
     wp_desc->loader.load_fn = terrain_pager_load;
     wp_desc->loader.unload_fn = terrain_pager_unload;
     wp_desc->loader.user_data = pager;

@@ -129,6 +129,7 @@ typedef struct rmj_module_info {
 
 RMJ_API rmj_result rmj_module_registry_create(const rmj_module_registry_desc* desc,
                                               rmj_module_registry** out_reg);
+RMJ_API rmj_result rmj_module_registry_try_destroy(rmj_module_registry* reg);
 RMJ_API void       rmj_module_registry_destroy(rmj_module_registry* reg);
 
 RMJ_API rmj_result rmj_module_load(rmj_module_registry* reg,

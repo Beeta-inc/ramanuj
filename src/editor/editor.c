@@ -1585,20 +1585,19 @@ rmj_result rmj_editor_save_project(rmj_editor* ed) {
     if (rmj_result_is_ok(r)) r = ensure_parent_dir(scene_path);
     if (!rmj_result_is_ok(r)) return r;
 
-    r = rmj_project_save_file(&ed->proj, ed->project_file);
-    if (!rmj_result_is_ok(r)) return r;
-    r = save_catalog(ed);
-    if (!rmj_result_is_ok(r)) return r;
-    if (ed->asset_db) {
-        r = rmj_asset_db_save_file(ed->asset_db, db_path);
-        if (!rmj_result_is_ok(r)) return r;
-    }
-
     char* stxt = NULL;
     rmj_usize slen = 0U;
     r = serialize_scene_text(ed, &stxt, &slen);
     if (!rmj_result_is_ok(r)) return r;
-    r = rmj_platform_write_file_atomic(scene_path, stxt, slen);
+
+    r = rmj_project_save_file(&ed->proj, ed->project_file);
+    if (rmj_result_is_ok(r)) r = save_catalog(ed);
+    if (rmj_result_is_ok(r) && ed->asset_db) {
+        r = rmj_asset_db_save_file(ed->asset_db, db_path);
+    }
+    if (rmj_result_is_ok(r)) {
+        r = rmj_platform_write_file_atomic(scene_path, stxt, slen);
+    }
     rmj_free_aligned(ed->alloc, stxt, slen + 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
     return r;
 }
@@ -2342,6 +2341,131 @@ static rmj_result record_gltf_asset_db(rmj_editor* ed, const char* glb_path, con
     return r;
 }
 
+typedef struct db_snap_rec {
+    rmj_asset_id        id;
+    bool                existed;
+    rmj_asset_db_record prev;
+} db_snap_rec;
+
+static bool is_ascii_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+/* Returns 0 = mesh (#m<d>_p<d>), 1 = mat (#mat or #mat<d>), 2 = tex (#tex<d>), -1 = other */
+static int classify_generated_sub_key(const char* suf) {
+    if (!suf || !suf[0]) return -1;
+    if (strncmp(suf, "tex", 3U) == 0) {
+        const char* p = suf + 3U;
+        if (!*p) return -1;
+        while (*p) { if (!is_ascii_digit(*p)) return -1; p++; }
+        return 2;
+    }
+    if (strncmp(suf, "mat", 3U) == 0) {
+        const char* p = suf + 3U;
+        while (*p) { if (!is_ascii_digit(*p)) return -1; p++; }
+        return 1;
+    }
+    if (suf[0] == 'm') {
+        const char* p = suf + 1U;
+        if (!is_ascii_digit(*p)) return -1;
+        while (is_ascii_digit(*p)) p++;
+        if (p[0] != '_' || p[1] != 'p') return -1;
+        p += 2U;
+        if (!is_ascii_digit(*p)) return -1;
+        while (is_ascii_digit(*p)) p++;
+        return (*p == '\0') ? 0 : -1;
+    }
+    return -1;
+}
+
+static bool text_mentions_u64(const char* txt, rmj_usize len, rmj_u64 val) {
+    if (!txt || len == 0U || val == 0ULL) return false;
+    char pat[32];
+    int pn = snprintf(pat, sizeof(pat), "%llu", (unsigned long long)val);
+    if (pn <= 0 || (rmj_usize)pn >= sizeof(pat)) return false;
+    rmj_usize plen = (rmj_usize)pn;
+    if (plen > len) return false;
+    for (rmj_usize i = 0U; i + plen <= len; ++i) {
+        if (txt[i] == pat[0] && memcmp(txt + i, pat, plen) == 0) {
+            bool left_ok = (i == 0U) || !is_ascii_digit(txt[i - 1U]);
+            bool right_ok = (i + plen == len) || !is_ascii_digit(txt[i + plen]);
+            if (left_ok && right_ok) return true;
+        }
+    }
+    return false;
+}
+
+static bool undo_stack_mentions_id(const rmj_editor* ed, rmj_u64 id_val) {
+    for (rmj_u32 i = 0U; i < ed->undo_count; ++i) {
+        if (text_mentions_u64(ed->undo_stack[i].before_scene, ed->undo_stack[i].before_len, id_val) ||
+            text_mentions_u64(ed->undo_stack[i].after_scene, ed->undo_stack[i].after_len, id_val)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void snap_db_id(const rmj_editor* ed, rmj_asset_id id, db_snap_rec* snaps, rmj_u32* io_n, rmj_u32 max_n) {
+    if (!ed->asset_db || id.value == 0ULL || *io_n >= max_n) return;
+    for (rmj_u32 i = 0U; i < *io_n; ++i) {
+        if (snaps[i].id.value == id.value) return;
+    }
+    db_snap_rec* s = &snaps[(*io_n)++];
+    s->id = id;
+    s->existed = rmj_result_is_ok(rmj_asset_db_get(ed->asset_db, id, &s->prev));
+}
+
+static void restore_db_records(rmj_editor* ed, const db_snap_rec* snaps, rmj_u32 n) {
+    if (!ed->asset_db || !snaps || n == 0U) return;
+    /* Pass 1: clear deps on all touched records before removing newly inserted ones */
+    for (rmj_u32 i = 0U; i < n; ++i) {
+        (void)rmj_asset_db_clear_dependencies(ed->asset_db, snaps[i].id);
+    }
+    for (rmj_u32 i = n; i > 0U; --i) {
+        if (!snaps[i - 1U].existed) {
+            (void)rmj_asset_db_remove(ed->asset_db, snaps[i - 1U].id);
+        }
+    }
+    /* Pass 2: restore prior metadata & dependencies */
+    for (rmj_u32 i = 0U; i < n; ++i) {
+        if (!snaps[i].existed) continue;
+        const rmj_asset_db_record* p = &snaps[i].prev;
+        rmj_asset_db_record_desc rd = {
+            .id = p->id, .type = p->type, .logical_key = p->logical_key,
+            .source_path = p->source_path, .source_hash = p->source_hash,
+            .settings_hash = p->settings_hash, .cook_version = p->cook_version,
+            .provenance = p->provenance
+        };
+        if (rmj_result_is_ok(rmj_asset_db_upsert(ed->asset_db, &rd))) {
+            (void)rmj_asset_db_clear_dependencies(ed->asset_db, p->id);
+            for (rmj_u32 d = 0U; d < p->dep_count; ++d) {
+                (void)rmj_asset_db_add_dependency(ed->asset_db, p->id, p->deps[d]);
+            }
+        }
+    }
+}
+
+static bool catalog_payloads_reference_id(const rmj_editor* ed, rmj_u32 skip_idx, rmj_asset_id target) {
+    for (rmj_u32 j = 0U; j < ed->cat_count; ++j) {
+        if (j == skip_idx) continue;
+        rmj_asset_h ah = rmj_asset_find_by_id(ed->assets, ed->catalog[j].id);
+        if (!rmj_handle_is_valid(ah.handle)) continue;
+        const void* pl = rmj_asset_get_payload(ed->assets, ah);
+        if (!pl) continue;
+        if (ed->catalog[j].type == RMJ_ASSET_MATERIAL) {
+            const rmj_material_payload* m = (const rmj_material_payload*)pl;
+            if (m->albedo_tex.value == target.value || m->normal_tex.value == target.value ||
+                m->mr_tex.value == target.value || m->emissive_tex.value == target.value) {
+                return true;
+            }
+        } else if (ed->catalog[j].type == RMJ_ASSET_MESH) {
+            const rmj_mesh_payload* m = (const rmj_mesh_payload*)pl;
+            if (m->material_id.value == target.value) return true;
+        }
+    }
+    return false;
+}
+
 static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path,
                                             const char* logical_key, rmj_u64 source_hash,
                                             const rmj_gltf_import_result* imp,
@@ -2351,6 +2475,9 @@ static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path
     if (!ed->has_project || ed->pie_active) return RMJ_ERR_INVALID_STATE;
     if (!logical_key || !logical_key[0] || strlen(logical_key) >= RMJ_ASSET_NAME_CAP) {
         return RMJ_ERR_INVALID_ARG;
+    }
+    if (ed->asset_db && glb_path && strlen(glb_path) >= RMJ_ASSET_DB_PATH_CAP) {
+        return RMJ_ERR_CAPACITY;
     }
     if (rmj_asset_id_from_key(logical_key).value == 0ULL) return RMJ_ERR_INVALID_ARG;
 
@@ -2413,6 +2540,10 @@ static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path
     imp_rollback_rec* rbs = (imp_rollback_rec*)rmj_alloc_aligned(
         ed->alloc, sizeof(imp_rollback_rec) * (rmj_usize)max_rbs,
         _Alignof(imp_rollback_rec), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    db_snap_rec* db_snaps = ed->asset_db
+        ? (db_snap_rec*)rmj_alloc_aligned(ed->alloc, sizeof(db_snap_rec) * (rmj_usize)max_rbs,
+                                          _Alignof(db_snap_rec), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR)
+        : NULL;
     rmj_asset_id* tex_ids = (imp->texture_count > 0U)
         ? (rmj_asset_id*)rmj_alloc_aligned(ed->alloc, sizeof(rmj_asset_id) * (rmj_usize)imp->texture_count,
                                            _Alignof(rmj_asset_id), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR)
@@ -2434,7 +2565,11 @@ static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path
         ed->alloc, sizeof(rmj_aabb) * (rmj_usize)total_prims,
         _Alignof(rmj_aabb), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
     rmj_u32 rb_count = 0U;
-    if (!rbs || (imp->texture_count > 0U && !tex_ids) || (imp->material_count > 0U && !mat_ids) ||
+    rmj_u32 db_snap_n = 0U;
+    char* before = NULL;
+    rmj_usize blen = 0U;
+    if (!rbs || (ed->asset_db && !db_snaps) ||
+        (imp->texture_count > 0U && !tex_ids) || (imp->material_count > 0U && !mat_ids) ||
         !mesh_prim_base || !prim_ids || !prim_mat_ids || !prim_bounds) {
         r = RMJ_ERR_OUT_OF_MEMORY;
         goto cleanup;
@@ -2507,8 +2642,6 @@ static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path
     rmj_u32 spawned = 0U;
     rmj_entity_uuid root_uuid = RMJ_ENTITY_UUID_INVALID;
     if (spawn_entities) {
-        char* before = NULL;
-        rmj_usize blen = 0U;
         r = serialize_scene_text(ed, &before, &blen);
         if (!rmj_result_is_ok(r)) {
             rollback_import(ed, rbs, rb_count);
@@ -2521,6 +2654,7 @@ static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path
                 _Alignof(rmj_entity_uuid), RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
             if (!node_uuids) {
                 rmj_free_aligned(ed->alloc, before, blen + 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
+                before = NULL;
                 rollback_import(ed, rbs, rb_count);
                 r = RMJ_ERR_OUT_OF_MEMORY;
                 goto cleanup;
@@ -2596,37 +2730,62 @@ static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path
         if (!rmj_result_is_ok(r)) {
             (void)load_scene_from_text(ed, before, blen);
             rmj_free_aligned(ed->alloc, before, blen + 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
-            rollback_import(ed, rbs, rb_count);
-            goto cleanup;
-        }
-        r = push_tx(ed, "Import glTF Scene", before, blen);
-        if (!rmj_result_is_ok(r)) {
+            before = NULL;
             rollback_import(ed, rbs, rb_count);
             goto cleanup;
         }
     }
 
-    /* Record provenance & dependency graph after commit succeeds */
+    /* Snapshot existing asset DB rows so any DB error rolls back cleanly before pushing undo tx */
+    if (ed->asset_db) {
+        for (rmj_u32 ti = 0U; ti < imp->texture_count; ++ti) {
+            if (imp->textures[ti].decoded) snap_db_id(ed, tex_ids[ti], db_snaps, &db_snap_n, max_rbs);
+        }
+        for (rmj_u32 mi = 0U; mi < imp->material_count; ++mi) {
+            snap_db_id(ed, mat_ids[mi], db_snaps, &db_snap_n, max_rbs);
+        }
+        for (rmj_u32 pi = 0U; pi < total_prims; ++pi) {
+            snap_db_id(ed, prim_ids[pi], db_snaps, &db_snap_n, max_rbs);
+        }
+    }
     rmj_result dbr = record_gltf_asset_db(ed, glb_path, logical_key, source_hash, imp,
                                           tex_ids, mat_ids, prim_ids, prim_mat_ids);
     if (!rmj_result_is_ok(dbr)) {
-        RMJ_LOGW("editor", "asset DB update failed for '%s': %s",
+        RMJ_LOGW("editor", "asset DB update failed for '%s': %s; rolling back import",
                  logical_key, rmj_result_str(dbr));
+        restore_db_records(ed, db_snaps, db_snap_n);
+        if (before) {
+            (void)load_scene_from_text(ed, before, blen);
+            rmj_free_aligned(ed->alloc, before, blen + 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
+            before = NULL;
+        }
+        rollback_import(ed, rbs, rb_count);
         r = dbr;
+        goto cleanup;
     }
 
-    /* Prune stale #tex, #mat, and #m<idx>_p<idx> sub-assets left by a prior import under logical_key */
-    if (rmj_result_is_ok(r)) {
-        rmj_usize key_len = strlen(logical_key);
+    if (spawn_entities && before) {
+        r = push_tx(ed, "Import glTF Scene", before, blen);
+        before = NULL; /* push_tx owns on success and frees on error (restoring scene) */
+        if (!rmj_result_is_ok(r)) {
+            restore_db_records(ed, db_snaps, db_snap_n);
+            rollback_import(ed, rbs, rb_count);
+            goto cleanup;
+        }
+    }
+
+    /*
+     * Prune stale generated sub-assets left by a prior import under logical_key.
+     * Ordered meshes (0) -> materials (1) -> textures (2) so dropping a stale mesh
+     * frees its stale material, and dropping a stale material frees its stale texture.
+     */
+    rmj_usize key_len = strlen(logical_key);
+    for (int kind_pass = 0; kind_pass < 3; ++kind_pass) {
         for (rmj_u32 ci = ed->cat_count; ci > 0U; --ci) {
             rmj_u32 idx = ci - 1U;
             const char* k = ed->catalog[idx].logical_key;
             if (strncmp(k, logical_key, key_len) != 0 || k[key_len] != '#') continue;
-            const char* suf = k + key_len + 1U;
-            bool is_sub = (strncmp(suf, "tex", 3U) == 0) ||
-                          (strncmp(suf, "mat", 3U) == 0) ||
-                          (suf[0] == 'm' && suf[1] >= '0' && suf[1] <= '9');
-            if (!is_sub) continue;
+            if (classify_generated_sub_key(k + key_len + 1U) != kind_pass) continue;
 
             rmj_asset_id cid = ed->catalog[idx].id;
             bool keep = false;
@@ -2641,24 +2800,36 @@ static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path
             }
             if (keep) continue;
 
-            /* Refuse to drop assets still referenced by live scene entities */
-            bool in_scene = false;
+            /* Refuse to drop assets referenced by live scene entities */
+            bool in_use = false;
             rmj_ecs_world* ecs = rmj_runtime_ecs(ed->rt);
             if (ed->cid_mesh != RMJ_COMP_INVALID) {
-                for (rmj_u32 ei = 0U; ei < ed->ent_count && !in_scene; ++ei) {
+                for (rmj_u32 ei = 0U; ei < ed->ent_count && !in_use; ++ei) {
                     if (!ed->entities[ei].active) continue;
                     const rmj_editor_mesh_comp* mr =
                         (const rmj_editor_mesh_comp*)rmj_ecs_get_const(ecs, ed->entities[ei].entity, ed->cid_mesh);
                     if (mr && (mr->mesh_id.value == cid.value || mr->material_id.value == cid.value)) {
-                        in_scene = true;
+                        in_use = true;
                     }
                 }
             }
-            if (in_scene) continue;
+            if (!in_use && undo_stack_mentions_id(ed, cid.value)) in_use = true;
+            if (!in_use && catalog_payloads_reference_id(ed, idx, cid)) in_use = true;
+            if (!in_use && ed->asset_db) {
+                rmj_u32 dep_cnt = 0U;
+                rmj_result dr = rmj_asset_db_get_dependents(ed->asset_db, cid, NULL, 0U, &dep_cnt);
+                if (!rmj_result_is_ok(dr) || dep_cnt > 0U) in_use = true;
+            }
+            if (in_use) continue;
 
             rmj_asset_h ah = rmj_asset_find_by_id(ed->assets, cid);
             if (rmj_handle_is_valid(ah.handle)) {
-                (void)rmj_asset_unload(ed->assets, ah);
+                if (rmj_asset_get_ref_count(ed->assets, ah) > 0U) continue;
+                if (!rmj_result_is_ok(rmj_asset_unload(ed->assets, ah))) continue;
+            }
+            if (ed->asset_db) {
+                rmj_result rmr = rmj_asset_db_remove(ed->asset_db, cid);
+                if (!rmj_result_is_ok(rmr) && rmr != RMJ_ERR_NOT_FOUND) continue;
             }
             if (ed->catalog[idx].cooked_rel_path[0]) {
                 char full[RMJ_EDITOR_PATH_CAP];
@@ -2666,7 +2837,6 @@ static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path
                     (void)remove(full);
                 }
             }
-            if (ed->asset_db) (void)rmj_asset_db_remove(ed->asset_db, cid);
             if (idx + 1U < ed->cat_count) {
                 ed->catalog[idx] = ed->catalog[ed->cat_count - 1U];
             }
@@ -2684,12 +2854,14 @@ static rmj_result commit_gltf_import_result(rmj_editor* ed, const char* glb_path
     }
 
 cleanup:
+    if (before) rmj_free_aligned(ed->alloc, before, blen + 1U, RMJ_ALLOC_PERSISTENT, RMJ_MEM_EDITOR);
     if (prim_bounds) rmj_free_aligned(ed->alloc, prim_bounds, sizeof(rmj_aabb) * (rmj_usize)total_prims, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
     if (prim_mat_ids) rmj_free_aligned(ed->alloc, prim_mat_ids, sizeof(rmj_asset_id) * (rmj_usize)total_prims, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
     if (prim_ids) rmj_free_aligned(ed->alloc, prim_ids, sizeof(rmj_asset_id) * (rmj_usize)total_prims, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
     if (mesh_prim_base) rmj_free_aligned(ed->alloc, mesh_prim_base, sizeof(rmj_u32) * (rmj_usize)imp->mesh_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
     if (mat_ids) rmj_free_aligned(ed->alloc, mat_ids, sizeof(rmj_asset_id) * (rmj_usize)imp->material_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
     if (tex_ids) rmj_free_aligned(ed->alloc, tex_ids, sizeof(rmj_asset_id) * (rmj_usize)imp->texture_count, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
+    if (db_snaps) rmj_free_aligned(ed->alloc, db_snaps, sizeof(db_snap_rec) * (rmj_usize)max_rbs, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);
     if (rbs) {
         free_rollback_recs(rbs, rb_count);
         rmj_free_aligned(ed->alloc, rbs, sizeof(imp_rollback_rec) * (rmj_usize)max_rbs, RMJ_ALLOC_SCRATCH, RMJ_MEM_EDITOR);

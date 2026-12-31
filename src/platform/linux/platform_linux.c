@@ -477,7 +477,13 @@ rmj_result rmj_platform_list_dir(
 
     rmj_result res = RMJ_OK;
     struct dirent* ent;
-    while ((ent = readdir(dir)) != NULL) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(dir);
+        if (!ent) {
+            if (errno != 0) res = RMJ_ERR_IO;
+            break;
+        }
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
@@ -495,8 +501,13 @@ rmj_result rmj_platform_list_dir(
         de.mtime_ns = 0ULL;
         if (st.st_mtim.tv_sec >= 0 && st.st_mtim.tv_nsec >= 0) {
             rmj_u64 sec = (rmj_u64)st.st_mtim.tv_sec;
-            if (sec <= (UINT64_MAX / 1000000000ULL) - 1ULL) {
-                de.mtime_ns = sec * 1000000000ULL + (rmj_u64)st.st_mtim.tv_nsec;
+            rmj_u64 nsec = (rmj_u64)st.st_mtim.tv_nsec;
+            const rmj_u64 max_sec = UINT64_MAX / 1000000000ULL;
+            if (sec > max_sec) {
+                de.mtime_ns = UINT64_MAX;
+            } else {
+                rmj_u64 base = sec * 1000000000ULL;
+                de.mtime_ns = (nsec > UINT64_MAX - base) ? UINT64_MAX : (base + nsec);
             }
         }
         if (!visit_fn(&de, user_data)) break;

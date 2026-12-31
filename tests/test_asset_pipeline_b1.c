@@ -3,10 +3,14 @@
 #include "ramanuj/core/platform.h"
 #include "ramanuj/serialize/codec.h"
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define ASSERT_TRUE(cond) do {                                           \
     if (!(cond)) {                                                       \
@@ -28,11 +32,38 @@ static void wr_u64_le(rmj_u8* p, rmj_u64 v) {
 }
 
 static void make_temp_dir(char out_dir[256], const char* tag) {
-    rmj_u64 ts = rmj_platform_time_ns();
-    (void)snprintf(out_dir, 256U, "/tmp/rmj_b1_%s_%llu", tag, (unsigned long long)ts);
+    (void)snprintf(out_dir, 256U, "/tmp/rmj_b1_%.32s_XXXXXX", tag);
+    char* res = mkdtemp(out_dir);
+    if (!res) out_dir[0] = '\0';
+}
+
+static bool rm_tree_visit(const rmj_dir_entry* e, void* ud);
+static void rm_tree(const char* path) {
+    if (!path || !path[0]) return;
+    (void)rmj_platform_list_dir(path, rm_tree_visit, (void*)(uintptr_t)path);
+    (void)rmdir(path);
+}
+static bool rm_tree_visit(const rmj_dir_entry* e, void* ud) {
+    const char* parent = (const char*)ud;
+    char child[512];
+    int n = snprintf(child, sizeof(child), "%s/%s", parent, e->name);
+    if (n <= 0 || (rmj_usize)n >= sizeof(child)) return true;
+    if (e->is_dir) rm_tree(child);
+    else (void)unlink(child);
+    return true;
 }
 
 static int test_tex_formats_and_mips(void) {
+    /* Lock .rmjtex v2 enum wire stability (BC1_RGB must remain appended at end). */
+    ASSERT_TRUE((rmj_u32)RMJ_TEX_FMT_RGBA8_UNORM == 1U);
+    ASSERT_TRUE((rmj_u32)RMJ_TEX_FMT_BC1_SRGB == 4U);
+    ASSERT_TRUE((rmj_u32)RMJ_TEX_FMT_BC3_UNORM == 5U);
+    ASSERT_TRUE((rmj_u32)RMJ_TEX_FMT_BC5_UNORM == 8U);
+    ASSERT_TRUE((rmj_u32)RMJ_TEX_FMT_BC7_UNORM == 9U);
+    ASSERT_TRUE((rmj_u32)RMJ_TEX_FMT_ETC2_RGBA8_SRGB == 14U);
+    ASSERT_TRUE((rmj_u32)RMJ_TEX_FMT_BC1_RGB_UNORM == 15U);
+    ASSERT_TRUE((rmj_u32)RMJ_TEX_FMT_BC1_RGB_SRGB == 16U);
+
     static const rmj_tex_format fmts[] = {
         RMJ_TEX_FMT_RGBA8_UNORM,
         RMJ_TEX_FMT_RGBA8_SRGB,
@@ -47,7 +78,9 @@ static int test_tex_formats_and_mips(void) {
         RMJ_TEX_FMT_ASTC_4X4_UNORM,
         RMJ_TEX_FMT_ASTC_4X4_SRGB,
         RMJ_TEX_FMT_ETC2_RGBA8_UNORM,
-        RMJ_TEX_FMT_ETC2_RGBA8_SRGB
+        RMJ_TEX_FMT_ETC2_RGBA8_SRGB,
+        RMJ_TEX_FMT_BC1_RGB_UNORM,
+        RMJ_TEX_FMT_BC1_RGB_SRGB
     };
     for (rmj_usize i = 0U; i < RMJ_ARRAY_COUNT(fmts); ++i) {
         rmj_u32 vk = rmj_tex_format_to_vk(fmts[i]);
@@ -342,7 +375,8 @@ static int test_ddc_cache(void) {
     ASSERT_TRUE(st.hits >= 2ULL);
 
     ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_remove(ddc, k1)));
-    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_remove(ddc, k3)));
+    /* k3 was already removed & untracked when rmj_ddc_get detected corruption */
+    ASSERT_TRUE(rmj_ddc_remove(ddc, k3) == RMJ_ERR_NOT_FOUND);
     rmj_ddc_destroy(ddc);
 
     /* Cleanup bucket dirs and root temp dir */
@@ -809,13 +843,61 @@ static int test_bc_block_encoders(void) {
     rmj_u16 c0 = (rmj_u16)rgb_enc.data[0] | ((rmj_u16)rgb_enc.data[1] << 8U);
     rmj_u16 c1 = (rmj_u16)rgb_enc.data[2] | ((rmj_u16)rgb_enc.data[3] << 8U);
     ASSERT_TRUE(c0 > c1); /* opaque 4-color block */
+    rmj_u8* rmj_buf = NULL;
+    rmj_usize rmj_sz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_cook_image(&rgb_enc, NULL, &rmj_buf, &rmj_sz)));
+    rmj_tex_image rgb_loaded = { 0 };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_load_image(rmj_buf, rmj_sz, NULL, &rgb_loaded)));
+    ASSERT_TRUE(rgb_loaded.format == RMJ_TEX_FMT_BC1_RGB_UNORM &&
+                rgb_loaded.data_size == rgb_enc.data_size &&
+                memcmp(rgb_loaded.data, rgb_enc.data, rgb_enc.data_size) == 0);
+    rmj_tex_image_destroy(&rgb_loaded, NULL);
+    rmj_free_aligned(NULL, rmj_buf, rmj_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    rmj_u8* ktx_rgb = NULL;
+    rmj_usize ktx_rgb_sz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ktx2_write_memory_ex(NULL, &rgb_enc, RMJ_KTX2_SC_NONE, &ktx_rgb, &ktx_rgb_sz)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ktx2_parse_memory(ktx_rgb, ktx_rgb_sz, NULL, &rgb_loaded, NULL)));
+    ASSERT_TRUE(rgb_loaded.format == RMJ_TEX_FMT_BC1_RGB_UNORM &&
+                rgb_loaded.data_size == rgb_enc.data_size &&
+                memcmp(rgb_loaded.data, rgb_enc.data, rgb_enc.data_size) == 0);
+    rmj_tex_image_destroy(&rgb_loaded, NULL);
+    rmj_free_aligned(NULL, ktx_rgb, ktx_rgb_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    rmj_tex_image_destroy(&rgb_enc, NULL);
+
+    /* BC1_RGB_SRGB round-trip & constant block with alpha=0 does not emit punchthrough index 3 */
+    rmj_tex_image srgb_enc = { 0 };
+    rgb_img.format = RMJ_TEX_FMT_RGBA8_SRGB;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_encode_rgba8(NULL, &rgb_img, RMJ_TEX_FMT_BC1_RGB_SRGB, &srgb_enc)));
+    ASSERT_TRUE(rmj_tex_format_to_vk(srgb_enc.format) == 132U);
+    ASSERT_TRUE(rmj_tex_format_from_vk(132U) == RMJ_TEX_FMT_BC1_RGB_SRGB);
+    rmj_tex_image_destroy(&srgb_enc, NULL);
+
+    rmj_u8 const_px[16 * 4];
+    for (int i = 0; i < 16; ++i) {
+        const_px[i * 4 + 0] = 90U; const_px[i * 4 + 1] = 120U;
+        const_px[i * 4 + 2] = 150U; const_px[i * 4 + 3] = 0U;
+    }
+    rgb_img.format = RMJ_TEX_FMT_RGBA8_UNORM;
+    rgb_img.data = const_px;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_encode_rgba8(NULL, &rgb_img, RMJ_TEX_FMT_BC1_RGB_UNORM, &rgb_enc)));
+    rmj_u32 idx_bits = (rmj_u32)rgb_enc.data[4] | ((rmj_u32)rgb_enc.data[5] << 8U) |
+                       ((rmj_u32)rgb_enc.data[6] << 16U) | ((rmj_u32)rgb_enc.data[7] << 24U);
+    ASSERT_TRUE(idx_bits == 0U); /* all texels select c0, never punchthrough index 3 */
     rmj_tex_image_destroy(&rgb_enc, NULL);
     return 0;
+}
+
+static int set_file_mtime_sec(const char* path, time_t sec) {
+    struct timespec ts[2];
+    ts[0].tv_sec = sec; ts[0].tv_nsec = 0;
+    ts[1].tv_sec = sec; ts[1].tv_nsec = 0;
+    return utimensat(AT_FDCWD, path, ts, 0);
 }
 
 static int test_ddc_cross_session_lru(void) {
     char dir[256];
     make_temp_dir(dir, "xsession");
+    ASSERT_TRUE(dir[0] != '\0');
 
     rmj_ddc_desc d = RMJ_DESC_INIT(rmj_ddc_desc);
     d.cache_dir = dir;
@@ -831,13 +913,99 @@ static int test_ddc_cross_session_lru(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_put(ddc, k2, p2, sizeof(p2))));
     rmj_ddc_destroy(ddc);
 
-    /* Reopen with tighter budget (100B): startup scan must index both and evict down <= 100B */
+    /* Ensure k1 is strictly older than k2, and drop an invalid uppercase/wrong-bucket stray file */
+    char f1[512], f2[512], bad_dir[280], bad_file[320];
+    snprintf(f1, sizeof(f1), "%s/%02x/%016llx.rmjddc", dir, (unsigned)(k1.hash & 0xFFU), (unsigned long long)k1.hash);
+    snprintf(f2, sizeof(f2), "%s/%02x/%016llx.rmjddc", dir, (unsigned)(k2.hash & 0xFFU), (unsigned long long)k2.hash);
+    ASSERT_TRUE(set_file_mtime_sec(f1, 1700000100) == 0);
+    ASSERT_TRUE(set_file_mtime_sec(f2, 1700000200) == 0);
+    snprintf(bad_dir, sizeof(bad_dir), "%s/00", dir);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_mkdir_p(bad_dir)));
+    snprintf(bad_file, sizeof(bad_file), "%s/00000000000000FF.rmjddc", bad_dir);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_write_file_atomic(bad_file, "junk", 4U)));
+
+    /* Reopen with tighter budget (100B): must ignore stray file, evict older k1, keep newer k2 */
     d.max_bytes = 100ULL;
     ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_create(&d, &ddc)));
     rmj_ddc_stats st;
     rmj_ddc_get_stats(ddc, &st);
     ASSERT_TRUE(st.entry_count == 1U && st.total_bytes_stored <= 100ULL);
+    ASSERT_TRUE(rmj_ddc_contains(ddc, k2));
+    ASSERT_TRUE(!rmj_ddc_contains(ddc, k1));
     rmj_ddc_destroy(ddc);
+    rm_tree(dir);
+
+    /* Overwriting oldest key k1 with a larger payload must never evict itself and exceed max_bytes */
+    make_temp_dir(dir, "overwrite");
+    ASSERT_TRUE(dir[0] != '\0');
+    d.cache_dir = dir;
+    d.max_bytes = 180ULL; /* header (24B) + 64B = 88B each; two entries = 176B <= 180B */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_create(&d, &ddc)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_put(ddc, k1, p1, 64U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_put(ddc, k2, p2, 64U)));
+    rmj_u8 big[100];
+    memset(big, 0x33, sizeof(big));
+    /* Overwrite older k1 (88B) -> 124B: must evict k2 and end at 124B <= 180B (not 212B!) */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_put(ddc, k1, big, sizeof(big))));
+    rmj_ddc_get_stats(ddc, &st);
+    ASSERT_TRUE(st.total_bytes_stored <= 180ULL && st.entry_count == 1U);
+    ASSERT_TRUE(rmj_ddc_contains(ddc, k1));
+    ASSERT_TRUE(!rmj_ddc_contains(ddc, k2));
+
+    /* Corrupt file & externally deleted file get untracked on rmj_ddc_get */
+    snprintf(f1, sizeof(f1), "%s/%02x/%016llx.rmjddc", dir, (unsigned)(k1.hash & 0xFFU), (unsigned long long)k1.hash);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_write_file_atomic(f1, "bad!", 4U)));
+    rmj_u8* got = NULL;
+    rmj_usize got_sz = 0U;
+    ASSERT_TRUE(!rmj_result_is_ok(rmj_ddc_get(ddc, k1, &got, &got_sz)));
+    rmj_ddc_get_stats(ddc, &st);
+    ASSERT_TRUE(st.entry_count == 0U && st.total_bytes_stored == 0ULL && st.corrupt_entries == 1ULL);
+
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_put(ddc, k2, p2, 64U)));
+    snprintf(f2, sizeof(f2), "%s/%02x/%016llx.rmjddc", dir, (unsigned)(k2.hash & 0xFFU), (unsigned long long)k2.hash);
+    ASSERT_TRUE(unlink(f2) == 0);
+    ASSERT_TRUE(rmj_ddc_get(ddc, k2, &got, &got_sz) == RMJ_ERR_NOT_FOUND);
+    rmj_ddc_get_stats(ddc, &st);
+    ASSERT_TRUE(st.entry_count == 0U && st.total_bytes_stored == 0ULL);
+    rmj_ddc_destroy(ddc);
+    rm_tree(dir);
+
+    /* >2048 scan eviction order: strictly older file in later bucket must not evict newer entries */
+    make_temp_dir(dir, "scan2k");
+    ASSERT_TRUE(dir[0] != '\0');
+    rmj_ddc_key k_old = { 0x00000000000001FFULL }; /* bucket ff (visited after 00..fe) */
+    snprintf(bad_dir, sizeof(bad_dir), "%s/00", dir);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_mkdir_p(bad_dir)));
+    for (rmj_u32 i = 0U; i < 2048U; ++i) {
+        rmj_u64 kh = ((rmj_u64)(i + 1U) << 8U); /* bucket 00 */
+        char fp[320];
+        snprintf(fp, sizeof(fp), "%s/%016llx.rmjddc", bad_dir, (unsigned long long)kh);
+        rmj_u8* packed = NULL; rmj_usize psz = 0U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_pack_container(NULL, RMJ_DDC_MAGIC, RMJ_DDC_VERSION, "x", 1U, &packed, &psz)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_platform_write_file_atomic(fp, packed, psz)));
+        rmj_free_aligned(NULL, packed, psz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        ASSERT_TRUE(set_file_mtime_sec(fp, 1700001000) == 0);
+    }
+    snprintf(bad_dir, sizeof(bad_dir), "%s/ff", dir);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_mkdir_p(bad_dir)));
+    char fp_old[320];
+    snprintf(fp_old, sizeof(fp_old), "%s/%016llx.rmjddc", bad_dir, (unsigned long long)k_old.hash);
+    rmj_u8* packed = NULL; rmj_usize psz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_pack_container(NULL, RMJ_DDC_MAGIC, RMJ_DDC_VERSION, "y", 1U, &packed, &psz)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_write_file_atomic(fp_old, packed, psz)));
+    rmj_free_aligned(NULL, packed, psz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    ASSERT_TRUE(set_file_mtime_sec(fp_old, 1700000001) == 0);
+
+    d.cache_dir = dir;
+    d.max_bytes = 1024ULL * 1024ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ddc_create(&d, &ddc)));
+    rmj_ddc_get_stats(ddc, &st);
+    ASSERT_TRUE(st.entry_count == 2048U);
+    ASSERT_TRUE(!rmj_ddc_contains(ddc, k_old));
+    rmj_ddc_key k_new0 = { 0x0000000000000100ULL };
+    ASSERT_TRUE(rmj_ddc_contains(ddc, k_new0));
+    rmj_ddc_destroy(ddc);
+    rm_tree(dir);
     return 0;
 }
 

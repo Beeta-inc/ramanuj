@@ -545,8 +545,8 @@ static rmj_result unload_slot_internal(rmj_module_registry* reg, mod_slot* slot)
     return RMJ_OK;
 }
 
-void rmj_module_registry_destroy(rmj_module_registry* reg) {
-    if (!reg) return;
+rmj_result rmj_module_registry_try_destroy(rmj_module_registry* reg) {
+    if (!reg) return RMJ_OK;
     bool any_stuck = false;
     if (reg->slots) {
         /* Unload dependents before dependencies (multi-pass reverse tear-down) */
@@ -555,6 +555,10 @@ void rmj_module_registry_destroy(rmj_module_registry* reg) {
             for (rmj_u32 i = 0U; i < reg->max_modules; ++i) {
                 if (reg->slots[i].active && !has_dependents(reg, reg->slots[i].host.module_id)) {
                     if (rmj_result_is_ok(unload_slot_internal(reg, &reg->slots[i]))) {
+                        if (rmj_handle_is_valid(reg->slots[i].handle)) {
+                            (void)rmj_handle_pool_free(&reg->handles, reg->slots[i].handle);
+                            reg->slots[i].handle = RMJ_HANDLE_INVALID;
+                        }
                         any = true;
                     }
                 }
@@ -563,21 +567,31 @@ void rmj_module_registry_destroy(rmj_module_registry* reg) {
         }
         for (rmj_u32 i = 0U; i < reg->max_modules; ++i) {
             if (reg->slots[i].active) {
-                if (has_dependents(reg, reg->slots[i].host.module_id) ||
-                    !rmj_result_is_ok(unload_slot_internal(reg, &reg->slots[i]))) {
+                if (!has_dependents(reg, reg->slots[i].host.module_id) &&
+                    rmj_result_is_ok(unload_slot_internal(reg, &reg->slots[i]))) {
+                    if (rmj_handle_is_valid(reg->slots[i].handle)) {
+                        (void)rmj_handle_pool_free(&reg->handles, reg->slots[i].handle);
+                        reg->slots[i].handle = RMJ_HANDLE_INVALID;
+                    }
+                } else {
                     any_stuck = true;
                 }
             }
         }
         if (any_stuck) {
             RMJ_LOGE("module", "Retaining module registry memory because one or more modules failed cleanup");
-            return;
+            return RMJ_ERR_INVALID_STATE;
         }
         rmj_free_aligned(reg->alloc, reg->slots, sizeof(mod_slot) * (rmj_usize)reg->max_modules,
                          RMJ_ALLOC_PERSISTENT, RMJ_MEM_SCRIPT);
     }
     rmj_handle_pool_destroy(&reg->handles);
     rmj_free_aligned(reg->alloc, reg, sizeof(*reg), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SCRIPT);
+    return RMJ_OK;
+}
+
+void rmj_module_registry_destroy(rmj_module_registry* reg) {
+    (void)rmj_module_registry_try_destroy(reg);
 }
 
 static bool deps_satisfied(const rmj_module_registry* reg, const rmj_gameplay_module_api* api) {

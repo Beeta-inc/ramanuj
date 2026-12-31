@@ -18,7 +18,7 @@ extern "C" {
  *  - Dependency database ("RMJA" v1) with cycle detection, reverse-dependency
  *    lookup, incremental re-import check, and license/author/origin provenance.
  *  - Thread-safe mutex protection on DDC and Asset DB queries/updates.
- *  - DDC LRU max_bytes tracks entries written/read in the current session.
+ *  - DDC LRU max_bytes indexes existing .rmjddc entries on open and tracks reads/writes across sessions.
  *  - Background import queue backed by rmj_job_system with cooperative cancel,
  *    non-blocking poll, wait, and safe drain on destroy.
  *    (Control calls submit/cancel/poll/wait/release/destroy are single-owner.)
