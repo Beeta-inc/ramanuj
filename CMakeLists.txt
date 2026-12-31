@@ -463,9 +463,12 @@ set_target_properties(rmj_module PROPERTIES
     C_VISIBILITY_PRESET hidden
 )
 
-# Spatial Audio Engine & Deterministic Software Mixer (T2.7, pure C11, zero OS/ALSA/Vulkan/Qt headers)
+# Spatial Audio Engine, Codecs, HRTF, Device Output & Ring Buffer (T2.7 + B4)
 add_library(rmj_audio ${RMJ_LIB_TYPE}
     src/audio/audio.c
+    src/audio/audio_hrtf.c
+    src/audio/audio_codec.c
+    src/audio/audio_device.c
 )
 add_library(ramanuj::audio ALIAS rmj_audio)
 list(APPEND RMJ_EXPORT_TARGETS rmj_audio)
@@ -481,6 +484,29 @@ if(UNIX AND NOT APPLE)
 endif()
 set_target_properties(rmj_audio PROPERTIES
     EXPORT_NAME audio
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+)
+
+# Decoupled Audio <-> Physics Occlusion Bridge (B4; keeps ramanuj::audio physics-free)
+add_library(rmj_audio_bridge ${RMJ_LIB_TYPE}
+    src/audio/audio_bridge.c
+)
+add_library(ramanuj::audio_bridge ALIAS rmj_audio_bridge)
+list(APPEND RMJ_EXPORT_TARGETS rmj_audio_bridge)
+
+target_link_libraries(rmj_audio_bridge
+    PUBLIC
+        ramanuj::audio
+        ramanuj::physics
+    PRIVATE
+        $<BUILD_INTERFACE:rmj_internal_flags>
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rmj_audio_bridge PRIVATE m)
+endif()
+set_target_properties(rmj_audio_bridge PROPERTIES
+    EXPORT_NAME audio_bridge
     POSITION_INDEPENDENT_CODE ON
     C_VISIBILITY_PRESET hidden
 )
@@ -1037,6 +1063,16 @@ if(BUILD_TESTING)
         target_link_libraries(rmj_test_audio PRIVATE m)
     endif()
     add_test(NAME audio.unit COMMAND rmj_test_audio)
+
+    add_executable(rmj_test_audio_b4 tests/test_audio_b4.c)
+    target_link_libraries(rmj_test_audio_b4 PRIVATE ramanuj::audio_bridge rmj_internal_flags)
+    target_compile_definitions(rmj_test_audio_b4 PRIVATE
+        RMJ_AUDIO_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    )
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(rmj_test_audio_b4 PRIVATE m)
+    endif()
+    add_test(NAME audio_b4.unit COMMAND rmj_test_audio_b4)
 
     add_executable(rmj_test_sequencer tests/test_sequencer.c)
     target_link_libraries(rmj_test_sequencer PRIVATE ramanuj::sequencer rmj_internal_flags)

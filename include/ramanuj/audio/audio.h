@@ -163,6 +163,7 @@ typedef struct rmj_audio_voice_desc {
     rmj_u32                     delay_frames;   /* Sample-accurate start delay */
     rmj_audio_biquad_desc       voice_eq;
     rmj_audio_quality_tier      quality_tier;
+    bool                        disable_hrtf;   /* Opt out of engine HRTF for this voice */
 } rmj_audio_voice_desc;
 
 typedef struct rmj_audio_cue_desc {
@@ -192,6 +193,7 @@ typedef struct rmj_audio_engine_desc {
     rmj_u32              max_active_voices; /* 0 defaults to 48 */
     rmj_u32              max_block_frames;  /* 0 defaults to 1024 */
     rmj_u32              seed;              /* Deterministic cue PRNG seed */
+    bool                 enable_hrtf;       /* Precompute Woodworth/Brown-Duda HRTF binaural bank */
     rmj_audio_output_fn  output_fn;
     void*                output_user_data;
 } rmj_audio_engine_desc;
@@ -207,6 +209,8 @@ typedef struct rmj_audio_stats {
     rmj_f32   last_peak_abs;
     rmj_f32   last_limiter_gain;
     rmj_f32   active_zone_reverb_mix;
+    rmj_i32   active_zone_priority;
+    bool      hrtf_enabled;
     rmj_usize memory_bytes;
 } rmj_audio_stats;
 
@@ -214,6 +218,7 @@ RMJ_API rmj_result rmj_audio_create(const rmj_audio_engine_desc* desc, rmj_audio
 RMJ_API void       rmj_audio_destroy(rmj_audio_engine* eng);
 
 RMJ_API rmj_result rmj_audio_set_listener(rmj_audio_engine* eng, const rmj_audio_listener* listener);
+RMJ_API rmj_result rmj_audio_set_hrtf_enabled(rmj_audio_engine* eng, bool enabled);
 RMJ_API rmj_result rmj_audio_configure_bus(rmj_audio_engine* eng, rmj_u32 bus_id, const rmj_audio_bus_desc* desc);
 RMJ_API rmj_result rmj_audio_set_master_limiter(rmj_audio_engine* eng, const rmj_audio_limiter_desc* desc);
 RMJ_API rmj_result rmj_audio_set_reverb_zone(rmj_audio_engine* eng, rmj_u32 zone_index,
@@ -251,6 +256,9 @@ RMJ_API rmj_result rmj_audio_cmd_set_spatial(rmj_audio_engine* eng, rmj_audio_vo
                                              rmj_vec3 position, rmj_vec3 velocity, rmj_f32 occlusion);
 RMJ_API rmj_result rmj_audio_cmd_stop(rmj_audio_engine* eng, rmj_audio_voice_h voice);
 RMJ_API rmj_result rmj_audio_cmd_set_paused(rmj_audio_engine* eng, rmj_audio_voice_h voice, bool paused);
+RMJ_API rmj_result rmj_audio_cmd_fade_out(rmj_audio_engine* eng, rmj_audio_voice_h voice, rmj_f32 fade_sec);
+RMJ_API rmj_result rmj_audio_cmd_set_listener(rmj_audio_engine* eng, const rmj_audio_listener* listener);
+RMJ_API rmj_result rmj_audio_cmd_set_bus_gain(rmj_audio_engine* eng, rmj_u32 bus_id, rmj_f32 gain);
 
 RMJ_API rmj_f32    rmj_audio_compute_attenuation(rmj_audio_attenuation_model model,
                                                  rmj_f32 distance,
@@ -259,6 +267,7 @@ RMJ_API rmj_f32    rmj_audio_compute_attenuation(rmj_audio_attenuation_model mod
                                                  rmj_f32 rolloff);
 
 RMJ_API rmj_result rmj_audio_mix_block(rmj_audio_engine* eng, rmj_u32 frame_count, rmj_f32* out_stereo_interleaved);
+/* Lock-free seqlock snapshot (safe concurrently while rmj_audio_mix_block runs on audio thread). */
 RMJ_API void       rmj_audio_get_stats(const rmj_audio_engine* eng, rmj_audio_stats* out_stats);
 
 #ifdef __cplusplus
