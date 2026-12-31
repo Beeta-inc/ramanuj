@@ -3,6 +3,7 @@
 #include "ramanuj/core/platform.h"
 #include "ramanuj/serialize/codec.h"
 
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -173,6 +174,18 @@ static int test_ktx2_containers(void) {
     rmj_u8* ktx_buf = NULL;
     rmj_usize ktx_sz = 0U;
     ASSERT_TRUE(rmj_result_is_ok(rmj_ktx2_write_memory(NULL, &src, false, &ktx_buf, &ktx_sz)));
+    /* Verify mandatory Basic DFD block & 16-byte level alignment for BC7 */
+    rmj_u32 dfd_off = (rmj_u32)ktx_buf[48] | ((rmj_u32)ktx_buf[49] << 8U) |
+                      ((rmj_u32)ktx_buf[50] << 16U) | ((rmj_u32)ktx_buf[51] << 24U);
+    rmj_u32 dfd_len = (rmj_u32)ktx_buf[52] | ((rmj_u32)ktx_buf[53] << 8U) |
+                      ((rmj_u32)ktx_buf[54] << 16U) | ((rmj_u32)ktx_buf[55] << 24U);
+    ASSERT_TRUE(dfd_off == 80U + 2U * 24U && dfd_len == 44U);
+    ASSERT_TRUE(ktx_buf[dfd_off + 12U] == 134U); /* KHR_DF_MODEL_BC7 */
+    rmj_u32 lvl0_off = (rmj_u32)ktx_buf[80] | ((rmj_u32)ktx_buf[81] << 8U) |
+                       ((rmj_u32)ktx_buf[82] << 16U) | ((rmj_u32)ktx_buf[83] << 24U);
+    rmj_u32 lvl1_off = (rmj_u32)ktx_buf[104] | ((rmj_u32)ktx_buf[105] << 8U) |
+                       ((rmj_u32)ktx_buf[106] << 16U) | ((rmj_u32)ktx_buf[107] << 24U);
+    ASSERT_TRUE((lvl0_off % 16U) == 0U && (lvl1_off % 16U) == 0U);
     rmj_ktx2_info info;
     ASSERT_TRUE(rmj_result_is_ok(rmj_ktx2_probe_memory(ktx_buf, ktx_sz, &info)));
     ASSERT_TRUE(info.mapped_format == RMJ_TEX_FMT_BC7_SRGB);
@@ -234,6 +247,20 @@ static int test_ktx2_containers(void) {
     ASSERT_TRUE(zr == RMJ_ERR_CAPABILITY_MISSING);
 #endif
 
+    /* ZLIB supercompression (optional, scheme == 3) */
+    rmj_result zlr = rmj_ktx2_write_memory_ex(NULL, &src, RMJ_KTX2_SC_ZLIB, &ktx_buf, &ktx_sz);
+#ifdef RMJ_HAVE_ZLIB
+    ASSERT_TRUE(rmj_result_is_ok(zlr));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ktx2_parse_memory(ktx_buf, ktx_sz, NULL, &parsed, &info)));
+    ASSERT_TRUE(info.has_zlib_support);
+    ASSERT_TRUE(info.supercompression == RMJ_KTX2_SC_ZLIB);
+    ASSERT_TRUE(memcmp(parsed.data, bc7_data, sizeof(bc7_data)) == 0);
+    rmj_tex_image_destroy(&parsed, NULL);
+    rmj_free_aligned(NULL, ktx_buf, ktx_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+#else
+    ASSERT_TRUE(zlr == RMJ_ERR_CAPABILITY_MISSING);
+#endif
+
     /* BasisLZ probe honesty (scheme == 1, vkFormat == 0) */
     static const rmj_u8 ktx2_id[12] = {
         0xABU, 0x4BU, 0x54U, 0x58U, 0x20U, 0x32U,
@@ -243,6 +270,7 @@ static int test_ktx2_containers(void) {
     memset(basis_hdr, 0, sizeof(basis_hdr));
     memcpy(basis_hdr, ktx2_id, sizeof(ktx2_id));
     wr_u32_le(basis_hdr + 12U, 0U); /* vkFormat = UNDEFINED */
+    wr_u32_le(basis_hdr + 16U, 1U); /* typeSize = 1 per KTX2 v2.0 spec */
     wr_u32_le(basis_hdr + 20U, 4U);
     wr_u32_le(basis_hdr + 24U, 4U);
     wr_u32_le(basis_hdr + 36U, 1U);
@@ -528,9 +556,240 @@ static int test_bg_import_queue(void) {
     return 0;
 }
 
+static void ref_decode_bc4(const rmj_u8 blk[8], rmj_u8 out[16]) {
+    rmj_u8 e0 = blk[0], e1 = blk[1], pal[8];
+    pal[0] = e0; pal[1] = e1;
+    if (e0 > e1) {
+        for (int k = 1; k <= 6; ++k) pal[k + 1] = (rmj_u8)(((7 - k) * (int)e0 + k * (int)e1) / 7);
+    } else {
+        for (int k = 1; k <= 4; ++k) pal[k + 1] = (rmj_u8)(((5 - k) * (int)e0 + k * (int)e1) / 5);
+        pal[6] = 0U; pal[7] = 255U;
+    }
+    rmj_u64 bits = 0ULL;
+    for (int b = 0; b < 6; ++b) bits |= ((rmj_u64)blk[2 + b]) << (rmj_u64)(8 * b);
+    for (int i = 0; i < 16; ++i) out[i] = pal[(bits >> (rmj_u64)(3 * i)) & 7ULL];
+}
+
+static void ref_decode_bc1(const rmj_u8 blk[8], rmj_u8 out_rgba[64]) {
+    rmj_u16 c0 = (rmj_u16)((rmj_u16)blk[0] | ((rmj_u16)blk[1] << 8U));
+    rmj_u16 c1 = (rmj_u16)((rmj_u16)blk[2] | ((rmj_u16)blk[3] << 8U));
+    rmj_u8 pal[4][4];
+    rmj_u16 cs[2] = { c0, c1 };
+    for (int k = 0; k < 2; ++k) {
+        rmj_u32 r5 = (cs[k] >> 11U) & 0x1FU, g6 = (cs[k] >> 5U) & 0x3FU, b5 = cs[k] & 0x1FU;
+        pal[k][0] = (rmj_u8)((r5 << 3U) | (r5 >> 2U));
+        pal[k][1] = (rmj_u8)((g6 << 2U) | (g6 >> 4U));
+        pal[k][2] = (rmj_u8)((b5 << 3U) | (b5 >> 2U));
+        pal[k][3] = 255U;
+    }
+    if (c0 > c1) {
+        for (int c = 0; c < 3; ++c) {
+            pal[2][c] = (rmj_u8)((2U * pal[0][c] + pal[1][c]) / 3U);
+            pal[3][c] = (rmj_u8)((pal[0][c] + 2U * pal[1][c]) / 3U);
+        }
+        pal[2][3] = pal[3][3] = 255U;
+    } else {
+        for (int c = 0; c < 3; ++c) {
+            pal[2][c] = (rmj_u8)((pal[0][c] + pal[1][c]) / 2U);
+            pal[3][c] = 0U;
+        }
+        pal[2][3] = 255U;
+        pal[3][3] = 0U;
+    }
+    rmj_u32 idx = (rmj_u32)blk[4] | ((rmj_u32)blk[5] << 8U) |
+                  ((rmj_u32)blk[6] << 16U) | ((rmj_u32)blk[7] << 24U);
+    for (int i = 0; i < 16; ++i) {
+        rmj_u32 k = (idx >> (rmj_u32)(2 * i)) & 3U;
+        memcpy(out_rgba + i * 4, pal[k], 4U);
+    }
+}
+
+static rmj_u32 ref_read_bits(const rmj_u8 blk[16], int* io_pos, int nbits) {
+    rmj_u32 v = 0U;
+    for (int b = 0; b < nbits; ++b) {
+        int p = (*io_pos)++;
+        if ((blk[p >> 3] >> (p & 7)) & 1U) v |= (1U << b);
+    }
+    return v;
+}
+
+static int ref_decode_bc7_mode6(const rmj_u8 blk[16], rmj_u8 out_rgba[64]) {
+    static const rmj_u32 W4[16] = {
+        0U, 4U, 9U, 13U, 17U, 21U, 26U, 30U,
+        34U, 38U, 43U, 47U, 51U, 55U, 60U, 64U
+    };
+    int pos = 0;
+    if (ref_read_bits(blk, &pos, 7) != 0x40U) return 1;
+    rmj_u32 e0[4], e1[4];
+    for (int c = 0; c < 4; ++c) {
+        e0[c] = ref_read_bits(blk, &pos, 7);
+        e1[c] = ref_read_bits(blk, &pos, 7);
+    }
+    rmj_u32 p0 = ref_read_bits(blk, &pos, 1);
+    rmj_u32 p1 = ref_read_bits(blk, &pos, 1);
+    for (int c = 0; c < 4; ++c) {
+        e0[c] = (e0[c] << 1U) | p0;
+        e1[c] = (e1[c] << 1U) | p1;
+    }
+    rmj_u32 idx[16];
+    idx[0] = ref_read_bits(blk, &pos, 3);
+    if (idx[0] >= 8U) return 1;
+    for (int i = 1; i < 16; ++i) idx[i] = ref_read_bits(blk, &pos, 4);
+    if (pos != 128) return 1;
+    for (int i = 0; i < 16; ++i) {
+        rmj_u32 w = W4[idx[i]];
+        for (int c = 0; c < 4; ++c) {
+            out_rgba[i * 4 + c] = (rmj_u8)(((64U - w) * e0[c] + w * e1[c] + 32U) >> 6U);
+        }
+    }
+    return 0;
+}
+
+static int test_bc_block_encoders(void) {
+    /* 4x4 smooth RGBA gradient + explicit 0/255 alpha endpoints */
+    rmj_u8 src_px[4U * 4U * 4U];
+    for (int i = 0; i < 16; ++i) {
+        src_px[i * 4 + 0] = (rmj_u8)(i * 16);
+        src_px[i * 4 + 1] = (rmj_u8)(240 - i * 12);
+        src_px[i * 4 + 2] = (rmj_u8)(20 + i * 10);
+        src_px[i * 4 + 3] = (i == 0) ? 0U : (i == 15) ? 255U : (rmj_u8)(i * 15);
+    }
+    rmj_texture_payload tp = { .width = 4U, .height = 4U, .is_srgb = false, .pixels = src_px };
+    rmj_tex_image rgba_img;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_generate_mips_rgba8(NULL, &tp, &rgba_img)));
+
+    /* BC4 (6-value + explicit 0/255 mode since pixel 0 == 0, interior 16..240) */
+    rmj_tex_image enc;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_encode_rgba8(NULL, &rgba_img, RMJ_TEX_FMT_BC4_UNORM, &enc)));
+    ASSERT_TRUE(enc.mip_count == 3U && enc.mips[0].data_size == 8ULL);
+    rmj_u8 d4[16];
+    ref_decode_bc4(enc.data, d4);
+    ASSERT_TRUE(d4[0] == 0U); /* explicit 0 endpoint preserved exactly */
+    int max_err = 0;
+    for (int i = 0; i < 16; ++i) {
+        int e = (int)d4[i] - (int)src_px[i * 4 + 0];
+        if (e < 0) e = -e;
+        if (e > max_err) max_err = e;
+    }
+    /* Interior range 16..240 with 6 steps -> step ~44.8 -> max error <= 23 */
+    ASSERT_TRUE(max_err <= 23);
+    rmj_tex_image_destroy(&enc, NULL);
+
+    /* BC5 */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_encode_rgba8(NULL, &rgba_img, RMJ_TEX_FMT_BC5_UNORM, &enc)));
+    ASSERT_TRUE(enc.mips[0].data_size == 16ULL);
+    rmj_u8 d5r[16], d5g[16];
+    ref_decode_bc4(enc.data, d5r);
+    ref_decode_bc4(enc.data + 8, d5g);
+    for (int i = 0; i < 16; ++i) {
+        int er = (int)d5r[i] - (int)src_px[i * 4 + 0]; if (er < 0) er = -er;
+        int eg = (int)d5g[i] - (int)src_px[i * 4 + 1]; if (eg < 0) eg = -eg;
+        /* G spans 60..240 in 8-value mode -> step ~25.7 -> max error <= 13 */
+        ASSERT_TRUE(er <= 23 && eg <= 13);
+    }
+    rmj_tex_image_destroy(&enc, NULL);
+
+    /* BC1 (1-bit cutout alpha on pixel 0) */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_encode_rgba8(NULL, &rgba_img, RMJ_TEX_FMT_BC1_UNORM, &enc)));
+    rmj_u8 d1[64];
+    ref_decode_bc1(enc.data, d1);
+    ASSERT_TRUE(d1[3] == 0U);
+    for (int i = 1; i < 16; ++i) {
+        if (src_px[i * 4 + 3] >= 128U) {
+            ASSERT_TRUE(d1[i * 4 + 3] == 255U);
+        }
+    }
+    rmj_tex_image_destroy(&enc, NULL);
+
+    /* BC3 (smooth alpha + RGB) */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_encode_rgba8(NULL, &rgba_img, RMJ_TEX_FMT_BC3_UNORM, &enc)));
+    rmj_u8 d3a[16], d3rgb[64];
+    ref_decode_bc4(enc.data, d3a);
+    ref_decode_bc1(enc.data + 8, d3rgb);
+    ASSERT_TRUE(d3a[0] == 0U && d3a[15] == 255U);
+    for (int i = 0; i < 16; ++i) {
+        int ea = (int)d3a[i] - (int)src_px[i * 4 + 3]; if (ea < 0) ea = -ea;
+        /* Interior alpha 15..210 with 6 steps -> step 39 -> max error <= 20 */
+        ASSERT_TRUE(ea <= 20);
+    }
+    rmj_tex_image_destroy(&enc, NULL);
+
+    /* BC7 Mode 6 + KTX2 round-trip */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_encode_rgba8(NULL, &rgba_img, RMJ_TEX_FMT_BC7_UNORM, &enc)));
+    rmj_u8 d7[64];
+    ASSERT_TRUE(ref_decode_bc7_mode6(enc.data, d7) == 0);
+    int max_e7 = 0;
+    double sq7 = 0.0;
+    for (int i = 0; i < 64; ++i) {
+        int e = (int)d7[i] - (int)src_px[i]; if (e < 0) e = -e;
+        if (e > max_e7) max_e7 = e;
+        sq7 += (double)(e * e);
+    }
+    double rmse7 = sqrt(sq7 / 64.0);
+    if (max_e7 > 20 || rmse7 > 6.0) {
+        fprintf(stderr, "BC7 err: max=%d rmse=%.2f\n", max_e7, rmse7);
+        return 1;
+    }
+
+    rmj_u8* ktx_buf = NULL;
+    rmj_usize ktx_sz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ktx2_write_memory_ex(NULL, &enc, RMJ_KTX2_SC_NONE, &ktx_buf, &ktx_sz)));
+    rmj_tex_image parsed;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ktx2_parse_memory(ktx_buf, ktx_sz, NULL, &parsed, NULL)));
+    ASSERT_TRUE(parsed.data_size == enc.data_size && memcmp(parsed.data, enc.data, enc.data_size) == 0);
+    rmj_tex_image_destroy(&parsed, NULL);
+    rmj_free_aligned(NULL, ktx_buf, ktx_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    rmj_tex_image_destroy(&enc, NULL);
+
+    /* ASTC/ETC2 encoders honestly report missing external encoder */
+    ASSERT_TRUE(rmj_tex_encode_rgba8(NULL, &rgba_img, RMJ_TEX_FMT_ASTC_4X4_UNORM, &enc) ==
+                RMJ_ERR_CAPABILITY_MISSING);
+    ASSERT_TRUE(rmj_tex_encode_rgba8(NULL, &rgba_img, RMJ_TEX_FMT_ETC2_RGBA8_SRGB, &enc) ==
+                RMJ_ERR_CAPABILITY_MISSING);
+
+    /* NPOT 5x3 check (2x1 blocks = 32B BC7 mip 0) */
+    rmj_u8 npot[5U * 3U * 4U];
+    memset(npot, 0x80, sizeof(npot));
+    rmj_texture_payload ntp = { .width = 5U, .height = 3U, .is_srgb = true, .pixels = npot };
+    rmj_tex_image nimg;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_generate_mips_rgba8(NULL, &ntp, &nimg)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_encode_rgba8(NULL, &nimg, RMJ_TEX_FMT_BC7_SRGB, &enc)));
+    ASSERT_TRUE(enc.mips[0].data_size == 32ULL);
+    rmj_tex_image_destroy(&enc, NULL);
+    rmj_tex_image_destroy(&nimg, NULL);
+
+    /* BC4 lossless {0, 128, 255} block */
+    rmj_u8 tri_px[4U * 4U * 4U];
+    memset(tri_px, 128, sizeof(tri_px));
+    tri_px[0] = 0U; tri_px[4] = 255U;
+    rmj_texture_payload tri_tp = { .width = 4U, .height = 4U, .is_srgb = false, .pixels = tri_px };
+    rmj_tex_image tri_img, tri_enc;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_generate_mips_rgba8(NULL, &tri_tp, &tri_img)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_tex_encode_rgba8(NULL, &tri_img, RMJ_TEX_FMT_BC4_UNORM, &tri_enc)));
+    rmj_u8 tri_dec[16];
+    ref_decode_bc4(tri_enc.data, tri_dec);
+    for (int i = 0; i < 16; ++i) ASSERT_TRUE(tri_dec[i] == tri_px[i * 4]);
+    rmj_tex_image_destroy(&tri_enc, NULL);
+    rmj_tex_image_destroy(&tri_img, NULL);
+
+    /* extract_mip_tail rejects mip_count > RMJ_TEX_MAX_MIPS and zero-size total */
+    rmj_tex_image bad_tail = rgba_img;
+    bad_tail.mip_count = RMJ_TEX_MAX_MIPS + 1U;
+    rmj_tex_image out_tail;
+    ASSERT_TRUE(rmj_tex_extract_mip_tail(NULL, &bad_tail, 0U, &out_tail) == RMJ_ERR_INVALID_ARG);
+    rmj_tex_image zero_tail = rgba_img;
+    zero_tail.mips[zero_tail.mip_count - 1U].data_size = 0ULL;
+    ASSERT_TRUE(rmj_tex_extract_mip_tail(NULL, &zero_tail, zero_tail.mip_count - 1U, &out_tail) ==
+                RMJ_ERR_CORRUPT_DATA);
+
+    rmj_tex_image_destroy(&rgba_img, NULL);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
     if (test_tex_formats_and_mips() != 0) return 1;
+    if (test_bc_block_encoders() != 0) return 1;
     if (test_ktx2_containers() != 0) return 1;
     if (test_ddc_cache() != 0) return 1;
     if (test_asset_db() != 0) return 1;

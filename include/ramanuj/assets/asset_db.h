@@ -18,15 +18,17 @@ extern "C" {
  *  - Dependency database ("RMJA" v1) with cycle detection, reverse-dependency
  *    lookup, incremental re-import check, and license/author/origin provenance.
  *  - Thread-safe mutex protection on DDC and Asset DB queries/updates.
+ *  - DDC LRU max_bytes tracks entries written/read in the current session.
  *  - Background import queue backed by rmj_job_system with cooperative cancel,
  *    non-blocking poll, wait, and safe drain on destroy.
+ *    (Control calls submit/cancel/poll/wait/release/destroy are single-owner.)
  */
 
 #define RMJ_DDC_MAGIC           "RMJD"
 #define RMJ_DDC_VERSION         1U
 #define RMJ_ASSET_DB_MAGIC      "RMJA"
 #define RMJ_ASSET_DB_VERSION    1U
-#define RMJ_ASSET_DB_PATH_CAP   256U
+#define RMJ_ASSET_DB_PATH_CAP   512U
 #define RMJ_ASSET_DB_MAX_DEPS   64U
 #define RMJ_ASSET_PROV_LIC_CAP  64U
 #define RMJ_ASSET_PROV_AUTH_CAP 64U

@@ -91,6 +91,10 @@ static void ddc_track_locked(rmj_ddc* ddc, rmj_u64 key, rmj_u64 size, rmj_u64 no
     }
     rmj_u32 idx = (free_idx >= 0) ? (rmj_u32)free_idx : oldest_idx;
     if (ddc->entries[idx].active) {
+        char vdir[RMJ_DDC_PATH_CAP], vfile[RMJ_DDC_PATH_CAP];
+        if (ddc_make_paths(ddc, (rmj_ddc_key){ ddc->entries[idx].key }, vdir, vfile)) {
+            (void)remove(vfile);
+        }
         if (ddc->stats.total_bytes_stored >= ddc->entries[idx].size) {
             ddc->stats.total_bytes_stored -= ddc->entries[idx].size;
         }
@@ -185,7 +189,15 @@ rmj_result rmj_ddc_put(rmj_ddc* ddc, rmj_ddc_key key, const void* data, rmj_usiz
     rmj_mutex_lock(&ddc->lock);
     r = rmj_platform_mkdir_p(dir);
     if (rmj_result_is_ok(r)) {
-        ddc_evict_locked(ddc, (rmj_u64)packed_sz);
+        rmj_u64 old_sz = 0ULL;
+        for (rmj_u32 i = 0U; i < RMJ_DDC_MAX_INDEX; ++i) {
+            if (ddc->entries[i].active && ddc->entries[i].key == key.hash) {
+                old_sz = ddc->entries[i].size;
+                break;
+            }
+        }
+        rmj_u64 need = ((rmj_u64)packed_sz > old_sz) ? ((rmj_u64)packed_sz - old_sz) : 0ULL;
+        if (need > 0ULL) ddc_evict_locked(ddc, need);
         r = rmj_platform_write_file_atomic(file, packed, packed_sz);
     }
     if (rmj_result_is_ok(r)) {
@@ -214,6 +226,13 @@ rmj_result rmj_ddc_get(rmj_ddc* ddc, rmj_ddc_key key, rmj_u8** out_data, rmj_usi
         if (r == RMJ_ERR_NOT_FOUND) ddc->stats.misses++;
         rmj_mutex_unlock(&ddc->lock);
         return r;
+    }
+    if (!raw || raw_sz == 0U) {
+        ddc->stats.corrupt_entries++;
+        ddc->stats.misses++;
+        rmj_mutex_unlock(&ddc->lock);
+        if (raw) rmj_free_aligned(NULL, raw, raw_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        return RMJ_ERR_CORRUPT_DATA;
     }
 
     rmj_bin_header hdr;
@@ -315,15 +334,26 @@ static rmj_i32 db_find_idx_locked(const rmj_asset_db* db, rmj_asset_id id) {
     return -1;
 }
 
-static bool db_dfs_reaches(const rmj_asset_db* db, rmj_asset_id cur, rmj_asset_id target,
-                           rmj_u8* visited) {
-    if (cur.value == target.value) return true;
-    rmj_i32 idx = db_find_idx_locked(db, cur);
-    if (idx < 0 || visited[idx]) return false;
-    visited[idx] = 1U;
-    const rmj_asset_db_record* rec = &db->slots[idx].rec;
-    for (rmj_u32 i = 0U; i < rec->dep_count; ++i) {
-        if (db_dfs_reaches(db, rec->deps[i], target, visited)) return true;
+static bool db_dfs_reaches_iter(const rmj_asset_db* db, rmj_asset_id start, rmj_asset_id target,
+                                rmj_u8* visited, rmj_u32* stack) {
+    if (start.value == target.value) return true;
+    rmj_i32 start_idx = db_find_idx_locked(db, start);
+    if (start_idx < 0) return false;
+    rmj_u32 sp = 0U;
+    visited[start_idx] = 1U;
+    stack[sp++] = (rmj_u32)start_idx;
+    while (sp > 0U) {
+        rmj_u32 cur_idx = stack[--sp];
+        const rmj_asset_db_record* rec = &db->slots[cur_idx].rec;
+        for (rmj_u32 i = 0U; i < rec->dep_count; ++i) {
+            rmj_asset_id d = rec->deps[i];
+            if (d.value == target.value) return true;
+            rmj_i32 next_idx = db_find_idx_locked(db, d);
+            if (next_idx >= 0 && !visited[next_idx]) {
+                visited[next_idx] = 1U;
+                stack[sp++] = (rmj_u32)next_idx;
+            }
+        }
     }
     return false;
 }
@@ -478,12 +508,18 @@ rmj_result rmj_asset_db_add_dependency(rmj_asset_db* db, rmj_asset_id asset_id, 
     }
     rmj_u8* visited = (rmj_u8*)rmj_alloc_aligned(db->alloc, (rmj_usize)db->max_records, 1U,
                                                  RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
-    if (!visited) {
+    rmj_u32* stack = (rmj_u32*)rmj_alloc_aligned(db->alloc, sizeof(rmj_u32) * (rmj_usize)db->max_records,
+                                                 _Alignof(rmj_u32), RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+    if (!visited || !stack) {
+        if (stack) rmj_free_aligned(db->alloc, stack, sizeof(rmj_u32) * (rmj_usize)db->max_records, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
+        if (visited) rmj_free_aligned(db->alloc, visited, (rmj_usize)db->max_records, RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
         rmj_mutex_unlock(&db->lock);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
     memset(visited, 0, (rmj_usize)db->max_records);
-    bool creates_cycle = db_dfs_reaches(db, dep_id, asset_id, visited);
+    bool creates_cycle = db_dfs_reaches_iter(db, dep_id, asset_id, visited, stack);
+    rmj_free_aligned(db->alloc, stack, sizeof(rmj_u32) * (rmj_usize)db->max_records,
+                     RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
     rmj_free_aligned(db->alloc, visited, (rmj_usize)db->max_records,
                      RMJ_ALLOC_SCRATCH, RMJ_MEM_ASSETS);
     if (creates_cycle) {
@@ -593,6 +629,10 @@ rmj_result rmj_asset_db_load_file(rmj_asset_db* db, const char* filepath) {
     rmj_usize raw_sz = 0U;
     rmj_result r = rmj_platform_read_file_all(filepath, RMJ_ASSET_DB_MAX_BYTES, &raw, &raw_sz);
     if (!rmj_result_is_ok(r)) return r;
+    if (!raw || raw_sz == 0U) {
+        if (raw) rmj_free_aligned(NULL, raw, raw_sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        return RMJ_ERR_CORRUPT_DATA;
+    }
 
     rmj_bin_header hdr;
     rmj_bin_reader rd;
@@ -911,7 +951,13 @@ rmj_result rmj_asset_import_poll(rmj_asset_import_queue* q, rmj_asset_import_h h
         st = (int)RMJ_IMPORT_CANCELLED;
     }
     if (out_status) *out_status = (rmj_asset_import_status)st;
-    if (out_result) *out_result = (rmj_result)atomic_load_explicit(&s->result, memory_order_acquire);
+    if (out_result) {
+        if (st == (int)RMJ_IMPORT_DONE || st == (int)RMJ_IMPORT_CANCELLED || st == (int)RMJ_IMPORT_FAILED) {
+            *out_result = (rmj_result)atomic_load_explicit(&s->result, memory_order_acquire);
+        } else {
+            *out_result = RMJ_OK;
+        }
+    }
     return RMJ_OK;
 }
 

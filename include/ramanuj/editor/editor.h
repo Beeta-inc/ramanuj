@@ -2,6 +2,7 @@
 #define RAMANUJ_EDITOR_EDITOR_H
 
 #include "../assets/assets.h"
+#include "../assets/asset_db.h"
 #include "../core/alloc.h"
 #include "../core/math.h"
 #include "../ecs/ecs.h"
@@ -109,6 +110,15 @@ RMJ_API rmj_result rmj_editor_import_glb(rmj_editor* ed, const char* glb_path, c
                                          rmj_asset_id* out_asset_id);
 RMJ_API rmj_result rmj_editor_import_glb_scene(rmj_editor* ed, const char* glb_path, const char* logical_key,
                                                bool spawn_entities, rmj_editor_gltf_import_summary* out_summary);
+/* Non-blocking background glTF parse + authoring-thread commit (TSan-clean via rmj_asset_import_queue). */
+RMJ_API rmj_result rmj_editor_import_glb_async(rmj_editor* ed, const char* glb_path, const char* logical_key,
+                                               rmj_asset_import_h* out_handle);
+RMJ_API rmj_result rmj_editor_import_poll(rmj_editor* ed, rmj_asset_import_h handle,
+                                          rmj_asset_import_status* out_status, rmj_result* out_result);
+RMJ_API rmj_result rmj_editor_import_cancel(rmj_editor* ed, rmj_asset_import_h handle);
+RMJ_API rmj_result rmj_editor_import_commit(rmj_editor* ed, rmj_asset_import_h handle, bool spawn_entities,
+                                            rmj_editor_gltf_import_summary* out_summary);
+RMJ_API rmj_result rmj_editor_import_discard(rmj_editor* ed, rmj_asset_import_h handle);
 
 /* ---- Authoring Commands (Undo/Redo-tracked; rejected while PIE is active) ---- */
 RMJ_API rmj_result rmj_editor_cmd_create_entity(rmj_editor* ed, const char* name,
@@ -148,6 +158,8 @@ RMJ_API const rmj_project_desc*     rmj_editor_project_desc(const rmj_editor* ed
 RMJ_API const char*                 rmj_editor_project_dir(const rmj_editor* ed);
 RMJ_API const rmj_reflect_registry* rmj_editor_reflect(const rmj_editor* ed);
 RMJ_API const rmj_asset_manager*    rmj_editor_assets(const rmj_editor* ed);
+RMJ_API const rmj_asset_db*         rmj_editor_asset_db(const rmj_editor* ed);
+RMJ_API rmj_result                  rmj_editor_ddc_stats(rmj_editor* ed, rmj_ddc_stats* out_stats);
 RMJ_API rmj_u32                     rmj_editor_asset_count(const rmj_editor* ed);
 RMJ_API bool                        rmj_editor_asset_at(const rmj_editor* ed, rmj_u32 index,
                                                         rmj_editor_asset_info* out_info);

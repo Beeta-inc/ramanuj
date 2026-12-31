@@ -194,6 +194,13 @@ else()
     set(RMJ_HAVE_ZSTD OFF)
 endif()
 
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+    set(RMJ_HAVE_ZLIB ON)
+else()
+    set(RMJ_HAVE_ZLIB OFF)
+endif()
+
 add_library(rmj_assets ${RMJ_LIB_TYPE}
     src/assets/assets.c
     src/assets/gltf_import.c
@@ -222,6 +229,10 @@ if(RMJ_HAVE_ZSTD)
     target_compile_definitions(rmj_assets PRIVATE RMJ_HAVE_ZSTD=1)
     target_include_directories(rmj_assets PRIVATE "${RMJ_ZSTD_INCLUDE_DIR}")
     target_link_libraries(rmj_assets PRIVATE "${RMJ_ZSTD_LIB}")
+endif()
+if(RMJ_HAVE_ZLIB)
+    target_compile_definitions(rmj_assets PRIVATE RMJ_HAVE_ZLIB=1)
+    target_link_libraries(rmj_assets PRIVATE ZLIB::ZLIB)
 endif()
 set_target_properties(rmj_assets PROPERTIES
     EXPORT_NAME assets
@@ -827,6 +838,9 @@ if(BUILD_TESTING)
     target_link_libraries(rmj_test_asset_pipeline_b1 PRIVATE ramanuj::assets ramanuj::jobs rmj_internal_flags)
     if(RMJ_HAVE_ZSTD)
         target_compile_definitions(rmj_test_asset_pipeline_b1 PRIVATE RMJ_HAVE_ZSTD=1)
+    endif()
+    if(RMJ_HAVE_ZLIB)
+        target_compile_definitions(rmj_test_asset_pipeline_b1 PRIVATE RMJ_HAVE_ZLIB=1)
     endif()
     if(UNIX AND NOT APPLE)
         target_link_libraries(rmj_test_asset_pipeline_b1 PRIVATE m)

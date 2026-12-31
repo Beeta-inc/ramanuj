@@ -84,6 +84,7 @@ typedef struct rmj_ktx2_info {
     rmj_u32        supercompression; /* rmj_ktx2_supercomp */
     bool           needs_basisu_transcode;
     bool           has_zstd_support;
+    bool           has_zlib_support;
     bool           has_basisu_support;
     rmj_u32        kvd_byte_length;
 } rmj_ktx2_info;
@@ -102,6 +103,14 @@ RMJ_API void       rmj_tex_image_destroy(rmj_tex_image* img, const rmj_allocator
 RMJ_API rmj_result rmj_tex_generate_mips_rgba8(const rmj_allocator* alloc,
                                                const rmj_texture_payload* src,
                                                rmj_tex_image* out_img);
+/*
+ * Offline pure-C11 block encoder for RGBA8 mip chains -> BC1/BC3/BC4/BC5/BC7 (Mode 6).
+ * Returns RMJ_ERR_CAPABILITY_MISSING for ASTC/ETC2 (requires external encoder).
+ */
+RMJ_API rmj_result rmj_tex_encode_rgba8(const rmj_allocator* alloc,
+                                        const rmj_tex_image* src_rgba8,
+                                        rmj_tex_format target_fmt,
+                                        rmj_tex_image* out_img);
 RMJ_API rmj_result rmj_tex_cook_image(const rmj_tex_image* img,
                                       const rmj_allocator* alloc,
                                       rmj_u8** out_buf,
@@ -137,6 +146,12 @@ RMJ_API rmj_result rmj_ktx2_write_memory(const rmj_allocator* alloc,
                                          bool use_zstd,
                                          rmj_u8** out_buf,
                                          rmj_usize* out_size);
+/* Extended serializer supporting RMJ_KTX2_SC_NONE, RMJ_KTX2_SC_ZSTD, or RMJ_KTX2_SC_ZLIB. */
+RMJ_API rmj_result rmj_ktx2_write_memory_ex(const rmj_allocator* alloc,
+                                            const rmj_tex_image* img,
+                                            rmj_ktx2_supercomp sc,
+                                            rmj_u8** out_buf,
+                                            rmj_usize* out_size);
 
 #ifdef __cplusplus
 }

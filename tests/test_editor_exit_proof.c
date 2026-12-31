@@ -351,7 +351,48 @@ static int test_multiprim_editor_scene_import(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_editor_entity_get_property(ed, body_p1_u, RMJ_EDITOR_COMP_MESH, "material_id", &vp1)));
     ASSERT_TRUE(vb.val.u64 == m0_id.value && vp1.val.u64 == m1_id.value);
 
-    /* Save & reload preserves all 5 catalog assets and 4 scene entities */
+    /* Verify asset DB provenance & dependency graph (mesh -> mat) */
+    const rmj_asset_db* db = rmj_editor_asset_db(ed);
+    ASSERT_TRUE(db != NULL && rmj_asset_db_count(db) == 5U);
+    rmj_asset_db_record dbrec;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_asset_db_get(db, sum.primary_mesh_id, &dbrec)));
+    ASSERT_TRUE(dbrec.source_hash != 0ULL && strcmp(dbrec.provenance.origin, glb_file) == 0);
+    ASSERT_TRUE(dbrec.dep_count == 1U && dbrec.deps[0].value == m0_id.value);
+    rmj_asset_id rdeps[4];
+    rmj_u32 rdep_n = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_asset_db_get_dependents(db, m0_id, rdeps, 4U, &rdep_n)));
+    ASSERT_TRUE(rdep_n == 1U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_asset_db_get_dependents(db, m1_id, rdeps, 4U, &rdep_n)));
+    ASSERT_TRUE(rdep_n == 2U); /* BodyNode_p1 and CapNode both reference MatB */
+
+    /* Verify DDC puts on first import and hits on repeated import */
+    rmj_ddc_stats ddc1, ddc2;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_ddc_stats(ed, &ddc1)));
+    ASSERT_TRUE(ddc1.puts == 5ULL);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_import_glb_scene(ed, glb_file, "scenes/bot.rmjmesh", false, &sum)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_ddc_stats(ed, &ddc2)));
+    ASSERT_TRUE(ddc2.hits >= ddc1.hits + 5ULL);
+
+    /* Async glTF import -> PIE blocks commit without destroying slot -> stop PIE -> commit succeeds */
+    rmj_asset_import_h ah = RMJ_ASSET_IMPORT_H_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_import_glb_async(ed, glb_file, "scenes/bot_async.rmjmesh", &ah)));
+    ASSERT_TRUE(rmj_editor_new_project(ed, proj_dir, "Blocked") == RMJ_ERR_INVALID_STATE);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_start(ed)));
+    rmj_editor_gltf_import_summary asum;
+    ASSERT_TRUE(rmj_editor_import_commit(ed, ah, false, &asum) == RMJ_ERR_INVALID_STATE);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_pie_stop(ed)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_import_commit(ed, ah, false, &asum)));
+    ASSERT_TRUE(asum.meshes_imported == 3U && asum.materials_imported == 2U);
+    ASSERT_TRUE(rmj_editor_asset_count(ed) == 10U && rmj_asset_db_count(db) == 10U);
+    rmj_asset_import_status ast = RMJ_IMPORT_PENDING;
+    ASSERT_TRUE(rmj_editor_import_poll(ed, ah, &ast, NULL) == RMJ_ERR_STALE_HANDLE);
+
+    rmj_asset_import_h dh = RMJ_ASSET_IMPORT_H_INVALID;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_import_glb_async(ed, glb_file, "scenes/bot_drop.rmjmesh", &dh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_editor_import_discard(ed, dh)));
+    ASSERT_TRUE(rmj_editor_asset_count(ed) == 10U);
+
+    /* Save & reload preserves all 10 catalog assets, 10 DB records, and 4 scene entities */
     ASSERT_TRUE(rmj_result_is_ok(rmj_editor_save_project(ed)));
     rmj_u64 h_mp = rmj_editor_world_hash(ed);
     rmj_editor_destroy(ed);
@@ -359,8 +400,27 @@ static int test_multiprim_editor_scene_import(void) {
     rmj_editor* ed2 = NULL;
     ASSERT_TRUE(rmj_result_is_ok(rmj_editor_create(&d, &ed2)));
     ASSERT_TRUE(rmj_result_is_ok(rmj_editor_open_project(ed2, proj_file)));
-    ASSERT_TRUE(rmj_editor_asset_count(ed2) == 5U && rmj_editor_entity_count(ed2) == 4U);
+    ASSERT_TRUE(rmj_editor_asset_count(ed2) == 10U && rmj_editor_entity_count(ed2) == 4U);
+    ASSERT_TRUE(rmj_asset_db_count(rmj_editor_asset_db(ed2)) == 10U);
     ASSERT_TRUE(rmj_editor_world_hash(ed2) == h_mp);
+
+    /* Failed open_project with broken parent UUID in scene must preserve live scene */
+    char bad_dir[300], bad_proj[360], bad_scene[360];
+    snprintf(bad_dir, sizeof(bad_dir), "%s/bad_open", proj_dir);
+    snprintf(bad_proj, sizeof(bad_proj), "%s/project.rmjproj", bad_dir);
+    snprintf(bad_scene, sizeof(bad_scene), "%s/scenes/main.rmjscene", bad_dir);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_mkdir_p(bad_dir)));
+    char bad_sc_dir[360];
+    snprintf(bad_sc_dir, sizeof(bad_sc_dir), "%s/scenes", bad_dir);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_mkdir_p(bad_sc_dir)));
+    rmj_project_desc bp;
+    rmj_project_set_defaults(&bp, "BadOpen");
+    ASSERT_TRUE(rmj_result_is_ok(rmj_project_save_file(&bp, bad_proj)));
+    const char* orphan_sc = "RMJSCENE 1\nENTITY 1 999 \"Orphan\"\n";
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_write_file_atomic(bad_scene, orphan_sc, strlen(orphan_sc))));
+    ASSERT_TRUE(!rmj_result_is_ok(rmj_editor_open_project(ed2, bad_proj)));
+    ASSERT_TRUE(rmj_editor_entity_count(ed2) == 4U && rmj_editor_world_hash(ed2) == h_mp);
+
     rmj_editor_destroy(ed2);
 
     char cmd[384];
