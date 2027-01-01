@@ -26,15 +26,18 @@ rmj_result rmj_audio_occlusion_query(const rmj_physics_world* phys,
     rmj_u32 layer_mask = (desc && desc->layer_mask != 0U) ? desc->layer_mask : UINT32_MAX;
     rmj_u32 samples = (desc && desc->sample_count != 0U) ? desc->sample_count : 5U;
     if (samples > 9U) samples = 9U;
-    rmj_f32 radius = (desc && isfinite(desc->aperture_radius) && desc->aperture_radius > 0.0f)
-        ? desc->aperture_radius : (desc ? 0.0f : 0.35f);
-    rmj_f32 def_abs = (desc && isfinite(desc->default_absorption) && desc->default_absorption > 0.0f)
-        ? clamp01(desc->default_absorption) : 0.85f;
-    if (desc && desc->sample_count == 0U && desc->aperture_radius == 0.0f) {
-        radius = 0.35f;
-    }
-    if (desc && desc->ignore_count > 0U && !desc->ignore_bodies) {
-        return RMJ_ERR_INVALID_ARG;
+    rmj_f32 radius = 0.35f;
+    rmj_f32 def_abs = 0.85f;
+    if (desc) {
+        if (!isfinite(desc->aperture_radius) || desc->aperture_radius < 0.0f) {
+            return RMJ_ERR_INVALID_ARG;
+        }
+        if (!isfinite(desc->default_absorption) || desc->default_absorption < 0.0f || desc->default_absorption > 1.0f) {
+            return RMJ_ERR_INVALID_ARG;
+        }
+        if (desc->aperture_radius > 0.0f) radius = desc->aperture_radius;
+        if (desc->default_absorption > 0.0f) def_abs = desc->default_absorption;
+        if (desc->ignore_count > 0U && !desc->ignore_bodies) return RMJ_ERR_INVALID_ARG;
     }
 
     rmj_vec3 delta = rmj_v3_sub(source_pos, listener_pos);
@@ -103,16 +106,16 @@ rmj_result rmj_audio_bridge_update_voice(rmj_audio_engine* audio,
                                          rmj_f32 smooth_rate_hz,
                                          rmj_f32* io_smoothed_occ,
                                          bool use_cmd_queue) {
-    if (!audio || !phys || !io_smoothed_occ || !v3_is_finite(source_vel)) {
+    if (!audio || !phys || !io_smoothed_occ || !isfinite(*io_smoothed_occ) || !v3_is_finite(source_vel)) {
         return RMJ_ERR_INVALID_ARG;
     }
     rmj_f32 raw_occ = 0.0f;
     rmj_result r = rmj_audio_occlusion_query(phys, listener_pos, source_pos, desc, &raw_occ);
     if (!rmj_result_is_ok(r)) return r;
     rmj_f32 smoothed = rmj_audio_occlusion_smooth(*io_smoothed_occ, raw_occ, dt_sec, smooth_rate_hz);
-    *io_smoothed_occ = smoothed;
-    if (use_cmd_queue) {
-        return rmj_audio_cmd_set_spatial(audio, voice, source_pos, source_vel, smoothed);
-    }
-    return rmj_audio_voice_set_spatial(audio, voice, source_pos, source_vel, smoothed);
+    r = use_cmd_queue
+        ? rmj_audio_cmd_set_spatial(audio, voice, source_pos, source_vel, smoothed)
+        : rmj_audio_voice_set_spatial(audio, voice, source_pos, source_vel, smoothed);
+    if (rmj_result_is_ok(r)) *io_smoothed_occ = smoothed;
+    return r;
 }

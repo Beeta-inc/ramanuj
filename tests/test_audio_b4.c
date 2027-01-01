@@ -604,6 +604,509 @@ static int test_many_voice_stress_and_zones(const rmj_allocator* alloc) {
     return 0;
 }
 
+/* ---- 7. Audit regression tests: codecs, EOF-boundary/tiny streams, FLAC fuzz, WAV edge cases ---- */
+typedef struct custom_stream_ctx {
+    rmj_u32 total_frames;
+    rmj_u32 pos;
+    rmj_u32 seeks;
+} custom_stream_ctx;
+
+static rmj_u32 custom_stream_read(void* ud, rmj_f32* out, rmj_u32 frames, rmj_u32 ch, bool loop, bool* out_eof) {
+    (void)loop;
+    custom_stream_ctx* c = (custom_stream_ctx*)ud;
+    if (c->pos >= c->total_frames) {
+        *out_eof = true;
+        return 0U;
+    }
+    rmj_u32 take = c->total_frames - c->pos;
+    if (take > frames) take = frames;
+    for (rmj_u32 i = 0U; i < take; ++i) {
+        rmj_f32 v = (rmj_f32)sin((double)(c->pos + i) * 0.1);
+        for (rmj_u32 k = 0U; k < ch; ++k) out[i * ch + k] = v;
+    }
+    c->pos += take;
+    *out_eof = false; /* intentionally report EOF only on the next 0-frame read */
+    return take;
+}
+static void custom_stream_seek0(void* ud) {
+    custom_stream_ctx* c = (custom_stream_ctx*)ud;
+    c->pos = 0U;
+    c->seeks++;
+}
+
+static rmj_u8 flac_test_crc8(const rmj_u8* p, rmj_usize n) {
+    rmj_u32 c = 0U;
+    for (rmj_usize i = 0U; i < n; ++i) {
+        c ^= (rmj_u32)p[i];
+        for (int b = 0; b < 8; ++b) c = (c & 0x80U) ? ((c << 1U) ^ 0x07U) : (c << 1U);
+    }
+    return (rmj_u8)(c & 0xFFU);
+}
+
+static int test_audit_codecs_and_streams(const rmj_allocator* alloc) {
+    ASSERT_TRUE(rmj_audio_codec_available(RMJ_AUDIO_FMT_WAV));
+    ASSERT_TRUE(rmj_audio_codec_available(RMJ_AUDIO_FMT_FLAC));
+    ASSERT_TRUE(!rmj_audio_codec_available(RMJ_AUDIO_FMT_UNKNOWN));
+
+    char p_flac16[512], p_ogg[512];
+    make_fixture_path(p_flac16, "test_sine_44k_mono.flac");
+    make_fixture_path(p_ogg,    "test_sine_44k_stereo.ogg");
+
+    rmj_audio_engine_desc ed = RMJ_DESC_INIT(rmj_audio_engine_desc);
+    ed.alloc = alloc; ed.sample_rate = 48000U; ed.max_block_frames = 512U;
+    rmj_audio_engine* eng = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_create(&ed, &eng)));
+
+    /* FLAC & OGG stream_open_memory + looping OGG */
+    rmj_u8* raw = NULL; rmj_usize sz = 0U;
+    rmj_audio_stream_reader* rdr = NULL; rmj_audio_clip_h sc; rmj_audio_voice_h sv;
+    rmj_f32 mix[512 * 2];
+    ASSERT_TRUE(rmj_result_is_ok(rmj_platform_read_file_all(p_flac16, 1024U * 1024U, &raw, &sz)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_stream_open_memory(eng, alloc, raw, sz, &rdr, &sc)));
+    rmj_audio_voice_desc vd = RMJ_DESC_INIT(rmj_audio_voice_desc);
+    vd.clip = sc; vd.gain = 1.0f; vd.pitch = 1.0f; vd.looping = true;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &sv)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 256U, mix)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_stop(eng, sv)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_stream_close(eng, rdr)));
+
+    /* FLAC with injected PADDING block before frames must still decode; non-STREAMINFO first rejected */
+    rmj_u8 padded[16384];
+    ASSERT_TRUE(sz + 8U < sizeof(padded));
+    /* Walk existing metadata blocks (ffmpeg writes STREAMINFO + VORBIS_COMMENT/PADDING) */
+    rmj_usize meta_off = 4U;
+    rmj_usize last_hdr = 4U;
+    while (meta_off + 4U <= sz) {
+        last_hdr = meta_off;
+        bool is_last = (raw[meta_off] & 0x80U) != 0U;
+        rmj_u32 blen = ((rmj_u32)raw[meta_off + 1U] << 16U) | ((rmj_u32)raw[meta_off + 2U] << 8U) | (rmj_u32)raw[meta_off + 3U];
+        meta_off += 4U + blen;
+        if (is_last) break;
+    }
+    ASSERT_TRUE(meta_off < sz);
+    memcpy(padded, raw, meta_off);
+    padded[last_hdr] &= 0x7FU;
+    padded[meta_off] = 0x81U; padded[meta_off + 1U] = 0U; padded[meta_off + 2U] = 0U; padded[meta_off + 3U] = 4U;
+    padded[meta_off + 4U] = padded[meta_off + 5U] = padded[meta_off + 6U] = padded[meta_off + 7U] = 0U;
+    memcpy(padded + meta_off + 8U, raw + meta_off, sz - meta_off);
+    rmj_f32* pcm = NULL; rmj_u32 nf = 0U, sr = 0U, ch = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_decode_flac(alloc, padded, sz + 8U, &pcm, &nf, &sr, &ch)));
+    ASSERT_TRUE(nf == 4410U && sr == 44100U && ch == 1U);
+    rmj_free_aligned(alloc, pcm, (rmj_usize)nf * ch * sizeof(rmj_f32), RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
+
+    /* Non-STREAMINFO first metadata block rejected */
+    rmj_u8 bad_first[46];
+    memcpy(bad_first, "fLaC", 4);
+    bad_first[4] = 0x81U; bad_first[5] = 0U; bad_first[6] = 0U; bad_first[7] = 4U;
+    memset(bad_first + 8, 0, sizeof(bad_first) - 8U);
+    ASSERT_TRUE(rmj_audio_decode_flac(alloc, bad_first, sizeof(bad_first), &pcm, &nf, &sr, &ch) == RMJ_ERR_CORRUPT_DATA);
+
+    /* Invalid min_block > max_block rejected */
+    rmj_u8 bad_blk[64];
+    memcpy(bad_blk, raw, 42U);
+    bad_blk[8] = 0x20U; bad_blk[9] = 0x00U;  /* min_block = 8192 */
+    bad_blk[10] = 0x10U; bad_blk[11] = 0x00U; /* max_block = 4096 */
+    ASSERT_TRUE(rmj_audio_decode_flac(alloc, bad_blk, 42U, &pcm, &nf, &sr, &ch) == RMJ_ERR_CORRUPT_DATA);
+
+    /* Overlong UTF-8 frame number (0xC0 0x80) with valid CRC-8 must be rejected */
+    rmj_u8 bad_utf[64];
+    memcpy(bad_utf, raw, 42U);
+    bad_utf[4] = 0x80U;
+    bad_utf[42] = 0xFFU; bad_utf[43] = 0xF8U; bad_utf[44] = 0x10U; bad_utf[45] = 0x00U;
+    bad_utf[46] = 0xC0U; bad_utf[47] = 0x80U; /* overlong encoding of 0 */
+    bad_utf[48] = flac_test_crc8(bad_utf + 42U, 6U);
+    memset(bad_utf + 49U, 0, 15U);
+    ASSERT_TRUE(rmj_audio_decode_flac(alloc, bad_utf, sizeof(bad_utf), &pcm, &nf, &sr, &ch) == RMJ_ERR_CORRUPT_DATA);
+
+    /* Adversarial mutated FLAC bodies (exercise FIXED/LPC/residual parsers under ASan/UBSan) */
+    rmj_u32 lfsr = 0xDEADBEEFU;
+    for (int trial = 0; trial < 32; ++trial) {
+        memcpy(padded, raw, sz);
+        for (int k = 0; k < 6; ++k) {
+            lfsr ^= lfsr << 13U; lfsr ^= lfsr >> 17U; lfsr ^= lfsr << 5U;
+            rmj_usize idx = 42U + (lfsr % (sz - 42U));
+            padded[idx] ^= (rmj_u8)(lfsr & 0xFFU);
+        }
+        rmj_f32* fp = NULL; rmj_u32 ff = 0U, fsr = 0U, fch = 0U;
+        if (rmj_result_is_ok(rmj_audio_decode_flac(alloc, padded, sz, &fp, &ff, &fsr, &fch))) {
+            rmj_free_aligned(alloc, fp, (rmj_usize)ff * fch * sizeof(rmj_f32), RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
+        }
+    }
+    rmj_free_aligned(NULL, raw, sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+
+    if (rmj_audio_codec_available(RMJ_AUDIO_FMT_OGG)) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_platform_read_file_all(p_ogg, 1024U * 1024U, &raw, &sz)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_stream_open_memory(eng, alloc, raw, sz, &rdr, &sc)));
+        vd.clip = sc; vd.looping = true;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &sv)));
+        for (int b = 0; b < 32; ++b) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 512U, mix)));
+        }
+        ASSERT_TRUE(rmj_audio_voice_is_playing(eng, sv));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_stop(eng, sv)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_stream_close(eng, rdr)));
+        rmj_free_aligned(NULL, raw, sz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+    }
+
+    /* Exact-EOF-boundary looping stream (512 frames = 2 * 256) + 1/2/3-frame streams */
+    custom_stream_ctx cctx = { 512U, 0U, 0U };
+    rmj_audio_stream_desc sd = RMJ_DESC_INIT(rmj_audio_stream_desc);
+    sd.sample_rate = 48000U; sd.channels = 1U;
+    sd.read_fn = custom_stream_read; sd.seek_zero_fn = custom_stream_seek0; sd.user_data = &cctx;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_stream_create(eng, &sd, &sc)));
+    vd.clip = sc; vd.looping = true; vd.pitch = 1.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &sv)));
+    for (int b = 0; b < 6; ++b) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 256U, mix)));
+        ASSERT_TRUE(rmj_audio_voice_is_playing(eng, sv));
+    }
+    ASSERT_TRUE(cctx.seeks >= 2U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_stop(eng, sv)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_destroy(eng, sc)));
+
+    rmj_u32 tiny_lens[3] = { 1U, 2U, 3U };
+    for (int t = 0; t < 3; ++t) {
+        custom_stream_ctx tc = { tiny_lens[t], 0U, 0U };
+        sd.user_data = &tc;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_stream_create(eng, &sd, &sc)));
+        vd.clip = sc; vd.looping = false;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &sv)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 64U, mix)));
+        ASSERT_TRUE(!rmj_audio_voice_is_playing(eng, sv));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_destroy(eng, sc)));
+    }
+
+    /* Extreme sample_rate and pitch rejection */
+    sd.sample_rate = 100U;
+    ASSERT_TRUE(rmj_audio_stream_create(eng, &sd, &sc) == RMJ_ERR_INVALID_ARG);
+    sd.sample_rate = 48000U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_stream_create(eng, &sd, &sc)));
+    vd.clip = sc; vd.pitch = 128.0f;
+    ASSERT_TRUE(rmj_audio_voice_play(eng, &vd, &sv) == RMJ_ERR_INVALID_ARG);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_destroy(eng, sc)));
+
+    /* WAV stream: data chunk BEFORE fmt chunk, ch_sz == UINT32_MAX, and wav_data_bytes < frame_bytes */
+    rmj_u8 wav_rev[44 + 32 * 2];
+    memcpy(wav_rev, "RIFF", 4); wr_u32_le(wav_rev + 4, sizeof(wav_rev) - 8U);
+    memcpy(wav_rev + 8, "WAVE", 4);
+    memcpy(wav_rev + 12, "data", 4); wr_u32_le(wav_rev + 16, 32U * 2U);
+    for (int i = 0; i < 32; ++i) wr_u16_le(wav_rev + 20 + i * 2, (rmj_u16)(rmj_i16)12000);
+    memcpy(wav_rev + 20 + 64, "fmt ", 4); wr_u32_le(wav_rev + 24 + 64, 16U);
+    wr_u16_le(wav_rev + 28 + 64, 1U); wr_u16_le(wav_rev + 30 + 64, 1U);
+    wr_u32_le(wav_rev + 32 + 64, 48000U); wr_u32_le(wav_rev + 36 + 64, 96000U);
+    wr_u16_le(wav_rev + 40 + 64, 2U); wr_u16_le(wav_rev + 42 + 64, 16U);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_stream_open_memory(eng, alloc, wav_rev, sizeof(wav_rev), &rdr, &sc)));
+    vd.clip = sc; vd.pitch = 1.0f; vd.looping = false;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &sv)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 128U, mix)));
+    ASSERT_TRUE(mix[4] > 0.2f && !rmj_audio_voice_is_playing(eng, sv));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_stream_close(eng, rdr)));
+
+    /* ch_sz == UINT32_MAX must reject immediately without hang/overflow */
+    rmj_u8 wav_huge[44];
+    memcpy(wav_huge, "RIFF", 4); wr_u32_le(wav_huge + 4, 36U);
+    memcpy(wav_huge + 8, "WAVE", 4); memcpy(wav_huge + 12, "JUNK", 4); wr_u32_le(wav_huge + 16, UINT32_MAX);
+    memset(wav_huge + 20, 0, 24U);
+    ASSERT_TRUE(rmj_audio_stream_open_memory(eng, alloc, wav_huge, sizeof(wav_huge), &rdr, &sc) == RMJ_ERR_CORRUPT_DATA);
+    ASSERT_TRUE(rmj_audio_decode_wav(alloc, wav_huge, sizeof(wav_huge), &pcm, &nf, &sr, &ch) == RMJ_ERR_CORRUPT_DATA);
+
+    /* wav_data_bytes < frame_bytes rejected */
+    rmj_u8 wav_short[46];
+    memcpy(wav_short, "RIFF", 4); wr_u32_le(wav_short + 4, 38U);
+    memcpy(wav_short + 8, "WAVE", 4); memcpy(wav_short + 12, "fmt ", 4); wr_u32_le(wav_short + 16, 16U);
+    wr_u16_le(wav_short + 20, 1U); wr_u16_le(wav_short + 22, 2U); wr_u32_le(wav_short + 24, 48000U);
+    wr_u32_le(wav_short + 28, 192000U); wr_u16_le(wav_short + 32, 4U); wr_u16_le(wav_short + 34, 16U);
+    memcpy(wav_short + 36, "data", 4); wr_u32_le(wav_short + 40, 2U); /* < 4 bytes per stereo S16 frame */
+    wav_short[44] = 0; wav_short[45] = 0;
+    ASSERT_TRUE(rmj_audio_stream_open_memory(eng, alloc, wav_short, sizeof(wav_short), &rdr, &sc) == RMJ_ERR_CORRUPT_DATA);
+
+    rmj_audio_destroy(eng);
+    return 0;
+}
+
+/* ---- 8. Audit regression tests: HRTF across 8k..192k, LF vs HF ILD, wrap, limiter, cmds ---- */
+static int test_audit_hrtf_dsp_and_cmds(const rmj_allocator* alloc) {
+    static const rmj_u32 k_srs[] = { 8000U, 48000U, 96000U, 192000U };
+    for (rmj_usize si = 0U; si < RMJ_ARRAY_COUNT(k_srs); ++si) {
+        rmj_u32 sr = k_srs[si];
+        rmj_audio_engine_desc ed = RMJ_DESC_INIT(rmj_audio_engine_desc);
+        ed.alloc = alloc; ed.sample_rate = sr; ed.max_block_frames = 512U; ed.enable_hrtf = true;
+        rmj_audio_engine* eng = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_create(&ed, &eng)));
+
+        rmj_f32 lf[512], hf[512];
+        rmj_f32 hf_hz = (sr == 8000U) ? 3000.0f : 7000.0f;
+        for (rmj_u32 i = 0U; i < 512U; ++i) {
+            rmj_f32 t = (rmj_f32)i / (rmj_f32)sr;
+            lf[i] = 0.4f * sinf(RMJ_TAU * 150.0f * t);
+            hf[i] = 0.4f * sinf(RMJ_TAU * hf_hz * t);
+        }
+        rmj_audio_clip_desc cd = RMJ_DESC_INIT(rmj_audio_clip_desc);
+        cd.frame_count = 512U; cd.sample_rate = sr; cd.channels = 1U;
+        rmj_audio_clip_h c_lf, c_hf;
+        cd.pcm_interleaved = lf; ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_create(eng, &cd, &c_lf)));
+        cd.pcm_interleaved = hf; ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_create(eng, &cd, &c_hf)));
+
+        rmj_f32 ll = 0.0f, lr = 0.0f, hl = 0.0f, hr = 0.0f;
+        measure_hrtf_response(eng, c_lf, rmj_v3(5.0f, 0.0f, 0.0f), &ll, &lr, NULL, 512U);
+        measure_hrtf_response(eng, c_hf, rmj_v3(5.0f, 0.0f, 0.0f), &hl, &hr, NULL, 512U);
+        rmj_f32 lf_ild = (ll > 1e-4f) ? (lr / ll) : 1.0f;
+        rmj_f32 hf_ild = (hl > 1e-4f) ? (hr / hl) : 1.0f;
+        /* Brown-Duda spherical head: LF diffracts around head (small ILD), HF strongly shadowed (large ILD) */
+        ASSERT_TRUE(isfinite(lf_ild) && isfinite(hf_ild));
+        ASSERT_TRUE(lf_ild > 0.7f && lf_ild < 1.8f);
+        ASSERT_TRUE(hf_ild > 2.0f && hf_ild > lf_ild * 1.6f);
+
+        /* Wrap continuity check across az = 350 deg -> 0 deg + live HRTF toggle + quality tier switch */
+        if (sr == 48000U) {
+            rmj_audio_voice_desc vd = RMJ_DESC_INIT(rmj_audio_voice_desc);
+            vd.clip = c_hf; vd.spatial_3d = true; vd.looping = true; vd.gain = 0.5f; vd.pitch = 1.0f;
+            vd.atten_model = RMJ_AUDIO_ATTEN_NONE;
+            vd.position = rmj_v3(sinf(-10.0f * RMJ_PI / 180.0f) * 4.0f, 0.0f, -cosf(-10.0f * RMJ_PI / 180.0f) * 4.0f);
+            rmj_audio_voice_h vo;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &vo)));
+            rmj_f32 b0[256 * 2], b1[256 * 2];
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 256U, b0)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_set_spatial(eng, vo, rmj_v3(0.0f, 0.0f, -4.0f), rmj_v3(0,0,0), 0.0f)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 256U, b1)));
+            ASSERT_TRUE(fabsf(b1[0] - b0[255 * 2]) < 0.65f); /* continuous across wrap seam */
+
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_set_hrtf_enabled(eng, false)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 128U, b0)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_set_hrtf_enabled(eng, true)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_set_quality(eng, vo, RMJ_AUDIO_QUALITY_REDUCED)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 128U, b0)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_set_quality(eng, vo, RMJ_AUDIO_QUALITY_VIRTUAL)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 128U, b0)));
+            ASSERT_TRUE(rmj_audio_voice_is_virtual(eng, vo));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_set_quality(eng, vo, RMJ_AUDIO_QUALITY_FULL)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 128U, b0)));
+
+            /* cmds: fade_out, set_bus_gain, set_paused, degenerate cmd_set_listener, cue NaN */
+            rmj_audio_listener deg = { rmj_v3(0,0,0), rmj_v3(0,1,0), rmj_v3(0,1,0), rmj_v3(0,0,0) };
+            ASSERT_TRUE(rmj_audio_cmd_set_listener(eng, &deg) == RMJ_ERR_INVALID_ARG);
+            deg.forward = rmj_v3(0,0,0);
+            ASSERT_TRUE(rmj_audio_cmd_set_listener(eng, &deg) == RMJ_ERR_INVALID_ARG);
+
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_cmd_set_bus_gain(eng, RMJ_AUDIO_MASTER_BUS, 0.5f)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_cmd_set_paused(eng, vo, true)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 64U, b0)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_cmd_set_paused(eng, vo, false)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_cmd_fade_out(eng, vo, 0.001f)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 128U, b0)));
+            ASSERT_TRUE(!rmj_audio_voice_is_playing(eng, vo));
+
+            rmj_audio_cue_desc bad_cue = { .clips = { c_hf }, .clip_count = 1U, .pitch_min = NAN };
+            ASSERT_TRUE(rmj_audio_cue_play(eng, &bad_cue, &vd, &vo) == RMJ_ERR_INVALID_ARG);
+
+            /* memory_bytes includes pre-delay + freeverb buffers (> 1 MiB across 16 buses) */
+            rmj_audio_stats st; rmj_audio_get_stats(eng, &st);
+            ASSERT_TRUE(st.memory_bytes > 1024U * 1024U);
+        }
+
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_destroy(eng, c_lf)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_destroy(eng, c_hf)));
+        rmj_audio_destroy(eng);
+    }
+
+    /* Soft-knee limiter continuity across over_db = -3, 0, +3 */
+    rmj_audio_engine_desc ed = RMJ_DESC_INIT(rmj_audio_engine_desc);
+    ed.alloc = alloc; ed.sample_rate = 48000U; ed.max_block_frames = 256U;
+    rmj_audio_engine* eng = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_create(&ed, &eng)));
+    rmj_audio_limiter_desc ld = { true, -6.0f, 8.0f, 0.1f, 50.0f, 0.0f };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_set_master_limiter(eng, &ld)));
+    rmj_f32 dc[64]; for (int i = 0; i < 64; ++i) dc[i] = 1.0f;
+    rmj_audio_clip_desc cd = RMJ_DESC_INIT(rmj_audio_clip_desc);
+    cd.pcm_interleaved = dc; cd.frame_count = 64U; cd.sample_rate = 48000U; cd.channels = 1U;
+    rmj_audio_clip_h clip; ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_create(eng, &cd, &clip)));
+    /* Compensate for equal-power center pan (0.7071) so master bus sees exact -9, -6, -3 dB (over_db = -3, 0, +3) */
+    rmj_f32 gains[3] = {
+        1.41421356f * powf(10.0f, -9.0f / 20.0f),
+        1.41421356f * powf(10.0f, -6.0f / 20.0f),
+        1.41421356f * powf(10.0f, -3.0f / 20.0f)
+    };
+    rmj_f32 lgs[3];
+    for (int k = 0; k < 3; ++k) {
+        rmj_audio_voice_desc vd = RMJ_DESC_INIT(rmj_audio_voice_desc);
+        vd.clip = clip; vd.gain = gains[k]; vd.pitch = 1.0f; vd.looping = true;
+        rmj_audio_voice_h vh; ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &vh)));
+        rmj_f32 out[256 * 2];
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_mix_block(eng, 256U, out)));
+        rmj_audio_stats st; rmj_audio_get_stats(eng, &st);
+        lgs[k] = st.last_limiter_gain;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_stop(eng, vh)));
+    }
+    ASSERT_TRUE(lgs[0] > 0.999f && lgs[1] < 0.94f && lgs[1] > 0.91f && lgs[2] < 0.76f && lgs[2] > 0.72f);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_destroy(eng, clip)));
+    rmj_audio_destroy(eng);
+    return 0;
+}
+
+/* ---- 9. Audit regression tests: device fatal/flap/restart/probe + audio_bridge edge cases ---- */
+typedef struct adv_dev_ctx {
+    _Atomic rmj_u32 opens;
+    _Atomic rmj_u32 closes;
+    _Atomic int     mode; /* 0 = normal, 1 = fatal, 2 = flap disconnect */
+    _Atomic rmj_u32 flaps;
+    rmj_u64         last_open_ns;
+    _Atomic rmj_u64 max_flap_gap_ns;
+} adv_dev_ctx;
+
+static rmj_result adev_open(void* ud, rmj_u32 sr, rmj_u32 period, void** out_h) {
+    (void)sr; (void)period;
+    adv_dev_ctx* c = (adv_dev_ctx*)ud;
+    rmj_u64 now = rmj_platform_time_ns();
+    if (c->last_open_ns != 0ULL && now > c->last_open_ns) {
+        rmj_u64 gap = now - c->last_open_ns;
+        rmj_u64 prev = atomic_load(&c->max_flap_gap_ns);
+        if (gap > prev) atomic_store(&c->max_flap_gap_ns, gap);
+    }
+    c->last_open_ns = now;
+    atomic_fetch_add(&c->opens, 1U);
+    *out_h = ud;
+    return RMJ_OK;
+}
+static rmj_result adev_open_fail(void* ud, rmj_u32 sr, rmj_u32 period, void** out_h) {
+    (void)ud; (void)sr; (void)period; (void)out_h;
+    return RMJ_ERR_IO;
+}
+static rmj_audio_write_status adev_write(void* ud, void* h, const rmj_f32* pcm, rmj_u32 frames, rmj_u32* out_w) {
+    (void)h; (void)pcm;
+    adv_dev_ctx* c = (adv_dev_ctx*)ud;
+    int m = atomic_load(&c->mode);
+    if (m == 1) return RMJ_AUDIO_WRITE_FATAL;
+    if (m == 2) {
+        atomic_fetch_add(&c->flaps, 1U);
+        return RMJ_AUDIO_WRITE_DISCONNECTED;
+    }
+    *out_w = frames;
+    rmj_platform_sleep_ms(1U);
+    return RMJ_AUDIO_WRITE_OK;
+}
+static void adev_close(void* ud, void* h) {
+    (void)h;
+    atomic_fetch_add(&((adv_dev_ctx*)ud)->closes, 1U);
+}
+
+static int test_audit_device_and_bridge(const rmj_allocator* alloc) {
+    char name[32];
+    ASSERT_TRUE(rmj_audio_device_probe_backend(RMJ_AUDIO_BACKEND_CALLBACK, name, sizeof(name)));
+    ASSERT_TRUE(strcmp(name, "callback") == 0);
+    (void)rmj_audio_device_probe_backend(RMJ_AUDIO_BACKEND_PIPEWIRE, name, sizeof(name));
+    (void)rmj_audio_device_probe_backend(RMJ_AUDIO_BACKEND_ALSA, name, sizeof(name));
+
+    rmj_audio_engine_desc ed = RMJ_DESC_INIT(rmj_audio_engine_desc);
+    ed.alloc = alloc; ed.sample_rate = 48000U; ed.max_block_frames = 256U;
+    rmj_audio_engine* eng = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_create(&ed, &eng)));
+
+    /* Callback open_fn error propagation */
+    rmj_audio_device_desc dd = RMJ_DESC_INIT(rmj_audio_device_desc);
+    dd.alloc = alloc; dd.engine = eng; dd.backend = RMJ_AUDIO_BACKEND_CALLBACK;
+    dd.callback_backend.open_fn = adev_open_fail;
+    dd.callback_backend.write_fn = adev_write;
+    rmj_audio_device* dev = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_device_create(&dd, &dev)));
+    ASSERT_TRUE(rmj_audio_device_start(dev) == RMJ_ERR_IO);
+    rmj_audio_device_destroy(dev);
+
+    /* Close == NULL, recover == NULL, double-start, restart, and WRITE_FATAL stops mixer thread */
+    adv_dev_ctx ac; memset(&ac, 0, sizeof(ac));
+    dd.period_frames = 128U; dd.ring_capacity_frames = 512U;
+    dd.reconnect_initial_ms = 5U; dd.reconnect_max_ms = 25U;
+    dd.callback_backend.open_fn = adev_open;
+    dd.callback_backend.write_fn = adev_write;
+    dd.callback_backend.close_fn = NULL;
+    dd.callback_backend.recover_fn = NULL;
+    dd.callback_backend.user_data = &ac;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_device_create(&dd, &dev)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_device_start(dev)));
+    ASSERT_TRUE(rmj_audio_device_start(dev) == RMJ_ERR_INVALID_STATE);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_device_stop(dev)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_device_start(dev))); /* clean restart */
+    atomic_store(&ac.mode, 1); /* FATAL */
+    for (int i = 0; i < 500; ++i) {
+        rmj_audio_device_stats ds; rmj_audio_device_get_stats(dev, &ds);
+        if (ds.state == RMJ_AUDIO_DEV_FAILED) break;
+        rmj_platform_sleep_ms(1U);
+    }
+    rmj_audio_device_stats ds; rmj_audio_device_get_stats(dev, &ds);
+    ASSERT_TRUE(ds.state == RMJ_AUDIO_DEV_FAILED);
+    rmj_u64 fm0 = ds.frames_mixed;
+    rmj_platform_sleep_ms(20U);
+    rmj_audio_device_get_stats(dev, &ds);
+    /* Mixer thread must have exited when output hit FATAL (no unbounded overrun spin) */
+    ASSERT_TRUE(ds.frames_mixed <= fm0 + 128ULL);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_device_stop(dev)));
+    rmj_audio_device_destroy(dev);
+
+    /* Flapping open-ok/write-disconnect backoff doubles & closes match opens */
+    memset(&ac, 0, sizeof(ac));
+    atomic_store(&ac.mode, 2);
+    dd.callback_backend.close_fn = adev_close;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_device_create(&dd, &dev)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_device_start(dev)));
+    for (int i = 0; i < 500 && atomic_load(&ac.flaps) < 4U; ++i) rmj_platform_sleep_ms(2U);
+    ASSERT_TRUE(atomic_load(&ac.flaps) >= 4U);
+    ASSERT_TRUE(atomic_load(&ac.max_flap_gap_ns) >= 15000000ULL); /* doubled past initial 5 ms */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_device_stop(dev)));
+    ASSERT_TRUE(atomic_load(&ac.closes) == atomic_load(&ac.opens));
+    rmj_audio_device_destroy(dev);
+
+    /* audio_bridge edge cases */
+    rmj_physics_world_desc pd = RMJ_DESC_INIT(rmj_physics_world_desc);
+    pd.alloc = alloc; pd.max_bodies = 8U;
+    rmj_physics_world* phys = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_create(&pd, &phys)));
+    rmj_phys_body_desc bd = RMJ_DESC_INIT(rmj_phys_body_desc);
+    bd.type = RMJ_PHYS_BODY_STATIC;
+    bd.shape.type = RMJ_PHYS_SHAPE_BOX;
+    bd.shape.leaf.type = RMJ_PHYS_SHAPE_BOX;
+    bd.shape.leaf.local_rot = rmj_quat_id();
+    bd.shape.leaf.data.box.half_extents = rmj_v3(2.0f, 0.5f, 2.0f);
+    bd.position = rmj_v3(0.0f, 5.0f, 0.0f);
+    bd.rotation = rmj_quat_id();
+    rmj_phys_body_h ceil_b;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(phys, &bd, &ceil_b)));
+
+    rmj_f32 occ = -1.0f;
+    rmj_audio_occlusion_desc od = { .sample_count = 5U, .aperture_radius = 0.0f, .default_absorption = 0.0f };
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_occlusion_query(phys, rmj_v3(0, 0, 0), rmj_v3(0, 10, 0), &od, &occ)));
+    ASSERT_TRUE(fabsf(occ - 0.85f) < 1e-5f); /* documented: default_absorption = 0 defaults to 0.85 */
+
+    od.sample_count = 1U; od.default_absorption = 0.8f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_occlusion_query(phys, rmj_v3(0, 0, 0), rmj_v3(0, 10, 0), &od, &occ)));
+    ASSERT_TRUE(fabsf(occ - 0.8f) < 1e-5f); /* vertical ray + samples=1 */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_occlusion_query(phys, rmj_v3(0, 0, 0), rmj_v3(0, 0, 0), &od, &occ)));
+    ASSERT_TRUE(occ == 0.0f); /* dist == 0 */
+
+    od.aperture_radius = -1.0f;
+    ASSERT_TRUE(rmj_audio_occlusion_query(phys, rmj_v3(0, 0, 0), rmj_v3(0, 10, 0), &od, &occ) == RMJ_ERR_INVALID_ARG);
+    od.aperture_radius = 0.35f; od.default_absorption = -0.1f;
+    ASSERT_TRUE(rmj_audio_occlusion_query(phys, rmj_v3(0, 0, 0), rmj_v3(0, 10, 0), &od, &occ) == RMJ_ERR_INVALID_ARG);
+
+    rmj_f32 tone[32]; for (int i = 0; i < 32; ++i) tone[i] = 0.3f;
+    rmj_audio_clip_desc cd = RMJ_DESC_INIT(rmj_audio_clip_desc);
+    cd.pcm_interleaved = tone; cd.frame_count = 32U; cd.sample_rate = 48000U; cd.channels = 1U;
+    rmj_audio_clip_h clip; ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_create(eng, &cd, &clip)));
+    rmj_audio_voice_desc vd = RMJ_DESC_INIT(rmj_audio_voice_desc);
+    vd.clip = clip; vd.spatial_3d = true; vd.gain = 0.5f; vd.pitch = 1.0f;
+    rmj_audio_voice_h vh; ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_play(eng, &vd, &vh)));
+    rmj_f32 sm = NAN;
+    ASSERT_TRUE(rmj_audio_bridge_update_voice(eng, phys, vh, rmj_v3(0,0,0), rmj_v3(0,10,0), rmj_v3(0,0,0),
+                                              NULL, 0.016f, 10.0f, &sm, false) == RMJ_ERR_INVALID_ARG);
+    sm = 0.0f;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_bridge_update_voice(eng, phys, vh, rmj_v3(0,0,0), rmj_v3(0,10,0), rmj_v3(0,0,0),
+                                                             NULL, 0.016f, 10.0f, &sm, false)));
+    ASSERT_TRUE(sm > 0.05f);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_voice_stop(eng, vh)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_audio_clip_destroy(eng, clip)));
+    rmj_physics_destroy(phys);
+    rmj_audio_destroy(eng);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
     const rmj_allocator* alloc = rmj_memory_default_allocator();
@@ -625,6 +1128,15 @@ int main(void) {
 
     ASSERT_TRUE(test_many_voice_stress_and_zones(alloc) == 0);
     printf("[PASS] 256-voice (64 active HRTF) stress, reverb zone priority, limiter & SPSC cmds\n");
+
+    ASSERT_TRUE(test_audit_codecs_and_streams(alloc) == 0);
+    printf("[PASS] audit regressions: codecs, EOF-boundary/tiny streams, FLAC fuzz & WAV edge cases\n");
+
+    ASSERT_TRUE(test_audit_hrtf_dsp_and_cmds(alloc) == 0);
+    printf("[PASS] audit regressions: HRTF 8k..192k LF/HF ILD, wrap, toggle, limiter & cmds\n");
+
+    ASSERT_TRUE(test_audit_device_and_bridge(alloc) == 0);
+    printf("[PASS] audit regressions: device fatal/flap/restart/probe & audio_bridge edge cases\n");
 
     ASSERT_TRUE(rmj_memory_check_leaks(true) == 0ULL);
     ASSERT_TRUE(rmj_memory_validation_errors() == 0ULL);

@@ -144,6 +144,7 @@ static int src_seek(void* ud, int64_t off, int whence) {
     else if (whence == SEEK_CUR) base = (int64_t)s->mem_pos;
     else if (whence == SEEK_END) base = (int64_t)s->mem_size;
     else return -1;
+    if (off == INT64_MIN) return -1;
     if (off < 0 && base < -off) return -1;
     if (off > 0 && base > INT64_MAX - off) return -1;
     int64_t np = base + off;
@@ -269,6 +270,14 @@ static rmj_usize flac_br_exact_byte_pos(const flac_br* br) {
     return br->byte_pos - (rmj_usize)(br->bit_cnt / 8U);
 }
 
+static inline rmj_i64 arith_rshift_i64(rmj_i64 v, rmj_u32 shift) {
+    if (shift == 0U) return v;
+    if (shift >= 64U) return (v < 0) ? -1 : 0;
+    rmj_u64 u = (rmj_u64)v;
+    rmj_u64 sign_fill = (v < 0) ? (~0ULL << (64U - shift)) : 0ULL;
+    return (rmj_i64)((u >> shift) | sign_fill);
+}
+
 static bool flac_read_utf8_num(flac_br* br, rmj_u64* out_v) {
     rmj_u64 b0 = 0ULL;
     if (!flac_br_read_u(br, 8U, &b0)) return false;
@@ -290,6 +299,10 @@ static bool flac_read_utf8_num(flac_br* br, rmj_u64* out_v) {
         }
         v = (v << 6U) | (c & 0x3FULL);
     }
+    static const rmj_u64 k_min[7] = {
+        0ULL, 0x80ULL, 0x800ULL, 0x10000ULL, 0x200000ULL, 0x4000000ULL, 0x80000000ULL
+    };
+    if (v < k_min[extra]) { br->err = true; return false; }
     *out_v = v;
     return true;
 }
@@ -346,7 +359,7 @@ static bool flac_decode_residuals(flac_br* br, rmj_u32 block_size, rmj_u32 order
         if (!flac_br_read_u(br, param_bits, &param)) return false;
         if (param == esc_val) {
             rmj_u64 raw_bits = 0ULL;
-            if (!flac_br_read_u(br, 5U, &raw_bits) || raw_bits > 33U) return false;
+            if (!flac_br_read_u(br, 5U, &raw_bits)) return false;
             for (rmj_u32 i = 0U; i < n; ++i) {
                 rmj_i64 sv = 0;
                 if (raw_bits > 0U && !flac_br_read_s(br, (rmj_u32)raw_bits, &sv)) return false;
@@ -360,7 +373,7 @@ static bool flac_decode_residuals(flac_br* br, rmj_u32 block_size, rmj_u32 order
                 rmj_u64 r = 0ULL;
                 if (k > 0U && !flac_br_read_u(br, k, &r)) return false;
                 rmj_u64 zigzag = ((rmj_u64)q << k) | r;
-                rmj_i64 sv = (zigzag & 1ULL) ? -(rmj_i64)(zigzag >> 1U) - 1 : (rmj_i64)(zigzag >> 1U);
+                rmj_i64 sv = (zigzag & 1ULL) ? (rmj_i64)(~(zigzag >> 1U)) : (rmj_i64)(zigzag >> 1U);
                 out_res[sample_idx++] = sv;
             }
         }
@@ -397,12 +410,16 @@ static bool flac_decode_subframe(flac_br* br, rmj_u32 block_size, rmj_u32 bps, r
         }
         if (!flac_decode_residuals(br, block_size, order, out_s)) return false;
         for (rmj_u32 i = order; i < block_size; ++i) {
-            rmj_i64 pred = 0;
-            if (order == 1U) pred = out_s[i - 1U];
-            else if (order == 2U) pred = 2 * out_s[i - 1U] - out_s[i - 2U];
-            else if (order == 3U) pred = 3 * out_s[i - 1U] - 3 * out_s[i - 2U] + out_s[i - 3U];
-            else if (order == 4U) pred = 4 * out_s[i - 1U] - 6 * out_s[i - 2U] + 4 * out_s[i - 3U] - out_s[i - 4U];
-            out_s[i] += pred;
+            rmj_u64 pred = 0ULL;
+            rmj_u64 s1 = (order >= 1U) ? (rmj_u64)out_s[i - 1U] : 0ULL;
+            rmj_u64 s2 = (order >= 2U) ? (rmj_u64)out_s[i - 2U] : 0ULL;
+            rmj_u64 s3 = (order >= 3U) ? (rmj_u64)out_s[i - 3U] : 0ULL;
+            rmj_u64 s4 = (order >= 4U) ? (rmj_u64)out_s[i - 4U] : 0ULL;
+            if (order == 1U) pred = s1;
+            else if (order == 2U) pred = 2ULL * s1 - s2;
+            else if (order == 3U) pred = 3ULL * s1 - 3ULL * s2 + s3;
+            else if (order == 4U) pred = 4ULL * s1 - 6ULL * s2 + 4ULL * s3 - s4;
+            out_s[i] = (rmj_i64)((rmj_u64)out_s[i] + pred);
         }
     } else if (type >= 32ULL && type <= 63ULL) { /* LPC order 1..32 */
         rmj_u32 order = (rmj_u32)(type - 31ULL);
@@ -421,11 +438,12 @@ static bool flac_decode_subframe(flac_br* br, rmj_u32 block_size, rmj_u32 bps, r
         }
         if (!flac_decode_residuals(br, block_size, order, out_s)) return false;
         for (rmj_u32 i = order; i < block_size; ++i) {
-            rmj_i64 acc = 0;
+            rmj_u64 acc = 0ULL;
             for (rmj_u32 c = 0U; c < order; ++c) {
-                acc += coef[c] * out_s[i - 1U - c];
+                acc += (rmj_u64)coef[c] * (rmj_u64)out_s[i - 1U - c];
             }
-            out_s[i] += (acc >> (rmj_u32)shift);
+            rmj_i64 pred = arith_rshift_i64((rmj_i64)acc, (rmj_u32)shift);
+            out_s[i] = (rmj_i64)((rmj_u64)out_s[i] + (rmj_u64)pred);
         }
     } else {
         return false;
@@ -466,7 +484,10 @@ static rmj_result flac_parse_metadata(flac_decoder* d) {
             if (d->sample_rate < 8000U || d->sample_rate > 192000U) return RMJ_ERR_CORRUPT_DATA;
             if (d->channels != 1U && d->channels != 2U) return RMJ_ERR_UNSUPPORTED_VERSION;
             if (d->bps < 8U || d->bps > 32U) return RMJ_ERR_UNSUPPORTED_VERSION;
-            if (d->max_block < 16U || d->max_block > RMJ_FLAC_MAX_BLOCK_SIZE) return RMJ_ERR_CORRUPT_DATA;
+            if (d->min_block < 16U || d->max_block < 16U ||
+                d->min_block > d->max_block || d->max_block > RMJ_FLAC_MAX_BLOCK_SIZE) {
+                return RMJ_ERR_CORRUPT_DATA;
+            }
             have_info = true;
         } else {
             if (!have_info) return RMJ_ERR_CORRUPT_DATA;
@@ -567,16 +588,20 @@ static rmj_result flac_decode_frame_from_buf(flac_decoder* d, const rmj_u8* buf,
 
     if (d->channels == 2U) {
         if (ch_code == 8U) { /* left-side */
-            for (rmj_u32 i = 0U; i < bs; ++i) d->ch_buf[1][i] = d->ch_buf[0][i] - d->ch_buf[1][i];
+            for (rmj_u32 i = 0U; i < bs; ++i) {
+                d->ch_buf[1][i] = (rmj_i64)((rmj_u64)d->ch_buf[0][i] - (rmj_u64)d->ch_buf[1][i]);
+            }
         } else if (ch_code == 9U) { /* right-side */
-            for (rmj_u32 i = 0U; i < bs; ++i) d->ch_buf[0][i] = d->ch_buf[0][i] + d->ch_buf[1][i];
+            for (rmj_u32 i = 0U; i < bs; ++i) {
+                d->ch_buf[0][i] = (rmj_i64)((rmj_u64)d->ch_buf[0][i] + (rmj_u64)d->ch_buf[1][i]);
+            }
         } else if (ch_code == 10U) { /* mid-side */
             for (rmj_u32 i = 0U; i < bs; ++i) {
-                rmj_i64 mid = d->ch_buf[0][i];
-                rmj_i64 side = d->ch_buf[1][i];
-                mid = (rmj_i64)((rmj_u64)mid << 1U) | (side & 1);
-                d->ch_buf[0][i] = (mid + side) >> 1;
-                d->ch_buf[1][i] = (mid - side) >> 1;
+                rmj_u64 mid = (rmj_u64)d->ch_buf[0][i];
+                rmj_u64 side = (rmj_u64)d->ch_buf[1][i];
+                mid = (mid << 1U) | (side & 1ULL);
+                d->ch_buf[0][i] = arith_rshift_i64((rmj_i64)(mid + side), 1U);
+                d->ch_buf[1][i] = arith_rshift_i64((rmj_i64)(mid - side), 1U);
             }
         }
     }
@@ -602,6 +627,21 @@ static void flac_emit_samples(flac_decoder* d, rmj_f32* out, rmj_u32 n) {
         }
     }
     d->frame_pos += n;
+}
+
+static rmj_f32* shrink_pcm_exact(const rmj_allocator* a, rmj_f32* pcm, rmj_usize old_bytes, rmj_usize final_bytes) {
+    if (final_bytes == old_bytes) return pcm;
+    rmj_f32* shrunk = (rmj_f32*)rmj_realloc_aligned(a, pcm, old_bytes, final_bytes,
+                                                    _Alignof(rmj_f32), RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
+    if (shrunk) return shrunk;
+    rmj_f32* exact = (rmj_f32*)rmj_alloc_aligned(a, final_bytes, _Alignof(rmj_f32), RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
+    if (!exact) {
+        rmj_free_aligned(a, pcm, old_bytes, RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
+        return NULL;
+    }
+    memcpy(exact, pcm, final_bytes);
+    rmj_free_aligned(a, pcm, old_bytes, RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
+    return exact;
 }
 
 rmj_result rmj_audio_decode_flac(const rmj_allocator* alloc, const rmj_u8* bytes, rmj_usize size,
@@ -677,9 +717,10 @@ rmj_result rmj_audio_decode_flac(const rmj_allocator* alloc, const rmj_u8* bytes
         return RMJ_ERR_CORRUPT_DATA;
     }
     rmj_usize final_bytes = total * (rmj_usize)dec.channels * sizeof(rmj_f32);
-    if (final_bytes < out_bytes) {
-        rmj_f32* shrunk = (rmj_f32*)rmj_realloc_aligned(a, pcm, out_bytes, final_bytes, _Alignof(rmj_f32), RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
-        if (shrunk) { pcm = shrunk; out_bytes = final_bytes; }
+    pcm = shrink_pcm_exact(a, pcm, out_bytes, final_bytes);
+    if (!pcm) {
+        flac_dec_destroy(&dec);
+        return RMJ_ERR_OUT_OF_MEMORY;
     }
     *out_pcm = pcm;
     *out_frames = (rmj_u32)total;
@@ -778,10 +819,8 @@ rmj_result rmj_audio_decode_ogg(const rmj_allocator* alloc, const rmj_u8* bytes,
         return rmj_result_is_ok(res) ? RMJ_ERR_CORRUPT_DATA : res;
     }
     rmj_usize final_bytes = total * (rmj_usize)ch * sizeof(rmj_f32);
-    if (final_bytes < out_bytes) {
-        rmj_f32* shrunk = (rmj_f32*)rmj_realloc_aligned(a, pcm, out_bytes, final_bytes, _Alignof(rmj_f32), RMJ_ALLOC_ASSET, RMJ_MEM_AUDIO);
-        if (shrunk) { pcm = shrunk; out_bytes = final_bytes; }
-    }
+    pcm = shrink_pcm_exact(a, pcm, out_bytes, final_bytes);
+    if (!pcm) return RMJ_ERR_OUT_OF_MEMORY;
     *out_pcm = pcm; *out_frames = (rmj_u32)total; *out_sr = sr; *out_ch = ch;
     return RMJ_OK;
 }
@@ -926,6 +965,7 @@ static rmj_u32 ogg_stream_read(void* ud, rmj_f32* out, rmj_u32 frames, rmj_u32 c
     rmj_audio_stream_reader* r = (rmj_audio_stream_reader*)ud;
     rmj_u32 done = 0U;
     int sec = 0;
+    int holes = 0;
     while (done < frames) {
         if (r->ogg_pos < r->ogg_len) {
             rmj_u32 take = r->ogg_len - r->ogg_pos;
@@ -942,7 +982,12 @@ static rmj_u32 ogg_stream_read(void* ud, rmj_f32* out, rmj_u32 frames, rmj_u32 c
             continue;
         }
         long got = g_ov.read_float(r->ogg_vf, &r->ogg_planar, 1024, &sec);
+        if (got == -3) { /* OV_HOLE: benign page gap/corrupt packet skip */
+            if (++holes > 64) { *out_eof = true; break; }
+            continue;
+        }
         if (got <= 0) { *out_eof = true; break; }
+        holes = 0;
         rmj_vorbis_info* cur_vi = g_ov.info(r->ogg_vf, sec);
         if (!cur_vi || (rmj_u32)cur_vi->channels != ch || (rmj_u32)cur_vi->rate != r->sample_rate) {
             *out_eof = true;
@@ -982,7 +1027,7 @@ static rmj_result init_wav_stream(rmj_audio_stream_reader* r, audio_src src) {
         return RMJ_ERR_CORRUPT_DATA;
     }
     bool have_fmt = false, have_data = false;
-    while (!have_data) {
+    while (!have_fmt || !have_data) {
         rmj_u8 ch_hdr[8];
         if (src_read(ch_hdr, 1U, 8U, &r->wav_src) != 8U) return RMJ_ERR_CORRUPT_DATA;
         rmj_u32 ch_sz = rd_u32(ch_hdr + 4U);
@@ -994,17 +1039,24 @@ static rmj_result init_wav_stream(rmj_audio_stream_reader* r, audio_src src) {
             r->sample_rate = rd_u32(fb + 4U);
             r->wav_bits = rd_u16(fb + 14U);
             have_fmt = true;
-            rmj_u32 skip = (ch_sz - 16U) + (ch_sz & 1U);
-            if (skip > 0U && src_seek(&r->wav_src, (int64_t)skip, SEEK_CUR) != 0) return RMJ_ERR_CORRUPT_DATA;
+            rmj_u64 skip = (rmj_u64)(ch_sz - 16U) + (rmj_u64)(ch_sz & 1U);
+            if (skip > (rmj_u64)INT64_MAX) return RMJ_ERR_CORRUPT_DATA;
+            if (skip > 0ULL && src_seek(&r->wav_src, (int64_t)skip, SEEK_CUR) != 0) return RMJ_ERR_CORRUPT_DATA;
         } else if (memcmp(ch_hdr, "data", 4) == 0) {
             long pos = src_tell(&r->wav_src);
             if (pos < 0) return RMJ_ERR_IO;
             r->wav_data_off = (rmj_usize)pos;
             r->wav_data_bytes = ch_sz;
             have_data = true;
+            if (!have_fmt) {
+                rmj_u64 skip = (rmj_u64)ch_sz + (rmj_u64)(ch_sz & 1U);
+                if (skip > (rmj_u64)INT64_MAX) return RMJ_ERR_CORRUPT_DATA;
+                if (skip > 0ULL && src_seek(&r->wav_src, (int64_t)skip, SEEK_CUR) != 0) return RMJ_ERR_CORRUPT_DATA;
+            }
         } else {
-            rmj_u32 skip = ch_sz + (ch_sz & 1U);
-            if (src_seek(&r->wav_src, (int64_t)skip, SEEK_CUR) != 0) return RMJ_ERR_CORRUPT_DATA;
+            rmj_u64 skip = (rmj_u64)ch_sz + (rmj_u64)(ch_sz & 1U);
+            if (skip > (rmj_u64)INT64_MAX) return RMJ_ERR_CORRUPT_DATA;
+            if (skip > 0ULL && src_seek(&r->wav_src, (int64_t)skip, SEEK_CUR) != 0) return RMJ_ERR_CORRUPT_DATA;
         }
     }
     if (!have_fmt || !have_data || (r->channels != 1U && r->channels != 2U) ||
@@ -1014,6 +1066,9 @@ static rmj_result init_wav_stream(rmj_audio_stream_reader* r, audio_src src) {
     bool is_float = (r->wav_fmt_tag == 3U && r->wav_bits == 32U);
     bool is_pcm = (r->wav_fmt_tag == 1U && (r->wav_bits == 8U || r->wav_bits == 16U || r->wav_bits == 24U || r->wav_bits == 32U));
     if (!is_float && !is_pcm) return RMJ_ERR_UNSUPPORTED_VERSION;
+    rmj_u32 frame_bytes = (rmj_u32)(r->wav_bits / 8U) * r->channels;
+    if (frame_bytes == 0U || r->wav_data_bytes < frame_bytes) return RMJ_ERR_CORRUPT_DATA;
+    if (src_seek(&r->wav_src, (int64_t)r->wav_data_off, SEEK_SET) != 0) return RMJ_ERR_IO;
     r->format = RMJ_AUDIO_FMT_WAV;
     return RMJ_OK;
 }

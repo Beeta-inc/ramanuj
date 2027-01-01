@@ -74,6 +74,7 @@ RMJ_API rmj_u32    rmj_audio_ring_write(rmj_audio_ring_buffer* ring,
 RMJ_API rmj_u32    rmj_audio_ring_read(rmj_audio_ring_buffer* ring,
                                        rmj_f32* out_stereo_interleaved,
                                        rmj_u32 frame_count);
+/* Must only be called when quiescent or exclusively from the consumer thread (SPSC invariant). */
 RMJ_API void       rmj_audio_ring_clear(rmj_audio_ring_buffer* ring);
 
 /* ---- Live Audio Output Device & Output Thread ---- */

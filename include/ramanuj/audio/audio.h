@@ -155,7 +155,7 @@ typedef struct rmj_audio_voice_desc {
     rmj_audio_attenuation_model atten_model;
     rmj_f32                     min_distance;
     rmj_f32                     max_distance;
-    rmj_f32                     rolloff;
+    rmj_f32                     rolloff;        /* 0 defaults to 1.0 */
     rmj_f32                     occlusion;      /* [0..1] biquad LPF + mild gain dip */
     rmj_f32                     reverb_send;    /* [0..1] */
     rmj_f32                     doppler_scale;  /* [0..4] */
@@ -168,7 +168,7 @@ typedef struct rmj_audio_voice_desc {
 
 typedef struct rmj_audio_cue_desc {
     rmj_audio_clip_h clips[RMJ_AUDIO_MAX_CUE_CLIPS];
-    rmj_f32          weights[RMJ_AUDIO_MAX_CUE_CLIPS];
+    rmj_f32          weights[RMJ_AUDIO_MAX_CUE_CLIPS]; /* 0 defaults to 1.0 */
     rmj_u32          clip_count;
     rmj_f32          pitch_min; /* 0 defaults to 1.0 */
     rmj_f32          pitch_max; /* 0 defaults to 1.0 */
@@ -250,7 +250,12 @@ RMJ_API rmj_result rmj_audio_voice_set_quality(rmj_audio_engine* eng, rmj_audio_
 RMJ_API bool       rmj_audio_voice_is_playing(const rmj_audio_engine* eng, rmj_audio_voice_h voice);
 RMJ_API bool       rmj_audio_voice_is_virtual(const rmj_audio_engine* eng, rmj_audio_voice_h voice);
 
-/* Lock-free SPSC simulation->audio command queue (safe across single producer & mixer thread). */
+/*
+ * Lock-free SPSC simulation->audio command queue (safe across single producer & mixer thread).
+ * NOTE: Non-cmd_* mutators (voice_play, voice_stop, clip_create, clip_destroy, configure_bus,
+ * set_reverb_zone, set_master_limiter, set_listener) are NOT thread-safe against a concurrent
+ * rmj_audio_mix_block() on another thread; stop the device or use cmd_* while streaming live.
+ */
 RMJ_API rmj_result rmj_audio_cmd_set_gain(rmj_audio_engine* eng, rmj_audio_voice_h voice, rmj_f32 gain);
 RMJ_API rmj_result rmj_audio_cmd_set_spatial(rmj_audio_engine* eng, rmj_audio_voice_h voice,
                                              rmj_vec3 position, rmj_vec3 velocity, rmj_f32 occlusion);

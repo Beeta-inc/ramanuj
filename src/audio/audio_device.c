@@ -234,7 +234,6 @@ typedef struct alsa_api {
                        unsigned int rate, int soft_resample, unsigned int latency_us);
     long (*writei)(void* pcm, const void* buffer, unsigned long size);
     int  (*recover)(void* pcm, int err, int silent);
-    int  (*prepare)(void* pcm);
     int  (*drop)(void* pcm);
 } alsa_api;
 
@@ -266,9 +265,8 @@ static bool load_alsa_api(void) {
     void* s_params  = rmj_dynlib_symbol(lib, "snd_pcm_set_params");
     void* s_writei  = rmj_dynlib_symbol(lib, "snd_pcm_writei");
     void* s_recover = rmj_dynlib_symbol(lib, "snd_pcm_recover");
-    void* s_prepare = rmj_dynlib_symbol(lib, "snd_pcm_prepare");
     void* s_drop    = rmj_dynlib_symbol(lib, "snd_pcm_drop");
-    if (!s_open || !s_close || !s_params || !s_writei || !s_recover || !s_prepare || !s_drop) {
+    if (!s_open || !s_close || !s_params || !s_writei || !s_recover || !s_drop) {
         rmj_dynlib_close(&lib);
         atomic_store_explicit(&g_alsa_state, -1, memory_order_release);
         return false;
@@ -279,7 +277,6 @@ static bool load_alsa_api(void) {
     memcpy(&g_alsa.set_params, &s_params, sizeof(s_params));
     memcpy(&g_alsa.writei, &s_writei, sizeof(s_writei));
     memcpy(&g_alsa.recover, &s_recover, sizeof(s_recover));
-    memcpy(&g_alsa.prepare, &s_prepare, sizeof(s_prepare));
     memcpy(&g_alsa.drop, &s_drop, sizeof(s_drop));
     atomic_store_explicit(&g_alsa_state, 2, memory_order_release);
     return true;
@@ -311,12 +308,30 @@ bool rmj_audio_device_probe_backend(rmj_audio_backend_type backend, char* out_na
  * 3. Audio Output Device (Mixer Thread + Output Thread + Disconnect/Reconnect)
  * ============================================================================ */
 
+enum {
+    RMJ_BNAME_NONE = 0U,
+    RMJ_BNAME_CALLBACK,
+    RMJ_BNAME_PIPEWIRE_PULSE,
+    RMJ_BNAME_PULSEAUDIO,
+    RMJ_BNAME_ALSA_F32,
+    RMJ_BNAME_ALSA_S16
+};
+
+static const char* const k_backend_names[] = {
+    "",
+    "callback",
+    "pipewire-pulse",
+    "pulseaudio",
+    "alsa-f32",
+    "alsa-s16"
+};
+
 struct rmj_audio_device {
     const rmj_allocator*     alloc;
     rmj_audio_engine*        engine;
     rmj_audio_backend_type   requested_backend;
-    rmj_audio_backend_type   active_backend;
-    char                     backend_name[32];
+    _Atomic rmj_u32          active_backend;
+    _Atomic rmj_u32          backend_name_id;
     char                     device_name[128];
     bool                     has_device_name;
     rmj_u32                  sample_rate;
@@ -352,21 +367,28 @@ struct rmj_audio_device {
     _Atomic rmj_u64          open_failures;
 };
 
-static bool dev_open_backend(rmj_audio_device* dev) {
+static bool dev_open_backend(rmj_audio_device* dev, rmj_result* out_err) {
+    if (out_err) *out_err = RMJ_ERR_CAPABILITY_MISSING;
     dev->backend_handle = NULL;
     dev->alsa_use_s16 = false;
 
     if (dev->requested_backend == RMJ_AUDIO_BACKEND_CALLBACK) {
-        if (!dev->cb.open_fn) return false;
+        if (!dev->cb.open_fn) {
+            if (out_err) *out_err = RMJ_ERR_INVALID_ARG;
+            atomic_fetch_add_explicit(&dev->open_failures, 1ULL, memory_order_relaxed);
+            return false;
+        }
         void* h = NULL;
         rmj_result r = dev->cb.open_fn(dev->cb.user_data, dev->sample_rate, dev->period_frames, &h);
-        if (!rmj_result_is_ok(r)) {
+        if (!rmj_result_is_ok(r) || !h) {
+            if (out_err) *out_err = rmj_result_is_ok(r) ? RMJ_ERR_INVALID_STATE : r;
             atomic_fetch_add_explicit(&dev->open_failures, 1ULL, memory_order_relaxed);
             return false;
         }
         dev->backend_handle = h;
-        dev->active_backend = RMJ_AUDIO_BACKEND_CALLBACK;
-        copy_name(dev->backend_name, sizeof(dev->backend_name), "callback");
+        atomic_store_explicit(&dev->backend_name_id, RMJ_BNAME_CALLBACK, memory_order_release);
+        atomic_store_explicit(&dev->active_backend, (rmj_u32)RMJ_AUDIO_BACKEND_CALLBACK, memory_order_release);
+        if (out_err) *out_err = RMJ_OK;
         return true;
     }
 
@@ -391,13 +413,17 @@ static bool dev_open_backend(rmj_audio_device* dev) {
                                   "game_audio", &ss, NULL, &attr, &err);
         if (s) {
             dev->backend_handle = s;
-            dev->active_backend = RMJ_AUDIO_BACKEND_PIPEWIRE;
-            copy_name(dev->backend_name, sizeof(dev->backend_name),
-                      g_pa.has_pipewire_so ? "pipewire-pulse" : "pulseaudio");
+            atomic_store_explicit(&dev->backend_name_id,
+                                  g_pa.has_pipewire_so ? RMJ_BNAME_PIPEWIRE_PULSE : RMJ_BNAME_PULSEAUDIO,
+                                  memory_order_release);
+            atomic_store_explicit(&dev->active_backend, (rmj_u32)RMJ_AUDIO_BACKEND_PIPEWIRE, memory_order_release);
+            if (out_err) *out_err = RMJ_OK;
             return true;
         }
-        atomic_fetch_add_explicit(&dev->open_failures, 1ULL, memory_order_relaxed);
-        if (dev->requested_backend == RMJ_AUDIO_BACKEND_PIPEWIRE) return false;
+        if (dev->requested_backend == RMJ_AUDIO_BACKEND_PIPEWIRE) {
+            atomic_fetch_add_explicit(&dev->open_failures, 1ULL, memory_order_relaxed);
+            return false;
+        }
     }
 
     if ((dev->requested_backend == RMJ_AUDIO_BACKEND_AUTO ||
@@ -410,32 +436,35 @@ static bool dev_open_backend(rmj_audio_device* dev) {
                                   2U, dev->sample_rate, 1, lat_us) == 0) {
                 dev->alsa_use_s16 = false;
                 dev->backend_handle = pcm;
-                dev->active_backend = RMJ_AUDIO_BACKEND_ALSA;
-                copy_name(dev->backend_name, sizeof(dev->backend_name), "alsa-f32");
+                atomic_store_explicit(&dev->backend_name_id, RMJ_BNAME_ALSA_F32, memory_order_release);
+                atomic_store_explicit(&dev->active_backend, (rmj_u32)RMJ_AUDIO_BACKEND_ALSA, memory_order_release);
+                if (out_err) *out_err = RMJ_OK;
                 return true;
             }
             if (g_alsa.set_params(pcm, RMJ_SND_PCM_FORMAT_S16_LE, RMJ_SND_PCM_ACCESS_RW_INTERLEAVED,
                                   2U, dev->sample_rate, 1, lat_us) == 0) {
                 dev->alsa_use_s16 = true;
                 dev->backend_handle = pcm;
-                dev->active_backend = RMJ_AUDIO_BACKEND_ALSA;
-                copy_name(dev->backend_name, sizeof(dev->backend_name), "alsa-s16");
+                atomic_store_explicit(&dev->backend_name_id, RMJ_BNAME_ALSA_S16, memory_order_release);
+                atomic_store_explicit(&dev->active_backend, (rmj_u32)RMJ_AUDIO_BACKEND_ALSA, memory_order_release);
+                if (out_err) *out_err = RMJ_OK;
                 return true;
             }
             (void)g_alsa.close(pcm);
         }
-        atomic_fetch_add_explicit(&dev->open_failures, 1ULL, memory_order_relaxed);
     }
+    atomic_fetch_add_explicit(&dev->open_failures, 1ULL, memory_order_relaxed);
     return false;
 }
 
 static void dev_close_backend(rmj_audio_device* dev) {
     if (!dev->backend_handle) return;
-    if (dev->active_backend == RMJ_AUDIO_BACKEND_CALLBACK) {
+    rmj_audio_backend_type ab = (rmj_audio_backend_type)atomic_load_explicit(&dev->active_backend, memory_order_acquire);
+    if (ab == RMJ_AUDIO_BACKEND_CALLBACK) {
         if (dev->cb.close_fn) dev->cb.close_fn(dev->cb.user_data, dev->backend_handle);
-    } else if (dev->active_backend == RMJ_AUDIO_BACKEND_PIPEWIRE) {
+    } else if (ab == RMJ_AUDIO_BACKEND_PIPEWIRE) {
         g_pa.simple_free(dev->backend_handle);
-    } else if (dev->active_backend == RMJ_AUDIO_BACKEND_ALSA) {
+    } else if (ab == RMJ_AUDIO_BACKEND_ALSA) {
         (void)g_alsa.drop(dev->backend_handle);
         (void)g_alsa.close(dev->backend_handle);
     }
@@ -446,20 +475,21 @@ static rmj_audio_write_status dev_write_backend(rmj_audio_device* dev, const rmj
                                                 rmj_u32 frames, rmj_u32* out_written) {
     *out_written = 0U;
     if (!dev->backend_handle) return RMJ_AUDIO_WRITE_DISCONNECTED;
+    rmj_audio_backend_type ab = (rmj_audio_backend_type)atomic_load_explicit(&dev->active_backend, memory_order_acquire);
 
-    if (dev->active_backend == RMJ_AUDIO_BACKEND_CALLBACK) {
+    if (ab == RMJ_AUDIO_BACKEND_CALLBACK) {
         rmj_audio_write_status st = dev->cb.write_fn(dev->cb.user_data, dev->backend_handle,
                                                      pcm, frames, out_written);
         if (st == RMJ_AUDIO_WRITE_XRUN && dev->cb.recover_fn) {
             if (rmj_result_is_ok(dev->cb.recover_fn(dev->cb.user_data, dev->backend_handle))) {
                 atomic_fetch_add_explicit(&dev->xrun_recoveries, 1ULL, memory_order_relaxed);
-                return RMJ_AUDIO_WRITE_OK;
+                return RMJ_AUDIO_WRITE_XRUN;
             }
             return RMJ_AUDIO_WRITE_DISCONNECTED;
         }
         return st;
     }
-    if (dev->active_backend == RMJ_AUDIO_BACKEND_PIPEWIRE) {
+    if (ab == RMJ_AUDIO_BACKEND_PIPEWIRE) {
         int err = 0;
         size_t bytes = (size_t)frames * 2U * sizeof(rmj_f32);
         if (g_pa.simple_write(dev->backend_handle, pcm, bytes, &err) < 0) {
@@ -468,8 +498,9 @@ static rmj_audio_write_status dev_write_backend(rmj_audio_device* dev, const rmj
         *out_written = frames;
         return RMJ_AUDIO_WRITE_OK;
     }
-    if (dev->active_backend == RMJ_AUDIO_BACKEND_ALSA) {
-        const void* buf = pcm;
+    if (ab == RMJ_AUDIO_BACKEND_ALSA) {
+        const rmj_u8* base = (const rmj_u8*)pcm;
+        rmj_usize frame_stride = 2U * sizeof(rmj_f32);
         if (dev->alsa_use_s16) {
             for (rmj_u32 i = 0U; i < frames * 2U; ++i) {
                 rmj_f32 v = pcm[i];
@@ -478,22 +509,35 @@ static rmj_audio_write_status dev_write_backend(rmj_audio_device* dev, const rmj
                 if (v < -1.0f) v = -1.0f;
                 dev->s16_scratch[i] = (rmj_i16)lroundf(v * 32767.0f);
             }
-            buf = dev->s16_scratch;
+            base = (const rmj_u8*)dev->s16_scratch;
+            frame_stride = 2U * sizeof(rmj_i16);
         }
-        long written = g_alsa.writei(dev->backend_handle, buf, (unsigned long)frames);
-        if (written >= 0) {
-            *out_written = (rmj_u32)written;
-            return RMJ_AUDIO_WRITE_OK;
-        }
-        if (written == -EPIPE || written == -EINTR || written == -ESTRPIPE) {
-            if (g_alsa.recover(dev->backend_handle, (int)written, 1) == 0) {
-                atomic_fetch_add_explicit(&dev->xrun_recoveries, 1ULL, memory_order_relaxed);
-                return RMJ_AUDIO_WRITE_XRUN;
+        rmj_u32 total_written = 0U;
+        while (total_written < frames) {
+            if (atomic_load_explicit(&dev->stop_flag, memory_order_acquire)) break;
+            unsigned long rem = (unsigned long)(frames - total_written);
+            const void* ptr = base + (rmj_usize)total_written * frame_stride;
+            long written = g_alsa.writei(dev->backend_handle, ptr, rem);
+            if (written > 0) {
+                total_written += (rmj_u32)written;
+                continue;
             }
-            return RMJ_AUDIO_WRITE_DISCONNECTED;
+            if (written == 0) continue;
+            *out_written = total_written;
+            if (written == -EPIPE || written == -EINTR || written == -ESTRPIPE) {
+                if (g_alsa.recover(dev->backend_handle, (int)written, 1) == 0) {
+                    atomic_fetch_add_explicit(&dev->xrun_recoveries, 1ULL, memory_order_relaxed);
+                    return RMJ_AUDIO_WRITE_XRUN;
+                }
+                return RMJ_AUDIO_WRITE_DISCONNECTED;
+            }
+            if (written == -ENODEV || written == -EIO || written == -EBADFD) {
+                return RMJ_AUDIO_WRITE_DISCONNECTED;
+            }
+            return RMJ_AUDIO_WRITE_FATAL;
         }
-        if (written == -ENODEV || written == -EIO) return RMJ_AUDIO_WRITE_DISCONNECTED;
-        return RMJ_AUDIO_WRITE_FATAL;
+        *out_written = total_written;
+        return RMJ_AUDIO_WRITE_OK;
     }
     return RMJ_AUDIO_WRITE_FATAL;
 }
@@ -501,7 +545,8 @@ static rmj_audio_write_status dev_write_backend(rmj_audio_device* dev, const rmj
 static void dev_sleep_interruptible(rmj_audio_device* dev, rmj_u32 ms) {
     if (ms == 0U) return;
     rmj_mutex_lock(&dev->wake_lock);
-    if (!atomic_load_explicit(&dev->stop_flag, memory_order_acquire)) {
+    if (!atomic_load_explicit(&dev->stop_flag, memory_order_acquire) &&
+        atomic_load_explicit(&dev->state, memory_order_acquire) != RMJ_AUDIO_DEV_FAILED) {
         (void)rmj_cond_wait_timeout_ns(&dev->wake_cond, &dev->wake_lock, (rmj_u64)ms * 1000000ULL);
     }
     rmj_mutex_unlock(&dev->wake_lock);
@@ -514,7 +559,8 @@ static void mixer_thread_entry(void* ud) {
     if (period_ms == 0U) period_ms = 1U;
     rmj_u32 half_ms = (period_ms > 2U) ? (period_ms / 2U) : 1U;
 
-    while (!atomic_load_explicit(&dev->stop_flag, memory_order_acquire)) {
+    while (!atomic_load_explicit(&dev->stop_flag, memory_order_acquire) &&
+           atomic_load_explicit(&dev->state, memory_order_acquire) != RMJ_AUDIO_DEV_FAILED) {
         if (rmj_audio_ring_available_write(dev->ring) < period) {
             atomic_fetch_add_explicit(&dev->overruns, 1ULL, memory_order_relaxed);
             dev_sleep_interruptible(dev, half_ms);
@@ -526,9 +572,6 @@ static void mixer_thread_entry(void* ud) {
         }
         rmj_u32 wr = rmj_audio_ring_write(dev->ring, dev->mix_scratch, period);
         atomic_fetch_add_explicit(&dev->frames_mixed, (rmj_u64)wr, memory_order_relaxed);
-        rmj_mutex_lock(&dev->wake_lock);
-        rmj_cond_signal(&dev->wake_cond);
-        rmj_mutex_unlock(&dev->wake_lock);
     }
 }
 
@@ -541,13 +584,12 @@ static void output_thread_entry(void* ud) {
     while (!atomic_load_explicit(&dev->stop_flag, memory_order_acquire)) {
         if (!dev->backend_handle) {
             atomic_store_explicit(&dev->state, RMJ_AUDIO_DEV_RECONNECTING, memory_order_release);
-            if (dev_open_backend(dev)) {
+            if (dev_open_backend(dev, NULL)) {
                 atomic_store_explicit(&dev->state, RMJ_AUDIO_DEV_CONNECTED, memory_order_release);
                 if (was_connected) {
                     atomic_fetch_add_explicit(&dev->reconnect_count, 1ULL, memory_order_relaxed);
                 }
                 was_connected = true;
-                backoff_ms = dev->reconnect_initial_ms;
             } else {
                 dev_sleep_interruptible(dev, backoff_ms);
                 backoff_ms = (backoff_ms < dev->reconnect_max_ms / 2U)
@@ -566,6 +608,7 @@ static void output_thread_entry(void* ud) {
         rmj_u32 written = 0U;
         rmj_audio_write_status ws = dev_write_backend(dev, dev->out_scratch, period, &written);
         if (ws == RMJ_AUDIO_WRITE_OK) {
+            backoff_ms = dev->reconnect_initial_ms;
             atomic_fetch_add_explicit(&dev->frames_written, (rmj_u64)written, memory_order_relaxed);
         } else if (ws == RMJ_AUDIO_WRITE_XRUN) {
             /* Recovered inline; continue next period */
@@ -575,9 +618,14 @@ static void output_thread_entry(void* ud) {
             atomic_fetch_add_explicit(&dev->disconnect_count, 1ULL, memory_order_relaxed);
             atomic_store_explicit(&dev->state, RMJ_AUDIO_DEV_RECONNECTING, memory_order_release);
             dev_sleep_interruptible(dev, backoff_ms);
+            backoff_ms = (backoff_ms < dev->reconnect_max_ms / 2U)
+                ? (backoff_ms * 2U) : dev->reconnect_max_ms;
         } else {
             dev_close_backend(dev);
             atomic_store_explicit(&dev->state, RMJ_AUDIO_DEV_FAILED, memory_order_release);
+            rmj_mutex_lock(&dev->wake_lock);
+            rmj_cond_broadcast(&dev->wake_cond);
+            rmj_mutex_unlock(&dev->wake_lock);
             break;
         }
     }
@@ -608,6 +656,8 @@ rmj_result rmj_audio_device_create(const rmj_audio_device_desc* desc, rmj_audio_
     dev->alloc = a;
     dev->engine = desc->engine;
     dev->requested_backend = desc->backend;
+    atomic_init(&dev->active_backend, (rmj_u32)RMJ_AUDIO_BACKEND_AUTO);
+    atomic_init(&dev->backend_name_id, RMJ_BNAME_NONE);
     dev->sample_rate = sr;
     dev->period_frames = period;
     dev->reconnect_initial_ms = desc->reconnect_initial_ms ? desc->reconnect_initial_ms : 50U;
@@ -659,9 +709,10 @@ rmj_result rmj_audio_device_start(rmj_audio_device* dev) {
     atomic_store_explicit(&dev->stop_flag, false, memory_order_release);
     rmj_audio_ring_clear(dev->ring);
 
-    if (!dev_open_backend(dev)) {
+    rmj_result open_res = RMJ_OK;
+    if (!dev_open_backend(dev, &open_res)) {
         atomic_store_explicit(&dev->state, RMJ_AUDIO_DEV_FAILED, memory_order_release);
-        return RMJ_ERR_CAPABILITY_MISSING;
+        return rmj_result_is_ok(open_res) ? RMJ_ERR_CAPABILITY_MISSING : open_res;
     }
     atomic_store_explicit(&dev->state, RMJ_AUDIO_DEV_CONNECTED, memory_order_release);
 
@@ -720,8 +771,11 @@ void rmj_audio_device_get_stats(const rmj_audio_device* dev, rmj_audio_device_st
     if (!dev || !out_stats) return;
     memset(out_stats, 0, sizeof(*out_stats));
     out_stats->state = (rmj_audio_device_state)atomic_load_explicit(&dev->state, memory_order_acquire);
-    out_stats->active_backend = dev->active_backend;
-    copy_name(out_stats->backend_name, sizeof(out_stats->backend_name), dev->backend_name);
+    out_stats->active_backend = (rmj_audio_backend_type)atomic_load_explicit(&dev->active_backend, memory_order_acquire);
+    rmj_u32 name_id = atomic_load_explicit(&dev->backend_name_id, memory_order_acquire);
+    if (name_id < RMJ_ARRAY_COUNT(k_backend_names)) {
+        copy_name(out_stats->backend_name, sizeof(out_stats->backend_name), k_backend_names[name_id]);
+    }
     out_stats->sample_rate = dev->sample_rate;
     out_stats->period_frames = dev->period_frames;
     out_stats->ring_capacity_frames = rmj_audio_ring_capacity(dev->ring);

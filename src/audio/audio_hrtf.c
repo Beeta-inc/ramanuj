@@ -4,17 +4,20 @@
 #include <string.h>
 
 /*
- * Analytical spherical-head binaural HRTF filter bank:
- *  - Woodworth ITD (head radius 8.75 cm, c = 343 m/s) rendered via Hann-windowed fractional sinc.
- *  - Brown-Duda spherical-head shadowing (frequency-dependent single-pole diffraction filter per ear)
- *    parameterized by ear incidence angle alpha against ears at [+/-sin(80 deg), 0, -cos(80 deg)].
- *  - Outer-ear pinna elevation notch (concha/helix cue shifting 6.2..10.5 kHz with elevation)
- *    plus front-back spectral tilt and subtle shoulder reflection below the horizon.
+ * Analytical spherical-head binaural HRTF filter bank (valid across 8 kHz .. 192 kHz):
+ *  - Decoupled exact Woodworth ITD (head radius 8.75 cm, c = 343 m/s) in samples,
+ *    applied via per-voice fractional-sample delay line (zero clamping at 96/192 kHz).
+ *  - Exact causal 1-pole Brown-Duda (1998) spherical-head shadowing shelf:
+ *        H(s) = (1 + alpha * s/w0) / (1 + s/w0)
+ *    which preserves unity gain at DC/LF and shadows/boosts HF accurately per ear
+ *    (untruncated infinite decay at every sample rate).
+ *  - Centered 64-tap pinna elevation notch (concha/helix cue shifting 6.2..10.5 kHz),
+ *    front/back spectral tilt, and shoulder-bounce cue below the horizon.
  */
 
 #define RMJ_HRTF_HEAD_RADIUS_M 0.0875
 #define RMJ_HRTF_EAR_ANGLE_RAD (80.0 * 3.14159265358979323846 / 180.0)
-#define RMJ_HRTF_BASE_DELAY    20.0 /* keeps peak centered so causal sinc stays inside 64 taps */
+#define RMJ_HRTF_BASE_DELAY    16.0 /* centered so half_win=14 fits completely at 8k..192k Hz */
 
 static rmj_f64 clamp_d(rmj_f64 x, rmj_f64 lo, rmj_f64 hi) {
     if (x < lo) return lo;
@@ -29,7 +32,7 @@ static rmj_f64 sinc_d(rmj_f64 x) {
 }
 
 /*
- * Compute Woodworth spherical-head path delay (seconds) from incidence angle theta in [0, pi],
+ * Woodworth spherical-head path delay (seconds) from incidence angle theta in [0, pi],
  * where theta = 0 is directly facing the ear and theta = pi is opposite the head.
  */
 static rmj_f64 woodworth_delay_sec(rmj_f64 theta) {
@@ -41,17 +44,32 @@ static rmj_f64 woodworth_delay_sec(rmj_f64 theta) {
     return a_over_c * (1.0 + (theta - half_pi));
 }
 
-static void synth_ear_ir(rmj_f32* out_ir, rmj_u32 sr, rmj_f64 delay_samples,
-                         rmj_f64 cos_alpha, rmj_f64 elev_rad, rmj_f64 front_ness) {
+static rmj_hrtf_bd_coef compute_brown_duda_coef(rmj_u32 sr, rmj_f64 cos_alpha) {
+    const rmj_f64 w0 = (rmj_f64)RMJ_AUDIO_SPEED_OF_SOUND / RMJ_HRTF_HEAD_RADIUS_M; /* ~3920 rad/s */
+    const rmj_f64 alpha_min = 0.14; /* deep contralateral HF shadow (~-17 dB) */
+    /* Map cos_alpha = +1 (ipsilateral) -> boost ~2.0, -1 (contralateral) -> shadow ~0.14 */
+    rmj_f64 alpha_bd = (1.0 + alpha_min * 0.5) - (1.0 - alpha_min * 0.5) * (-cos_alpha);
+    alpha_bd = clamp_d(alpha_bd, alpha_min, 2.0);
+    /* Bilinear transform of H(s) = (1 + alpha*s/w0) / (1 + s/w0): H(DC)=1, H(Nyquist)~alpha */
+    rmj_f64 k = 2.0 * (rmj_f64)sr / w0;
+    rmj_f64 denom = 1.0 + k;
+    rmj_hrtf_bd_coef c;
+    c.b0 = (rmj_f32)((1.0 + alpha_bd * k) / denom);
+    c.b1 = (rmj_f32)((1.0 - alpha_bd * k) / denom);
+    c.a1 = (rmj_f32)((1.0 - k) / denom);
+    return c;
+}
+
+static void synth_pinna_ir(rmj_f32* out_ir, rmj_u32 sr, rmj_f64 elev_rad, rmj_f64 front_ness) {
     rmj_f64 fs = (rmj_f64)sr;
     rmj_f64 tmp[RMJ_HRTF_TAPS];
-    const rmj_f64 half_win = 16.0;
+    const rmj_f64 half_win = 14.0;
     const rmj_f64 pi = 3.14159265358979323846;
 
-    /* 1. Fractional-sample bandlimited impulse via Hann-windowed sinc */
+    /* 1. Centered bandlimited impulse via Hann-windowed sinc (fits cleanly inside [2..30]) */
     rmj_f64 norm_sum = 0.0;
     for (rmj_u32 n = 0U; n < RMJ_HRTF_TAPS; ++n) {
-        rmj_f64 d = (rmj_f64)n - delay_samples;
+        rmj_f64 d = (rmj_f64)n - RMJ_HRTF_BASE_DELAY;
         if (fabs(d) >= half_win) {
             tmp[n] = 0.0;
         } else {
@@ -65,30 +83,7 @@ static void synth_ear_ir(rmj_f32* out_ir, rmj_u32 sr, rmj_f64 delay_samples,
         for (rmj_u32 n = 0U; n < RMJ_HRTF_TAPS; ++n) tmp[n] *= inv;
     }
 
-    /* 2. Brown-Duda spherical-head shadowing shelf: H(s) = (alpha + s/w0) / (1 + s/w0) */
-    const rmj_f64 w0 = (rmj_f64)RMJ_AUDIO_SPEED_OF_SOUND / RMJ_HRTF_HEAD_RADIUS_M; /* ~3920 rad/s */
-    const rmj_f64 alpha_min = 0.14; /* deep contralateral HF attenuation */
-    /* Map cos_alpha = +1 (ipsilateral) -> boost ~2.0, -1 (contralateral) -> shadow ~0.14 */
-    rmj_f64 alpha_bd = (1.0 + alpha_min * 0.5) - (1.0 - alpha_min * 0.5) * (-cos_alpha);
-    alpha_bd = clamp_d(alpha_bd, alpha_min, 2.0);
-    rmj_f64 k = 2.0 * fs / w0;
-    rmj_f64 denom = 1.0 + k;
-    rmj_f64 b0 = (alpha_bd + k) / denom;
-    rmj_f64 b1 = (alpha_bd - k) / denom;
-    rmj_f64 a1 = (1.0 - k) / denom;
-    /* Blend slightly with broadband head shadow when directly facing away (front_ness < 0) */
-    rmj_f64 rear_damp = (front_ness < 0.0) ? (1.0 + 0.18 * front_ness) : 1.0;
-
-    rmj_f64 sh[RMJ_HRTF_TAPS];
-    rmj_f64 x1 = 0.0, y1 = 0.0;
-    for (rmj_u32 n = 0U; n < RMJ_HRTF_TAPS; ++n) {
-        rmj_f64 x = tmp[n];
-        rmj_f64 y = b0 * x + b1 * x1 - a1 * y1;
-        x1 = x; y1 = y;
-        sh[n] = y;
-    }
-
-    /* 3. Pinna elevation spectral notch (6.2 kHz below .. 10.5 kHz above) + front-back cue */
+    /* 2. Pinna elevation spectral notch (6.2 kHz below .. 10.5 kHz above) + front-back cue */
     rmj_f64 elev_norm = clamp_d((elev_rad + (pi * 0.25)) / (pi * 0.5), 0.0, 1.0);
     rmj_f64 notch_hz = 6200.0 + elev_norm * 4300.0;
     if (notch_hz > fs * 0.44) notch_hz = fs * 0.44;
@@ -108,16 +103,13 @@ static void synth_ear_ir(rmj_f32* out_ir, rmj_u32 sr, rmj_f64 delay_samples,
     na1 *= ninv; na2 *= ninv;
 
     rmj_f64 z1 = 0.0, z2 = 0.0;
-    /* Rear-hemisphere subtle high-frequency air shadow */
     rmj_f64 lp_prev = 0.0;
     rmj_f64 lp_cut = (front_ness < 0.0) ? clamp_d(0.45 + 0.35 * (1.0 + front_ness), 0.35, 1.0) : 1.0;
+    rmj_f64 rear_damp = (front_ness < 0.0) ? (1.0 + 0.18 * front_ness) : 1.0;
 
-    /* Subtle shoulder bounce tap when source is below horizon */
-    rmj_u32 sh_tap = (rmj_u32)clamp_d(0.00055 * fs, 4.0, 26.0);
-    rmj_f64 sh_gain = (elev_rad < 0.0) ? clamp_d(-elev_rad / (pi * 0.25), 0.0, 1.0) * 0.14 : 0.0;
-
+    rmj_f64 filtered[RMJ_HRTF_TAPS];
     for (rmj_u32 n = 0U; n < RMJ_HRTF_TAPS; ++n) {
-        rmj_f64 x = sh[n];
+        rmj_f64 x = tmp[n];
         rmj_f64 y = nb0 * x + z1;
         z1 = nb1 * x - na1 * y + z2;
         z2 = nb2 * x - na2 * y;
@@ -125,18 +117,20 @@ static void synth_ear_ir(rmj_f32* out_ir, rmj_u32 sr, rmj_f64 delay_samples,
             lp_prev = lp_prev + lp_cut * (y - lp_prev);
             y = lp_prev;
         }
-        sh[n] = y * rear_damp;
+        filtered[n] = y * rear_damp;
     }
 
-    /* Apply tapered cosine fade on last 6 taps so FIR truncation never rings */
+    /* Subtle shoulder bounce tap when source is below horizon (clamped well inside 64 taps) */
+    rmj_u32 sh_tap = (rmj_u32)clamp_d(0.00055 * fs, 4.0, 24.0);
+    rmj_f64 sh_gain = (elev_rad < 0.0) ? clamp_d(-elev_rad / (pi * 0.25), 0.0, 1.0) * 0.16 : 0.0;
+
     for (rmj_u32 n = 0U; n < RMJ_HRTF_TAPS; ++n) {
-        rmj_f64 v = sh[n];
-        if (sh_gain > 0.0 && n >= sh_tap) v += sh[n - sh_tap] * sh_gain;
+        rmj_f64 v = filtered[n];
+        if (sh_gain > 0.0 && n >= sh_tap) v += filtered[n - sh_tap] * sh_gain;
         if (n >= RMJ_HRTF_TAPS - 6U) {
             rmj_f64 t = (rmj_f64)(RMJ_HRTF_TAPS - 1U - n) / 6.0;
             v *= 0.5 * (1.0 - cos(pi * t));
         }
-        /* Compensate Brown-Duda DC/mid gain so overall level tracks ~unity on-axis */
         out_ir[n] = (rmj_f32)(v * 0.72);
     }
 }
@@ -154,39 +148,30 @@ rmj_result rmj_hrtf_bank_create(const rmj_allocator* alloc, rmj_u32 sample_rate,
     const rmj_f64 pi = 3.14159265358979323846;
     const rmj_f64 ear_sx = sin(RMJ_HRTF_EAR_ANGLE_RAD);
     const rmj_f64 ear_cz = -cos(RMJ_HRTF_EAR_ANGLE_RAD); /* forward is -Z */
-    const rmj_f64 delay_scale = (rmj_f64)sample_rate / 48000.0;
-    const rmj_f64 base_delay = RMJ_HRTF_BASE_DELAY * clamp_d(delay_scale, 0.25, 2.0);
-    const rmj_f64 max_delay = (rmj_f64)(RMJ_HRTF_TAPS - 8U);
 
     for (rmj_u32 ei = 0U; ei < RMJ_HRTF_EL_BINS; ++ei) {
-        /* Elevations: -45 deg .. +45 deg in 15 deg steps */
         rmj_f64 elev_deg = -45.0 + (rmj_f64)ei * 15.0;
         rmj_f64 elev_rad = elev_deg * (pi / 180.0);
         rmj_f64 ce = cos(elev_rad);
-        rmj_f64 se = sin(elev_rad);
 
         for (rmj_u32 ai = 0U; ai < RMJ_HRTF_AZ_BINS; ++ai) {
-            /* Azimuth: 0 = front (+front), +90 = right (+side), 180 = back, 270 = left */
             rmj_f64 az_rad = ((rmj_f64)ai / (rmj_f64)RMJ_HRTF_AZ_BINS) * (2.0 * pi);
             rmj_f64 dx = sin(az_rad) * ce;
-            rmj_f64 dy = se;
             rmj_f64 dz = -cos(az_rad) * ce; /* +1 front => dz = -1 */
             rmj_f64 front_ness = -dz;
 
-            /* Left ear at (-ear_sx, 0, ear_cz), right ear at (+ear_sx, 0, ear_cz) */
             rmj_f64 cos_l = clamp_d(dx * (-ear_sx) + dz * ear_cz, -1.0, 1.0);
             rmj_f64 cos_r = clamp_d(dx * ear_sx + dz * ear_cz, -1.0, 1.0);
             rmj_f64 th_l = acos(cos_l);
             rmj_f64 th_r = acos(cos_r);
 
-            rmj_f64 dl = base_delay + woodworth_delay_sec(th_l) * (rmj_f64)sample_rate;
-            rmj_f64 dr = base_delay + woodworth_delay_sec(th_r) * (rmj_f64)sample_rate;
-            dl = clamp_d(dl, 2.0, max_delay);
-            dr = clamp_d(dr, 2.0, max_delay);
+            bank->itd_l[ei][ai] = (rmj_f32)(woodworth_delay_sec(th_l) * (rmj_f64)sample_rate);
+            bank->itd_r[ei][ai] = (rmj_f32)(woodworth_delay_sec(th_r) * (rmj_f64)sample_rate);
+            bank->bd_l[ei][ai] = compute_brown_duda_coef(sample_rate, cos_l);
+            bank->bd_r[ei][ai] = compute_brown_duda_coef(sample_rate, cos_r);
 
-            (void)dy;
-            synth_ear_ir(bank->ir_l[ei][ai], sample_rate, dl, cos_l, elev_rad, front_ness);
-            synth_ear_ir(bank->ir_r[ei][ai], sample_rate, dr, cos_r, elev_rad, front_ness);
+            synth_pinna_ir(bank->ir_l[ei][ai], sample_rate, elev_rad, front_ness);
+            synth_pinna_ir(bank->ir_r[ei][ai], sample_rate, elev_rad, front_ness);
         }
     }
     *out_bank = bank;
@@ -202,7 +187,11 @@ void rmj_hrtf_bank_destroy(const rmj_allocator* alloc, rmj_hrtf_bank* bank) {
 void rmj_hrtf_sample_direction(const rmj_hrtf_bank* bank,
                                rmj_f32 side, rmj_f32 front, rmj_f32 up,
                                rmj_f32 out_l[RMJ_HRTF_TAPS],
-                               rmj_f32 out_r[RMJ_HRTF_TAPS]) {
+                               rmj_f32 out_r[RMJ_HRTF_TAPS],
+                               rmj_hrtf_bd_coef* out_bd_l,
+                               rmj_hrtf_bd_coef* out_bd_r,
+                               rmj_f32* out_itd_l,
+                               rmj_f32* out_itd_r) {
     if (!bank || !out_l || !out_r) return;
     const rmj_f64 pi = 3.14159265358979323846;
 
@@ -235,5 +224,28 @@ void rmj_hrtf_sample_direction(const rmj_hrtf_bank* bank,
     for (rmj_u32 k = 0U; k < RMJ_HRTF_TAPS; ++k) {
         out_l[k] = l00[k] * w00 + l10[k] * w10 + l01[k] * w01 + l11[k] * w11;
         out_r[k] = r00[k] * w00 + r10[k] * w10 + r01[k] * w01 + r11[k] * w11;
+    }
+
+    if (out_bd_l) {
+        rmj_hrtf_bd_coef c00 = bank->bd_l[e0][a0], c10 = bank->bd_l[e0][a1];
+        rmj_hrtf_bd_coef c01 = bank->bd_l[e1][a0], c11 = bank->bd_l[e1][a1];
+        out_bd_l->b0 = c00.b0 * w00 + c10.b0 * w10 + c01.b0 * w01 + c11.b0 * w11;
+        out_bd_l->b1 = c00.b1 * w00 + c10.b1 * w10 + c01.b1 * w01 + c11.b1 * w11;
+        out_bd_l->a1 = c00.a1 * w00 + c10.a1 * w10 + c01.a1 * w01 + c11.a1 * w11;
+    }
+    if (out_bd_r) {
+        rmj_hrtf_bd_coef c00 = bank->bd_r[e0][a0], c10 = bank->bd_r[e0][a1];
+        rmj_hrtf_bd_coef c01 = bank->bd_r[e1][a0], c11 = bank->bd_r[e1][a1];
+        out_bd_r->b0 = c00.b0 * w00 + c10.b0 * w10 + c01.b0 * w01 + c11.b0 * w11;
+        out_bd_r->b1 = c00.b1 * w00 + c10.b1 * w10 + c01.b1 * w01 + c11.b1 * w11;
+        out_bd_r->a1 = c00.a1 * w00 + c10.a1 * w10 + c01.a1 * w01 + c11.a1 * w11;
+    }
+    if (out_itd_l) {
+        *out_itd_l = bank->itd_l[e0][a0] * w00 + bank->itd_l[e0][a1] * w10 +
+                     bank->itd_l[e1][a0] * w01 + bank->itd_l[e1][a1] * w11;
+    }
+    if (out_itd_r) {
+        *out_itd_r = bank->itd_r[e0][a0] * w00 + bank->itd_r[e0][a1] * w10 +
+                     bank->itd_r[e1][a0] * w01 + bank->itd_r[e1][a1] * w11;
     }
 }
