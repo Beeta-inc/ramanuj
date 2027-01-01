@@ -181,20 +181,51 @@ typedef struct rmj_phys_wheel_desc {
     bool steerable;
 } rmj_phys_wheel_desc;
 
+#define RMJ_PHYS_MAX_GEARS       10U
+
+typedef struct rmj_phys_drivetrain_desc {
+    bool    enabled;
+    rmj_f32 idle_rpm;              /* 0 defaults to 800 */
+    rmj_f32 redline_rpm;           /* 0 defaults to 6500 */
+    rmj_f32 peak_torque_nm;        /* 0 defaults to 320 */
+    rmj_f32 final_drive_ratio;     /* 0 defaults to 3.7 */
+    rmj_f32 reverse_ratio;         /* 0 defaults to 3.2 (positive magnitude) */
+    rmj_f32 gear_ratios[RMJ_PHYS_MAX_GEARS]; /* forward gear ratios (0 count uses 5-speed defaults) */
+    rmj_u32 gear_count;
+    rmj_f32 shift_up_rpm;          /* 0 defaults to 0.85 * redline_rpm */
+    rmj_f32 shift_down_rpm;        /* 0 defaults to 0.38 * redline_rpm */
+    rmj_f32 shift_time_sec;        /* 0 defaults to 0.18 s */
+    rmj_f32 engine_braking_torque; /* N*m at redline off-throttle (0 defaults to 40) */
+    rmj_f32 drivetrain_efficiency; /* [0.1..1.0], 0 defaults to 0.88 */
+} rmj_phys_drivetrain_desc;
+
+typedef struct rmj_phys_drivetrain_state {
+    rmj_i32 current_gear;     /* -1 = R, 0 = N, 1..gear_count = forward */
+    rmj_f32 engine_rpm;
+    rmj_f32 wheel_rpm;
+    rmj_f32 vehicle_speed_ms;
+    rmj_f32 drive_torque_nm;
+    bool    shifting;
+} rmj_phys_drivetrain_state;
+
 typedef struct rmj_phys_vehicle_desc {
     rmj_u32 struct_size;
     rmj_u32 version;
     rmj_phys_body_h chassis;
     rmj_phys_wheel_desc wheels[RMJ_PHYS_MAX_WHEELS];
     rmj_u32 wheel_count;
+    bool enable_ackermann;         /* computes inner/outer steer angles from wheel hardpoints */
+    rmj_f32 anti_roll_stiffness;   /* N/m coupling left/right axle compression (0 disables) */
+    rmj_phys_drivetrain_desc drivetrain;
 } rmj_phys_vehicle_desc;
 
 typedef struct rmj_phys_vehicle_input {
-    rmj_f32 throttle;   /* [-1..1] */
-    rmj_f32 brake;      /* [0..1] */
-    rmj_f32 steer_rad;  /* steering angle in radians */
-    rmj_f32 engine_force; /* total drive force split across driven wheels */
+    rmj_f32 throttle;     /* [-1..1] */
+    rmj_f32 brake;        /* [0..1] */
+    rmj_f32 steer_rad;    /* steering angle in radians */
+    rmj_f32 engine_force; /* total drive force split across driven wheels (when drivetrain disabled) */
     rmj_f32 brake_force;
+    rmj_i32 gear_override;/* 0 = automatic, -1 = reverse, 1..gear_count = manual forward gear */
 } rmj_phys_vehicle_input;
 
 typedef struct rmj_phys_wheel_state {
@@ -203,6 +234,9 @@ typedef struct rmj_phys_wheel_state {
     rmj_vec3 contact_point;
     rmj_vec3 contact_normal;
     rmj_f32 suspension_force;
+    rmj_f32 steer_angle_rad;
+    rmj_f32 spin_angle_rad;
+    rmj_f32 angular_vel_rad_s;
 } rmj_phys_wheel_state;
 
 typedef struct rmj_phys_character_desc {
@@ -229,7 +263,7 @@ typedef struct rmj_physics_world_desc {
     rmj_u32 max_bodies;         /* 0 = default (1024) */
     rmj_u32 max_vehicles;       /* 0 = default (64) */
     rmj_u32 max_joints;         /* 0 = default (512) */
-    rmj_u32 solver_iterations;  /* 0 = default (8) */
+    rmj_u32 solver_iterations;  /* 0 = default (10) */
     rmj_f32 sleep_linear_eps;   /* 0 = default (0.05 m/s) */
     rmj_f32 sleep_angular_eps;  /* 0 = default (0.05 rad/s) */
     rmj_f32 sleep_time_sec;     /* 0 = default (0.5 s) */
@@ -246,6 +280,13 @@ typedef struct rmj_physics_stats {
     rmj_u32 destruction_events;
     rmj_u32 ccd_substeps;
     rmj_u64 step_count;
+    rmj_u32 overflow_contacts;
+    rmj_u32 overflow_events;
+    rmj_u32 overflow_destruct;
+    rmj_u32 overflow_pairs;
+    rmj_f32 max_joint_error;
+    rmj_u32 dbvt_height_dynamic;
+    rmj_u32 dbvt_height_static;
 } rmj_physics_stats;
 
 /* Built-in ECS binding component (config + authority handle). */
@@ -339,6 +380,9 @@ RMJ_API rmj_result rmj_physics_vehicle_get_wheel_state(const rmj_physics_world* 
                                                        rmj_phys_vehicle_h vehicle,
                                                        rmj_u32 wheel_idx,
                                                        rmj_phys_wheel_state* out_state);
+RMJ_API rmj_result rmj_physics_vehicle_get_drivetrain_state(const rmj_physics_world* world,
+                                                            rmj_phys_vehicle_h vehicle,
+                                                            rmj_phys_drivetrain_state* out_state);
 
 /* Kinematic capsule character controller (slopes + step-up) */
 RMJ_API rmj_result rmj_physics_character_move(
@@ -415,6 +459,9 @@ typedef struct rmj_phys_joint_desc {
     rmj_f32 break_force;        /* >0 breaks joint when linear constraint force (N) exceeds limit */
     rmj_f32 break_torque;       /* >0 breaks joint when angular constraint torque (N*m) exceeds limit */
     bool collide_connected;
+    rmj_f32 compliance;         /* >=0 XPBD/CFM inverse stiffness (0 = rigid hard constraint) */
+    rmj_f32 max_bias_vel;       /* >=0 Baumgarte velocity bias clamp in m/s & rad/s (0 defaults to 10.0) */
+    bool disable_warm_start;    /* false (default) enables cross-step constraint warm starting */
 } rmj_phys_joint_desc;
 
 typedef struct rmj_phys_joint_state {
@@ -424,6 +471,7 @@ typedef struct rmj_phys_joint_state {
     rmj_f32 twist_rad;          /* CONE_TWIST twist angle */
     rmj_f32 reaction_force;     /* N */
     rmj_f32 reaction_torque;    /* N*m */
+    rmj_f32 position_error;     /* anchor separation or distance error (meters) */
 } rmj_phys_joint_state;
 
 RMJ_API rmj_result rmj_physics_joint_create(rmj_physics_world* world, const rmj_phys_joint_desc* desc,
@@ -443,6 +491,31 @@ RMJ_API bool rmj_phys_sample_heightfield(
     rmj_f32* out_height,
     rmj_vec3* out_normal
 );
+
+/* Pure C11 Debug Visualization API (zero renderer/OS headers, zero heap allocations). */
+typedef struct rmj_phys_debug_line {
+    rmj_vec3 a;
+    rmj_vec3 b;
+    rmj_u32  color_rgba; /* 0xRRGGBBAA */
+} rmj_phys_debug_line;
+
+typedef enum rmj_phys_debug_flags {
+    RMJ_PHYS_DEBUG_SHAPES   = 1U << 0,
+    RMJ_PHYS_DEBUG_AABBS    = 1U << 1,
+    RMJ_PHYS_DEBUG_CONTACTS = 1U << 2,
+    RMJ_PHYS_DEBUG_JOINTS   = 1U << 3,
+    RMJ_PHYS_DEBUG_VEHICLES = 1U << 4,
+    RMJ_PHYS_DEBUG_BVH      = 1U << 5,
+    RMJ_PHYS_DEBUG_ALL      = 0x3FU
+} rmj_phys_debug_flags;
+
+typedef void (*rmj_phys_debug_line_fn)(const rmj_phys_debug_line* line, void* user_data);
+
+/* Emits debug wireframe lines to emit_fn (may be NULL to count only). Returns total lines emitted. */
+RMJ_API rmj_u32 rmj_physics_debug_draw(const rmj_physics_world* world,
+                                       rmj_u32 flags,
+                                       rmj_phys_debug_line_fn emit_fn,
+                                       void* user_data);
 
 #ifdef __cplusplus
 }

@@ -1710,10 +1710,11 @@ static bool raycast_obb_local(rmj_vec3 ro, rmj_vec3 rd, rmj_vec3 bmin, rmj_vec3 
                               rmj_f32 max_t, rmj_f32* out_t, rmj_vec3* out_ln) {
     rmj_f32 tmin = 0.0f, tmax = max_t;
     rmj_vec3 hit_n = rmj_v3(0.0f, 1.0f, 0.0f);
-    const rmj_f32* o = &ro.x;
-    const rmj_f32* d = &rd.x;
-    const rmj_f32* mn = &bmin.x;
-    const rmj_f32* mx = &bmax.x;
+    bool hit_slab = false;
+    const rmj_f32 o[3] = { ro.x, ro.y, ro.z };
+    const rmj_f32 d[3] = { rd.x, rd.y, rd.z };
+    const rmj_f32 mn[3] = { bmin.x, bmin.y, bmin.z };
+    const rmj_f32 mx[3] = { bmax.x, bmax.y, bmax.z };
 
     for (int i = 0; i < 3; ++i) {
         if (absf_safe(d[i]) < 1e-7f) {
@@ -1727,12 +1728,16 @@ static bool raycast_obb_local(rmj_vec3 ro, rmj_vec3 rd, rmj_vec3 bmin, rmj_vec3 
             if (t1 > tmin) {
                 tmin = t1;
                 hit_n = rmj_v3(i == 0 ? s : 0.0f, i == 1 ? s : 0.0f, i == 2 ? s : 0.0f);
+                hit_slab = true;
             }
             if (t2 < tmax) tmax = t2;
             if (tmin > tmax) return false;
         }
     }
     if (tmin < 0.0f || tmin > max_t) return false;
+    if (!hit_slab) {
+        hit_n = rmj_v3_norm_fallback(rmj_v3_neg(rd), rmj_v3(0.0f, 1.0f, 0.0f));
+    }
     *out_t = tmin;
     *out_ln = hit_n;
     return true;
@@ -1744,10 +1749,10 @@ static bool raycast_hf_dda_local(const rmj_phys_shape_owned* hf, rmj_vec3 ro, rm
     rmj_vec3 dummy_n;
     rmj_aabb b = hf->local_bounds;
     rmj_f32 tmin = 0.0f, tmax = max_t;
-    const rmj_f32* o = &ro.x;
-    const rmj_f32* d = &rd.x;
-    const rmj_f32* mn = &b.min.x;
-    const rmj_f32* mx = &b.max.x;
+    const rmj_f32 o[3] = { ro.x, ro.y, ro.z };
+    const rmj_f32 d[3] = { rd.x, rd.y, rd.z };
+    const rmj_f32 mn[3] = { b.min.x, b.min.y, b.min.z };
+    const rmj_f32 mx[3] = { b.max.x, b.max.y, b.max.z };
     for (int i = 0; i < 3; ++i) {
         if (absf_safe(d[i]) < 1e-8f) {
             if (o[i] < mn[i] || o[i] > mx[i]) return false;

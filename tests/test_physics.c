@@ -196,7 +196,7 @@ static int test_scenario3_vehicle_uneven_terrain(void) {
     rmj_phys_vehicle_h veh;
     ASSERT_TRUE(rmj_result_is_ok(rmj_physics_vehicle_create(w, &vd, &veh)));
 
-    rmj_phys_vehicle_input vin = { 0.8f, 0.0f, 0.0f, 6500.0f, 8000.0f };
+    rmj_phys_vehicle_input vin = { 0.8f, 0.0f, 0.0f, 6500.0f, 8000.0f, 0 };
     ASSERT_TRUE(rmj_result_is_ok(rmj_physics_vehicle_set_input(w, veh, &vin)));
 
     rmj_u32 grounded_ticks = 0U;
@@ -1124,11 +1124,11 @@ static int test_phase_a_batch3_regressions(void) {
     vd.wheels[0].suspension_damping = 10.0f;
     rmj_phys_vehicle_h vh;
     ASSERT_TRUE(rmj_result_is_ok(rmj_physics_vehicle_create(w, &vd, &vh)));
-    rmj_phys_vehicle_input bad_in = { 1.0f, -0.5f, 0.0f, 100.0f, 100.0f };
+    rmj_phys_vehicle_input bad_in = { 1.0f, -0.5f, 0.0f, 100.0f, 100.0f, 0 };
     ASSERT_TRUE(rmj_physics_vehicle_set_input(w, vh, &bad_in) == RMJ_ERR_INVALID_ARG);
-    bad_in = (rmj_phys_vehicle_input){ 1.0f, 0.0f, 0.0f, -100.0f, 100.0f };
+    bad_in = (rmj_phys_vehicle_input){ 1.0f, 0.0f, 0.0f, -100.0f, 100.0f, 0 };
     ASSERT_TRUE(rmj_physics_vehicle_set_input(w, vh, &bad_in) == RMJ_ERR_INVALID_ARG);
-    bad_in = (rmj_phys_vehicle_input){ 1.0f, 0.0f, 0.0f, 100.0f, -10.0f };
+    bad_in = (rmj_phys_vehicle_input){ 1.0f, 0.0f, 0.0f, 100.0f, -10.0f, 0 };
     ASSERT_TRUE(rmj_physics_vehicle_set_input(w, vh, &bad_in) == RMJ_ERR_INVALID_ARG);
 
     /* PA-014/Joints: Destroying a joint wakes a sleeping dynamic partner */

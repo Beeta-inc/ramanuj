@@ -105,8 +105,90 @@ void rmj_dbvt_destroy(rmj_dbvt* tree) {
     tree->free_head = RMJ_DBVT_NULL;
 }
 
+static rmj_u32 dbvt_balance(rmj_dbvt* tree, rmj_u32 iA) {
+    rmj_dbvt_node* A = &tree->nodes[iA];
+    if (A->child[0] == RMJ_DBVT_NULL || A->height < 2) return iA;
+
+    rmj_u32 iB = A->child[0];
+    rmj_u32 iC = A->child[1];
+    rmj_dbvt_node* B = &tree->nodes[iB];
+    rmj_dbvt_node* C = &tree->nodes[iC];
+    int balance = C->height - B->height;
+
+    if (balance > 1) {
+        rmj_u32 iF = C->child[0];
+        rmj_u32 iG = C->child[1];
+        rmj_dbvt_node* F = &tree->nodes[iF];
+        rmj_dbvt_node* G = &tree->nodes[iG];
+
+        C->child[0] = iA;
+        C->parent = A->parent;
+        A->parent = iC;
+        if (C->parent != RMJ_DBVT_NULL) {
+            if (tree->nodes[C->parent].child[0] == iA) tree->nodes[C->parent].child[0] = iC;
+            else tree->nodes[C->parent].child[1] = iC;
+        } else {
+            tree->root = iC;
+        }
+        if (F->height > G->height) {
+            C->child[1] = iF;
+            A->child[1] = iG;
+            G->parent = iA;
+            A->box = rmj_aabb_merge(B->box, G->box);
+            C->box = rmj_aabb_merge(A->box, F->box);
+            A->height = 1 + (B->height > G->height ? B->height : G->height);
+            C->height = 1 + (A->height > F->height ? A->height : F->height);
+        } else {
+            C->child[1] = iG;
+            A->child[1] = iF;
+            F->parent = iA;
+            A->box = rmj_aabb_merge(B->box, F->box);
+            C->box = rmj_aabb_merge(A->box, G->box);
+            A->height = 1 + (B->height > F->height ? B->height : F->height);
+            C->height = 1 + (A->height > G->height ? A->height : G->height);
+        }
+        return iC;
+    }
+    if (balance < -1) {
+        rmj_u32 iD = B->child[0];
+        rmj_u32 iE = B->child[1];
+        rmj_dbvt_node* D = &tree->nodes[iD];
+        rmj_dbvt_node* E = &tree->nodes[iE];
+
+        B->child[0] = iA;
+        B->parent = A->parent;
+        A->parent = iB;
+        if (B->parent != RMJ_DBVT_NULL) {
+            if (tree->nodes[B->parent].child[0] == iA) tree->nodes[B->parent].child[0] = iB;
+            else tree->nodes[B->parent].child[1] = iB;
+        } else {
+            tree->root = iB;
+        }
+        if (D->height > E->height) {
+            B->child[1] = iD;
+            A->child[0] = iE;
+            E->parent = iA;
+            A->box = rmj_aabb_merge(C->box, E->box);
+            B->box = rmj_aabb_merge(A->box, D->box);
+            A->height = 1 + (C->height > E->height ? C->height : E->height);
+            B->height = 1 + (A->height > D->height ? A->height : D->height);
+        } else {
+            B->child[1] = iE;
+            A->child[0] = iD;
+            D->parent = iA;
+            A->box = rmj_aabb_merge(C->box, D->box);
+            B->box = rmj_aabb_merge(A->box, E->box);
+            A->height = 1 + (C->height > D->height ? C->height : D->height);
+            B->height = 1 + (A->height > E->height ? A->height : E->height);
+        }
+        return iB;
+    }
+    return iA;
+}
+
 static void dbvt_refit_up(rmj_dbvt* tree, rmj_u32 idx) {
     while (idx != RMJ_DBVT_NULL) {
+        idx = dbvt_balance(tree, idx);
         rmj_u32 c0 = tree->nodes[idx].child[0];
         rmj_u32 c1 = tree->nodes[idx].child[1];
         if (c0 != RMJ_DBVT_NULL && c1 != RMJ_DBVT_NULL) {
@@ -165,7 +247,7 @@ static bool dbvt_insert_leaf(rmj_dbvt* tree, rmj_u32 leaf) {
     } else {
         tree->root = new_parent;
     }
-    dbvt_refit_up(tree, old_parent);
+    dbvt_refit_up(tree, new_parent);
     return true;
 }
 
@@ -314,6 +396,42 @@ void rmj_dbvt_query_ray(const rmj_dbvt* tree, rmj_ray ray, rmj_f32 max_t, rmj_db
     }
 }
 
+rmj_u32 rmj_dbvt_height(const rmj_dbvt* tree) {
+    if (!tree || !tree->nodes || tree->root == RMJ_DBVT_NULL) return 0U;
+    int h = tree->nodes[tree->root].height;
+    return (h >= 0) ? (rmj_u32)h : 0U;
+}
+
+static void emit_box_edges(rmj_aabb b, rmj_u32 color_rgba, rmj_phys_debug_line_fn emit_fn,
+                           void* user_data, rmj_u32* count) {
+    *count += 12U;
+    if (!emit_fn) return;
+    rmj_vec3 c[8] = {
+        { b.min.x, b.min.y, b.min.z }, { b.max.x, b.min.y, b.min.z },
+        { b.max.x, b.max.y, b.min.z }, { b.min.x, b.max.y, b.min.z },
+        { b.min.x, b.min.y, b.max.z }, { b.max.x, b.min.y, b.max.z },
+        { b.max.x, b.max.y, b.max.z }, { b.min.x, b.max.y, b.max.z }
+    };
+    static const rmj_u8 k_edges[12][2] = {
+        {0,1},{1,2},{2,3},{3,0}, {4,5},{5,6},{6,7},{7,4}, {0,4},{1,5},{2,6},{3,7}
+    };
+    for (int e = 0; e < 12; ++e) {
+        rmj_phys_debug_line ln = { c[k_edges[e][0]], c[k_edges[e][1]], color_rgba };
+        emit_fn(&ln, user_data);
+    }
+}
+
+rmj_u32 rmj_dbvt_debug_draw(const rmj_dbvt* tree, rmj_u32 color_rgba,
+                            rmj_phys_debug_line_fn emit_fn, void* user_data) {
+    if (!tree || !tree->nodes || tree->root == RMJ_DBVT_NULL) return 0U;
+    rmj_u32 count = 0U;
+    for (rmj_u32 i = 0U; i < tree->cap; ++i) {
+        if (tree->nodes[i].height < 0) continue;
+        emit_box_edges(tree->nodes[i].box, color_rgba, emit_fn, user_data, &count);
+    }
+    return count;
+}
+
 /* ---- Static Triangle BVH (O(log T) Mesh Collision & Raycasts) ---- */
 
 static rmj_aabb tri_bounds_at(const rmj_vec3* verts, const rmj_u32* indices, rmj_u32 tri_idx) {
@@ -321,6 +439,12 @@ static rmj_aabb tri_bounds_at(const rmj_vec3* verts, const rmj_u32* indices, rmj
     rmj_vec3 v1 = verts[indices[tri_idx * 3U + 1U]];
     rmj_vec3 v2 = verts[indices[tri_idx * 3U + 2U]];
     return (rmj_aabb){ rmj_v3_min(rmj_v3_min(v0, v1), v2), rmj_v3_max(rmj_v3_max(v0, v1), v2) };
+}
+
+static inline rmj_f32 v3_axis(rmj_vec3 v, int axis) {
+    if (axis == 0) return v.x;
+    if (axis == 1) return v.y;
+    return v.z;
 }
 
 static rmj_u32 tri_bvh_build_rec(rmj_tri_bvh* bvh, const rmj_vec3* verts, const rmj_u32* indices,
@@ -350,12 +474,12 @@ static rmj_u32 tri_bvh_build_rec(rmj_tri_bvh* bvh, const rmj_vec3* verts, const 
     int axis = 0;
     if (ext.y > ext.x && ext.y >= ext.z) axis = 1;
     else if (ext.z > ext.x && ext.z > ext.y) axis = 2;
-    rmj_f32 split = ((&cbox.min.x)[axis] + (&cbox.max.x)[axis]) * 0.5f;
+    rmj_f32 split = (v3_axis(cbox.min, axis) + v3_axis(cbox.max, axis)) * 0.5f;
 
     rmj_u32 mid = start;
     for (rmj_u32 i = start; i < start + count; ++i) {
         rmj_vec3 c = rmj_aabb_center(tri_bounds_at(verts, indices, bvh->tri_order[i]));
-        if ((&c.x)[axis] < split) {
+        if (v3_axis(c, axis) < split) {
             rmj_u32 tmp = bvh->tri_order[mid];
             bvh->tri_order[mid] = bvh->tri_order[i];
             bvh->tri_order[i] = tmp;
@@ -386,6 +510,8 @@ rmj_result rmj_tri_bvh_build(rmj_tri_bvh* bvh, const rmj_allocator* alloc,
         !rmj_mul_size_checked((rmj_usize)tri_count, sizeof(rmj_u32), &ob)) {
         return RMJ_ERR_CAPACITY;
     }
+    bvh->node_cap = max_nodes;
+    bvh->tri_count = tri_count;
     bvh->nodes = (rmj_tri_bvh_node*)rmj_alloc_aligned(alloc, nb, _Alignof(rmj_tri_bvh_node),
                                                       RMJ_ALLOC_PERSISTENT, RMJ_MEM_PHYSICS);
     bvh->tri_order = (rmj_u32*)rmj_alloc_aligned(alloc, ob, _Alignof(rmj_u32),
@@ -394,8 +520,6 @@ rmj_result rmj_tri_bvh_build(rmj_tri_bvh* bvh, const rmj_allocator* alloc,
         rmj_tri_bvh_destroy(bvh);
         return RMJ_ERR_OUT_OF_MEMORY;
     }
-    bvh->node_cap = max_nodes;
-    bvh->tri_count = tri_count;
     for (rmj_u32 i = 0U; i < tri_count; ++i) bvh->tri_order[i] = i;
     (void)tri_bvh_build_rec(bvh, verts, indices, 0U, tri_count, 0U);
     return RMJ_OK;
@@ -415,7 +539,7 @@ void rmj_tri_bvh_destroy(rmj_tri_bvh* bvh) {
 }
 
 void rmj_tri_bvh_query_aabb(const rmj_tri_bvh* bvh, rmj_aabb local_box, rmj_tri_visit_fn fn, void* ctx) {
-    if (!bvh || bvh->node_count == 0U) return;
+    if (!bvh || !fn || bvh->node_count == 0U) return;
     rmj_u32 stack[128];
     rmj_u32 sp = 0U;
     stack[sp++] = 0U;
@@ -434,7 +558,7 @@ void rmj_tri_bvh_query_aabb(const rmj_tri_bvh* bvh, rmj_aabb local_box, rmj_tri_
 }
 
 void rmj_tri_bvh_query_ray(const rmj_tri_bvh* bvh, rmj_ray local_ray, rmj_f32 max_t, rmj_tri_visit_fn fn, void* ctx) {
-    if (!bvh || bvh->node_count == 0U) return;
+    if (!bvh || !fn || bvh->node_count == 0U) return;
     rmj_u32 stack[128];
     rmj_u32 sp = 0U;
     stack[sp++] = 0U;

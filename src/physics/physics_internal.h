@@ -79,8 +79,11 @@ rmj_u32    rmj_dbvt_insert(rmj_dbvt* tree, rmj_aabb tight_box, rmj_u32 user_id);
 void       rmj_dbvt_remove(rmj_dbvt* tree, rmj_u32 proxy);
 void       rmj_dbvt_update(rmj_dbvt* tree, rmj_u32 proxy, rmj_aabb tight_box, rmj_vec3 disp);
 void       rmj_dbvt_shift(rmj_dbvt* tree, rmj_vec3 delta);
+rmj_u32    rmj_dbvt_height(const rmj_dbvt* tree);
 void       rmj_dbvt_query_aabb(const rmj_dbvt* tree, rmj_aabb query, rmj_dbvt_visit_fn fn, void* ctx);
 void       rmj_dbvt_query_ray(const rmj_dbvt* tree, rmj_ray ray, rmj_f32 max_t, rmj_dbvt_visit_fn fn, void* ctx);
+rmj_u32    rmj_dbvt_debug_draw(const rmj_dbvt* tree, rmj_u32 color_rgba,
+                               rmj_phys_debug_line_fn emit_fn, void* user_data);
 
 rmj_result rmj_tri_bvh_build(rmj_tri_bvh* bvh, const rmj_allocator* alloc,
                              const rmj_vec3* verts, const rmj_u32* indices, rmj_u32 index_count);
@@ -152,6 +155,7 @@ typedef struct rmj_phys_body {
 
     rmj_f32 break_impulse;
     bool fractured_this_step;
+    rmj_u32 ignore_joint_count; /* active !collide_connected joints referencing this body */
 
     rmj_aabb world_aabb;
     bool unbounded; /* true for infinite planes */
@@ -196,6 +200,18 @@ typedef struct rmj_phys_pair_prev {
     bool seen;
 } rmj_phys_pair_prev;
 
+typedef struct rmj_phys_pair_hash_slot {
+    rmj_u64 key;      /* canonical (min_idx << 32) | max_idx; UINT64_MAX = empty */
+    rmj_u32 pair_idx; /* index into prev_pairs or next_pairs */
+    rmj_u32 pad;
+} rmj_phys_pair_hash_slot;
+
+typedef struct rmj_phys_active_joint_ref {
+    rmj_u32 joint_idx;
+    rmj_u32 idx_a;
+    rmj_u32 idx_b;
+} rmj_phys_active_joint_ref;
+
 typedef struct rmj_phys_vehicle {
     bool active;
     rmj_phys_vehicle_h handle;
@@ -204,7 +220,17 @@ typedef struct rmj_phys_vehicle {
     rmj_phys_wheel_state states[RMJ_PHYS_MAX_WHEELS];
     rmj_f32 prev_comp[RMJ_PHYS_MAX_WHEELS];
     bool prev_grounded[RMJ_PHYS_MAX_WHEELS];
+    rmj_f32 wheel_spin[RMJ_PHYS_MAX_WHEELS];
+    rmj_f32 wheel_omega[RMJ_PHYS_MAX_WHEELS];
     rmj_u32 wheel_count;
+    bool enable_ackermann;
+    rmj_f32 anti_roll_stiffness;
+    rmj_f32 wheelbase;
+    rmj_f32 track_width;
+    rmj_phys_drivetrain_desc drivetrain;
+    rmj_phys_drivetrain_state dt_state;
+    rmj_f32 shift_timer;
+    rmj_i32 target_gear;
     rmj_phys_vehicle_input input;
 } rmj_phys_vehicle;
 
@@ -224,6 +250,9 @@ typedef struct rmj_phys_joint {
     rmj_quat rel_rot_init;
     rmj_f32 distance;
     rmj_f32 stiffness;
+    rmj_f32 compliance;
+    rmj_f32 max_bias_vel;
+    bool disable_warm_start;
     bool enable_limits;
     rmj_f32 min_angle_rad;
     rmj_f32 max_angle_rad;
@@ -235,20 +264,29 @@ typedef struct rmj_phys_joint {
     rmj_f32 break_force;
     rmj_f32 break_torque;
     bool collide_connected;
-    /* Per-step accumulated impulses & telemetry */
+    /* Cross-step warm-started accumulated impulses & stability state */
     rmj_f32 lambda_dist;
     rmj_vec3 lambda_lin;
-    rmj_vec3 lambda_ang;
+    rmj_vec3 lambda_ang;       /* total angular impulse vector (for reaction torque & break_torque) */
+    rmj_vec3 lambda_ang_align; /* coupled 2-DOF HINGE alignment impulse (world space) */
+    rmj_vec3 lambda_ang_fixed; /* coupled 3-DOF FIXED orientation impulse (world space) */
     rmj_f32 lambda_limit_min;
     rmj_f32 lambda_limit_max;
     rmj_f32 lambda_swing;
     rmj_f32 lambda_twist_min;
     rmj_f32 lambda_twist_max;
     rmj_f32 lambda_motor;
+    bool last_limit_min_active;
+    bool last_limit_max_active;
+    bool last_swing_active;
+    bool last_twist_min_active;
+    bool last_twist_max_active;
+    rmj_vec3 prev_swing_axis;  /* world-space continuity axis for 180-deg CONE_TWIST / HINGE */
     rmj_f32 cur_angle_rad;
     rmj_f32 cur_twist_rad;
     rmj_f32 last_force;
     rmj_f32 last_torque;
+    rmj_f32 last_pos_error;
 } rmj_phys_joint;
 
 struct rmj_physics_world {
@@ -261,6 +299,7 @@ struct rmj_physics_world {
     rmj_f32 sleep_linear_eps;
     rmj_f32 sleep_angular_eps;
     rmj_f32 sleep_time_sec;
+    rmj_f32 prev_dt;
 
     rmj_handle_pool body_handles;
     rmj_phys_body* bodies;
@@ -273,6 +312,8 @@ struct rmj_physics_world {
 
     rmj_handle_pool joint_handles;
     rmj_phys_joint* joints;
+    rmj_phys_active_joint_ref* active_joints_buf;
+    rmj_u32 active_joints_cap;
 
     rmj_phys_contact* contacts;
     rmj_u32 contact_count;
@@ -282,6 +323,14 @@ struct rmj_physics_world {
     rmj_u32 prev_pair_count;
     rmj_phys_pair_prev* next_pairs;
     rmj_u32 pair_cap;
+
+    rmj_phys_pair_hash_slot* pair_hash_prev;
+    rmj_u32 pair_hash_cap;
+    bool pair_hash_prev_valid;
+
+    rmj_u64* ignore_hash;
+    rmj_u32 ignore_hash_cap;
+    bool ignore_hash_valid;
 
     rmj_phys_contact_event* events;
     rmj_u32 event_count;
@@ -294,6 +343,7 @@ struct rmj_physics_world {
     rmj_u32 overflow_contacts;
     rmj_u32 overflow_events;
     rmj_u32 overflow_destruct;
+    rmj_u32 overflow_pairs;
 
     rmj_physics_stats stats;
 };
