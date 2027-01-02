@@ -944,11 +944,19 @@ static int test_eng009_multihop_fuzz_and_atomic_save(void) {
         ASSERT_TRUE(rmj_reflect_parse_text(r3, root_tid, &dst_r, bad_txt, strlen(bad_txt)) == RMJ_ERR_CORRUPT_DATA);
         ASSERT_TRUE(dst_r.top_nums.count == 0U && dst_r.rows.count == 0U);
 
-        /* Failed patch_binary preserves pre-existing live dynamic arrays */
+        /* Atomic patch_binary rollback: mutates top_nums BEFORE failing on small_flag -> original values & counts MUST stay intact */
         rmj_bin_writer pw;
-        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&pw, NULL, 64U)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&pw, NULL, 128U)));
         ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&pw, 1U)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&pw, 2U)));
+        /* Field 1: overwrite top_nums with [99.0] */
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u64(&pw, rmj_hash_cstr_64("top_nums"))));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&pw, (rmj_u8)RMJ_FIELD_F32)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&pw, (rmj_u8)RMJ_CONTAINER_DYNAMIC_ARRAY)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&pw, 8U)));
         ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&pw, 1U)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&pw, 99.0f)));
+        /* Field 2: corrupt enum overflowing 1 byte */
         ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u64(&pw, rmj_hash_cstr_64("small_flag"))));
         ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&pw, (rmj_u8)RMJ_FIELD_ENUM)));
         ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&pw, (rmj_u8)RMJ_CONTAINER_NONE)));
@@ -956,8 +964,48 @@ static int test_eng009_multihop_fuzz_and_atomic_save(void) {
         ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u64(&pw, 500ULL))); /* overflows 1-byte enum */
         rmj_bin_reader pr = { pw.data, pw.size, 0U, RMJ_OK };
         ASSERT_TRUE(rmj_reflect_patch_binary(r3, root_tid, &src, NULL, &pr) == RMJ_ERR_CORRUPT_DATA);
-        ASSERT_TRUE(src.top_nums.count == 2U && src.rows.count == 1U && src.rows.data[0].nums.count == 2U);
+        ASSERT_TRUE(src.top_nums.count == 2U && src.top_nums.data[0] == 1.0f && src.top_nums.data[1] == 2.0f);
+        ASSERT_TRUE(src.rows.count == 1U && src.rows.data[0].nums.count == 2U && src.rows.data[0].tag == 99);
         rmj_bin_writer_destroy(&pw);
+
+        /* Valid patch_binary preserves non-serialized transient bytes verbatim */
+        {
+            rmj_field_desc trf[] = {
+                { .name = "top_nums",   .type = RMJ_FIELD_F32, .container = RMJ_CONTAINER_DYNAMIC_ARRAY, .array_ops = &g_hf32_vt, .offset = offsetof(nested_heap_root, top_nums), .size = sizeof(heap_f32_vec), .elem_size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+                { .name = "rows",       .type = RMJ_FIELD_STRUCT, .sub_type_id = in_tid, .container = RMJ_CONTAINER_DYNAMIC_ARRAY, .array_ops = &g_nhv_vt, .offset = offsetof(nested_heap_root, rows), .size = sizeof(nested_heap_vec), .elem_size = sizeof(nested_heap_inner), .flags = RMJ_FIELD_FLAG_SERIALIZE },
+                { .name = "small_flag", .type = RMJ_FIELD_U32, .offset = offsetof(nested_heap_root, small_flag), .size = 4U, .flags = RMJ_FIELD_FLAG_TRANSIENT }
+            };
+            nested_heap_root trdef; memset(&trdef, 0, sizeof(trdef)); trdef.small_flag = 1U;
+            rmj_type_desc trtd = RMJ_DESC_INIT(rmj_type_desc);
+            trtd.name = "nh_root_tr"; trtd.version = 1U; trtd.size = sizeof(nested_heap_root);
+            trtd.default_instance = &trdef; trtd.fields = trf; trtd.field_count = 3U;
+            rmj_type_id tr_tid = 0ULL;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(r3, &trtd, &tr_tid)));
+            src.small_flag = 0xCAFEBABEU;
+            rmj_bin_writer okpw;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&okpw, NULL, 64U)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&okpw, 1U)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&okpw, 1U)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u64(&okpw, rmj_hash_cstr_64("top_nums"))));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&okpw, (rmj_u8)RMJ_FIELD_F32)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&okpw, (rmj_u8)RMJ_CONTAINER_DYNAMIC_ARRAY)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&okpw, 8U)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&okpw, 1U)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_f32(&okpw, 42.0f)));
+            rmj_bin_reader okpr = { okpw.data, okpw.size, 0U, RMJ_OK };
+            ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_patch_binary(r3, tr_tid, &src, NULL, &okpr)));
+            ASSERT_TRUE(src.top_nums.count == 1U && src.top_nums.data[0] == 42.0f);
+            ASSERT_TRUE(src.small_flag == 0xCAFEBABEU); /* transient field preserved */
+            rmj_bin_writer_destroy(&okpw);
+        }
+
+        /* parse_text_default works directly on uninitialized garbage struct */
+        nested_heap_root uninit_r;
+        memset(&uninit_r, 0xA5, sizeof(uninit_r));
+        const char* ok_txt = "nh_root (v1) { top_nums = [7, 8] }\n";
+        ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_parse_text_default(r3, root_tid, &uninit_r, ok_txt, strlen(ok_txt))));
+        ASSERT_TRUE(uninit_r.top_nums.count == 2U && uninit_r.top_nums.data[0] == 7.0f && uninit_r.rows.count == 0U);
+        hf32_clear(&uninit_r.top_nums);
 
         hf32_clear(&src.top_nums);
         nhv_clear(&src.rows);

@@ -405,6 +405,36 @@ static void on_destroy_check_reentry(void* ptr, rmj_entity ent, void* ud) {
     }
 }
 
+typedef struct ecs_par_test_ctx {
+    rmj_comp_id comp;
+    rmj_u32* hits;
+    rmj_u32 hits_cap;
+    rmj_u32 total_visits;
+} ecs_par_test_ctx;
+
+static void ecs_par_test_cb(rmj_ecs_world* w, rmj_entity e, void* ud, rmj_u32 worker_index) {
+    (void)worker_index;
+    ecs_par_test_ctx* c = (ecs_par_test_ctx*)ud;
+    rmj_u32* v = (rmj_u32*)rmj_ecs_get(w, e, c->comp);
+    if (v && *v < c->hits_cap) {
+        c->hits[*v]++;
+        (*v)++;
+    }
+    c->total_visits++;
+}
+
+static rmj_result ecs_mock_par_for(void* ctx, rmj_u32 count, rmj_u32 batch_size,
+                                   rmj_ecs_range_fn fn, void* user_data) {
+    rmj_u32* chunks = (rmj_u32*)ctx;
+    rmj_u32 widx = 0U;
+    for (rmj_u32 s = 0U; s < count; s += batch_size) {
+        rmj_u32 e = (s + batch_size < count) ? (s + batch_size) : count;
+        fn(s, e, user_data, widx++);
+        (*chunks)++;
+    }
+    return RMJ_OK;
+}
+
 static int test_eng008_churn_and_deep_nonuniform(void) {
     rmj_ecs_world* w = NULL;
     rmj_ecs_world_desc wd = RMJ_DESC_INIT(rmj_ecs_world_desc);
@@ -577,6 +607,91 @@ static int test_eng008_churn_and_deep_nonuniform(void) {
         ASSERT_TRUE(dg.saw_reject);
 
         rmj_ecs_world_destroy(ow);
+    }
+
+    /* 5. Parallel ECS query dispatch & portable hierarchy prefab capture/instantiate */
+    {
+        rmj_ecs_world* w1 = NULL;
+        rmj_ecs_world* w2 = NULL;
+        rmj_ecs_world_desc pd = RMJ_DESC_INIT(rmj_ecs_world_desc);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_world_create(&pd, &w1)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_world_create(&pd, &w2)));
+        rmj_comp_id t1 = RMJ_COMP_INVALID, h1 = RMJ_COMP_INVALID;
+        rmj_comp_id t2 = RMJ_COMP_INVALID, h2 = RMJ_COMP_INVALID;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_transform_components(w1, &t1, &h1)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_transform_components(w2, &t2, &h2)));
+
+        rmj_comp_desc vd = RMJ_DESC_INIT(rmj_comp_desc);
+        vd.name = "val_comp"; vd.size = sizeof(rmj_u32); vd.alignment = _Alignof(rmj_u32);
+        rmj_comp_id vc1 = RMJ_COMP_INVALID, vc2 = RMJ_COMP_INVALID;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_component(w1, &vd, &vc1)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_component(w2, &vd, &vc2)));
+
+        rmj_entity pr, pc;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w1, &pr)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w1, &pc)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w1, pr, (rmj_transform){
+            rmj_v3(5.0f, 0.0f, 0.0f), rmj_quat_id(), rmj_v3(1.0f, 1.0f, 1.0f)
+        })));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w1, pc, (rmj_transform){
+            rmj_v3(0.0f, 2.0f, 0.0f), rmj_quat_id(), rmj_v3(1.0f, 1.0f, 1.0f)
+        })));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(w1, pc, pr)));
+        rmj_u32 v10 = 10U, v25 = 25U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_add(w1, pr, vc1, &v10)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_add(w1, pc, vc1, &v25)));
+
+        rmj_ecs_prefab* pf = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_prefab_capture(w1, pr, &pf)));
+        rmj_entity spawned_root = RMJ_ENTITY_INVALID;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_prefab_instantiate(w2, pf, RMJ_ENTITY_INVALID, &spawned_root)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w2)));
+        const rmj_comp_hierarchy* rhi = (const rmj_comp_hierarchy*)rmj_ecs_get_const(w2, spawned_root, h2);
+        ASSERT_TRUE(rhi && rmj_entity_is_valid(rhi->first_child));
+        const rmj_comp_transform* ctr = (const rmj_comp_transform*)rmj_ecs_get_const(w2, rhi->first_child, t2);
+        const rmj_u32* cv = (const rmj_u32*)rmj_ecs_get_const(w2, rhi->first_child, vc2);
+        ASSERT_TRUE(ctr && rmj_approx_eqf(ctr->world.m[12], 5.0f, 1e-4f) &&
+                    rmj_approx_eqf(ctr->world.m[13], 2.0f, 1e-4f));
+        ASSERT_TRUE(cv && *cv == 25U);
+
+        /* Verify parallel query callback runs cleanly over matched entities (serial + multi-chunk) */
+        rmj_ecs_query_desc pq = RMJ_DESC_INIT(rmj_ecs_query_desc);
+        pq.write_comps = &vc2; pq.write_count = 1U;
+        rmj_ecs_prefab_destroy(pf);
+        ASSERT_TRUE(rmj_ecs_query_for_each_parallel(w2, &pq, 1U, NULL, NULL,
+                                                    NULL, NULL) == RMJ_ERR_INVALID_ARG);
+
+        for (rmj_u32 i = 0U; i < 160U; ++i) {
+            rmj_entity pe;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w2, &pe)));
+            rmj_u32 init_v = i + 100U;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_add(w2, pe, vc2, &init_v)));
+        }
+        /* Total entities with vc2: 2 (from prefab) + 160 = 162 */
+        rmj_u32 hit_counts[300];
+        memset(hit_counts, 0, sizeof(hit_counts));
+        ecs_par_test_ctx ptc = { vc2, hit_counts, RMJ_ARRAY_COUNT(hit_counts), 0U };
+
+        /* Serial fallback (parallel_for == NULL) */
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_query_for_each_parallel(
+            w2, &pq, 32U, NULL, NULL, ecs_par_test_cb, &ptc)));
+        ASSERT_TRUE(ptc.total_visits == 162U);
+        ASSERT_TRUE(hit_counts[10] == 1U && hit_counts[25] == 1U);
+        for (rmj_u32 i = 0U; i < 160U; ++i) ASSERT_TRUE(hit_counts[100U + i] == 1U);
+
+        /* Multi-chunk parallel_for mock (batch_size=32 -> 6 chunks across 162 entities) */
+        memset(hit_counts, 0, sizeof(hit_counts));
+        ptc.total_visits = 0U;
+        rmj_u32 mock_chunks = 0U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_query_for_each_parallel(
+            w2, &pq, 32U, ecs_mock_par_for, &mock_chunks, ecs_par_test_cb, &ptc)));
+        ASSERT_TRUE(mock_chunks == 6U);
+        ASSERT_TRUE(ptc.total_visits == 162U);
+        ASSERT_TRUE(hit_counts[11] == 1U && hit_counts[26] == 1U); /* mutated by serial pass */
+        for (rmj_u32 i = 0U; i < 160U; ++i) ASSERT_TRUE(hit_counts[101U + i] == 1U);
+
+        rmj_ecs_world_destroy(w1);
+        rmj_ecs_world_destroy(w2);
     }
     return 0;
 }

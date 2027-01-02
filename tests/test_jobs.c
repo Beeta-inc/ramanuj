@@ -499,6 +499,61 @@ static int test_eng007_stress_and_deep_dag(void) {
         ASSERT_TRUE(rmj_result_is_ok(rmj_job_dispatch_range(js, 32U, 2U, noop_range_fn, NULL, fa, fb, true)));
         rmj_job_system_destroy(js);
     }
+
+    /* 4. Lock-free CPU profiler timeline & Chrome Trace JSON export */
+    {
+        rmj_job_system* js = NULL;
+        rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
+        jd.worker_count = 2U;
+        jd.max_jobs = 64U;
+        jd.max_fences = 16U;
+        jd.enable_profiler = true;
+        jd.profiler_cap_per_worker = 64U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_system_create(&jd, &js)));
+        rmj_job_fence f;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &f)));
+        rmj_job_desc jb = RMJ_DESC_INIT(rmj_job_desc);
+        jb.fn = mt_noop_fn; jb.signal_fence = f; jb.debug_name = "prof_test_job";
+        rmj_job_desc jb_esc = RMJ_DESC_INIT(rmj_job_desc);
+        jb_esc.fn = mt_noop_fn; jb_esc.signal_fence = f; jb_esc.debug_name = "esc\"q\\s\n";
+        rmj_job_profiler_frame_mark(js);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jb)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jb_esc)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_dispatch_range(js, 16U, 4U, noop_range_fn, NULL,
+                                                            RMJ_JOB_FENCE_INVALID, f, false)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_wait(js, f)));
+
+        rmj_job_profile_event evs[128];
+        rmj_u32 ev_cnt = 0U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_profiler_read(js, evs, 128U, &ev_cnt)));
+        ASSERT_TRUE(ev_cnt >= 6U);
+        bool saw_named = false;
+        for (rmj_u32 i = 0U; i < ev_cnt; ++i) {
+            if (evs[i].name && strcmp(evs[i].name, "prof_test_job") == 0 &&
+                evs[i].frame_index == 1ULL && evs[i].end_ns >= evs[i].start_ns) {
+                saw_named = true;
+            }
+        }
+        ASSERT_TRUE(saw_named);
+        const char* trace_path = "rmj_job_prof_test.json";
+        rmj_result er = rmj_job_profiler_export_chrome_trace(js, trace_path);
+        bool found_escaped = false;
+        if (rmj_result_is_ok(er)) {
+            FILE* fp = fopen(trace_path, "rb");
+            if (fp) {
+                char jbuf[4096];
+                size_t got = fread(jbuf, 1U, sizeof(jbuf) - 1U, fp);
+                fclose(fp);
+                jbuf[got] = '\0';
+                found_escaped = (strstr(jbuf, "\"esc\\\"q\\\\s\\n\"") != NULL);
+            }
+        }
+        (void)remove(trace_path);
+        ASSERT_TRUE(rmj_result_is_ok(er));
+        ASSERT_TRUE(found_escaped);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, f)));
+        rmj_job_system_destroy(js);
+    }
     return 0;
 }
 

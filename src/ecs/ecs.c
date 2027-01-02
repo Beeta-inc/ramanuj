@@ -1,4 +1,5 @@
 #include "ecs_internal.h"
+#include "ramanuj/ecs/transform.h"
 
 #include <string.h>
 
@@ -514,6 +515,302 @@ void rmj_ecs_query_end(rmj_ecs_query_iter* it) {
         it->world->query_depth--;
     }
     it->active = false;
+}
+
+typedef struct rmj_ecs_par_ctx {
+    rmj_ecs_world* world;
+    rmj_comp_id driver_comp;
+    rmj_comp_id all_comps[RMJ_ECS_MAX_QUERY_COMPS];
+    rmj_u32 all_count;
+    rmj_ecs_query_batch_fn fn;
+    void* user_data;
+} rmj_ecs_par_ctx;
+
+static void ecs_par_range_trampoline(rmj_u32 start, rmj_u32 end, void* user_data, rmj_u32 worker_index) {
+    rmj_ecs_par_ctx* pc = (rmj_ecs_par_ctx*)user_data;
+    rmj_ecs_world* w = pc->world;
+    const rmj_comp_pool* drv = &w->pools[pc->driver_comp];
+    for (rmj_u32 i = start; i < end; ++i) {
+        rmj_entity e = drv->dense_entities[i];
+        bool match = true;
+        for (rmj_u32 k = 0U; k < pc->all_count; ++k) {
+            if (pc->all_comps[k] == pc->driver_comp) continue;
+            if (!rmj_ecs_has(w, e, pc->all_comps[k])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            pc->fn(w, e, pc->user_data, worker_index);
+        }
+    }
+}
+
+rmj_result rmj_ecs_query_for_each_parallel(
+    rmj_ecs_world* w,
+    const rmj_ecs_query_desc* desc,
+    rmj_u32 batch_size,
+    rmj_ecs_parallel_for_fn parallel_for,
+    void* parallel_ctx,
+    rmj_ecs_query_batch_fn fn,
+    void* user_data
+) {
+    if (!w || !desc || !fn) return RMJ_ERR_INVALID_ARG;
+    rmj_ecs_query_iter it;
+    rmj_result r = rmj_ecs_query_begin(w, desc, &it);
+    if (!rmj_result_is_ok(r)) return r;
+
+    if (it.dense_count == 0U) {
+        rmj_ecs_query_end(&it);
+        return RMJ_OK;
+    }
+
+    rmj_ecs_par_ctx pc;
+    memset(&pc, 0, sizeof(pc));
+    pc.world = w;
+    pc.driver_comp = it.driver_comp;
+    pc.all_count = it.all_count;
+    memcpy(pc.all_comps, it.all_comps, sizeof(rmj_comp_id) * (rmj_usize)it.all_count);
+    pc.fn = fn;
+    pc.user_data = user_data;
+
+    rmj_u32 bs = batch_size ? batch_size : 64U;
+    if (parallel_for && it.dense_count > bs) {
+        r = parallel_for(parallel_ctx, it.dense_count, bs, ecs_par_range_trampoline, &pc);
+    } else {
+        ecs_par_range_trampoline(0U, it.dense_count, &pc, 0U);
+        r = RMJ_OK;
+    }
+    rmj_ecs_query_end(&it);
+    return r;
+}
+
+/* ---- Entity Hierarchy Prefabs / Sub-Scenes (portable by component name) ---- */
+
+typedef struct rmj_prefab_comp_entry {
+    char name[RMJ_ECS_NAME_CAP];
+    rmj_usize data_offset;
+    rmj_usize data_size;
+} rmj_prefab_comp_entry;
+
+typedef struct rmj_prefab_node {
+    rmj_u32 parent_idx; /* UINT32_MAX for root */
+    rmj_u32 comp_start;
+    rmj_u32 comp_count;
+} rmj_prefab_node;
+
+struct rmj_ecs_prefab {
+    const rmj_allocator* alloc;
+    rmj_prefab_node* nodes;
+    rmj_u32 node_count;
+    rmj_prefab_comp_entry* comps;
+    rmj_u32 comp_count;
+    rmj_u8* blob;
+    rmj_usize blob_size;
+};
+
+void rmj_ecs_prefab_destroy(rmj_ecs_prefab* p) {
+    if (!p) return;
+    const rmj_allocator* a = p->alloc;
+    if (p->nodes) rmj_free_aligned(a, p->nodes, sizeof(rmj_prefab_node) * (rmj_usize)p->node_count,
+                                   RMJ_ALLOC_ASSET, RMJ_MEM_ECS);
+    if (p->comps) rmj_free_aligned(a, p->comps, sizeof(rmj_prefab_comp_entry) * (rmj_usize)p->comp_count,
+                                   RMJ_ALLOC_ASSET, RMJ_MEM_ECS);
+    if (p->blob) rmj_free_aligned(a, p->blob, p->blob_size, RMJ_ALLOC_ASSET, RMJ_MEM_ECS);
+    rmj_free_aligned(a, p, sizeof(*p), RMJ_ALLOC_ASSET, RMJ_MEM_ECS);
+}
+
+rmj_result rmj_ecs_prefab_capture(const rmj_ecs_world* w, rmj_entity root, rmj_ecs_prefab** out_prefab) {
+    if (!w || !out_prefab) return RMJ_ERR_INVALID_ARG;
+    *out_prefab = NULL;
+    if (!rmj_ecs_entity_is_alive(w, root)) return RMJ_ERR_STALE_HANDLE;
+
+    const rmj_allocator* a = rmj_ecs_world_allocator(w);
+    rmj_comp_id hid = rmj_ecs_hierarchy_comp_id(w);
+
+    /* BFS collect subtree with cycle guard */
+    rmj_u32 max_visits = rmj_ecs_entity_count(w);
+    if (max_visits == 0U) return RMJ_ERR_STALE_HANDLE;
+    rmj_entity* ents = (rmj_entity*)rmj_alloc_aligned(a, sizeof(rmj_entity) * (rmj_usize)max_visits,
+                                                      _Alignof(rmj_entity), RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+    rmj_u32* parents = (rmj_u32*)rmj_alloc_aligned(a, sizeof(rmj_u32) * (rmj_usize)max_visits,
+                                                   _Alignof(rmj_u32), RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+    if (!ents || !parents) {
+        if (ents) rmj_free_aligned(a, ents, sizeof(rmj_entity) * (rmj_usize)max_visits, RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+        if (parents) rmj_free_aligned(a, parents, sizeof(rmj_u32) * (rmj_usize)max_visits, RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+
+    rmj_u32 node_cnt = 1U;
+    ents[0] = root;
+    parents[0] = UINT32_MAX;
+    rmj_result res = RMJ_OK;
+    if (hid != RMJ_COMP_INVALID) {
+        for (rmj_u32 head = 0U; head < node_cnt && rmj_result_is_ok(res); ++head) {
+            const rmj_comp_hierarchy* hi = (const rmj_comp_hierarchy*)rmj_ecs_get_const(w, ents[head], hid);
+            if (!hi) continue;
+            rmj_entity ch = hi->first_child;
+            rmj_u32 guard = 0U;
+            while (rmj_entity_is_valid(ch)) {
+                if (guard++ >= max_visits || node_cnt >= max_visits) { res = RMJ_ERR_CORRUPT_DATA; break; }
+                const rmj_comp_hierarchy* chi = (const rmj_comp_hierarchy*)rmj_ecs_get_const(w, ch, hid);
+                if (!chi) break;
+                ents[node_cnt] = ch;
+                parents[node_cnt] = head;
+                node_cnt++;
+                ch = chi->next_sibling;
+            }
+        }
+    }
+
+    if (!rmj_result_is_ok(res)) {
+        rmj_free_aligned(a, ents, sizeof(rmj_entity) * (rmj_usize)max_visits, RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+        rmj_free_aligned(a, parents, sizeof(rmj_u32) * (rmj_usize)max_visits, RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+        return res;
+    }
+
+    /* Count non-hierarchy components and raw payload bytes */
+    rmj_u32 total_comps = 0U;
+    rmj_usize total_bytes = 0U;
+    for (rmj_u32 ni = 0U; ni < node_cnt; ++ni) {
+        for (rmj_u32 cid = 0U; cid < w->pool_count; ++cid) {
+            if (cid == hid) continue; /* rebuilt cleanly from parent_idx on instantiate */
+            if (!rmj_ecs_has(w, ents[ni], cid)) continue;
+            total_comps++;
+            rmj_usize sz = w->pools[cid].elem_size;
+            if (sz > SIZE_MAX - total_bytes) { res = RMJ_ERR_CAPACITY; break; }
+            total_bytes += sz;
+        }
+        if (!rmj_result_is_ok(res)) break;
+    }
+
+    rmj_ecs_prefab* p = NULL;
+    if (rmj_result_is_ok(res)) {
+        p = (rmj_ecs_prefab*)rmj_alloc_aligned(a, sizeof(*p), _Alignof(rmj_ecs_prefab), RMJ_ALLOC_ASSET, RMJ_MEM_ECS);
+        if (!p) res = RMJ_ERR_OUT_OF_MEMORY;
+    }
+    if (rmj_result_is_ok(res)) {
+        memset(p, 0, sizeof(*p));
+        p->alloc = a;
+        p->node_count = node_cnt;
+        p->comp_count = total_comps;
+        p->blob_size = total_bytes;
+        p->nodes = (rmj_prefab_node*)rmj_alloc_aligned(a, sizeof(rmj_prefab_node) * (rmj_usize)node_cnt,
+                                                       _Alignof(rmj_prefab_node), RMJ_ALLOC_ASSET, RMJ_MEM_ECS);
+        if (total_comps > 0U) {
+            p->comps = (rmj_prefab_comp_entry*)rmj_alloc_aligned(
+                a, sizeof(rmj_prefab_comp_entry) * (rmj_usize)total_comps,
+                _Alignof(rmj_prefab_comp_entry), RMJ_ALLOC_ASSET, RMJ_MEM_ECS);
+        }
+        if (total_bytes > 0U) {
+            p->blob = (rmj_u8*)rmj_alloc_aligned(a, total_bytes, 16U, RMJ_ALLOC_ASSET, RMJ_MEM_ECS);
+        }
+        if (!p->nodes || (total_comps > 0U && !p->comps) || (total_bytes > 0U && !p->blob)) {
+            res = RMJ_ERR_OUT_OF_MEMORY;
+        }
+    }
+
+    if (rmj_result_is_ok(res)) {
+        rmj_u32 c_cur = 0U;
+        rmj_usize b_cur = 0U;
+        for (rmj_u32 ni = 0U; ni < node_cnt; ++ni) {
+            p->nodes[ni].parent_idx = parents[ni];
+            p->nodes[ni].comp_start = c_cur;
+            p->nodes[ni].comp_count = 0U;
+            for (rmj_u32 cid = 0U; cid < w->pool_count; ++cid) {
+                if (cid == hid) continue;
+                if (!rmj_ecs_has(w, ents[ni], cid)) continue;
+                rmj_prefab_comp_entry* ce = &p->comps[c_cur++];
+                memset(ce->name, 0, sizeof(ce->name));
+                memcpy(ce->name, w->pools[cid].name, RMJ_ECS_NAME_CAP);
+                ce->data_offset = b_cur;
+                ce->data_size = w->pools[cid].elem_size;
+                if (ce->data_size > 0U) {
+                    const void* src = rmj_ecs_get_const(w, ents[ni], cid);
+                    memcpy(p->blob + b_cur, src, ce->data_size);
+                    b_cur += ce->data_size;
+                }
+                p->nodes[ni].comp_count++;
+            }
+        }
+    }
+
+    rmj_free_aligned(a, ents, sizeof(rmj_entity) * (rmj_usize)max_visits, RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+    rmj_free_aligned(a, parents, sizeof(rmj_u32) * (rmj_usize)max_visits, RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+    if (!rmj_result_is_ok(res)) {
+        rmj_ecs_prefab_destroy(p);
+        return res;
+    }
+    *out_prefab = p;
+    return RMJ_OK;
+}
+
+rmj_result rmj_ecs_prefab_instantiate(rmj_ecs_world* w, const rmj_ecs_prefab* p,
+                                      rmj_entity optional_parent, rmj_entity* out_root) {
+    if (!w || !p || !out_root || p->node_count == 0U) return RMJ_ERR_INVALID_ARG;
+    *out_root = RMJ_ENTITY_INVALID;
+    if (w->query_depth > 0U || w->destroy_depth > 0U) return RMJ_ERR_INVALID_STATE;
+    if (rmj_entity_is_valid(optional_parent) && !rmj_ecs_entity_is_alive(w, optional_parent)) {
+        return RMJ_ERR_STALE_HANDLE;
+    }
+
+    const rmj_allocator* a = rmj_ecs_world_allocator(w);
+    rmj_entity* spawned = (rmj_entity*)rmj_alloc_aligned(
+        a, sizeof(rmj_entity) * (rmj_usize)p->node_count, _Alignof(rmj_entity),
+        RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+    if (!spawned) return RMJ_ERR_OUT_OF_MEMORY;
+    for (rmj_u32 i = 0U; i < p->node_count; ++i) spawned[i] = RMJ_ENTITY_INVALID;
+
+    rmj_result res = RMJ_OK;
+    rmj_comp_id tid = rmj_ecs_transform_comp_id(w);
+    rmj_comp_id hid = rmj_ecs_hierarchy_comp_id(w);
+
+    for (rmj_u32 ni = 0U; ni < p->node_count && rmj_result_is_ok(res); ++ni) {
+        res = rmj_ecs_entity_create(w, &spawned[ni]);
+        if (!rmj_result_is_ok(res)) break;
+        const rmj_prefab_node* nd = &p->nodes[ni];
+        for (rmj_u32 ci = 0U; ci < nd->comp_count && rmj_result_is_ok(res); ++ci) {
+            const rmj_prefab_comp_entry* ce = &p->comps[nd->comp_start + ci];
+            rmj_comp_id cid = rmj_ecs_find_component(w, ce->name);
+            if (cid == RMJ_COMP_INVALID) { res = RMJ_ERR_NOT_FOUND; break; }
+            if (w->pools[cid].elem_size != ce->data_size) { res = RMJ_ERR_INVALID_ARG; break; }
+            const void* ptr = (ce->data_size > 0U) ? (const void*)(p->blob + ce->data_offset) : NULL;
+            res = rmj_ecs_add(w, spawned[ni], cid, ptr);
+            if (rmj_result_is_ok(res) && cid == tid) {
+                rmj_comp_transform* tr = (rmj_comp_transform*)rmj_ecs_get(w, spawned[ni], tid);
+                if (tr) tr->dirty = true;
+            }
+        }
+    }
+
+    /* Rebuild remapped parent-child links if hierarchy component is registered */
+    if (rmj_result_is_ok(res) && hid != RMJ_COMP_INVALID) {
+        if (rmj_entity_is_valid(optional_parent)) {
+            res = rmj_ecs_set_parent(w, spawned[0], optional_parent);
+        }
+        for (rmj_u32 ni = 1U; ni < p->node_count && rmj_result_is_ok(res); ++ni) {
+            rmj_u32 pidx = p->nodes[ni].parent_idx;
+            if (pidx < ni) {
+                res = rmj_ecs_set_parent(w, spawned[ni], spawned[pidx]);
+            }
+        }
+    }
+
+    if (!rmj_result_is_ok(res)) {
+        for (rmj_u32 i = p->node_count; i > 0U; --i) {
+            if (rmj_entity_is_valid(spawned[i - 1U])) {
+                (void)rmj_ecs_entity_destroy(w, spawned[i - 1U]);
+            }
+        }
+        rmj_free_aligned(a, spawned, sizeof(rmj_entity) * (rmj_usize)p->node_count,
+                         RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+        return res;
+    }
+
+    *out_root = spawned[0];
+    rmj_free_aligned(a, spawned, sizeof(rmj_entity) * (rmj_usize)p->node_count,
+                     RMJ_ALLOC_SCRATCH, RMJ_MEM_ECS);
+    return RMJ_OK;
 }
 
 /* ---- Deferred Command Buffer ---- */

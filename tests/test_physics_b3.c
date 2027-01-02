@@ -1670,6 +1670,15 @@ static int test_b3_plus_upgrades(void) {
         rmj_physics_stats st = { 0 };
         rmj_physics_get_stats(w, &st);
         ASSERT_TRUE(st.island_count == 1U && st.max_island_size == 2U);
+        rmj_phys_ray_hit rh;
+        bool r_ov = true, o_ov = true;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_raycast_ex(w, rmj_v3(0, 5, 0), rmj_v3(0, -1, 0),
+                                                            20.0f, 0U, RMJ_PHYS_BODY_INVALID, &rh, &r_ov)));
+        rmj_phys_body_h ov_out[4];
+        rmj_u32 ov_cnt = 0U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_overlap_sphere_ex(w, rmj_v3(0, 1, 0), 2.0f, 0U,
+                                                                   ov_out, 4U, &ov_cnt, &o_ov)));
+        ASSERT_TRUE(rh.hit && !r_ov && ov_cnt == 2U && !o_ov);
         rmj_physics_destroy(w);
     }
     return 0;

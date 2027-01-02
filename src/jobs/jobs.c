@@ -3,12 +3,14 @@
 
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #define RMJ_JOB_NONE UINT32_MAX
 #define RMJ_WS_DEQUE_CAP 1024U
 #define RMJ_WS_DEQUE_MASK (RMJ_WS_DEQUE_CAP - 1U)
 #define RMJ_WS_BATCH_MAX 8U
+#define RMJ_PROF_DEFAULT_CAP 1024U
 
 typedef struct rmj_range_payload {
     rmj_job_range_fn fn;
@@ -21,6 +23,7 @@ typedef struct rmj_job_slot {
     rmj_job_fn fn;
     void* user_data;
     rmj_range_payload* range_payload; /* non-NULL for dispatch_range jobs; owned by job_system */
+    const char* debug_name;
     rmj_job_fence wait_for;
     rmj_job_fence signal_fence;
     rmj_u64 submit_ns;
@@ -30,6 +33,19 @@ typedef struct rmj_job_slot {
     bool in_use;
     bool is_waiting;
 } rmj_job_slot;
+
+typedef struct rmj_prof_entry {
+    _Atomic rmj_u64 seq; /* 0=empty, odd=writing, even=committed */
+    _Atomic rmj_u64 start_ns;
+    _Atomic rmj_u64 end_ns;
+    _Atomic rmj_u64 frame_index;
+    _Atomic uintptr_t name_ptr;
+} rmj_prof_entry;
+
+typedef struct rmj_prof_ring {
+    alignas(64) _Atomic rmj_u64 write_idx;
+    rmj_prof_entry* entries;
+} rmj_prof_ring;
 
 typedef struct rmj_fence_slot {
     rmj_u32 remaining;
@@ -124,6 +140,11 @@ struct rmj_job_system {
     _Atomic rmj_u32 deque_queued;
     _Atomic rmj_u64 stolen_count;
 
+    rmj_prof_ring* prof_rings; /* worker_capacity + 1 slots (0 = caller helping, 1..N = workers) */
+    rmj_u32 prof_cap;
+    _Atomic bool prof_enabled;
+    _Atomic rmj_u64 prof_frame_index;
+
     rmj_job_stats stats;
 };
 
@@ -146,6 +167,7 @@ static rmj_u32 alloc_job_slot_locked(rmj_job_system* js) {
     js->jobs[idx].fn = NULL;
     js->jobs[idx].user_data = NULL;
     js->jobs[idx].range_payload = NULL;
+    js->jobs[idx].debug_name = NULL;
     js->jobs[idx].wait_for = RMJ_JOB_FENCE_INVALID;
     js->jobs[idx].signal_fence = RMJ_JOB_FENCE_INVALID;
     js->jobs[idx].submit_ns = 0U;
@@ -222,10 +244,34 @@ static void complete_fence_one_locked(rmj_job_system* js, rmj_job_fence fence) {
     }
 }
 
+static void record_prof_event(rmj_job_system* js, rmj_u32 worker_index, const char* name,
+                              rmj_u64 start_ns, rmj_u64 end_ns) {
+    if (!js->prof_rings || !atomic_load_explicit(&js->prof_enabled, memory_order_relaxed)) return;
+    if (worker_index > js->worker_capacity) return;
+    rmj_prof_ring* ring = &js->prof_rings[worker_index];
+    if (!ring->entries || js->prof_cap == 0U) return;
+
+    rmj_u64 idx = atomic_load_explicit(&ring->write_idx, memory_order_relaxed);
+    rmj_u32 slot = (rmj_u32)(idx % (rmj_u64)js->prof_cap);
+    rmj_prof_entry* e = &ring->entries[slot];
+    rmj_u64 gen = atomic_load_explicit(&e->seq, memory_order_relaxed);
+    /* Transition to odd (write in progress), store fields, then publish even generation. */
+    atomic_store_explicit(&e->seq, gen + 1ULL, memory_order_release);
+    atomic_store_explicit(&e->start_ns, start_ns, memory_order_relaxed);
+    atomic_store_explicit(&e->end_ns, end_ns, memory_order_relaxed);
+    atomic_store_explicit(&e->frame_index,
+                          atomic_load_explicit(&js->prof_frame_index, memory_order_relaxed),
+                          memory_order_relaxed);
+    atomic_store_explicit(&e->name_ptr, (uintptr_t)(name ? name : "job"), memory_order_relaxed);
+    atomic_store_explicit(&e->seq, gen + 2ULL, memory_order_release);
+    atomic_store_explicit(&ring->write_idx, idx + 1ULL, memory_order_release);
+}
+
 static void execute_claimed_job_unlocked(rmj_job_system* js, rmj_u32 idx, rmj_u32 worker_index) {
     rmj_job_fn fn = js->jobs[idx].fn;
     void* ud = js->jobs[idx].user_data;
     rmj_range_payload* rp = js->jobs[idx].range_payload;
+    const char* dbg_name = js->jobs[idx].debug_name;
     rmj_job_fence sig = js->jobs[idx].signal_fence;
     rmj_u64 sub_ns = js->jobs[idx].submit_ns;
     bool cancelled = atomic_load_explicit(&js->jobs[idx].cancelled, memory_order_acquire);
@@ -251,8 +297,16 @@ static void execute_claimed_job_unlocked(rmj_job_system* js, rmj_u32 idx, rmj_u3
     if (rp) {
         rmj_free_aligned(js->alloc, rp, sizeof(rmj_range_payload), RMJ_ALLOC_POOL, RMJ_MEM_JOBS);
     }
+    if (worker_index > 0U) {
+        record_prof_event(js, worker_index, dbg_name ? dbg_name : (rp ? "range_batch" : "job"),
+                          start_ns, end_ns);
+    }
 
     rmj_mutex_lock(&js->lock);
+    if (worker_index == 0U) {
+        record_prof_event(js, 0U, dbg_name ? dbg_name : (rp ? "range_batch" : "job"),
+                          start_ns, end_ns);
+    }
     js->jobs[idx].range_payload = NULL;
     if (start_ns >= sub_ns) {
         rmj_u64 lat = start_ns - sub_ns;
@@ -276,6 +330,7 @@ static bool run_one_job_locked(rmj_job_system* js, rmj_u32 worker_index) {
     rmj_job_fn fn = js->jobs[idx].fn;
     void* ud = js->jobs[idx].user_data;
     rmj_range_payload* rp = js->jobs[idx].range_payload;
+    const char* dbg_name = js->jobs[idx].debug_name;
     rmj_job_fence sig = js->jobs[idx].signal_fence;
     rmj_u64 sub_ns = js->jobs[idx].submit_ns;
     bool cancelled = atomic_load_explicit(&js->jobs[idx].cancelled, memory_order_acquire);
@@ -309,7 +364,15 @@ static bool run_one_job_locked(rmj_job_system* js, rmj_u32 worker_index) {
     if (rp) {
         rmj_free_aligned(js->alloc, rp, sizeof(rmj_range_payload), RMJ_ALLOC_POOL, RMJ_MEM_JOBS);
     }
+    if (worker_index > 0U) {
+        record_prof_event(js, worker_index, dbg_name ? dbg_name : (rp ? "range_batch" : "job"),
+                          start_ns, end_ns);
+    }
     rmj_mutex_lock(&js->lock);
+    if (worker_index == 0U) {
+        record_prof_event(js, 0U, dbg_name ? dbg_name : (rp ? "range_batch" : "job"),
+                          start_ns, end_ns);
+    }
 
     js->stats.executed_count++;
     if (end_ns >= start_ns) {
@@ -498,6 +561,45 @@ rmj_result rmj_job_system_create(const rmj_job_system_desc* desc, rmj_job_system
     js->free_job_head = 0U;
 
     js->worker_capacity = wcnt;
+    atomic_init(&js->prof_enabled, false);
+    atomic_init(&js->prof_frame_index, 0ULL);
+    if (desc->enable_profiler) {
+        rmj_u32 pcap = desc->profiler_cap_per_worker ? desc->profiler_cap_per_worker : RMJ_PROF_DEFAULT_CAP;
+        if (pcap < 16U) pcap = 16U;
+        rmj_u32 rcnt = wcnt + 1U;
+        rmj_usize ring_bytes = 0U, ent_bytes = 0U;
+        if (!rmj_mul_size_checked((rmj_usize)rcnt, sizeof(rmj_prof_ring), &ring_bytes) ||
+            !rmj_mul_size_checked((rmj_usize)pcap, sizeof(rmj_prof_entry), &ent_bytes)) {
+            rmj_job_system_destroy(js);
+            return RMJ_ERR_CAPACITY;
+        }
+        js->prof_rings = (rmj_prof_ring*)rmj_alloc_aligned(
+            alloc, ring_bytes, _Alignof(rmj_prof_ring), RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS);
+        if (!js->prof_rings) {
+            rmj_job_system_destroy(js);
+            return RMJ_ERR_OUT_OF_MEMORY;
+        }
+        memset(js->prof_rings, 0, ring_bytes);
+        js->prof_cap = pcap;
+        for (rmj_u32 i = 0U; i < rcnt; ++i) {
+            atomic_init(&js->prof_rings[i].write_idx, 0ULL);
+            js->prof_rings[i].entries = (rmj_prof_entry*)rmj_alloc_aligned(
+                alloc, ent_bytes, _Alignof(rmj_prof_entry), RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS);
+            if (!js->prof_rings[i].entries) {
+                rmj_job_system_destroy(js);
+                return RMJ_ERR_OUT_OF_MEMORY;
+            }
+            for (rmj_u32 e = 0U; e < pcap; ++e) {
+                atomic_init(&js->prof_rings[i].entries[e].seq, 0ULL);
+                atomic_init(&js->prof_rings[i].entries[e].start_ns, 0ULL);
+                atomic_init(&js->prof_rings[i].entries[e].end_ns, 0ULL);
+                atomic_init(&js->prof_rings[i].entries[e].frame_index, 0ULL);
+                atomic_init(&js->prof_rings[i].entries[e].name_ptr, 0U);
+            }
+        }
+        atomic_init(&js->prof_enabled, true);
+    }
+
     js->worker_count = 0U;
     for (rmj_u32 i = 0U; i < wcnt; ++i) {
         rmj_worker_arg* warg = (rmj_worker_arg*)rmj_alloc_aligned(
@@ -542,6 +644,19 @@ void rmj_job_system_destroy(rmj_job_system* js) {
 
     for (rmj_u32 i = 0U; i < js->worker_count; ++i) {
         (void)rmj_thread_join(&js->workers[i]);
+    }
+
+    if (js->prof_rings) {
+        rmj_u32 rcnt = js->worker_capacity + 1U;
+        for (rmj_u32 i = 0U; i < rcnt; ++i) {
+            if (js->prof_rings[i].entries) {
+                rmj_free_aligned(alloc, js->prof_rings[i].entries,
+                                 sizeof(rmj_prof_entry) * (rmj_usize)js->prof_cap,
+                                 RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS);
+            }
+        }
+        rmj_free_aligned(alloc, js->prof_rings, sizeof(rmj_prof_ring) * (rmj_usize)rcnt,
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_JOBS);
     }
 
     /* Reclaim any remaining waiting range payloads */
@@ -715,6 +830,7 @@ static rmj_result submit_internal_locked(
     rmj_job_fn fn,
     void* user_data,
     rmj_range_payload* rp,
+    const char* debug_name,
     rmj_job_fence wait_for,
     rmj_job_fence signal_fence,
     bool cancellable,
@@ -743,6 +859,7 @@ static rmj_result submit_internal_locked(
     js->jobs[slot].fn = fn;
     js->jobs[slot].user_data = user_data;
     js->jobs[slot].range_payload = rp;
+    js->jobs[slot].debug_name = debug_name;
     js->jobs[slot].wait_for = wait_for;
     js->jobs[slot].signal_fence = signal_fence;
     js->jobs[slot].submit_ns = rmj_platform_time_ns();
@@ -772,7 +889,7 @@ rmj_result rmj_job_submit(rmj_job_system* js, const rmj_job_desc* desc) {
     rmj_mutex_lock(&js->lock);
     rmj_u32 before_q = js->queue_depth;
     rmj_result r = submit_internal_locked(
-        js, desc->fn, desc->user_data, NULL,
+        js, desc->fn, desc->user_data, NULL, desc->debug_name,
         desc->wait_for, desc->signal_fence, desc->cancellable, true
     );
     bool wake = rmj_result_is_ok(r) && (js->queue_depth > before_q);
@@ -903,7 +1020,7 @@ rmj_result rmj_job_dispatch_range(
 
     rmj_u32 before_q = js->queue_depth;
     for (rmj_u32 bi = 0U; bi < batch_count; ++bi) {
-        (void)submit_internal_locked(js, range_job_trampoline, rps[bi], rps[bi],
+        (void)submit_internal_locked(js, range_job_trampoline, rps[bi], rps[bi], "range_batch",
                                      wait_for, signal_fence, cancellable, false);
     }
     bool wake = (js->queue_depth > before_q);
@@ -1047,4 +1164,177 @@ void rmj_job_get_stats(rmj_job_system* js, rmj_job_stats* out_stats) {
     out_stats->queue_depth = js->queue_depth + atomic_load_explicit(&js->deque_queued, memory_order_relaxed);
     out_stats->stolen_count = atomic_load_explicit(&js->stolen_count, memory_order_relaxed);
     rmj_mutex_unlock(&js->lock);
+}
+
+rmj_result rmj_job_profiler_set_enabled(rmj_job_system* js, bool enabled) {
+    if (!js) return RMJ_ERR_INVALID_ARG;
+    if (enabled && !js->prof_rings) return RMJ_ERR_INVALID_STATE;
+    atomic_store_explicit(&js->prof_enabled, enabled, memory_order_release);
+    return RMJ_OK;
+}
+
+void rmj_job_profiler_frame_mark(rmj_job_system* js) {
+    if (!js) return;
+    atomic_fetch_add_explicit(&js->prof_frame_index, 1ULL, memory_order_relaxed);
+}
+
+rmj_result rmj_job_profiler_read(rmj_job_system* js, rmj_job_profile_event* out_events,
+                                 rmj_u32 max_events, rmj_u32* out_count) {
+    if (!js || !out_count || (max_events > 0U && !out_events)) return RMJ_ERR_INVALID_ARG;
+    *out_count = 0U;
+    if (!js->prof_rings || js->prof_cap == 0U) return RMJ_OK;
+
+    rmj_u32 written = 0U;
+    rmj_u32 rcnt = js->worker_capacity + 1U;
+    for (rmj_u32 w = 0U; w < rcnt && written < max_events; ++w) {
+        rmj_prof_ring* ring = &js->prof_rings[w];
+        rmj_u64 head = atomic_load_explicit(&ring->write_idx, memory_order_acquire);
+        rmj_u64 avail = (head < (rmj_u64)js->prof_cap) ? head : (rmj_u64)js->prof_cap;
+        rmj_u64 start = head - avail;
+        for (rmj_u64 k = start; k < head && written < max_events; ++k) {
+            rmj_prof_entry* e = &ring->entries[k % (rmj_u64)js->prof_cap];
+            rmj_u64 g1 = atomic_load_explicit(&e->seq, memory_order_acquire);
+            if (g1 == 0ULL || (g1 & 1ULL) != 0ULL) continue;
+            rmj_u64 s_ns = atomic_load_explicit(&e->start_ns, memory_order_relaxed);
+            rmj_u64 e_ns = atomic_load_explicit(&e->end_ns, memory_order_relaxed);
+            rmj_u64 fr = atomic_load_explicit(&e->frame_index, memory_order_relaxed);
+            uintptr_t np = atomic_load_explicit(&e->name_ptr, memory_order_relaxed);
+            rmj_u64 g2 = atomic_load_explicit(&e->seq, memory_order_acquire);
+            if (g1 != g2) continue;
+            out_events[written++] = (rmj_job_profile_event){
+                .start_ns = s_ns,
+                .end_ns = e_ns,
+                .frame_index = fr,
+                .worker_index = w,
+                .name = np ? (const char*)np : "job"
+            };
+        }
+    }
+    *out_count = written;
+    return RMJ_OK;
+}
+
+static bool prof_buf_reserve(const rmj_allocator* alloc, char** buf, rmj_usize* cap,
+                             rmj_usize off, rmj_usize need) {
+    if (need <= *cap - off) return true;
+    rmj_usize req = 0U;
+    if (off > SIZE_MAX - need) return false;
+    req = off + need;
+    rmj_usize ncap = (*cap > 0U) ? *cap : 256U;
+    while (ncap < req) {
+        if (ncap > SIZE_MAX / 2U) { ncap = req; break; }
+        ncap *= 2U;
+    }
+    char* nb = (char*)rmj_alloc_aligned(alloc, ncap, 8U, RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+    if (!nb) return false;
+    if (*buf && off > 0U) memcpy(nb, *buf, off);
+    if (*buf) rmj_free_aligned(alloc, *buf, *cap, RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+    *buf = nb;
+    *cap = ncap;
+    return true;
+}
+
+static bool prof_buf_append_raw(const rmj_allocator* alloc, char** buf, rmj_usize* cap,
+                                rmj_usize* off, const char* s, rmj_usize n) {
+    if (!prof_buf_reserve(alloc, buf, cap, *off, n + 1U)) return false;
+    memcpy(*buf + *off, s, n);
+    *off += n;
+    (*buf)[*off] = '\0';
+    return true;
+}
+
+static bool prof_buf_append_json_str(const rmj_allocator* alloc, char** buf, rmj_usize* cap,
+                                     rmj_usize* off, const char* s) {
+    if (!prof_buf_append_raw(alloc, buf, cap, off, "\"", 1U)) return false;
+    for (const unsigned char* p = (const unsigned char*)s; *p; ++p) {
+        unsigned char c = *p;
+        char esc[8];
+        rmj_usize elen = 0U;
+        if (c == '\"')      { esc[0] = '\\'; esc[1] = '\"'; elen = 2U; }
+        else if (c == '\\') { esc[0] = '\\'; esc[1] = '\\'; elen = 2U; }
+        else if (c == '\b') { esc[0] = '\\'; esc[1] = 'b';  elen = 2U; }
+        else if (c == '\f') { esc[0] = '\\'; esc[1] = 'f';  elen = 2U; }
+        else if (c == '\n') { esc[0] = '\\'; esc[1] = 'n';  elen = 2U; }
+        else if (c == '\r') { esc[0] = '\\'; esc[1] = 'r';  elen = 2U; }
+        else if (c == '\t') { esc[0] = '\\'; esc[1] = 't';  elen = 2U; }
+        else if (c < 0x20U) {
+            int n = snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+            if (n != 6) return false;
+            elen = 6U;
+        } else {
+            esc[0] = (char)c;
+            elen = 1U;
+        }
+        if (!prof_buf_append_raw(alloc, buf, cap, off, esc, elen)) return false;
+    }
+    return prof_buf_append_raw(alloc, buf, cap, off, "\"", 1U);
+}
+
+rmj_result rmj_job_profiler_export_chrome_trace(rmj_job_system* js, const char* filepath) {
+    if (!js || !filepath || !filepath[0]) return RMJ_ERR_INVALID_ARG;
+    if (!js->prof_rings || js->prof_cap == 0U) return RMJ_ERR_INVALID_STATE;
+
+    rmj_usize rcnt = (rmj_usize)js->worker_capacity + 1U;
+    rmj_usize max_ev_sz = 0U;
+    rmj_usize ev_bytes = 0U;
+    if (!rmj_mul_size_checked(rcnt, (rmj_usize)js->prof_cap, &max_ev_sz) ||
+        max_ev_sz > (rmj_usize)UINT32_MAX ||
+        !rmj_mul_size_checked(max_ev_sz, sizeof(rmj_job_profile_event), &ev_bytes)) {
+        return RMJ_ERR_CAPACITY;
+    }
+    rmj_u32 max_ev = (rmj_u32)max_ev_sz;
+    rmj_job_profile_event* evs = (rmj_job_profile_event*)rmj_alloc_aligned(
+        js->alloc, ev_bytes, _Alignof(rmj_job_profile_event), RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+    if (!evs) return RMJ_ERR_OUT_OF_MEMORY;
+
+    rmj_u32 cnt = 0U;
+    rmj_result r = rmj_job_profiler_read(js, evs, max_ev, &cnt);
+    if (!rmj_result_is_ok(r)) {
+        rmj_free_aligned(js->alloc, evs, ev_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+        return r;
+    }
+
+    rmj_usize cap = 0U;
+    rmj_usize est = 0U;
+    if (!rmj_mul_size_checked((rmj_usize)cnt, 160U, &est) || est > SIZE_MAX - 64U) {
+        est = 4096U;
+    } else {
+        est += 64U;
+    }
+    char* buf = NULL;
+    if (!prof_buf_reserve(js->alloc, &buf, &cap, 0U, est)) {
+        rmj_free_aligned(js->alloc, evs, ev_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+        return RMJ_ERR_OUT_OF_MEMORY;
+    }
+
+    rmj_usize off = 0U;
+    bool ok = prof_buf_append_raw(js->alloc, &buf, &cap, &off, "{\"traceEvents\":[", 16U);
+    for (rmj_u32 i = 0U; ok && i < cnt; ++i) {
+        double ts_us = (double)evs[i].start_ns * 0.001;
+        double dur_us = (evs[i].end_ns >= evs[i].start_ns)
+            ? (double)(evs[i].end_ns - evs[i].start_ns) * 0.001 : 0.0;
+        const char* nm = evs[i].name ? evs[i].name : "job";
+        const char* pfx = i ? ",{\"name\":" : "{\"name\":";
+        ok = prof_buf_append_raw(js->alloc, &buf, &cap, &off, pfx, strlen(pfx));
+        if (ok) ok = prof_buf_append_json_str(js->alloc, &buf, &cap, &off, nm);
+        if (ok) {
+            char tail[160];
+            int n = snprintf(tail, sizeof(tail),
+                             ",\"ph\":\"X\",\"ts\":%.3f,\"dur\":%.3f,\"pid\":1,\"tid\":%u,\"args\":{\"frame\":%llu}}",
+                             ts_us, dur_us, evs[i].worker_index,
+                             (unsigned long long)evs[i].frame_index);
+            if (n < 0 || (rmj_usize)n >= sizeof(tail)) ok = false;
+            else ok = prof_buf_append_raw(js->alloc, &buf, &cap, &off, tail, (rmj_usize)n);
+        }
+    }
+    if (ok) ok = prof_buf_append_raw(js->alloc, &buf, &cap, &off, "]}\n", 3U);
+
+    if (!ok) {
+        r = RMJ_ERR_OUT_OF_MEMORY;
+    } else {
+        r = rmj_platform_write_file_atomic(filepath, buf, off);
+    }
+    if (buf) rmj_free_aligned(js->alloc, buf, cap, RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+    rmj_free_aligned(js->alloc, evs, ev_bytes, RMJ_ALLOC_SCRATCH, RMJ_MEM_JOBS);
+    return r;
 }

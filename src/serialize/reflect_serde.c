@@ -28,7 +28,7 @@ static rmj_result write_scalar_bin(const rmj_reflect_registry* reg, const rmj_fi
                                    rmj_bin_writer* w, rmj_u32 depth);
 static rmj_result read_scalar_bin(const rmj_reflect_registry* reg, const rmj_field_desc* f,
                                   rmj_u8 wire_type, void* p, const rmj_reflect_serde_opts* opts,
-                                  rmj_bin_reader* r, rmj_u32 depth);
+                                  bool reject_unfiltered_dyn, rmj_bin_reader* r, rmj_u32 depth);
 static rmj_result ser_object_impl(const rmj_reflect_registry* reg, rmj_type_id tid,
                                   const void* inst, const void* diff_base,
                                   const rmj_reflect_serde_opts* opts,
@@ -36,6 +36,7 @@ static rmj_result ser_object_impl(const rmj_reflect_registry* reg, rmj_type_id t
 static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id tid,
                                     void* inst, bool reset_to_default,
                                     const rmj_reflect_serde_opts* opts,
+                                    bool reject_unfiltered_dyn,
                                     rmj_bin_reader* r, rmj_u32 depth);
 
 static void patch_u32_le(rmj_u8* dst, rmj_u32 v) {
@@ -250,7 +251,7 @@ static bool num_to_f64(tagged_num n, rmj_f64* out) {
 
 static rmj_result read_scalar_bin(const rmj_reflect_registry* reg, const rmj_field_desc* f,
                                   rmj_u8 wire_type, void* p, const rmj_reflect_serde_opts* opts,
-                                  rmj_bin_reader* r, rmj_u32 depth) {
+                                  bool reject_unfiltered_dyn, rmj_bin_reader* r, rmj_u32 depth) {
     /* Exact range-checked numeric coercion path when schema changed integer/float width */
     if (wire_type != (rmj_u8)f->type) {
         tagged_num tn;
@@ -336,7 +337,7 @@ static rmj_result read_scalar_bin(const rmj_reflect_registry* reg, const rmj_fie
             return RMJ_OK;
         }
         case RMJ_FIELD_STRUCT:
-            return deser_object_impl(reg, f->sub_type_id, p, false, opts, r, depth + 1U);
+            return deser_object_impl(reg, f->sub_type_id, p, false, opts, reject_unfiltered_dyn, r, depth + 1U);
     }
     return RMJ_ERR_CORRUPT_DATA;
 }
@@ -415,8 +416,9 @@ static rmj_result ser_object_impl(const rmj_reflect_registry* reg, rmj_type_id t
     return w->error;
 }
 
-static void clear_dynamic_arrays_recursive(const rmj_reflect_registry* reg, rmj_type_id tid,
-                                           void* inst, rmj_u32 depth);
+static void clear_dynamic_arrays_filtered(const rmj_reflect_registry* reg, rmj_type_id tid,
+                                          void* inst, const rmj_reflect_serde_opts* filter,
+                                          rmj_u32 depth);
 
 static void clear_dyn_array_field(const rmj_reflect_registry* reg, const rmj_field_desc* f,
                                   void* fp, rmj_u32 depth) {
@@ -426,15 +428,16 @@ static void clear_dyn_array_field(const rmj_reflect_registry* reg, const rmj_fie
         rmj_u32 cnt = f->array_ops->get_count(fp);
         for (rmj_u32 e = 0U; e < cnt; ++e) {
             void* ep = f->array_ops->get_elem(fp, e);
-            if (ep) clear_dynamic_arrays_recursive(reg, f->sub_type_id, ep, depth + 1U);
+            if (ep) clear_dynamic_arrays_filtered(reg, f->sub_type_id, ep, NULL, depth + 1U);
         }
     }
     if (f->array_ops->clear) f->array_ops->clear(fp);
     else if (f->array_ops->resize) (void)f->array_ops->resize(fp, 0U);
 }
 
-static void clear_dynamic_arrays_recursive(const rmj_reflect_registry* reg, rmj_type_id tid,
-                                           void* inst, rmj_u32 depth) {
+static void clear_dynamic_arrays_filtered(const rmj_reflect_registry* reg, rmj_type_id tid,
+                                          void* inst, const rmj_reflect_serde_opts* filter,
+                                          rmj_u32 depth) {
     if (!reg || !inst || depth > RMJ_REFLECT_MAX_DEPTH) return;
     const rmj_field_desc* fields[RMJ_REFLECT_MAX_FIELDS_FLAT];
     rmj_u32 fcount = 0U;
@@ -444,16 +447,17 @@ static void clear_dynamic_arrays_recursive(const rmj_reflect_registry* reg, rmj_
     if (fcount > RMJ_REFLECT_MAX_FIELDS_FLAT) return;
     for (rmj_u32 k = 0U; k < fcount; ++k) {
         const rmj_field_desc* f = fields[k];
+        if (filter && !field_passes_filter(f, filter)) continue;
         rmj_u8* fp = (rmj_u8*)inst + f->offset;
         if (f->container == RMJ_CONTAINER_NONE) {
             if (f->type == RMJ_FIELD_STRUCT && depth < RMJ_REFLECT_MAX_DEPTH) {
-                clear_dynamic_arrays_recursive(reg, f->sub_type_id, fp, depth + 1U);
+                clear_dynamic_arrays_filtered(reg, f->sub_type_id, fp, filter, depth + 1U);
             }
         } else if (f->container == RMJ_CONTAINER_FIXED_ARRAY) {
             if (f->type == RMJ_FIELD_STRUCT && depth < RMJ_REFLECT_MAX_DEPTH) {
                 for (rmj_u32 e = 0U; e < f->array_len; ++e) {
-                    clear_dynamic_arrays_recursive(reg, f->sub_type_id,
-                                                   fp + (rmj_usize)e * f->elem_size, depth + 1U);
+                    clear_dynamic_arrays_filtered(reg, f->sub_type_id,
+                                                  fp + (rmj_usize)e * f->elem_size, filter, depth + 1U);
                 }
             }
         } else if (f->container == RMJ_CONTAINER_DYNAMIC_ARRAY) {
@@ -462,9 +466,46 @@ static void clear_dynamic_arrays_recursive(const rmj_reflect_registry* reg, rmj_
     }
 }
 
+static void clear_dynamic_arrays_recursive(const rmj_reflect_registry* reg, rmj_type_id tid,
+                                           void* inst, rmj_u32 depth) {
+    clear_dynamic_arrays_filtered(reg, tid, inst, NULL, depth);
+}
+
+static void zero_dynamic_arrays_filtered(const rmj_reflect_registry* reg, rmj_type_id tid,
+                                         void* inst, const rmj_reflect_serde_opts* filter,
+                                         rmj_u32 depth) {
+    if (!reg || !inst || depth > RMJ_REFLECT_MAX_DEPTH) return;
+    const rmj_field_desc* fields[RMJ_REFLECT_MAX_FIELDS_FLAT];
+    rmj_u32 fcount = 0U;
+    if (!rmj_result_is_ok(rmj_reflect_collect_fields(reg, tid, fields, RMJ_REFLECT_MAX_FIELDS_FLAT, &fcount))) {
+        return;
+    }
+    if (fcount > RMJ_REFLECT_MAX_FIELDS_FLAT) return;
+    for (rmj_u32 k = 0U; k < fcount; ++k) {
+        const rmj_field_desc* f = fields[k];
+        if (filter && !field_passes_filter(f, filter)) continue;
+        rmj_u8* fp = (rmj_u8*)inst + f->offset;
+        if (f->container == RMJ_CONTAINER_NONE) {
+            if (f->type == RMJ_FIELD_STRUCT && depth < RMJ_REFLECT_MAX_DEPTH) {
+                zero_dynamic_arrays_filtered(reg, f->sub_type_id, fp, filter, depth + 1U);
+            }
+        } else if (f->container == RMJ_CONTAINER_FIXED_ARRAY) {
+            if (f->type == RMJ_FIELD_STRUCT && depth < RMJ_REFLECT_MAX_DEPTH) {
+                for (rmj_u32 e = 0U; e < f->array_len; ++e) {
+                    zero_dynamic_arrays_filtered(reg, f->sub_type_id,
+                                                 fp + (rmj_usize)e * f->elem_size, filter, depth + 1U);
+                }
+            }
+        } else if (f->container == RMJ_CONTAINER_DYNAMIC_ARRAY && f->size > 0U) {
+            memset(fp, 0, f->size);
+        }
+    }
+}
+
 static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id tid,
                                     void* inst, bool reset_to_default,
                                     const rmj_reflect_serde_opts* opts,
+                                    bool reject_unfiltered_dyn,
                                     rmj_bin_reader* r, rmj_u32 depth) {
     if (depth > RMJ_REFLECT_MAX_DEPTH) return RMJ_ERR_CORRUPT_DATA;
     const rmj_type_desc* td = rmj_reflect_find_by_id(reg, tid);
@@ -517,11 +558,16 @@ static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id
         }
         /* Skip unknown/removed fields cleanly for forward compatibility */
         if (!match || (rmj_container_kind)wcont != match->container) continue;
+        if (reject_unfiltered_dyn && match->container == RMJ_CONTAINER_DYNAMIC_ARRAY &&
+            !field_passes_filter(match, opts)) {
+            fail_r = RMJ_ERR_INVALID_ARG;
+            break;
+        }
 
         rmj_u8* fp = (rmj_u8*)inst + match->offset;
         rmj_result lr = RMJ_OK;
         if (match->container == RMJ_CONTAINER_NONE) {
-            lr = read_scalar_bin(reg, match, wtype, fp, opts, &fr, depth);
+            lr = read_scalar_bin(reg, match, wtype, fp, opts, reject_unfiltered_dyn, &fr, depth);
         } else if (match->container == RMJ_CONTAINER_FIXED_ARRAY) {
             rmj_u32 cnt = 0U;
             lr = rmj_bin_reader_read_u32(&fr, &cnt);
@@ -533,7 +579,8 @@ static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id
             }
             for (rmj_u32 e = 0U; e < cnt && rmj_result_is_ok(lr); ++e) {
                 if (e < match->array_len) {
-                    lr = read_scalar_bin(reg, match, wtype, fp + (rmj_usize)e * match->elem_size, opts, &fr, depth);
+                    lr = read_scalar_bin(reg, match, wtype, fp + (rmj_usize)e * match->elem_size,
+                                         opts, reject_unfiltered_dyn, &fr, depth);
                 } else {
                     break; /* trailing elems truncated safely inside sliced reader */
                 }
@@ -568,7 +615,7 @@ static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id
                                 lr = rmj_reflect_construct_default(reg, match->sub_type_id, ep);
                                 if (!rmj_result_is_ok(lr)) break;
                             }
-                            lr = read_scalar_bin(reg, match, wtype, ep, opts, &fr, depth);
+                            lr = read_scalar_bin(reg, match, wtype, ep, opts, reject_unfiltered_dyn, &fr, depth);
                         }
                     }
                 }
@@ -604,7 +651,7 @@ rmj_result rmj_reflect_deserialize_binary(const rmj_reflect_registry* reg, rmj_t
                                           void* instance, const rmj_reflect_serde_opts* opts,
                                           rmj_bin_reader* reader) {
     if (!reg || !instance || !reader) return RMJ_ERR_INVALID_ARG;
-    return deser_object_impl(reg, type_id, instance, true, opts, reader, 0U);
+    return deser_object_impl(reg, type_id, instance, true, opts, false, reader, 0U);
 }
 
 rmj_result rmj_reflect_pack_binary(const rmj_reflect_registry* reg, const rmj_allocator* alloc,
@@ -654,7 +701,61 @@ rmj_result rmj_reflect_patch_binary(const rmj_reflect_registry* reg, rmj_type_id
                                     void* instance, const rmj_reflect_serde_opts* opts,
                                     rmj_bin_reader* reader) {
     if (!reg || !instance || !reader) return RMJ_ERR_INVALID_ARG;
-    return deser_object_impl(reg, type_id, instance, false, opts, reader, 0U);
+    const rmj_type_desc* td = rmj_reflect_find_by_id(reg, type_id);
+    if (!td) return RMJ_ERR_NOT_FOUND;
+
+    /* Snapshot eligible fields into an isolated copy while preserving all non-serialized /
+     * transient bytes verbatim so a mid-patch failure rolls back cleanly without clobbering. */
+    const rmj_allocator* a = rmj_memory_default_allocator();
+    rmj_u8* tmp_inst = (rmj_u8*)rmj_alloc_aligned(a, td->size ? td->size : 1U,
+                                                  td->alignment ? td->alignment : 16U,
+                                                  RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
+    if (!tmp_inst) return RMJ_ERR_OUT_OF_MEMORY;
+
+    rmj_reflect_serde_opts snap_opts = {
+        effective_req_flags(opts),
+        opts ? opts->excluded_flags : RMJ_FIELD_FLAG_TRANSIENT,
+        false,
+        false
+    };
+    rmj_bin_writer snap;
+    rmj_result r = rmj_bin_writer_init(&snap, a, 256U);
+    if (!rmj_result_is_ok(r)) {
+        rmj_free_aligned(a, tmp_inst, td->size ? td->size : 1U, RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
+        return r;
+    }
+    r = ser_object_impl(reg, type_id, instance, NULL, &snap_opts, &snap, 0U);
+    if (!rmj_result_is_ok(r)) {
+        rmj_bin_writer_destroy(&snap);
+        rmj_free_aligned(a, tmp_inst, td->size ? td->size : 1U, RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
+        return r;
+    }
+
+    memcpy(tmp_inst, instance, td->size);
+    /* Detach only snapshotted dynamic-array handles before deserializing fresh copies */
+    zero_dynamic_arrays_filtered(reg, type_id, tmp_inst, &snap_opts, 0U);
+    rmj_bin_reader snap_rd = { snap.data, snap.size, 0U, RMJ_OK };
+    r = deser_object_impl(reg, type_id, tmp_inst, false, &snap_opts, true, &snap_rd, 0U);
+    rmj_bin_writer_destroy(&snap);
+    if (!rmj_result_is_ok(r)) {
+        clear_dynamic_arrays_filtered(reg, type_id, tmp_inst, &snap_opts, 0U);
+        rmj_free_aligned(a, tmp_inst, td->size ? td->size : 1U, RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
+        return r;
+    }
+
+    /* Apply patch cleanly to isolated snapshot (reject un-snapshotted dynamic arrays) */
+    r = deser_object_impl(reg, type_id, tmp_inst, false, opts, true, reader, 0U);
+    if (!rmj_result_is_ok(r)) {
+        clear_dynamic_arrays_filtered(reg, type_id, tmp_inst, &snap_opts, 0U);
+        rmj_free_aligned(a, tmp_inst, td->size ? td->size : 1U, RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
+        return r;
+    }
+
+    /* Commit: release old instance's owned snapshotted dynamic arrays and swap bytes in */
+    clear_dynamic_arrays_filtered(reg, type_id, instance, &snap_opts, 0U);
+    memcpy(instance, tmp_inst, td->size);
+    rmj_free_aligned(a, tmp_inst, td->size ? td->size : 1U, RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
+    return RMJ_OK;
 }
 
 /* ---- Structured Text Dump (All 26 Types, Containers, Nested Structs & Escaping) ---- */
@@ -1484,4 +1585,12 @@ rmj_result rmj_reflect_parse_text(const rmj_reflect_registry* reg, rmj_type_id t
         return RMJ_ERR_CORRUPT_DATA;
     }
     return RMJ_OK;
+}
+
+rmj_result rmj_reflect_parse_text_default(const rmj_reflect_registry* reg, rmj_type_id type_id,
+                                          void* instance, const char* text, rmj_usize text_len) {
+    if (!reg || !instance || !text) return RMJ_ERR_INVALID_ARG;
+    rmj_result dr = rmj_reflect_construct_default(reg, type_id, instance);
+    if (!rmj_result_is_ok(dr)) return dr;
+    return rmj_reflect_parse_text(reg, type_id, instance, text, text_len);
 }

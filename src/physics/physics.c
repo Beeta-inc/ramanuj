@@ -3890,7 +3890,7 @@ static void ray_q_visit(rmj_u32 body_idx, void* vctx) {
     }
 }
 
-rmj_result rmj_physics_raycast_ignore_list(
+rmj_result rmj_physics_raycast_ignore_list_ex(
     const rmj_physics_world* w,
     rmj_vec3 origin,
     rmj_vec3 dir,
@@ -3898,8 +3898,10 @@ rmj_result rmj_physics_raycast_ignore_list(
     rmj_u32 layer_mask,
     const rmj_phys_body_h* ignore_bodies,
     rmj_u32 ignore_count,
-    rmj_phys_ray_hit* out_hit
+    rmj_phys_ray_hit* out_hit,
+    bool* out_overflow
 ) {
+    if (out_overflow) *out_overflow = false;
     if (!w || !out_hit || !v3_finite(origin) || !v3_finite(dir) ||
         !isfinite(max_dist) || max_dist <= 0.0f) return RMJ_ERR_INVALID_ARG;
     if (ignore_count > 0U && !ignore_bodies) return RMJ_ERR_INVALID_ARG;
@@ -3911,12 +3913,42 @@ rmj_result rmj_physics_raycast_ignore_list(
 
     ray_q_ctx ctx = { w, origin, ndir, max_dist, mask, ignore_bodies, ignore_count, out_hit };
     rmj_ray r = { origin, ndir };
-    rmj_dbvt_query_ray(&w->dynamic_bvh, r, max_dist, ray_q_visit, &ctx);
-    rmj_dbvt_query_ray(&w->static_bvh, r, max_dist, ray_q_visit, &ctx);
+    bool ok_dyn = rmj_dbvt_query_ray_ex(&w->dynamic_bvh, r, max_dist, ray_q_visit, &ctx);
+    bool ok_st  = rmj_dbvt_query_ray_ex(&w->static_bvh, r, max_dist, ray_q_visit, &ctx);
+    if (out_overflow) *out_overflow = (!ok_dyn || !ok_st);
     for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
         if (w->bodies[i].active && w->bodies[i].unbounded) ray_q_visit(i, &ctx);
     }
     return RMJ_OK;
+}
+
+rmj_result rmj_physics_raycast_ignore_list(
+    const rmj_physics_world* w,
+    rmj_vec3 origin,
+    rmj_vec3 dir,
+    rmj_f32 max_dist,
+    rmj_u32 layer_mask,
+    const rmj_phys_body_h* ignore_bodies,
+    rmj_u32 ignore_count,
+    rmj_phys_ray_hit* out_hit
+) {
+    return rmj_physics_raycast_ignore_list_ex(w, origin, dir, max_dist, layer_mask,
+                                              ignore_bodies, ignore_count, out_hit, NULL);
+}
+
+rmj_result rmj_physics_raycast_ex(
+    const rmj_physics_world* w,
+    rmj_vec3 origin,
+    rmj_vec3 dir,
+    rmj_f32 max_dist,
+    rmj_u32 layer_mask,
+    rmj_phys_body_h ignore_body,
+    rmj_phys_ray_hit* out_hit,
+    bool* out_overflow
+) {
+    rmj_u32 cnt = rmj_handle_is_valid(ignore_body.handle) ? 1U : 0U;
+    return rmj_physics_raycast_ignore_list_ex(w, origin, dir, max_dist, layer_mask,
+                                                 cnt ? &ignore_body : NULL, cnt, out_hit, out_overflow);
 }
 
 rmj_result rmj_physics_raycast(
@@ -3928,9 +3960,7 @@ rmj_result rmj_physics_raycast(
     rmj_phys_body_h ignore_body,
     rmj_phys_ray_hit* out_hit
 ) {
-    rmj_u32 cnt = rmj_handle_is_valid(ignore_body.handle) ? 1U : 0U;
-    return rmj_physics_raycast_ignore_list(w, origin, dir, max_dist, layer_mask,
-                                             cnt ? &ignore_body : NULL, cnt, out_hit);
+    return rmj_physics_raycast_ex(w, origin, dir, max_dist, layer_mask, ignore_body, out_hit, NULL);
 }
 
 typedef struct ov_q_ctx {
@@ -3956,6 +3986,35 @@ static void ov_q_visit(rmj_u32 body_idx, void* vctx) {
     }
 }
 
+rmj_result rmj_physics_overlap_sphere_ex(
+    const rmj_physics_world* w,
+    rmj_vec3 center,
+    rmj_f32 radius,
+    rmj_u32 layer_mask,
+    rmj_phys_body_h* out_bodies,
+    rmj_u32 max_out,
+    rmj_u32* out_count,
+    bool* out_overflow
+) {
+    if (out_overflow) *out_overflow = false;
+    if (!w || !out_count || !v3_finite(center) || !isfinite(radius) || radius <= 0.0f ||
+        (max_out > 0U && !out_bodies)) {
+        return RMJ_ERR_INVALID_ARG;
+    }
+    *out_count = 0U;
+    rmj_u32 mask = layer_mask ? layer_mask : RMJ_PHYS_LAYER_ALL;
+    rmj_aabb qbox = rmj_aabb_from_center_extents(center, rmj_v3(radius, radius, radius));
+    ov_q_ctx ctx = { w, center, radius, mask, qbox, out_bodies, max_out, 0U };
+    bool ok_dyn = rmj_dbvt_query_aabb_ex(&w->dynamic_bvh, qbox, ov_q_visit, &ctx);
+    bool ok_st  = rmj_dbvt_query_aabb_ex(&w->static_bvh, qbox, ov_q_visit, &ctx);
+    if (out_overflow) *out_overflow = (!ok_dyn || !ok_st);
+    for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
+        if (w->bodies[i].active && w->bodies[i].unbounded) ov_q_visit(i, &ctx);
+    }
+    *out_count = ctx.found;
+    return RMJ_OK;
+}
+
 rmj_result rmj_physics_overlap_sphere(
     const rmj_physics_world* w,
     rmj_vec3 center,
@@ -3965,21 +4024,7 @@ rmj_result rmj_physics_overlap_sphere(
     rmj_u32 max_out,
     rmj_u32* out_count
 ) {
-    if (!w || !out_count || !v3_finite(center) || !isfinite(radius) || radius <= 0.0f ||
-        (max_out > 0U && !out_bodies)) {
-        return RMJ_ERR_INVALID_ARG;
-    }
-    *out_count = 0U;
-    rmj_u32 mask = layer_mask ? layer_mask : RMJ_PHYS_LAYER_ALL;
-    rmj_aabb qbox = rmj_aabb_from_center_extents(center, rmj_v3(radius, radius, radius));
-    ov_q_ctx ctx = { w, center, radius, mask, qbox, out_bodies, max_out, 0U };
-    rmj_dbvt_query_aabb(&w->dynamic_bvh, qbox, ov_q_visit, &ctx);
-    rmj_dbvt_query_aabb(&w->static_bvh, qbox, ov_q_visit, &ctx);
-    for (rmj_u32 i = 0U; i < w->max_bodies; ++i) {
-        if (w->bodies[i].active && w->bodies[i].unbounded) ov_q_visit(i, &ctx);
-    }
-    *out_count = ctx.found;
-    return RMJ_OK;
+    return rmj_physics_overlap_sphere_ex(w, center, radius, layer_mask, out_bodies, max_out, out_count, NULL);
 }
 
 /* ---- Joints / Constraints ---- */

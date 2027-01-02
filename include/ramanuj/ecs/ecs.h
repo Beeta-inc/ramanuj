@@ -112,6 +112,32 @@ RMJ_API rmj_result rmj_ecs_query_begin(rmj_ecs_world* world, const rmj_ecs_query
 RMJ_API bool       rmj_ecs_query_next(rmj_ecs_query_iter* it);
 RMJ_API void       rmj_ecs_query_end(rmj_ecs_query_iter* it);
 
+/* Pure-C11 parallel ECS query dispatch via caller-supplied parallel_for (no jobs dependency) */
+typedef void (*rmj_ecs_query_batch_fn)(rmj_ecs_world* world, rmj_entity entity,
+                                       void* user_data, rmj_u32 worker_index);
+typedef void (*rmj_ecs_range_fn)(rmj_u32 start, rmj_u32 end, void* user_data, rmj_u32 worker_index);
+typedef rmj_result (*rmj_ecs_parallel_for_fn)(void* ctx, rmj_u32 count, rmj_u32 batch_size,
+                                              rmj_ecs_range_fn fn, void* user_data);
+
+RMJ_API rmj_result rmj_ecs_query_for_each_parallel(
+    rmj_ecs_world* world,
+    const rmj_ecs_query_desc* desc,
+    rmj_u32 batch_size,
+    rmj_ecs_parallel_for_fn parallel_for,
+    void* parallel_ctx,
+    rmj_ecs_query_batch_fn fn,
+    void* user_data
+);
+
+/* Entity hierarchy prefab / sub-scene capture & instantiation (portable across worlds by component name) */
+typedef struct rmj_ecs_prefab rmj_ecs_prefab;
+
+RMJ_API rmj_result rmj_ecs_prefab_capture(const rmj_ecs_world* world, rmj_entity root,
+                                          rmj_ecs_prefab** out_prefab);
+RMJ_API rmj_result rmj_ecs_prefab_instantiate(rmj_ecs_world* world, const rmj_ecs_prefab* prefab,
+                                              rmj_entity optional_parent, rmj_entity* out_root);
+RMJ_API void       rmj_ecs_prefab_destroy(rmj_ecs_prefab* prefab);
+
 /* Deferred structural command buffer (safe during iteration) */
 RMJ_API rmj_result rmj_ecs_cmd_buf_create(const rmj_allocator* alloc, rmj_ecs_cmd_buf** out_buf);
 RMJ_API void       rmj_ecs_cmd_buf_destroy(rmj_ecs_cmd_buf* buf);

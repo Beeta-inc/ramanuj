@@ -361,6 +361,11 @@ RMJ_API rmj_result rmj_reflect_parse_text(
     const rmj_reflect_registry* reg, rmj_type_id type_id, void* instance,
     const char* text, rmj_usize text_len
 );
+/* Convenience variant that default-constructs instance (CDO) before parsing. */
+RMJ_API rmj_result rmj_reflect_parse_text_default(
+    const rmj_reflect_registry* reg, rmj_type_id type_id, void* instance,
+    const char* text, rmj_usize text_len
+);
 
 #ifdef __cplusplus
 }

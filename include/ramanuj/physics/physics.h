@@ -360,6 +360,16 @@ RMJ_API rmj_result rmj_physics_raycast(
     rmj_phys_body_h ignore_body,
     rmj_phys_ray_hit* out_hit
 );
+RMJ_API rmj_result rmj_physics_raycast_ex(
+    const rmj_physics_world* world,
+    rmj_vec3 origin,
+    rmj_vec3 dir,
+    rmj_f32 max_dist,
+    rmj_u32 layer_mask,
+    rmj_phys_body_h ignore_body,
+    rmj_phys_ray_hit* out_hit,
+    bool* out_overflow
+);
 
 RMJ_API rmj_result rmj_physics_raycast_ignore_list(
     const rmj_physics_world* world,
@@ -371,6 +381,17 @@ RMJ_API rmj_result rmj_physics_raycast_ignore_list(
     rmj_u32 ignore_count,
     rmj_phys_ray_hit* out_hit
 );
+RMJ_API rmj_result rmj_physics_raycast_ignore_list_ex(
+    const rmj_physics_world* world,
+    rmj_vec3 origin,
+    rmj_vec3 dir,
+    rmj_f32 max_dist,
+    rmj_u32 layer_mask,
+    const rmj_phys_body_h* ignore_bodies,
+    rmj_u32 ignore_count,
+    rmj_phys_ray_hit* out_hit,
+    bool* out_overflow
+);
 
 RMJ_API rmj_result rmj_physics_overlap_sphere(
     const rmj_physics_world* world,
@@ -380,6 +401,16 @@ RMJ_API rmj_result rmj_physics_overlap_sphere(
     rmj_phys_body_h* out_bodies,
     rmj_u32 max_out,
     rmj_u32* out_count
+);
+RMJ_API rmj_result rmj_physics_overlap_sphere_ex(
+    const rmj_physics_world* world,
+    rmj_vec3 center,
+    rmj_f32 radius,
+    rmj_u32 layer_mask,
+    rmj_phys_body_h* out_bodies,
+    rmj_u32 max_out,
+    rmj_u32* out_count,
+    bool* out_overflow
 );
 
 /* Suspension vehicle subsystem */
