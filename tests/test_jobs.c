@@ -324,6 +324,184 @@ static int test_multihop_cycles_and_event_reentrancy(void) {
     return 0;
 }
 
+typedef struct mt_submit_ctx {
+    rmj_job_system* js;
+    rmj_u32 tid;
+    rmj_u32 errs;
+} mt_submit_ctx;
+
+static void mt_noop_fn(void* ud, rmj_u32 wi) {
+    (void)ud; (void)wi;
+}
+
+static void mt_worker_submitter(void* ud) {
+    mt_submit_ctx* ctx = (mt_submit_ctx*)ud;
+    for (rmj_u32 iter = 0U; iter < 150U; ++iter) {
+        rmj_job_fence f = RMJ_JOB_FENCE_INVALID;
+        if (!rmj_result_is_ok(rmj_job_fence_create(ctx->js, &f))) { ctx->errs++; return; }
+        rmj_job_desc jd = RMJ_DESC_INIT(rmj_job_desc);
+        jd.fn = mt_noop_fn;
+        jd.signal_fence = f;
+        jd.cancellable = ((iter & 3U) == 0U);
+        if (!rmj_result_is_ok(rmj_job_submit(ctx->js, &jd))) { ctx->errs++; (void)rmj_job_fence_release(ctx->js, f); return; }
+        if ((iter & 3U) == 0U) {
+            (void)rmj_job_cancel(ctx->js, f);
+        }
+        if (!rmj_result_is_ok(rmj_job_wait(ctx->js, f))) { ctx->errs++; return; }
+        if (!rmj_result_is_ok(rmj_job_fence_release(ctx->js, f))) { ctx->errs++; return; }
+    }
+}
+
+static void noop_range_fn(rmj_u32 start, rmj_u32 end, void* user_data, rmj_u32 worker_index) {
+    (void)start;
+    (void)end;
+    (void)user_data;
+    (void)worker_index;
+}
+
+typedef struct dag_gate_ctx {
+    rmj_mutex lock;
+    rmj_cond  cv;
+    bool      open;
+} dag_gate_ctx;
+
+static void gated_parent_fn(void* ud, rmj_u32 wi) {
+    (void)wi;
+    dag_gate_ctx* g = (dag_gate_ctx*)ud;
+    rmj_mutex_lock(&g->lock);
+    while (!g->open) {
+        rmj_cond_wait(&g->cv, &g->lock);
+    }
+    rmj_mutex_unlock(&g->lock);
+}
+
+static int test_eng007_stress_and_deep_dag(void) {
+    /* 1. Deep 1,200-fence DAG chain (>1024 inline visited & >256 inline stack -> heap DFS) */
+    {
+        enum { CHAIN = 1200 };
+        const rmj_allocator* a = rmj_memory_default_allocator();
+        rmj_job_system* js = NULL;
+        rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
+        jd.worker_count = 2U;
+        jd.max_jobs = 1400U;
+        jd.max_fences = 1280U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_system_create(&jd, &js)));
+
+        dag_gate_ctx gate;
+        gate.open = false;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_mutex_init(&gate.lock)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_cond_init(&gate.cv)));
+
+        rmj_job_fence* fences = (rmj_job_fence*)rmj_alloc_aligned(
+            a, sizeof(rmj_job_fence) * CHAIN, _Alignof(rmj_job_fence), RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
+        ASSERT_TRUE(fences != NULL);
+        for (rmj_u32 i = 0U; i < CHAIN; ++i) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &fences[i])));
+        }
+
+        rmj_job_desc j0 = RMJ_DESC_INIT(rmj_job_desc);
+        j0.fn = gated_parent_fn; j0.user_data = &gate; j0.signal_fence = fences[0]; j0.cancellable = false;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &j0)));
+
+        for (rmj_u32 i = 1U; i < CHAIN; ++i) {
+            rmj_job_desc jk = RMJ_DESC_INIT(rmj_job_desc);
+            jk.fn = mt_noop_fn;
+            jk.wait_for = fences[i - 1U];
+            jk.signal_fence = fences[i];
+            jk.cancellable = true;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jk)));
+        }
+
+        /* Releasing fences still referenced as signal OR wait_for must fail safely */
+        ASSERT_TRUE(rmj_job_fence_release(js, fences[0]) == RMJ_ERR_INVALID_STATE);
+        ASSERT_TRUE(rmj_job_fence_release(js, fences[CHAIN / 2U]) == RMJ_ERR_INVALID_STATE);
+        ASSERT_TRUE(rmj_job_fence_release(js, fences[CHAIN - 1U]) == RMJ_ERR_INVALID_STATE);
+
+        /* 1,199-hop cycle back to fences[0] must be rejected via heap-grown iterative DFS */
+        rmj_job_desc cyc = RMJ_DESC_INIT(rmj_job_desc);
+        cyc.fn = mt_noop_fn; cyc.wait_for = fences[CHAIN - 1U]; cyc.signal_fence = fences[0];
+        ASSERT_TRUE(rmj_job_submit(js, &cyc) == RMJ_ERR_INVALID_ARG);
+
+        /* Open gate and drain the entire chain cleanly */
+        rmj_mutex_lock(&gate.lock);
+        gate.open = true;
+        rmj_cond_broadcast(&gate.cv);
+        rmj_mutex_unlock(&gate.lock);
+
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_wait(js, fences[CHAIN - 1U])));
+        for (rmj_u32 i = 0U; i < CHAIN; ++i) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, fences[i])));
+        }
+        rmj_free_aligned(a, fences, sizeof(rmj_job_fence) * CHAIN, RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
+        rmj_job_system_destroy(js);
+        rmj_cond_destroy(&gate.cv);
+        rmj_mutex_destroy(&gate.lock);
+    }
+
+    /* 2. Multi-thread concurrent submit / cancel / wait / fence-release ABA stress */
+    {
+        rmj_job_system* js = NULL;
+        rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
+        jd.worker_count = 4U;
+        jd.max_jobs = 512U;
+        jd.max_fences = 128U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_system_create(&jd, &js)));
+
+        enum { MT = 4 };
+        rmj_thread ths[MT];
+        mt_submit_ctx ctxs[MT];
+        for (rmj_u32 t = 0U; t < MT; ++t) {
+            ctxs[t].js = js; ctxs[t].tid = t; ctxs[t].errs = 0U;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_thread_create(&ths[t], mt_worker_submitter, &ctxs[t])));
+        }
+        for (rmj_u32 t = 0U; t < MT; ++t) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_thread_join(&ths[t])));
+            ASSERT_TRUE(ctxs[t].errs == 0U);
+        }
+
+        /* Large dispatch_range fan-out with wait_for (exercises single upfront cycle check) */
+        rmj_job_fence f0, f1;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &f0)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &f1)));
+        rmj_u32 dummy = 0U;
+        rmj_job_desc jp = RMJ_DESC_INIT(rmj_job_desc);
+        jp.fn = slow_parent_fn; jp.user_data = &dummy; jp.signal_fence = f0;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jp)));
+        enum { N = 256 };
+        rmj_u32 out[N];
+        memset(out, 0, sizeof(out));
+        range_ctx rctx = { .out = out };
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_dispatch_range(js, N, 1U, fill_range_fn, &rctx, f0, f1, true)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_wait(js, f1)));
+        for (rmj_u32 i = 0U; i < N; ++i) ASSERT_TRUE(out[i] == i * 3U + 1U);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, f1)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_release(js, f0)));
+        rmj_job_system_destroy(js);
+    }
+
+    /* 3. Shutdown drains queued cancellable & waiting DAG jobs with zero leaks */
+    {
+        rmj_job_system* js = NULL;
+        rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
+        jd.worker_count = 2U;
+        jd.max_jobs = 128U;
+        jd.max_fences = 32U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_system_create(&jd, &js)));
+        rmj_job_fence fa, fb;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &fa)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_fence_create(js, &fb)));
+        rmj_u32 dummy = 0U;
+        rmj_job_desc jp = RMJ_DESC_INIT(rmj_job_desc);
+        jp.fn = slow_parent_fn; jp.user_data = &dummy; jp.signal_fence = fa; jp.cancellable = true;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_submit(js, &jp)));
+        /* Destroy immediately while range jobs sit parked on fa.waiters_head */
+        ASSERT_TRUE(rmj_job_dispatch_range(js, 256U, 1U, noop_range_fn, NULL, fa, fb, true) == RMJ_ERR_CAPACITY);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_dispatch_range(js, 32U, 2U, noop_range_fn, NULL, fa, fb, true)));
+        rmj_job_system_destroy(js);
+    }
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -339,6 +517,9 @@ int main(void) {
 
     ASSERT_TRUE(test_multihop_cycles_and_event_reentrancy() == 0);
     printf("[PASS] multi-hop job DAG cycle rejection, peer unsubscribe suppression & deferred publish\n");
+
+    ASSERT_TRUE(test_eng007_stress_and_deep_dag() == 0);
+    printf("[PASS] ENG-007 deep 1200-fence DAG, fence-lifetime guards, MT ABA stress & shutdown drain\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

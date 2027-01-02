@@ -302,11 +302,18 @@ static rmj_result read_scalar_bin(const rmj_reflect_registry* reg, const rmj_fie
             rmj_result res = read_i64_raw(r, &iv);
             if (!rmj_result_is_ok(res)) return res;
             rmj_usize esz = f->elem_size ? f->elem_size : 4U;
-            if (esz == 1U) { rmj_i8 v = (rmj_i8)iv; memcpy(p, &v, 1U); }
-            else if (esz == 2U) { rmj_i16 v = (rmj_i16)iv; memcpy(p, &v, 2U); }
-            else if (esz == 4U) { rmj_i32 v = (rmj_i32)iv; memcpy(p, &v, 4U); }
-            else if (esz == 8U) { memcpy(p, &iv, 8U); }
-            else return RMJ_ERR_CORRUPT_DATA;
+            if (esz == 1U) {
+                if (iv < INT8_MIN || iv > INT8_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_i8 v = (rmj_i8)iv; memcpy(p, &v, 1U);
+            } else if (esz == 2U) {
+                if (iv < INT16_MIN || iv > INT16_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_i16 v = (rmj_i16)iv; memcpy(p, &v, 2U);
+            } else if (esz == 4U) {
+                if (iv < INT32_MIN || iv > INT32_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_i32 v = (rmj_i32)iv; memcpy(p, &v, 4U);
+            } else if (esz == 8U) {
+                memcpy(p, &iv, 8U);
+            } else return RMJ_ERR_CORRUPT_DATA;
             return RMJ_OK;
         }
         case RMJ_FIELD_BITFLAGS: {
@@ -314,11 +321,18 @@ static rmj_result read_scalar_bin(const rmj_reflect_registry* reg, const rmj_fie
             rmj_result res = rmj_bin_reader_read_u64(r, &uv);
             if (!rmj_result_is_ok(res)) return res;
             rmj_usize esz = f->elem_size ? f->elem_size : 4U;
-            if (esz == 1U) { rmj_u8 v = (rmj_u8)uv; memcpy(p, &v, 1U); }
-            else if (esz == 2U) { rmj_u16 v = (rmj_u16)uv; memcpy(p, &v, 2U); }
-            else if (esz == 4U) { rmj_u32 v = (rmj_u32)uv; memcpy(p, &v, 4U); }
-            else if (esz == 8U) { memcpy(p, &uv, 8U); }
-            else return RMJ_ERR_CORRUPT_DATA;
+            if (esz == 1U) {
+                if (uv > UINT8_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_u8 v = (rmj_u8)uv; memcpy(p, &v, 1U);
+            } else if (esz == 2U) {
+                if (uv > UINT16_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_u16 v = (rmj_u16)uv; memcpy(p, &v, 2U);
+            } else if (esz == 4U) {
+                if (uv > UINT32_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_u32 v = (rmj_u32)uv; memcpy(p, &v, 4U);
+            } else if (esz == 8U) {
+                memcpy(p, &uv, 8U);
+            } else return RMJ_ERR_CORRUPT_DATA;
             return RMJ_OK;
         }
         case RMJ_FIELD_STRUCT:
@@ -401,6 +415,53 @@ static rmj_result ser_object_impl(const rmj_reflect_registry* reg, rmj_type_id t
     return w->error;
 }
 
+static void clear_dynamic_arrays_recursive(const rmj_reflect_registry* reg, rmj_type_id tid,
+                                           void* inst, rmj_u32 depth);
+
+static void clear_dyn_array_field(const rmj_reflect_registry* reg, const rmj_field_desc* f,
+                                  void* fp, rmj_u32 depth) {
+    if (!f->array_ops) return;
+    if (f->type == RMJ_FIELD_STRUCT && f->array_ops->get_count && f->array_ops->get_elem &&
+        depth < RMJ_REFLECT_MAX_DEPTH) {
+        rmj_u32 cnt = f->array_ops->get_count(fp);
+        for (rmj_u32 e = 0U; e < cnt; ++e) {
+            void* ep = f->array_ops->get_elem(fp, e);
+            if (ep) clear_dynamic_arrays_recursive(reg, f->sub_type_id, ep, depth + 1U);
+        }
+    }
+    if (f->array_ops->clear) f->array_ops->clear(fp);
+    else if (f->array_ops->resize) (void)f->array_ops->resize(fp, 0U);
+}
+
+static void clear_dynamic_arrays_recursive(const rmj_reflect_registry* reg, rmj_type_id tid,
+                                           void* inst, rmj_u32 depth) {
+    if (!reg || !inst || depth > RMJ_REFLECT_MAX_DEPTH) return;
+    const rmj_field_desc* fields[RMJ_REFLECT_MAX_FIELDS_FLAT];
+    rmj_u32 fcount = 0U;
+    if (!rmj_result_is_ok(rmj_reflect_collect_fields(reg, tid, fields, RMJ_REFLECT_MAX_FIELDS_FLAT, &fcount))) {
+        return;
+    }
+    if (fcount > RMJ_REFLECT_MAX_FIELDS_FLAT) return;
+    for (rmj_u32 k = 0U; k < fcount; ++k) {
+        const rmj_field_desc* f = fields[k];
+        rmj_u8* fp = (rmj_u8*)inst + f->offset;
+        if (f->container == RMJ_CONTAINER_NONE) {
+            if (f->type == RMJ_FIELD_STRUCT && depth < RMJ_REFLECT_MAX_DEPTH) {
+                clear_dynamic_arrays_recursive(reg, f->sub_type_id, fp, depth + 1U);
+            }
+        } else if (f->container == RMJ_CONTAINER_FIXED_ARRAY) {
+            if (f->type == RMJ_FIELD_STRUCT && depth < RMJ_REFLECT_MAX_DEPTH) {
+                for (rmj_u32 e = 0U; e < f->array_len; ++e) {
+                    clear_dynamic_arrays_recursive(reg, f->sub_type_id,
+                                                   fp + (rmj_usize)e * f->elem_size, depth + 1U);
+                }
+            }
+        } else if (f->container == RMJ_CONTAINER_DYNAMIC_ARRAY) {
+            clear_dyn_array_field(reg, f, fp, depth);
+        }
+    }
+}
+
 static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id tid,
                                     void* inst, bool reset_to_default,
                                     const rmj_reflect_serde_opts* opts,
@@ -478,22 +539,37 @@ static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id
                 }
             }
         } else if (match->container == RMJ_CONTAINER_DYNAMIC_ARRAY) {
-            rmj_u32 cnt = 0U;
-            lr = rmj_bin_reader_read_u32(&fr, &cnt);
-            if (rmj_result_is_ok(lr) && cnt > RMJ_REFLECT_MAX_ARRAY_ELEMS) lr = RMJ_ERR_CORRUPT_DATA;
-            if (rmj_result_is_ok(lr)) {
-                /* Validate minimum wire bytes BEFORE calling resize (blocks OOM DoS) */
-                rmj_usize min_eb = min_wire_bytes(wtype);
-                rmj_usize rem = fr.size - fr.cursor;
-                if (min_eb == 0U || (rmj_usize)cnt > rem / min_eb) lr = RMJ_ERR_CORRUPT_DATA;
-            }
-            if (rmj_result_is_ok(lr)) {
-                lr = match->array_ops->resize(fp, cnt);
+            if (!match->array_ops || !match->array_ops->resize || !match->array_ops->get_elem) {
+                lr = RMJ_ERR_INVALID_STATE;
+            } else {
+                rmj_u32 cnt = 0U;
+                lr = rmj_bin_reader_read_u32(&fr, &cnt);
+                if (rmj_result_is_ok(lr) && cnt > RMJ_REFLECT_MAX_ARRAY_ELEMS) lr = RMJ_ERR_CORRUPT_DATA;
                 if (rmj_result_is_ok(lr)) {
-                    for (rmj_u32 e = 0U; e < cnt && rmj_result_is_ok(lr); ++e) {
-                        void* ep = match->array_ops->get_elem(fp, e);
-                        if (!ep) { lr = RMJ_ERR_INTERNAL; break; }
-                        lr = read_scalar_bin(reg, match, wtype, ep, opts, &fr, depth);
+                    /* Validate minimum wire bytes BEFORE calling resize (blocks OOM DoS) */
+                    rmj_usize min_eb = min_wire_bytes(wtype);
+                    rmj_usize rem = fr.size - fr.cursor;
+                    if (min_eb == 0U || (rmj_usize)cnt > rem / min_eb) lr = RMJ_ERR_CORRUPT_DATA;
+                }
+                if (rmj_result_is_ok(lr)) {
+                    rmj_u32 old_cnt = match->array_ops->get_count ? match->array_ops->get_count(fp) : 0U;
+                    if (match->type == RMJ_FIELD_STRUCT && cnt < old_cnt && depth < RMJ_REFLECT_MAX_DEPTH) {
+                        for (rmj_u32 e = cnt; e < old_cnt; ++e) {
+                            void* ep = match->array_ops->get_elem(fp, e);
+                            if (ep) clear_dynamic_arrays_recursive(reg, match->sub_type_id, ep, depth + 1U);
+                        }
+                    }
+                    lr = match->array_ops->resize(fp, cnt);
+                    if (rmj_result_is_ok(lr)) {
+                        for (rmj_u32 e = 0U; e < cnt && rmj_result_is_ok(lr); ++e) {
+                            void* ep = match->array_ops->get_elem(fp, e);
+                            if (!ep) { lr = RMJ_ERR_INTERNAL; break; }
+                            if (match->type == RMJ_FIELD_STRUCT && e >= old_cnt) {
+                                lr = rmj_reflect_construct_default(reg, match->sub_type_id, ep);
+                                if (!rmj_result_is_ok(lr)) break;
+                            }
+                            lr = read_scalar_bin(reg, match, wtype, ep, opts, &fr, depth);
+                        }
                     }
                 }
             }
@@ -509,13 +585,8 @@ static rmj_result deser_object_impl(const rmj_reflect_registry* reg, rmj_type_id
         fail_r = td->on_validate(inst, err_buf, sizeof(err_buf));
     }
     if (!rmj_result_is_ok(fail_r)) {
-        for (rmj_u32 k = 0U; k < local_cnt; ++k) {
-            const rmj_field_desc* df = fields[k];
-            if (df->container == RMJ_CONTAINER_DYNAMIC_ARRAY && df->array_ops) {
-                rmj_u8* dfp = (rmj_u8*)inst + df->offset;
-                if (df->array_ops->clear) df->array_ops->clear(dfp);
-                else if (df->array_ops->resize) (void)df->array_ops->resize(dfp, 0U);
-            }
+        if (reset_to_default) {
+            clear_dynamic_arrays_recursive(reg, tid, inst, depth);
         }
         return fail_r;
     }
@@ -565,7 +636,11 @@ rmj_result rmj_reflect_unpack_binary(const rmj_reflect_registry* reg, rmj_type_i
     if (!rmj_result_is_ok(r)) return r;
     r = rmj_reflect_deserialize_binary(reg, type_id, instance, opts, &rd);
     if (!rmj_result_is_ok(r)) return r;
-    return (rd.cursor == rd.size) ? RMJ_OK : RMJ_ERR_CORRUPT_DATA;
+    if (rd.cursor != rd.size) {
+        clear_dynamic_arrays_recursive(reg, type_id, instance, 0U);
+        return RMJ_ERR_CORRUPT_DATA;
+    }
+    return RMJ_OK;
 }
 
 rmj_result rmj_reflect_diff_binary(const rmj_reflect_registry* reg, rmj_type_id type_id,
@@ -930,7 +1005,8 @@ static bool tp_read_u64(text_parser* tp, rmj_u64* out) {
     buf[i] = '\0';
     char* end = NULL;
     errno = 0;
-    unsigned long long v = strtoull(buf, &end, 0);
+    int base = (i >= 2U && buf[0] == '0' && (buf[1] == 'x' || buf[1] == 'X')) ? 16 : 10;
+    unsigned long long v = strtoull(buf, &end, base);
     if (errno == ERANGE || end != buf + i) return false;
     *out = (rmj_u64)v;
     return true;
@@ -1012,21 +1088,41 @@ static bool tp_read_escaped_str(text_parser* tp, char* dst, rmj_usize cap) {
 
 static bool tp_skip_value(text_parser* tp) {
     tp_skip_ws(tp);
+    if (tp->pos >= tp->len) return false;
+    char first = tp->s[tp->pos];
+    if (first == '}' || first == ']' || first == ')' || first == ',' || first == '\n' || first == '\0') {
+        return false;
+    }
+
+    char stack[64];
     int depth = 0;
     bool in_str = false;
     while (tp->pos < tp->len) {
         char c = tp->s[tp->pos];
+        if (c == '\0') return false;
         if (in_str) {
             tp->pos++;
-            if (c == '\\' && tp->pos < tp->len) tp->pos++;
-            else if (c == '"') in_str = false;
+            if (c == '\\') {
+                if (tp->pos >= tp->len || tp->s[tp->pos] == '\0') return false;
+                tp->pos++;
+            } else if (c == '"') {
+                in_str = false;
+            }
             continue;
         }
         if (c == '"') { in_str = true; tp->pos++; continue; }
-        if (c == '{' || c == '[' || c == '(') { depth++; tp->pos++; continue; }
+        if (c == '{' || c == '[' || c == '(') {
+            if (depth >= (int)sizeof(stack)) return false;
+            stack[depth++] = (c == '{') ? '}' : ((c == '[') ? ']' : ')');
+            tp->pos++;
+            continue;
+        }
         if (c == '}' || c == ']' || c == ')') {
             if (depth == 0) return true;
-            depth--; tp->pos++; continue;
+            if (stack[depth - 1] != c) return false;
+            depth--;
+            tp->pos++;
+            continue;
         }
         if (depth == 0 && (c == '\n' || c == ',')) {
             if (c == '\n') tp->pos++;
@@ -1042,10 +1138,36 @@ static rmj_result parse_object_impl(const rmj_reflect_registry* reg, rmj_type_id
 
 static rmj_result write_enum_bytes(void* p, rmj_usize esz, rmj_u64 uv, rmj_i64 iv, bool is_unsigned) {
     switch (esz) {
-        case 1U: if (is_unsigned) { rmj_u8 v = (rmj_u8)uv; memcpy(p, &v, 1U); } else { rmj_i8 v = (rmj_i8)iv; memcpy(p, &v, 1U); } return RMJ_OK;
-        case 2U: if (is_unsigned) { rmj_u16 v = (rmj_u16)uv; memcpy(p, &v, 2U); } else { rmj_i16 v = (rmj_i16)iv; memcpy(p, &v, 2U); } return RMJ_OK;
-        case 4U: if (is_unsigned) { rmj_u32 v = (rmj_u32)uv; memcpy(p, &v, 4U); } else { rmj_i32 v = (rmj_i32)iv; memcpy(p, &v, 4U); } return RMJ_OK;
-        case 8U: if (is_unsigned) { memcpy(p, &uv, 8U); } else { memcpy(p, &iv, 8U); } return RMJ_OK;
+        case 1U:
+            if (is_unsigned) {
+                if (uv > UINT8_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_u8 v = (rmj_u8)uv; memcpy(p, &v, 1U);
+            } else {
+                if (iv < INT8_MIN || iv > INT8_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_i8 v = (rmj_i8)iv; memcpy(p, &v, 1U);
+            }
+            return RMJ_OK;
+        case 2U:
+            if (is_unsigned) {
+                if (uv > UINT16_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_u16 v = (rmj_u16)uv; memcpy(p, &v, 2U);
+            } else {
+                if (iv < INT16_MIN || iv > INT16_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_i16 v = (rmj_i16)iv; memcpy(p, &v, 2U);
+            }
+            return RMJ_OK;
+        case 4U:
+            if (is_unsigned) {
+                if (uv > UINT32_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_u32 v = (rmj_u32)uv; memcpy(p, &v, 4U);
+            } else {
+                if (iv < INT32_MIN || iv > INT32_MAX) return RMJ_ERR_CORRUPT_DATA;
+                rmj_i32 v = (rmj_i32)iv; memcpy(p, &v, 4U);
+            }
+            return RMJ_OK;
+        case 8U:
+            if (is_unsigned) { memcpy(p, &uv, 8U); } else { memcpy(p, &iv, 8U); }
+            return RMJ_OK;
         default: return RMJ_ERR_INTERNAL;
     }
 }
@@ -1312,8 +1434,7 @@ static rmj_result parse_object_impl(const rmj_reflect_registry* reg, rmj_type_id
                 break;
             }
             if (!tp_eat_char(tp, '[')) { fail_r = RMJ_ERR_CORRUPT_DATA; break; }
-            if (f->array_ops->clear) f->array_ops->clear(fp);
-            else (void)f->array_ops->resize(fp, 0U);
+            clear_dyn_array_field(reg, f, fp, depth);
             rmj_u32 idx = 0U;
             tp_skip_ws(tp);
             if (tp->pos < tp->len && tp->s[tp->pos] == ']') { tp->pos++; }
@@ -1324,6 +1445,10 @@ static rmj_result parse_object_impl(const rmj_reflect_registry* reg, rmj_type_id
                     if (!rmj_result_is_ok(rr)) { fail_r = rr; break; }
                     void* ep = f->array_ops->get_elem(fp, idx);
                     if (!ep) { fail_r = RMJ_ERR_INTERNAL; break; }
+                    if (f->type == RMJ_FIELD_STRUCT) {
+                        rmj_result dr = rmj_reflect_construct_default(reg, f->sub_type_id, ep);
+                        if (!rmj_result_is_ok(dr)) { fail_r = dr; break; }
+                    }
                     rmj_result r = parse_scalar_text(reg, f, ep, tp, depth);
                     if (!rmj_result_is_ok(r)) { fail_r = r; break; }
                     idx++;
@@ -1341,14 +1466,7 @@ static rmj_result parse_object_impl(const rmj_reflect_registry* reg, rmj_type_id
         fail_r = td->on_migrate((rmj_u32)file_ver, td->version, instance);
     }
     if (!rmj_result_is_ok(fail_r)) {
-        for (rmj_u32 k = 0U; k < all_cnt; ++k) {
-            const rmj_field_desc* df = all_fields[k];
-            if (df->container == RMJ_CONTAINER_DYNAMIC_ARRAY && df->array_ops) {
-                rmj_u8* dfp = (rmj_u8*)instance + df->offset;
-                if (df->array_ops->clear) df->array_ops->clear(dfp);
-                else if (df->array_ops->resize) (void)df->array_ops->resize(dfp, 0U);
-            }
-        }
+        clear_dynamic_arrays_recursive(reg, tid, instance, depth);
         return fail_r;
     }
     return RMJ_OK;
@@ -1361,6 +1479,9 @@ rmj_result rmj_reflect_parse_text(const rmj_reflect_registry* reg, rmj_type_id t
     rmj_result r = parse_object_impl(reg, type_id, instance, &tp, 0U);
     if (!rmj_result_is_ok(r)) return r;
     tp_skip_ws(&tp);
-    if (tp.pos != tp.len) return RMJ_ERR_CORRUPT_DATA;
+    if (tp.pos != tp.len) {
+        clear_dynamic_arrays_recursive(reg, type_id, instance, 0U);
+        return RMJ_ERR_CORRUPT_DATA;
+    }
     return RMJ_OK;
 }

@@ -187,21 +187,20 @@ rmj_result rmj_project_save_file(const rmj_project_desc* desc, const char* filep
 
 rmj_result rmj_project_load_file(const char* filepath, rmj_project_desc* out_desc) {
     if (!filepath || !filepath[0] || !out_desc) return RMJ_ERR_INVALID_ARG;
-    FILE* f = fopen(filepath, "rb");
-    if (!f) return RMJ_ERR_IO;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return RMJ_ERR_IO; }
-    long sz = ftell(f);
-    if (sz <= 0 || sz > 65536) { fclose(f); return RMJ_ERR_CORRUPT_DATA; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return RMJ_ERR_IO; }
+    rmj_u8* buf = NULL;
+    rmj_usize usz = 0U;
+    rmj_result r = rmj_platform_read_file_all(filepath, 65536U, &buf, &usz);
+    if (!rmj_result_is_ok(r)) {
+        if (r == RMJ_ERR_NOT_FOUND) return RMJ_ERR_IO;
+        if (r == RMJ_ERR_CAPACITY) return RMJ_ERR_CORRUPT_DATA;
+        return r;
+    }
+    if (usz == 0U || !buf) {
+        if (buf) rmj_free_aligned(NULL, buf, usz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
+        return RMJ_ERR_CORRUPT_DATA;
+    }
 
-    rmj_usize usz = (rmj_usize)sz;
-    const rmj_allocator* alloc = rmj_memory_default_allocator();
-    char* buf = (char*)rmj_alloc_aligned(alloc, usz, 8U, RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
-    if (!buf) { fclose(f); return RMJ_ERR_OUT_OF_MEMORY; }
-
-    rmj_usize nread = fread(buf, 1U, usz, f);
-    fclose(f);
-    rmj_result res = (nread == usz) ? rmj_project_parse(buf, nread, out_desc) : RMJ_ERR_IO;
-    rmj_free_aligned(alloc, buf, usz, RMJ_ALLOC_SCRATCH, RMJ_MEM_SERIALIZATION);
+    rmj_result res = rmj_project_parse((const char*)buf, usz, out_desc);
+    rmj_free_aligned(NULL, buf, usz, RMJ_ALLOC_SCRATCH, RMJ_MEM_CORE);
     return res;
 }

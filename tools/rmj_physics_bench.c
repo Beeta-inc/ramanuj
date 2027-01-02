@@ -1,6 +1,7 @@
 #include "ramanuj/core/alloc.h"
 #include "ramanuj/core/log.h"
 #include "ramanuj/core/platform.h"
+#include "ramanuj/jobs/jobs.h"
 #include "ramanuj/physics/physics.h"
 
 #include <math.h>
@@ -9,6 +10,19 @@
 
 static double ns_to_ms(rmj_u64 ns) { return (double)ns * 1e-6; }
 static double ns_to_us(rmj_u64 ns) { return (double)ns * 1e-3; }
+
+static rmj_result jobs_parallel_for(void* ctx, rmj_u32 count, rmj_u32 batch_size,
+                                    rmj_phys_range_fn fn, void* user_data) {
+    rmj_job_system* js = (rmj_job_system*)ctx;
+    rmj_job_fence f = RMJ_JOB_FENCE_INVALID;
+    rmj_result r = rmj_job_fence_create(js, &f);
+    if (!rmj_result_is_ok(r)) return r;
+    r = rmj_job_dispatch_range(js, count, batch_size, fn, user_data,
+                               RMJ_JOB_FENCE_INVALID, f, false);
+    rmj_result wr = rmj_job_wait(js, f);
+    (void)rmj_job_fence_release(js, f);
+    return rmj_result_is_ok(r) ? wr : r;
+}
 
 static int cmp_u64(const void* a, const void* b) {
     rmj_u64 x = *(const rmj_u64*)a;
@@ -25,8 +39,15 @@ static rmj_f32 lcg_unit(rmj_u32* state) {
     return (rmj_f32)(lcg_next(state) >> 8) * (1.0f / 16777216.0f);
 }
 
-static void bench_body_count(rmj_u32 dynamic_count, rmj_u32 steps) {
+static void bench_body_count(rmj_u32 dynamic_count, rmj_u32 steps, rmj_u32 workers) {
     const rmj_allocator* a = rmj_memory_default_allocator();
+    rmj_job_system* js = NULL;
+    if (workers > 1U) {
+        rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
+        jd.worker_count = workers;
+        if (!rmj_result_is_ok(rmj_job_system_create(&jd, &js))) abort();
+    }
+
     rmj_physics_world_desc wd = RMJ_DESC_INIT(rmj_physics_world_desc);
     wd.max_bodies = dynamic_count + 32U;
     wd.max_joints = 32U;
@@ -173,12 +194,15 @@ static void bench_body_count(rmj_u32 dynamic_count, rmj_u32 steps) {
 
     rmj_u64 sum_ns = 0U;
     rmj_f32 peak_joint_err = 0.0f;
-    rmj_u64 ov_c = 0U, ov_e = 0U, ov_d = 0U, ov_p = 0U;
+    rmj_u64 ov_c = 0U, ov_e = 0U, ov_d = 0U, ov_p = 0U, ov_b = 0U;
     rmj_physics_stats st = { 0 };
     const rmj_f32 dt = 1.0f / 60.0f;
     for (rmj_u32 s = 0U; s < steps; ++s) {
         rmj_u64 t0 = rmj_platform_time_ns();
-        if (!rmj_result_is_ok(rmj_physics_step(w, dt))) abort();
+        rmj_result sr = (workers > 1U)
+            ? rmj_physics_step_parallel(w, dt, jobs_parallel_for, js)
+            : rmj_physics_step(w, dt);
+        if (!rmj_result_is_ok(sr)) abort();
         rmj_u64 el = rmj_platform_time_ns() - t0;
         step_ns[s] = el;
         sum_ns += el;
@@ -188,6 +212,7 @@ static void bench_body_count(rmj_u32 dynamic_count, rmj_u32 steps) {
         ov_e += st.overflow_events;
         ov_d += st.overflow_destruct;
         ov_p += st.overflow_pairs;
+        ov_b += st.overflow_bvh;
     }
 
     qsort(step_ns, steps, sizeof(rmj_u64), cmp_u64);
@@ -212,31 +237,147 @@ static void bench_body_count(rmj_u32 dynamic_count, rmj_u32 steps) {
 
     rmj_f32 sleep_pct = (st.dynamic_count > 0U)
         ? (100.0f * (rmj_f32)st.sleeping_count / (rmj_f32)st.dynamic_count) : 0.0f;
-    printf("bodies=%5u steps=%3u: avg=%.3f ms p95=%.3f ms max=%.3f ms | pairs=%u contacts=%u "
-           "sleep=%.1f%% dbvt_h=%u/%u jerr=%.4f ov=%llu/%llu/%llu/%llu | ray=%.2f us/q (%u/%u hits)\n",
-           dynamic_count, steps,
+    printf("drop bodies=%5u w=%u steps=%3u: avg=%.3f ms p95=%.3f ms max=%.3f ms | pairs=%u contacts=%u "
+           "isl=%u(max=%u) sleep=%.1f%% dbvt_h=%u/%u jerr=%.4f ov=%llu/%llu/%llu/%llu/%llu | ray=%.2f us/q (%u/%u hits)\n",
+           dynamic_count, workers, steps,
            ns_to_ms(sum_ns) / (double)steps,
            ns_to_ms(p95),
            ns_to_ms(mx),
            st.broadphase_pairs, st.active_contacts,
+           st.island_count, st.max_island_size,
            (double)sleep_pct,
            st.dbvt_height_dynamic, st.dbvt_height_static,
            (double)peak_joint_err,
            (unsigned long long)ov_c, (unsigned long long)ov_e,
-           (unsigned long long)ov_d, (unsigned long long)ov_p,
+           (unsigned long long)ov_d, (unsigned long long)ov_p, (unsigned long long)ov_b,
            ns_to_us(ray_el) / (double)rq, hits, rq);
 
     rmj_free_aligned(a, step_ns, sizeof(rmj_u64) * steps, RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
     rmj_physics_destroy(w);
+    if (js) rmj_job_system_destroy(js);
+}
+
+static void bench_multi_island_parallel(rmj_u32 workers, rmj_u32 steps) {
+    const rmj_u32 stack_count = 64U;
+    const rmj_u32 stack_h = 5U;
+    const rmj_u32 chain_count = 24U;
+    const rmj_u32 chain_len = 8U;
+    const rmj_allocator* a = rmj_memory_default_allocator();
+    rmj_job_system* js = NULL;
+    if (workers > 1U) {
+        rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
+        jd.worker_count = workers;
+        if (!rmj_result_is_ok(rmj_job_system_create(&jd, &js))) abort();
+    }
+
+    rmj_physics_world_desc wd = RMJ_DESC_INIT(rmj_physics_world_desc);
+    wd.max_bodies = stack_count * stack_h + chain_count * (chain_len + 1U) + 16U;
+    wd.max_joints = chain_count * chain_len + 16U;
+    wd.solver_iterations = 24U;
+    rmj_physics_world* w = NULL;
+    if (!rmj_result_is_ok(rmj_physics_create(&wd, &w))) abort();
+
+    rmj_phys_body_desc gd = RMJ_DESC_INIT(rmj_phys_body_desc);
+    gd.type = RMJ_PHYS_BODY_STATIC;
+    gd.shape.type = RMJ_PHYS_SHAPE_PLANE;
+    gd.shape.leaf.data.plane.normal = rmj_v3(0.0f, 1.0f, 0.0f);
+    gd.friction = 0.7f;
+    rmj_phys_body_h ground;
+    if (!rmj_result_is_ok(rmj_physics_body_create(w, &gd, &ground))) abort();
+
+    for (rmj_u32 si = 0U; si < stack_count; ++si) {
+        rmj_f32 bx = (rmj_f32)(si % 8U) * 4.0f - 14.0f;
+        rmj_f32 bz = (rmj_f32)(si / 8U) * 4.0f - 14.0f;
+        for (rmj_u32 h = 0U; h < stack_h; ++h) {
+            rmj_phys_body_desc bd = RMJ_DESC_INIT(rmj_phys_body_desc);
+            bd.type = RMJ_PHYS_BODY_DYNAMIC;
+            bd.shape.type = RMJ_PHYS_SHAPE_BOX;
+            bd.shape.leaf.data.box.half_extents = rmj_v3(0.45f, 0.45f, 0.45f);
+            bd.position = rmj_v3(bx, 0.46f + (rmj_f32)h * 0.91f, bz);
+            bd.mass = 1.0f;
+            bd.friction = 0.7f;
+            bd.allow_sleep = false;
+            rmj_phys_body_h bh;
+            if (!rmj_result_is_ok(rmj_physics_body_create(w, &bd, &bh))) abort();
+        }
+    }
+
+    for (rmj_u32 ci = 0U; ci < chain_count; ++ci) {
+        rmj_f32 cx = (rmj_f32)(ci % 6U) * 10.0f - 25.0f;
+        rmj_f32 cz = 22.0f + (rmj_f32)(ci / 6U) * 4.0f;
+        rmj_phys_body_desc ad = RMJ_DESC_INIT(rmj_phys_body_desc);
+        ad.type = RMJ_PHYS_BODY_STATIC;
+        ad.position = rmj_v3(cx, 12.0f, cz);
+        ad.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+        ad.shape.leaf.data.sphere.radius = 0.2f;
+        rmj_phys_body_h prev;
+        if (!rmj_result_is_ok(rmj_physics_body_create(w, &ad, &prev))) abort();
+        for (rmj_u32 k = 0U; k < chain_len; ++k) {
+            rmj_phys_body_desc ld = RMJ_DESC_INIT(rmj_phys_body_desc);
+            ld.type = RMJ_PHYS_BODY_DYNAMIC;
+            ld.position = rmj_v3(cx + 0.4f + (rmj_f32)k * 0.8f, 12.0f, cz);
+            ld.shape.type = RMJ_PHYS_SHAPE_BOX;
+            ld.shape.leaf.data.box.half_extents = rmj_v3(0.35f, 0.12f, 0.12f);
+            ld.mass = (k + 1U == chain_len) ? 8.0f : 1.0f;
+            ld.allow_sleep = false;
+            rmj_phys_body_h link;
+            if (!rmj_result_is_ok(rmj_physics_body_create(w, &ld, &link))) abort();
+            rmj_phys_joint_desc jd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+            jd.type = RMJ_PHYS_JOINT_BALL_SOCKET;
+            jd.body_a = prev;
+            jd.body_b = link;
+            jd.local_anchor_a = (k == 0U) ? rmj_v3(0, 0, 0) : rmj_v3(0.4f, 0, 0);
+            jd.local_anchor_b = rmj_v3(-0.4f, 0, 0);
+            jd.collide_connected = false;
+            rmj_phys_joint_h jh;
+            if (!rmj_result_is_ok(rmj_physics_joint_create(w, &jd, &jh))) abort();
+            prev = link;
+        }
+    }
+
+    rmj_u64* step_ns = (rmj_u64*)rmj_alloc_aligned(a, sizeof(rmj_u64) * steps, _Alignof(rmj_u64),
+                                                   RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
+    if (!step_ns) abort();
+    rmj_u64 sum_ns = 0U;
+    rmj_physics_stats st = { 0 };
+    rmj_f32 peak_jerr = 0.0f;
+    for (rmj_u32 s = 0U; s < steps; ++s) {
+        rmj_u64 t0 = rmj_platform_time_ns();
+        rmj_result sr = (workers > 1U)
+            ? rmj_physics_step_parallel(w, 1.0f / 60.0f, jobs_parallel_for, js)
+            : rmj_physics_step(w, 1.0f / 60.0f);
+        if (!rmj_result_is_ok(sr)) abort();
+        rmj_u64 el = rmj_platform_time_ns() - t0;
+        step_ns[s] = el;
+        sum_ns += el;
+        rmj_physics_get_stats(w, &st);
+        if (st.max_joint_error > peak_jerr) peak_jerr = st.max_joint_error;
+    }
+    qsort(step_ns, steps, sizeof(rmj_u64), cmp_u64);
+    printf("islands(64x5 stacks + 24x8 chains, 24it) w=%u steps=%u: avg=%.3f ms p95=%.3f ms max=%.3f ms | "
+           "isl=%u(max=%u) contacts=%u jerr=%.4f ov_bvh=%u\n",
+           workers, steps,
+           ns_to_ms(sum_ns) / (double)steps,
+           ns_to_ms(step_ns[(steps * 95U) / 100U]),
+           ns_to_ms(step_ns[steps - 1U]),
+           st.island_count, st.max_island_size, st.active_contacts,
+           (double)peak_jerr, st.overflow_bvh);
+
+    rmj_free_aligned(a, step_ns, sizeof(rmj_u64) * steps, RMJ_ALLOC_SCRATCH, RMJ_MEM_TEST);
+    rmj_physics_destroy(w);
+    if (js) rmj_job_system_destroy(js);
 }
 
 int main(void) {
     if (!rmj_result_is_ok(rmj_memory_init())) return 1;
     rmj_log_set_level(RMJ_LOG_WARN);
 
-    bench_body_count(1000U, 120U);
-    bench_body_count(4000U, 90U);
-    bench_body_count(10000U, 60U);
+    bench_body_count(1000U, 120U, 1U);
+    bench_body_count(4000U, 90U, 1U);
+    bench_body_count(10000U, 60U, 1U);
+    bench_multi_island_parallel(1U, 180U);
+    bench_multi_island_parallel(4U, 180U);
+    bench_multi_island_parallel(6U, 180U);
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_u64 val_errs = rmj_memory_validation_errors();

@@ -82,6 +82,8 @@ void       rmj_dbvt_shift(rmj_dbvt* tree, rmj_vec3 delta);
 rmj_u32    rmj_dbvt_height(const rmj_dbvt* tree);
 void       rmj_dbvt_query_aabb(const rmj_dbvt* tree, rmj_aabb query, rmj_dbvt_visit_fn fn, void* ctx);
 void       rmj_dbvt_query_ray(const rmj_dbvt* tree, rmj_ray ray, rmj_f32 max_t, rmj_dbvt_visit_fn fn, void* ctx);
+bool       rmj_dbvt_query_aabb_ex(const rmj_dbvt* tree, rmj_aabb query, rmj_dbvt_visit_fn fn, void* ctx);
+bool       rmj_dbvt_query_ray_ex(const rmj_dbvt* tree, rmj_ray ray, rmj_f32 max_t, rmj_dbvt_visit_fn fn, void* ctx);
 rmj_u32    rmj_dbvt_debug_draw(const rmj_dbvt* tree, rmj_u32 color_rgba,
                                rmj_phys_debug_line_fn emit_fn, void* user_data);
 
@@ -134,6 +136,8 @@ typedef struct rmj_phys_body {
     rmj_vec3 angular_vel;
     rmj_vec3 force_accum;
     rmj_vec3 torque_accum;
+    rmj_vec3 veh_force_accum;
+    rmj_vec3 veh_torque_accum;
 
     rmj_f32 mass;
     rmj_f32 base_mass;
@@ -196,8 +200,10 @@ typedef struct rmj_phys_pair_prev {
     rmj_entity entity_b;
     rmj_phys_warm_point warm[RMJ_PHYS_MAX_MANIFOLD_PTS];
     rmj_u32 warm_count;
+    rmj_u32 last_event_idx;
     bool is_trigger;
     bool seen;
+    bool entered_this_step;
 } rmj_phys_pair_prev;
 
 typedef struct rmj_phys_pair_hash_slot {
@@ -211,6 +217,17 @@ typedef struct rmj_phys_active_joint_ref {
     rmj_u32 idx_a;
     rmj_u32 idx_b;
 } rmj_phys_active_joint_ref;
+
+typedef struct rmj_phys_island {
+    rmj_u32 body_start;
+    rmj_u32 body_count;
+    rmj_u32 contact_start;
+    rmj_u32 contact_count;
+    rmj_u32 joint_start;
+    rmj_u32 joint_count;
+    rmj_f32 max_joint_err;
+    bool all_sleep_ok;
+} rmj_phys_island;
 
 typedef struct rmj_phys_vehicle {
     bool active;
@@ -282,6 +299,7 @@ typedef struct rmj_phys_joint {
     bool last_twist_min_active;
     bool last_twist_max_active;
     rmj_vec3 prev_swing_axis;  /* world-space continuity axis for 180-deg CONE_TWIST / HINGE */
+    rmj_quat prev_rot_a;       /* body A rotation at previous solve for body-local warm starting */
     rmj_f32 cur_angle_rad;
     rmj_f32 cur_twist_rad;
     rmj_f32 last_force;
@@ -296,6 +314,7 @@ struct rmj_physics_world {
     rmj_u32 max_vehicles;
     rmj_u32 max_joints;
     rmj_u32 solver_iterations;
+    rmj_u32 substeps;
     rmj_f32 sleep_linear_eps;
     rmj_f32 sleep_angular_eps;
     rmj_f32 sleep_time_sec;
@@ -340,10 +359,28 @@ struct rmj_physics_world {
     rmj_u32 destruct_count;
     rmj_u32 destruct_cap;
 
+    /* Persistent zero-alloc island decomposition buffers (rebuilt per substep) */
+    rmj_u32* uf_parent;
+    rmj_u32* uf_rank;
+    rmj_u32* isl_id;
+    rmj_u32* isl_body_order;
+    rmj_vec3* isl_disp;
+    rmj_u32 isl_body_cap;
+    rmj_u32* isl_contact_order;
+    rmj_u32 isl_contact_cap;
+    rmj_u32* isl_joint_order;
+    rmj_u32 isl_joint_cap;
+    rmj_phys_island* islands;
+    rmj_u32 isl_cap;
+    rmj_u32 last_island_count;
+    rmj_u32 last_max_island_size;
+    bool islands_valid;
+
     rmj_u32 overflow_contacts;
     rmj_u32 overflow_events;
     rmj_u32 overflow_destruct;
     rmj_u32 overflow_pairs;
+    rmj_u32 overflow_bvh;
 
     rmj_physics_stats stats;
 };

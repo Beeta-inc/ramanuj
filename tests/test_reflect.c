@@ -670,6 +670,304 @@ static int test_reflect_text_all_26_types_and_guards(void) {
     return 0;
 }
 
+typedef struct mh_v1 {
+    rmj_i16 old_score;
+    rmj_u32 dropped;
+} mh_v1;
+
+typedef struct mh_v3 {
+    rmj_f64 score;       /* widened i16 (v1) -> i32 (v2) -> f64 (v3) & renamed from old_score */
+    rmj_u32 bonus;       /* added in v2, defaulted then doubled in v2->v3 step */
+    rmj_u8 small_enum;   /* 1-byte enum range test */
+    rmj_u32 hops_mask;   /* bit 0 = v1->v2 ran, bit 1 = v2->v3 ran */
+    dyn_f32_vec items;
+} mh_v3;
+
+static rmj_result on_mh_v3_migrate(rmj_u32 from_ver, rmj_u32 to_ver, void* inst) {
+    mh_v3* m = (mh_v3*)inst;
+    if (from_ver > to_ver) return RMJ_ERR_UNSUPPORTED_VERSION;
+    rmj_u32 v = from_ver;
+    while (v < to_ver) {
+        if (v == 1U) {
+            m->bonus = 10U;
+            m->hops_mask |= 1U;
+            v = 2U;
+        } else if (v == 2U) {
+            m->bonus *= 2U;
+            m->hops_mask |= 2U;
+            v = 3U;
+        } else {
+            return RMJ_ERR_UNSUPPORTED_VERSION;
+        }
+    }
+    return RMJ_OK;
+}
+
+typedef struct heap_f32_vec {
+    rmj_f32* data;
+    rmj_u32 count;
+} heap_f32_vec;
+
+static rmj_u32 hf32_count(const void* c) { return ((const heap_f32_vec*)c)->count; }
+static void* hf32_elem(void* c, rmj_u32 i) { return &((heap_f32_vec*)c)->data[i]; }
+static const void* hf32_elem_c(const void* c, rmj_u32 i) { return &((const heap_f32_vec*)c)->data[i]; }
+static void hf32_clear(void* c) {
+    heap_f32_vec* v = (heap_f32_vec*)c;
+    if (v->data) {
+        rmj_free_aligned(NULL, v->data, (rmj_usize)v->count * sizeof(rmj_f32),
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        v->data = NULL;
+    }
+    v->count = 0U;
+}
+static rmj_result hf32_resize(void* c, rmj_u32 n) {
+    heap_f32_vec* v = (heap_f32_vec*)c;
+    if (n == 0U) { hf32_clear(c); return RMJ_OK; }
+    if (n > 1024U) return RMJ_ERR_CAPACITY;
+    rmj_f32* nd = (rmj_f32*)rmj_alloc_aligned(NULL, (rmj_usize)n * sizeof(rmj_f32),
+                                              _Alignof(rmj_f32), RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    if (!nd) return RMJ_ERR_OUT_OF_MEMORY;
+    memset(nd, 0, (rmj_usize)n * sizeof(rmj_f32));
+    if (v->data) {
+        rmj_u32 copy_n = (v->count < n) ? v->count : n;
+        memcpy(nd, v->data, (rmj_usize)copy_n * sizeof(rmj_f32));
+        rmj_free_aligned(NULL, v->data, (rmj_usize)v->count * sizeof(rmj_f32),
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    }
+    v->data = nd;
+    v->count = n;
+    return RMJ_OK;
+}
+static const rmj_array_vtable g_hf32_vt = { hf32_count, hf32_elem, hf32_elem_c, hf32_resize, hf32_clear };
+
+typedef struct nested_heap_inner {
+    heap_f32_vec nums;
+    rmj_i32 tag;
+} nested_heap_inner;
+
+typedef struct nested_heap_vec {
+    nested_heap_inner* data;
+    rmj_u32 count;
+} nested_heap_vec;
+
+static rmj_u32 nhv_count(const void* c) { return ((const nested_heap_vec*)c)->count; }
+static void* nhv_elem(void* c, rmj_u32 i) { return &((nested_heap_vec*)c)->data[i]; }
+static const void* nhv_elem_c(const void* c, rmj_u32 i) { return &((const nested_heap_vec*)c)->data[i]; }
+static void nhv_clear(void* c) {
+    nested_heap_vec* v = (nested_heap_vec*)c;
+    if (v->data) {
+        for (rmj_u32 i = 0U; i < v->count; ++i) hf32_clear(&v->data[i].nums);
+        rmj_free_aligned(NULL, v->data, (rmj_usize)v->count * sizeof(nested_heap_inner),
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+        v->data = NULL;
+    }
+    v->count = 0U;
+}
+static rmj_result nhv_resize(void* c, rmj_u32 n) {
+    nested_heap_vec* v = (nested_heap_vec*)c;
+    if (n == 0U) { nhv_clear(c); return RMJ_OK; }
+    if (n > 64U) return RMJ_ERR_CAPACITY;
+    nested_heap_inner* nd = (nested_heap_inner*)rmj_alloc_aligned(
+        NULL, (rmj_usize)n * sizeof(nested_heap_inner), _Alignof(nested_heap_inner),
+        RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    if (!nd) return RMJ_ERR_OUT_OF_MEMORY;
+    memset(nd, 0, (rmj_usize)n * sizeof(nested_heap_inner));
+    if (v->data) {
+        rmj_u32 copy_n = (v->count < n) ? v->count : n;
+        if (copy_n > 0U) memcpy(nd, v->data, (rmj_usize)copy_n * sizeof(nested_heap_inner));
+        for (rmj_u32 i = n; i < v->count; ++i) hf32_clear(&v->data[i].nums);
+        rmj_free_aligned(NULL, v->data, (rmj_usize)v->count * sizeof(nested_heap_inner),
+                         RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+    }
+    v->data = nd;
+    v->count = n;
+    return RMJ_OK;
+}
+static const rmj_array_vtable g_nhv_vt = { nhv_count, nhv_elem, nhv_elem_c, nhv_resize, nhv_clear };
+
+typedef struct nested_heap_root {
+    heap_f32_vec top_nums;
+    nested_heap_vec rows;
+    rmj_u32 small_flag;
+} nested_heap_root;
+
+static int test_eng009_multihop_fuzz_and_atomic_save(void) {
+    rmj_reflect_registry* r1 = NULL;
+    rmj_reflect_registry* r3 = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_create(NULL, 8U, &r1)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_create(NULL, 8U, &r3)));
+
+    static const rmj_field_desc f1[] = {
+        { .name = "old_score", .type = RMJ_FIELD_I16, .offset = offsetof(mh_v1, old_score), .size = 2U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "dropped",   .type = RMJ_FIELD_U32, .offset = offsetof(mh_v1, dropped),   .size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE }
+    };
+    rmj_type_desc t1 = RMJ_DESC_INIT(rmj_type_desc);
+    t1.name = "mh_save"; t1.version = 1U; t1.size = sizeof(mh_v1); t1.fields = f1; t1.field_count = 2U;
+    rmj_type_id tid1 = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(r1, &t1, &tid1)));
+
+    static const rmj_enum_entry sm_entries[] = { { "Zero", "Zero", NULL, NULL, 0 }, { "One", "One", NULL, NULL, 1 } };
+    rmj_enum_desc smd = RMJ_DESC_INIT(rmj_enum_desc);
+    smd.name = "ESmall"; smd.underlying_size = 1U; smd.entries = sm_entries; smd.entry_count = 2U;
+    rmj_type_id sm_tid = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register_enum(r3, &smd, &sm_tid)));
+
+    rmj_field_desc f3[] = {
+        { .name = "score",      .type = RMJ_FIELD_F64,  .offset = offsetof(mh_v3, score),      .size = 8U, .flags = RMJ_FIELD_FLAG_SERIALIZE, .meta = { .deprecated_name = "old_score" } },
+        { .name = "bonus",      .type = RMJ_FIELD_U32,  .offset = offsetof(mh_v3, bonus),      .size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "small_enum", .type = RMJ_FIELD_ENUM, .sub_type_id = sm_tid, .offset = offsetof(mh_v3, small_enum), .size = 1U, .elem_size = 1U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+        { .name = "items",      .type = RMJ_FIELD_F32,  .container = RMJ_CONTAINER_DYNAMIC_ARRAY, .array_ops = &g_f32_vec_vt, .offset = offsetof(mh_v3, items), .size = sizeof(dyn_f32_vec), .elem_size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE }
+    };
+    mh_v3 def3; memset(&def3, 0, sizeof(def3));
+    rmj_type_desc t3 = RMJ_DESC_INIT(rmj_type_desc);
+    t3.name = "mh_save"; t3.version = 3U; t3.size = sizeof(mh_v3);
+    t3.default_instance = &def3; t3.fields = f3; t3.field_count = 4U; t3.on_migrate = on_mh_v3_migrate;
+    rmj_type_id tid3 = 0ULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(r3, &t3, &tid3)));
+
+    /* 1. Multi-hop v1 -> v2 -> v3 binary migration */
+    mh_v1 src1 = { -1234, 77U };
+    rmj_u8* pkg = NULL; rmj_usize pkg_sz = 0U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_pack_binary(r1, NULL, tid1, &src1, NULL, &pkg, &pkg_sz)));
+
+    mh_v3 dst;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_unpack_binary(r3, tid3, &dst, NULL, pkg, pkg_sz)));
+    ASSERT_TRUE(fabs(dst.score - (-1234.0)) < 1e-6);
+    ASSERT_TRUE(dst.bonus == 20U && dst.hops_mask == 3U);
+
+    /* 2. Exhaustive truncation & single-byte bit-flip fuzz sweep (both raw CRC & CRC-recomputed payload flips!) */
+    for (rmj_usize trunc = 0U; trunc < pkg_sz; ++trunc) {
+        mh_v3 tmp;
+        ASSERT_TRUE(!rmj_result_is_ok(rmj_reflect_unpack_binary(r3, tid3, &tmp, NULL, pkg, trunc)));
+    }
+    for (rmj_usize off = 0U; off < pkg_sz; ++off) {
+        pkg[off] ^= 0x5AU;
+        mh_v3 tmp;
+        ASSERT_TRUE(!rmj_result_is_ok(rmj_reflect_unpack_binary(r3, tid3, &tmp, NULL, pkg, pkg_sz)));
+        if (off >= RMJ_BIN_HEADER_SIZE) {
+            rmj_u32 new_crc = rmj_crc32(pkg + RMJ_BIN_HEADER_SIZE, pkg_sz - RMJ_BIN_HEADER_SIZE);
+            rmj_u8 saved_crc[4];
+            memcpy(saved_crc, pkg + 12U, 4U);
+            pkg[12] = (rmj_u8)(new_crc & 0xFFU);
+            pkg[13] = (rmj_u8)((new_crc >> 8U) & 0xFFU);
+            pkg[14] = (rmj_u8)((new_crc >> 16U) & 0xFFU);
+            pkg[15] = (rmj_u8)((new_crc >> 24U) & 0xFFU);
+            /* Must never crash or leak even when flipped payload passes container CRC-32 */
+            (void)rmj_reflect_unpack_binary(r3, tid3, &tmp, NULL, pkg, pkg_sz);
+            memcpy(pkg + 12U, saved_crc, 4U);
+        }
+        pkg[off] ^= 0x5AU;
+    }
+    rmj_free_aligned(NULL, pkg, pkg_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+
+    /* 3. Out-of-range 1-byte enum in binary wire payload rejected instead of truncating */
+    rmj_bin_writer ew;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&ew, NULL, 64U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&ew, 3U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&ew, 1U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u64(&ew, rmj_hash_cstr_64("small_enum"))));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&ew, (rmj_u8)RMJ_FIELD_ENUM)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&ew, (rmj_u8)RMJ_CONTAINER_NONE)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&ew, 8U)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u64(&ew, 300ULL))); /* overflows i8! */
+    rmj_bin_reader er = { ew.data, ew.size, 0U, RMJ_OK };
+    ASSERT_TRUE(rmj_reflect_deserialize_binary(r3, tid3, &dst, NULL, &er) == RMJ_ERR_CORRUPT_DATA);
+    rmj_bin_writer_destroy(&ew);
+
+    /* 4. Text multi-hop migration + decimal "08" + NUL / mismatched bracket / empty value skip rejection */
+    const char* txt_v1 = "mh_save (v1) { old_score = -42\n future = \"ok\"\n }\n";
+    memset(&dst, 0, sizeof(dst));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_parse_text(r3, tid3, &dst, txt_v1, strlen(txt_v1))));
+    ASSERT_TRUE(fabs(dst.score - (-42.0)) < 1e-6 && dst.bonus == 20U && dst.hops_mask == 3U);
+
+    const char* txt_08 = "mh_save (v3) { bonus = 08 }\n";
+    memset(&dst, 0, sizeof(dst));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_parse_text(r3, tid3, &dst, txt_08, strlen(txt_08))));
+    ASSERT_TRUE(dst.bonus == 8U);
+
+    const char txt_unk_nul[] = "mh_save (v3) { future = \"a\0b\" }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(r3, tid3, &dst, txt_unk_nul, sizeof(txt_unk_nul) - 1U) == RMJ_ERR_CORRUPT_DATA);
+    const char* txt_unk_mismatch = "mh_save (v3) { future = {] }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(r3, tid3, &dst, txt_unk_mismatch, strlen(txt_unk_mismatch)) == RMJ_ERR_CORRUPT_DATA);
+    const char* txt_unk_empty = "mh_save (v3) { future = }\n";
+    ASSERT_TRUE(rmj_reflect_parse_text(r3, tid3, &dst, txt_unk_empty, strlen(txt_unk_empty)) == RMJ_ERR_CORRUPT_DATA);
+
+    /* 5. Real heap-allocating nested dynamic arrays: trailing-byte leak safety & failed patch_binary preservation */
+    {
+        rmj_field_desc inf[] = {
+            { .name = "nums", .type = RMJ_FIELD_F32, .container = RMJ_CONTAINER_DYNAMIC_ARRAY, .array_ops = &g_hf32_vt, .offset = offsetof(nested_heap_inner, nums), .size = sizeof(heap_f32_vec), .elem_size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+            { .name = "tag",  .type = RMJ_FIELD_I32, .offset = offsetof(nested_heap_inner, tag), .size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE }
+        };
+        nested_heap_inner in_def; memset(&in_def, 0, sizeof(in_def)); in_def.tag = 42;
+        rmj_type_desc itd = RMJ_DESC_INIT(rmj_type_desc);
+        itd.name = "nh_inner"; itd.version = 1U; itd.size = sizeof(nested_heap_inner);
+        itd.default_instance = &in_def; itd.fields = inf; itd.field_count = 2U;
+        rmj_type_id in_tid = 0ULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(r3, &itd, &in_tid)));
+
+        rmj_field_desc rf[] = {
+            { .name = "top_nums",   .type = RMJ_FIELD_F32,    .container = RMJ_CONTAINER_DYNAMIC_ARRAY, .array_ops = &g_hf32_vt, .offset = offsetof(nested_heap_root, top_nums), .size = sizeof(heap_f32_vec), .elem_size = 4U, .flags = RMJ_FIELD_FLAG_SERIALIZE },
+            { .name = "rows",       .type = RMJ_FIELD_STRUCT, .sub_type_id = in_tid, .container = RMJ_CONTAINER_DYNAMIC_ARRAY, .array_ops = &g_nhv_vt, .offset = offsetof(nested_heap_root, rows), .size = sizeof(nested_heap_vec), .elem_size = sizeof(nested_heap_inner), .flags = RMJ_FIELD_FLAG_SERIALIZE },
+            { .name = "small_flag", .type = RMJ_FIELD_ENUM,   .sub_type_id = sm_tid, .offset = offsetof(nested_heap_root, small_flag), .size = 1U, .elem_size = 1U, .flags = RMJ_FIELD_FLAG_SERIALIZE }
+        };
+        nested_heap_root rdef; memset(&rdef, 0, sizeof(rdef));
+        rmj_type_desc rtd = RMJ_DESC_INIT(rmj_type_desc);
+        rtd.name = "nh_root"; rtd.version = 1U; rtd.size = sizeof(nested_heap_root);
+        rtd.default_instance = &rdef; rtd.fields = rf; rtd.field_count = 3U;
+        rmj_type_id root_tid = 0ULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_register(r3, &rtd, &root_tid)));
+
+        nested_heap_root src; memset(&src, 0, sizeof(src));
+        ASSERT_TRUE(rmj_result_is_ok(hf32_resize(&src.top_nums, 2U)));
+        src.top_nums.data[0] = 1.0f; src.top_nums.data[1] = 2.0f;
+        ASSERT_TRUE(rmj_result_is_ok(nhv_resize(&src.rows, 1U)));
+        ASSERT_TRUE(rmj_result_is_ok(hf32_resize(&src.rows.data[0].nums, 2U)));
+        src.rows.data[0].nums.data[0] = 3.0f; src.rows.data[0].nums.data[1] = 4.0f;
+        src.rows.data[0].tag = 99;
+
+        rmj_bin_writer bw;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&bw, NULL, 128U)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_reflect_serialize_binary(r3, root_tid, &src, NULL, &bw)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&bw, 0xEEU))); /* trailing byte */
+        rmj_u8* bad_pkg = NULL; rmj_usize bad_sz = 0U;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_pack_container(NULL, RMJ_REFLECT_SERDE_MAGIC, RMJ_REFLECT_SERDE_VERSION,
+                                                            bw.data, bw.size, &bad_pkg, &bad_sz)));
+        rmj_bin_writer_destroy(&bw);
+
+        nested_heap_root dst_r; memset(&dst_r, 0, sizeof(dst_r));
+        ASSERT_TRUE(rmj_reflect_unpack_binary(r3, root_tid, &dst_r, NULL, bad_pkg, bad_sz) == RMJ_ERR_CORRUPT_DATA);
+        ASSERT_TRUE(dst_r.top_nums.count == 0U && dst_r.rows.count == 0U);
+        rmj_free_aligned(NULL, bad_pkg, bad_sz, RMJ_ALLOC_PERSISTENT, RMJ_MEM_SERIALIZATION);
+
+        /* Failed text parse with trailing junk cleans nested dynamic arrays cleanly */
+        const char* bad_txt = "nh_root (v1) { top_nums = [1, 2]\n rows = [ nh_inner (v1) { nums = [5, 6] } ]\n } EXTRA\n";
+        ASSERT_TRUE(rmj_reflect_parse_text(r3, root_tid, &dst_r, bad_txt, strlen(bad_txt)) == RMJ_ERR_CORRUPT_DATA);
+        ASSERT_TRUE(dst_r.top_nums.count == 0U && dst_r.rows.count == 0U);
+
+        /* Failed patch_binary preserves pre-existing live dynamic arrays */
+        rmj_bin_writer pw;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_init(&pw, NULL, 64U)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&pw, 1U)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&pw, 1U)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u64(&pw, rmj_hash_cstr_64("small_flag"))));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&pw, (rmj_u8)RMJ_FIELD_ENUM)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u8(&pw, (rmj_u8)RMJ_CONTAINER_NONE)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u32(&pw, 8U)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_bin_writer_write_u64(&pw, 500ULL))); /* overflows 1-byte enum */
+        rmj_bin_reader pr = { pw.data, pw.size, 0U, RMJ_OK };
+        ASSERT_TRUE(rmj_reflect_patch_binary(r3, root_tid, &src, NULL, &pr) == RMJ_ERR_CORRUPT_DATA);
+        ASSERT_TRUE(src.top_nums.count == 2U && src.rows.count == 1U && src.rows.data[0].nums.count == 2U);
+        rmj_bin_writer_destroy(&pw);
+
+        hf32_clear(&src.top_nums);
+        nhv_clear(&src.rows);
+    }
+
+    rmj_reflect_destroy(r1);
+    rmj_reflect_destroy(r3);
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -685,6 +983,9 @@ int main(void) {
 
     ASSERT_TRUE(test_reflect_text_all_26_types_and_guards() == 0);
     printf("[PASS] Reflection v2 text codec: all 26 types round-trip, deprecated alias, on_migrate, ERANGE & NUL rejection\n");
+
+    ASSERT_TRUE(test_eng009_multihop_fuzz_and_atomic_save() == 0);
+    printf("[PASS] ENG-009 multi-hop migration, trunc/bit-flip fuzz, enum range check, 08 decimal & NUL skip guard\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

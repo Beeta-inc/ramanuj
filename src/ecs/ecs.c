@@ -1,4 +1,4 @@
-#include "ramanuj/ecs/ecs.h"
+#include "ecs_internal.h"
 
 #include <string.h>
 
@@ -31,6 +31,7 @@ struct rmj_ecs_world {
     rmj_u32 max_pools;
     rmj_u32 query_depth;
     rmj_u32 destroy_depth;
+    bool world_destroying;
 };
 
 typedef enum rmj_ecs_cmd_kind {
@@ -207,6 +208,7 @@ rmj_result rmj_ecs_world_create(const rmj_ecs_world_desc* desc, rmj_ecs_world** 
 
 void rmj_ecs_world_destroy(rmj_ecs_world* w) {
     if (!w) return;
+    w->world_destroying = true;
     const rmj_allocator* alloc = w->alloc;
     if (w->pools) {
         for (rmj_u32 i = 0U; i < w->pool_count; ++i) {
@@ -217,6 +219,10 @@ void rmj_ecs_world_destroy(rmj_ecs_world* w) {
     }
     rmj_handle_pool_destroy(&w->entities);
     rmj_free_aligned(alloc, w, sizeof(*w), RMJ_ALLOC_PERSISTENT, RMJ_MEM_ECS);
+}
+
+bool rmj_ecs_world_is_destroying(const rmj_ecs_world* w) {
+    return w ? w->world_destroying : false;
 }
 
 const rmj_allocator* rmj_ecs_world_allocator(const rmj_ecs_world* w) {

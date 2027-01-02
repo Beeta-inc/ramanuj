@@ -267,6 +267,7 @@ typedef struct rmj_physics_world_desc {
     rmj_f32 sleep_linear_eps;   /* 0 = default (0.05 m/s) */
     rmj_f32 sleep_angular_eps;  /* 0 = default (0.05 rad/s) */
     rmj_f32 sleep_time_sec;     /* 0 = default (0.5 s) */
+    rmj_u32 substeps;           /* 0 or 1 = single step; [2..16] internal fixed substeps per step */
 } rmj_physics_world_desc;
 
 typedef struct rmj_physics_stats {
@@ -287,7 +288,14 @@ typedef struct rmj_physics_stats {
     rmj_f32 max_joint_error;
     rmj_u32 dbvt_height_dynamic;
     rmj_u32 dbvt_height_static;
+    rmj_u32 island_count;
+    rmj_u32 max_island_size;
+    rmj_u32 overflow_bvh;
 } rmj_physics_stats;
+
+typedef void (*rmj_phys_range_fn)(rmj_u32 start, rmj_u32 end, void* user_data, rmj_u32 worker_index);
+typedef rmj_result (*rmj_phys_parallel_for_fn)(void* ctx, rmj_u32 count, rmj_u32 batch_size,
+                                               rmj_phys_range_fn fn, void* user_data);
 
 /* Built-in ECS binding component (config + authority handle). */
 typedef struct rmj_comp_physics_body {
@@ -331,6 +339,10 @@ RMJ_API rmj_result rmj_physics_body_set_filter(rmj_physics_world* world, rmj_phy
 
 /* Fixed-step simulation & diagnostics */
 RMJ_API rmj_result rmj_physics_step(rmj_physics_world* world, rmj_f32 fixed_dt);
+/* Deterministic parallel island step (bit-exact across worker counts; NULL falls back to serial). */
+RMJ_API rmj_result rmj_physics_step_parallel(rmj_physics_world* world, rmj_f32 fixed_dt,
+                                             rmj_phys_parallel_for_fn parallel_for,
+                                             void* parallel_ctx);
 /* Pre-validate and shift all body poses, BVH nodes, cached contacts, and events by -delta. */
 RMJ_API bool       rmj_physics_can_shift_origin(const rmj_physics_world* world, rmj_vec3 delta);
 RMJ_API rmj_result rmj_physics_shift_origin(rmj_physics_world* world, rmj_vec3 delta);

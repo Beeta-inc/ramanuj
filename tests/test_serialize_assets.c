@@ -137,6 +137,27 @@ static int test_project_format(void) {
     rmj_project_desc nl_proj;
     rmj_project_set_defaults(&nl_proj, "Bad\nName");
     ASSERT_TRUE(rmj_project_serialize(&nl_proj, text, sizeof(text), &tlen) == RMJ_ERR_INVALID_ARG);
+
+    /* Atomic save/overwrite safety: failed save leaves prior valid file untouched */
+    const char* tmp_path = "rmj_eng009_atomic_test.rmjproj";
+    int rc = 1;
+    if (!rmj_result_is_ok(rmj_project_save_file(&p, tmp_path))) goto cleanup;
+    if (rmj_project_save_file(&nl_proj, tmp_path) != RMJ_ERR_INVALID_ARG) goto cleanup;
+    rmj_project_desc reload;
+    if (!rmj_result_is_ok(rmj_project_load_file(tmp_path, &reload))) goto cleanup;
+    if (strcmp(reload.project_name, "OpenWorldGame") != 0) goto cleanup;
+    /* Directory path rejected cleanly via S_ISREG */
+    if (rmj_project_load_file(".", &reload) != RMJ_ERR_IO) goto cleanup;
+    /* Corrupt/truncated file rejected */
+    FILE* cf = fopen(tmp_path, "wb");
+    if (!cf) goto cleanup;
+    fputs("format_version = 1\nfixed_dt = NaN\n", cf);
+    fclose(cf);
+    if (rmj_project_load_file(tmp_path, &reload) != RMJ_ERR_CORRUPT_DATA) goto cleanup;
+    rc = 0;
+cleanup:
+    (void)remove(tmp_path);
+    ASSERT_TRUE(rc == 0);
     return 0;
 }
 

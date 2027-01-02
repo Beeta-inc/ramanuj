@@ -363,6 +363,224 @@ static int test_transform_shear_slerp_and_allocator(void) {
     return 0;
 }
 
+typedef struct ecs_oom_ctx {
+    const rmj_allocator* base;
+    bool fail_scratch;
+    rmj_u32 failed;
+} ecs_oom_ctx;
+
+static void* ecs_oom_alloc(void* ud, rmj_usize sz, rmj_usize al, rmj_alloc_class cls, rmj_mem_tag tag) {
+    ecs_oom_ctx* c = (ecs_oom_ctx*)ud;
+    if (c->fail_scratch && cls == RMJ_ALLOC_SCRATCH) { c->failed++; return NULL; }
+    return c->base->alloc(c->base->user_data, sz, al, cls, tag);
+}
+
+static void* ecs_oom_realloc(void* ud, void* p, rmj_usize os, rmj_usize ns, rmj_usize al,
+                             rmj_alloc_class cls, rmj_mem_tag tag) {
+    ecs_oom_ctx* c = (ecs_oom_ctx*)ud;
+    if (c->fail_scratch && cls == RMJ_ALLOC_SCRATCH) { c->failed++; return NULL; }
+    return c->base->realloc(c->base->user_data, p, os, ns, al, cls, tag);
+}
+
+static void ecs_oom_free(void* ud, void* p, rmj_usize sz, rmj_alloc_class cls, rmj_mem_tag tag) {
+    ecs_oom_ctx* c = (ecs_oom_ctx*)ud;
+    c->base->free(c->base->user_data, p, sz, cls, tag);
+}
+
+typedef struct destroy_guard_ctx {
+    rmj_ecs_world* w;
+    rmj_comp_id comp;
+    rmj_entity target;
+    bool saw_reject;
+} destroy_guard_ctx;
+
+static void on_destroy_check_reentry(void* ptr, rmj_entity ent, void* ud) {
+    (void)ptr;
+    (void)ent;
+    destroy_guard_ctx* dg = (destroy_guard_ctx*)ud;
+    rmj_entity tmp = RMJ_ENTITY_INVALID;
+    if (rmj_ecs_entity_create(dg->w, &tmp) == RMJ_ERR_INVALID_STATE &&
+        rmj_ecs_remove(dg->w, dg->target, dg->comp) == RMJ_ERR_INVALID_STATE) {
+        dg->saw_reject = true;
+    }
+}
+
+static int test_eng008_churn_and_deep_nonuniform(void) {
+    rmj_ecs_world* w = NULL;
+    rmj_ecs_world_desc wd = RMJ_DESC_INIT(rmj_ecs_world_desc);
+    wd.initial_entities = 64U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_world_create(&wd, &w)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_transform_components(w, NULL, NULL)));
+    rmj_comp_id tid = rmj_ecs_transform_comp_id(w);
+    rmj_comp_id hid = rmj_ecs_hierarchy_comp_id(w);
+
+    rmj_comp_id tag = RMJ_COMP_INVALID;
+    rmj_comp_desc td = RMJ_DESC_INIT(rmj_comp_desc);
+    td.name = "churn_tag"; td.size = sizeof(rmj_u32); td.alignment = _Alignof(rmj_u32);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_component(w, &td, &tag)));
+
+    /* 1. Nested query structural lock stays active until outermost query_end */
+    rmj_entity e0;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &e0)));
+    rmj_u32 tv = 1U;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_add(w, e0, tag, &tv)));
+    rmj_ecs_query_desc qd = RMJ_DESC_INIT(rmj_ecs_query_desc);
+    qd.read_comps = &tag; qd.read_count = 1U;
+    rmj_ecs_query_iter it1, it2;
+    rmj_ecs_cmd_buf* cb = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_cmd_buf_create(NULL, &cb)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_query_begin(w, &qd, &it1)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_query_begin(w, &qd, &it2)));
+    rmj_entity tmp = RMJ_ENTITY_INVALID;
+    ASSERT_TRUE(rmj_ecs_entity_create(w, &tmp) == RMJ_ERR_INVALID_STATE);
+    rmj_ecs_query_end(&it2);
+    /* Still locked by outer query it1 */
+    ASSERT_TRUE(rmj_ecs_entity_create(w, &tmp) == RMJ_ERR_INVALID_STATE);
+    ASSERT_TRUE(rmj_ecs_cmd_flush(w, cb) == RMJ_ERR_INVALID_STATE);
+    rmj_ecs_query_end(&it1);
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &tmp)));
+    rmj_ecs_cmd_buf_destroy(cb);
+
+    /* 2. Deep non-uniform-scaled & rotated hierarchy + negative reflection matrix lerp */
+    rmj_entity prev = RMJ_ENTITY_INVALID, leaf = RMJ_ENTITY_INVALID;
+    for (int i = 0; i < 64; ++i) {
+        rmj_entity e;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &e)));
+        rmj_vec3 sc = (i & 1) ? rmj_v3(1.02f, 0.98f, 1.0f) : rmj_v3(0.98f, 1.02f, 1.0f);
+        rmj_quat rq = rmj_quat_from_axis_angle(rmj_v3(0.0f, 0.0f, 1.0f), (i & 1) ? 0.1f : -0.1f);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, e, (rmj_transform){
+            rmj_v3(0.5f, 0.0f, 0.0f), rq, sc
+        })));
+        if (i > 0) ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(w, e, prev)));
+        prev = e;
+        leaf = e;
+    }
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+    const rmj_comp_transform* ltr = (const rmj_comp_transform*)rmj_ecs_get_const(w, leaf, tid);
+    ASSERT_TRUE(ltr != NULL);
+    for (int i = 0; i < 16; ++i) ASSERT_TRUE(isfinite(ltr->world.m[i]));
+
+    /* Negative reflection parent preserves det < 0 and lerps finitely */
+    rmj_entity neg_e;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &neg_e)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, neg_e, rmj_transform_id())));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_capture_prev_transforms(w)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, neg_e, (rmj_transform){
+        rmj_v3(2.0f, 0.0f, 0.0f), rmj_quat_id(), rmj_v3(-1.0f, 1.0f, 1.0f)
+    })));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+    const rmj_comp_transform* ntr = (const rmj_comp_transform*)rmj_ecs_get_const(w, neg_e, tid);
+    rmj_mat4 half_neg = rmj_ecs_lerp_world_transform(ntr, 0.5f);
+    ASSERT_TRUE(rmj_approx_eqf(half_neg.m[0], 0.0f, 1e-4f) && rmj_approx_eqf(half_neg.m[12], 1.0f, 1e-4f));
+
+    /* 3. Atomic depth-limit rejection: pushing a subtree past RMJ_ECS_MAX_HIERARCHY_DEPTH (4096)
+     * must fail WITHOUT detaching child or modifying descendant depths. */
+    rmj_entity deep_tip = RMJ_ENTITY_INVALID;
+    for (rmj_u32 i = 0U; i < 4096U; ++i) {
+        rmj_entity e;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &e)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, e, rmj_transform_id())));
+        if (i > 0U) ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(w, e, deep_tip)));
+        deep_tip = e;
+    }
+    rmj_entity sub_parent, sub_child, sub_grand;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &sub_parent)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &sub_child)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(w, &sub_grand)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, sub_parent, rmj_transform_id())));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, sub_child, rmj_transform_id())));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, sub_grand, rmj_transform_id())));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(w, sub_child, sub_parent)));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(w, sub_grand, sub_child)));
+
+    /* deep_tip has depth 4095; parenting sub_child (height 1) would push sub_grand to 4097 (>4096) */
+    ASSERT_TRUE(rmj_ecs_set_parent(w, sub_child, deep_tip) == RMJ_ERR_CAPACITY);
+    const rmj_comp_hierarchy* chi = (const rmj_comp_hierarchy*)rmj_ecs_get_const(w, sub_child, hid);
+    const rmj_comp_hierarchy* ghi = (const rmj_comp_hierarchy*)rmj_ecs_get_const(w, sub_grand, hid);
+    ASSERT_TRUE(chi && rmj_entity_eq(chi->parent, sub_parent) && chi->depth == 1U);
+    ASSERT_TRUE(ghi && rmj_entity_eq(ghi->parent, sub_child) && ghi->depth == 2U);
+
+    /* Propagate 4096-deep chain via O(N + max_depth) depth-bucketed fast path */
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(w, deep_tip, (rmj_transform){
+        rmj_v3(1.0f, 2.0f, 3.0f), rmj_quat_id(), rmj_v3(1.0f, 1.0f, 1.0f)
+    })));
+    ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_propagate_transforms(w)));
+    const rmj_comp_transform* tip_tr = (const rmj_comp_transform*)rmj_ecs_get_const(w, deep_tip, tid);
+    ASSERT_TRUE(tip_tr && !tip_tr->dirty && rmj_approx_eqf(tip_tr->world.m[12], 1.0f, 1e-4f));
+
+    /* NaN alpha & NaN matrix guard */
+    rmj_comp_transform nan_tr = *tip_tr;
+    nan_tr.prev_world.m[0] = NAN;
+    rmj_mat4 res_nan_a = rmj_ecs_lerp_world_transform(tip_tr, NAN);
+    ASSERT_TRUE(rmj_approx_eqf(res_nan_a.m[12], tip_tr->world.m[12], 1e-5f));
+    rmj_mat4 res_nan_m = rmj_ecs_lerp_world_transform(&nan_tr, 0.5f);
+    ASSERT_TRUE(isnan(res_nan_m.m[0]));
+
+    rmj_ecs_world_destroy(w);
+
+    /* 4. set_parent OOM rollback + destroy_depth hook rejection */
+    {
+        ecs_oom_ctx octx = { rmj_memory_default_allocator(), false, 0U };
+        rmj_allocator oa = { ecs_oom_alloc, ecs_oom_realloc, ecs_oom_free, &octx };
+        rmj_ecs_world_desc owd = RMJ_DESC_INIT(rmj_ecs_world_desc);
+        owd.alloc = &oa;
+        owd.initial_entities = 128U;
+        rmj_ecs_world* ow = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_world_create(&owd, &ow)));
+        rmj_comp_id otid = RMJ_COMP_INVALID, ohid = RMJ_COMP_INVALID;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_transform_components(ow, &otid, &ohid)));
+
+        destroy_guard_ctx dg = { ow, RMJ_COMP_INVALID, RMJ_ENTITY_INVALID, false };
+        rmj_comp_desc dcd = RMJ_DESC_INIT(rmj_comp_desc);
+        dcd.name = "destroy_guard"; dcd.size = sizeof(rmj_u32); dcd.alignment = _Alignof(rmj_u32);
+        dcd.on_destroy = on_destroy_check_reentry; dcd.user_data = &dg;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_register_component(ow, &dcd, &dg.comp)));
+
+        rmj_entity new_p, old_p, sub_r, nested;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(ow, &new_p)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(ow, &old_p)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(ow, &sub_r)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(ow, &nested)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(ow, new_p, rmj_transform_id())));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(ow, old_p, rmj_transform_id())));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(ow, sub_r, rmj_transform_id())));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(ow, nested, rmj_transform_id())));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(ow, sub_r, old_p)));
+        rmj_entity first_c = RMJ_ENTITY_INVALID;
+        for (int i = 0; i < 66; ++i) {
+            rmj_entity c;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_create(ow, &c)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_local_transform(ow, c, rmj_transform_id())));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(ow, c, sub_r)));
+            if (i == 0) first_c = c;
+        }
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_set_parent(ow, nested, first_c)));
+        /* Clear dirty flags so OOM cannot occur in mark_subtree and must fail cleanly inside set_parent */
+        octx.fail_scratch = true;
+        octx.failed = 0U;
+        ASSERT_TRUE(rmj_ecs_set_parent(ow, sub_r, new_p) == RMJ_ERR_OUT_OF_MEMORY);
+        ASSERT_TRUE(octx.failed > 0U);
+        const rmj_comp_hierarchy* srh = (const rmj_comp_hierarchy*)rmj_ecs_get_const(ow, sub_r, ohid);
+        const rmj_comp_hierarchy* nsh = (const rmj_comp_hierarchy*)rmj_ecs_get_const(ow, nested, ohid);
+        const rmj_comp_hierarchy* nph = (const rmj_comp_hierarchy*)rmj_ecs_get_const(ow, new_p, ohid);
+        ASSERT_TRUE(srh && rmj_entity_eq(srh->parent, old_p) && srh->depth == 1U);
+        ASSERT_TRUE(nsh && rmj_entity_eq(nsh->parent, first_c) && nsh->depth == 3U);
+        ASSERT_TRUE(nph == NULL); /* new_p must NOT have had hierarchy component added on failure */
+        octx.fail_scratch = false;
+
+        /* destroy_depth rejection check */
+        rmj_u32 v = 7U;
+        dg.target = new_p;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_add(ow, new_p, dg.comp, &v)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_ecs_entity_destroy(ow, new_p)));
+        ASSERT_TRUE(dg.saw_reject);
+
+        rmj_ecs_world_destroy(ow);
+    }
+    return 0;
+}
+
 int main(void) {
     ASSERT_TRUE(rmj_result_is_ok(rmj_log_init()));
     ASSERT_TRUE(rmj_result_is_ok(rmj_memory_init()));
@@ -378,6 +596,9 @@ int main(void) {
 
     ASSERT_TRUE(test_transform_shear_slerp_and_allocator() == 0);
     printf("[PASS] transform shear preservation, TRS/slerp unit basis, singular fallback & world allocator\n");
+
+    ASSERT_TRUE(test_eng008_churn_and_deep_nonuniform() == 0);
+    printf("[PASS] ENG-008 nested query lock, non-uniform/reflected hierarchies & atomic depth-limit reject\n");
 
     rmj_u64 leaks = rmj_memory_check_leaks(true);
     rmj_memory_shutdown();

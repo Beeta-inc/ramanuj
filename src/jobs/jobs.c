@@ -717,7 +717,8 @@ static rmj_result submit_internal_locked(
     rmj_range_payload* rp,
     rmj_job_fence wait_for,
     rmj_job_fence signal_fence,
-    bool cancellable
+    bool cancellable,
+    bool check_cycle
 ) {
     if (js->shutting_down) return RMJ_ERR_INVALID_STATE;
     if (rmj_handle_is_valid(signal_fence.handle)) {
@@ -729,7 +730,7 @@ static rmj_result submit_internal_locked(
     if (rmj_handle_is_valid(wait_for.handle)) {
         rmj_result wr = rmj_handle_pool_validate(&js->fence_handles, wait_for.handle);
         if (!rmj_result_is_ok(wr)) return wr;
-        if (rmj_handle_is_valid(signal_fence.handle) &&
+        if (check_cycle && rmj_handle_is_valid(signal_fence.handle) &&
             fence_reaches_locked(js, signal_fence, wait_for)) {
             return RMJ_ERR_INVALID_ARG; /* Direct or transitive DAG cycle rejected */
         }
@@ -772,7 +773,7 @@ rmj_result rmj_job_submit(rmj_job_system* js, const rmj_job_desc* desc) {
     rmj_u32 before_q = js->queue_depth;
     rmj_result r = submit_internal_locked(
         js, desc->fn, desc->user_data, NULL,
-        desc->wait_for, desc->signal_fence, desc->cancellable
+        desc->wait_for, desc->signal_fence, desc->cancellable, true
     );
     bool wake = rmj_result_is_ok(r) && (js->queue_depth > before_q);
     rmj_mutex_unlock(&js->lock);
@@ -799,6 +800,39 @@ rmj_result rmj_job_dispatch_range(
         rmj_handle_eq(signal_fence.handle, wait_for.handle)) {
         return RMJ_ERR_INVALID_ARG;
     }
+
+    /* Fast pre-validation under lock BEFORE allocating potentially huge range payloads */
+    rmj_mutex_lock(&js->lock);
+    rmj_result pre = RMJ_OK;
+    if (js->shutting_down) {
+        pre = RMJ_ERR_INVALID_STATE;
+    } else if (batch_count > js->max_jobs) {
+        pre = RMJ_ERR_CAPACITY;
+    } else {
+        if (rmj_handle_is_valid(signal_fence.handle)) {
+            pre = rmj_handle_pool_validate(&js->fence_handles, signal_fence.handle);
+            if (rmj_result_is_ok(pre) &&
+                js->fences[signal_fence.handle.index].remaining > UINT32_MAX - batch_count) {
+                pre = RMJ_ERR_CAPACITY;
+            }
+        }
+        if (rmj_result_is_ok(pre) && rmj_handle_is_valid(wait_for.handle)) {
+            pre = rmj_handle_pool_validate(&js->fence_handles, wait_for.handle);
+        }
+        if (rmj_result_is_ok(pre) &&
+            rmj_handle_is_valid(signal_fence.handle) && rmj_handle_is_valid(wait_for.handle) &&
+            fence_reaches_locked(js, signal_fence, wait_for)) {
+            pre = RMJ_ERR_INVALID_ARG;
+        }
+        if (rmj_result_is_ok(pre)) {
+            rmj_u32 avail = 0U;
+            rmj_u32 cur = js->free_job_head;
+            while (cur != RMJ_JOB_NONE && avail < batch_count) { avail++; cur = js->jobs[cur].next; }
+            if (avail < batch_count) pre = RMJ_ERR_CAPACITY;
+        }
+    }
+    rmj_mutex_unlock(&js->lock);
+    if (!rmj_result_is_ok(pre)) return pre;
 
     /* Pre-allocate all range payloads outside lock for atomic all-or-nothing submission */
     rmj_range_payload** rps = (rmj_range_payload**)rmj_alloc_aligned(
@@ -829,7 +863,7 @@ rmj_result rmj_job_dispatch_range(
     }
 
     rmj_mutex_lock(&js->lock);
-    /* Verify capacity, state & DAG acyclicity upfront so we never partially enqueue */
+    /* Re-verify capacity, state & DAG acyclicity under lock so we never partially enqueue */
     rmj_result check = RMJ_OK;
     if (js->shutting_down) {
         check = RMJ_ERR_INVALID_STATE;
@@ -870,7 +904,7 @@ rmj_result rmj_job_dispatch_range(
     rmj_u32 before_q = js->queue_depth;
     for (rmj_u32 bi = 0U; bi < batch_count; ++bi) {
         (void)submit_internal_locked(js, range_job_trampoline, rps[bi], rps[bi],
-                                     wait_for, signal_fence, cancellable);
+                                     wait_for, signal_fence, cancellable, false);
     }
     bool wake = (js->queue_depth > before_q);
     rmj_mutex_unlock(&js->lock);

@@ -1,5 +1,6 @@
 #include "ramanuj/core/alloc.h"
 #include "ramanuj/core/log.h"
+#include "ramanuj/jobs/jobs.h"
 #include "ramanuj/physics/physics.h"
 
 #include <math.h>
@@ -1188,6 +1189,492 @@ static int test_audit_regressions(void) {
     return 0;
 }
 
+static rmj_result jobs_parallel_for_b3(void* ctx, rmj_u32 count, rmj_u32 batch_size,
+                                       rmj_phys_range_fn fn, void* user_data) {
+    rmj_job_system* js = (rmj_job_system*)ctx;
+    rmj_job_fence f = RMJ_JOB_FENCE_INVALID;
+    rmj_result r = rmj_job_fence_create(js, &f);
+    if (!rmj_result_is_ok(r)) return r;
+    r = rmj_job_dispatch_range(js, count, batch_size, fn, user_data,
+                               RMJ_JOB_FENCE_INVALID, f, false);
+    rmj_result wr = rmj_job_wait(js, f);
+    (void)rmj_job_fence_release(js, f);
+    return rmj_result_is_ok(r) ? wr : r;
+}
+
+static int run_multi_island_scene(rmj_u32 workers,
+                                  rmj_phys_body_state* out_bodies, rmj_u32 max_bodies, rmj_u32* out_nb,
+                                  rmj_phys_joint_state* out_joints, rmj_u32 max_joints, rmj_u32* out_nj,
+                                  rmj_physics_stats* out_stats) {
+    rmj_job_system* js = NULL;
+    if (workers > 1U) {
+        rmj_job_system_desc jd = RMJ_DESC_INIT(rmj_job_system_desc);
+        jd.worker_count = workers;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_job_system_create(&jd, &js)));
+    }
+    rmj_physics_world_desc wd = RMJ_DESC_INIT(rmj_physics_world_desc);
+    wd.max_bodies = 256U;
+    wd.max_joints = 128U;
+    wd.solver_iterations = 12U;
+    rmj_physics_world* w = NULL;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_create(&wd, &w)));
+
+    rmj_phys_body_desc gd = RMJ_DESC_INIT(rmj_phys_body_desc);
+    gd.type = RMJ_PHYS_BODY_STATIC;
+    gd.shape.type = RMJ_PHYS_SHAPE_PLANE;
+    gd.shape.leaf.data.plane.normal = rmj_v3(0.0f, 1.0f, 0.0f);
+    gd.friction = 0.7f;
+    rmj_phys_body_h ground;
+    ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &gd, &ground)));
+
+    rmj_u32 nb = 0U, nj = 0U;
+    rmj_phys_body_h bh_list[256];
+    rmj_phys_joint_h jh_list[128];
+
+    /* 16 disjoint 4-box stacks */
+    for (int si = 0; si < 16; ++si) {
+        rmj_f32 bx = (rmj_f32)(si % 4) * 4.0f - 6.0f;
+        rmj_f32 bz = (rmj_f32)(si / 4) * 4.0f - 6.0f;
+        for (int h = 0; h < 4; ++h) {
+            rmj_phys_body_desc bd = RMJ_DESC_INIT(rmj_phys_body_desc);
+            bd.type = RMJ_PHYS_BODY_DYNAMIC;
+            bd.shape.type = RMJ_PHYS_SHAPE_BOX;
+            bd.shape.leaf.data.box.half_extents = rmj_v3(0.45f, 0.45f, 0.45f);
+            bd.position = rmj_v3(bx + (rmj_f32)(h & 1) * 0.02f, 0.5f + (rmj_f32)h * 0.96f, bz);
+            bd.mass = 1.0f + (rmj_f32)h * 0.25f;
+            bd.friction = 0.7f;
+            bd.allow_sleep = false;
+            ASSERT_TRUE(nb < max_bodies);
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bd, &bh_list[nb++])));
+        }
+    }
+
+    /* 8 disjoint 6-link mixed hinge/ball chains */
+    for (int ci = 0; ci < 8; ++ci) {
+        rmj_f32 cx = (rmj_f32)ci * 8.0f - 28.0f;
+        rmj_phys_body_desc ad = RMJ_DESC_INIT(rmj_phys_body_desc);
+        ad.type = RMJ_PHYS_BODY_STATIC;
+        ad.position = rmj_v3(cx, 12.0f, 18.0f);
+        ad.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+        ad.shape.leaf.data.sphere.radius = 0.2f;
+        rmj_phys_body_h prev;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &ad, &prev)));
+        for (int k = 0; k < 6; ++k) {
+            rmj_phys_body_desc ld = RMJ_DESC_INIT(rmj_phys_body_desc);
+            ld.type = RMJ_PHYS_BODY_DYNAMIC;
+            ld.position = rmj_v3(cx + 0.4f + (rmj_f32)k * 0.8f, 12.0f, 18.0f);
+            ld.shape.type = RMJ_PHYS_SHAPE_BOX;
+            ld.shape.leaf.data.box.half_extents = rmj_v3(0.35f, 0.12f, 0.12f);
+            ld.mass = (k == 5) ? 6.0f : 1.0f;
+            ld.allow_sleep = false;
+            rmj_phys_body_h link;
+            ASSERT_TRUE(nb < max_bodies);
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &ld, &link)));
+            bh_list[nb++] = link;
+
+            rmj_phys_joint_desc jd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+            jd.type = (ci & 1) ? RMJ_PHYS_JOINT_HINGE : RMJ_PHYS_JOINT_BALL_SOCKET;
+            jd.body_a = prev;
+            jd.body_b = link;
+            jd.local_anchor_a = (k == 0) ? rmj_v3(0, 0, 0) : rmj_v3(0.4f, 0, 0);
+            jd.local_anchor_b = rmj_v3(-0.4f, 0, 0);
+            jd.local_axis_a = rmj_v3(0, 0, 1);
+            jd.collide_connected = false;
+            ASSERT_TRUE(nj < max_joints);
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &jd, &jh_list[nj++])));
+            prev = link;
+        }
+    }
+
+    for (int s = 0; s < 90; ++s) {
+        rmj_result sr = (workers > 1U)
+            ? rmj_physics_step_parallel(w, 1.0f / 60.0f, jobs_parallel_for_b3, js)
+            : rmj_physics_step(w, 1.0f / 60.0f);
+        ASSERT_TRUE(rmj_result_is_ok(sr));
+    }
+
+    for (rmj_u32 i = 0U; i < nb; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, bh_list[i], &out_bodies[i])));
+    }
+    for (rmj_u32 i = 0U; i < nj; ++i) {
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, jh_list[i], &out_joints[i])));
+    }
+    rmj_physics_get_stats(w, out_stats);
+    *out_nb = nb;
+    *out_nj = nj;
+
+    rmj_physics_destroy(w);
+    if (js) rmj_job_system_destroy(js);
+    return 0;
+}
+
+static rmj_result fail_parallel_for_cb(void* ctx, rmj_u32 count, rmj_u32 batch_size,
+                                       rmj_phys_range_fn fn, void* user_data) {
+    (void)ctx; (void)count; (void)batch_size; (void)fn; (void)user_data;
+    return RMJ_ERR_OUT_OF_MEMORY;
+}
+
+static int test_b3_plus_upgrades(void) {
+    /* 1. Bit-exact determinism: 1-worker serial vs 4-worker parallel islands */
+    {
+        rmj_phys_body_state b1[256], b4[256];
+        rmj_phys_joint_state j1[128], j4[128];
+        memset(b1, 0, sizeof(b1));
+        memset(b4, 0, sizeof(b4));
+        memset(j1, 0, sizeof(j1));
+        memset(j4, 0, sizeof(j4));
+        rmj_u32 nb1 = 0U, nb4 = 0U, nj1 = 0U, nj4 = 0U;
+        rmj_physics_stats s1 = { 0 }, s4 = { 0 };
+        ASSERT_TRUE(run_multi_island_scene(1U, b1, 256U, &nb1, j1, 128U, &nj1, &s1) == 0);
+        ASSERT_TRUE(run_multi_island_scene(4U, b4, 256U, &nb4, j4, 128U, &nj4, &s4) == 0);
+        ASSERT_TRUE(nb1 == nb4 && nj1 == nj4 && nb1 > 0U && nj1 > 0U);
+        ASSERT_TRUE(s1.island_count == 24U && s4.island_count == 24U);
+        ASSERT_TRUE(s1.overflow_bvh == 0U && s4.overflow_bvh == 0U);
+        if (memcmp(b1, b4, sizeof(rmj_phys_body_state) * (rmj_usize)nb1) != 0) {
+            for (rmj_u32 i = 0U; i < nb1; ++i) {
+                if (memcmp(&b1[i], &b4[i], sizeof(rmj_phys_body_state)) != 0) {
+                    fprintf(stderr, "body[%u] mismatch: pos=(%.8f,%.8f,%.8f) vs (%.8f,%.8f,%.8f)\n",
+                            i, (double)b1[i].position.x, (double)b1[i].position.y, (double)b1[i].position.z,
+                            (double)b4[i].position.x, (double)b4[i].position.y, (double)b4[i].position.z);
+                    break;
+                }
+            }
+        }
+        ASSERT_TRUE(memcmp(b1, b4, sizeof(rmj_phys_body_state) * (rmj_usize)nb1) == 0);
+        ASSERT_TRUE(memcmp(j1, j4, sizeof(rmj_phys_joint_state) * (rmj_usize)nj1) == 0);
+    }
+
+    /* 2. Island-level sleeping cohesion: held-awake partner keeps connected body awake */
+    {
+        rmj_physics_world_desc wd = RMJ_DESC_INIT(rmj_physics_world_desc);
+        wd.zero_gravity = true;
+        wd.max_bodies = 8U;
+        wd.max_joints = 8U;
+        wd.sleep_time_sec = 0.25f;
+        rmj_physics_world* w = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_create(&wd, &w)));
+        rmj_phys_body_desc bd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        bd.type = RMJ_PHYS_BODY_DYNAMIC;
+        bd.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+        bd.shape.leaf.data.sphere.radius = 0.3f;
+        bd.mass = 1.0f;
+        bd.allow_sleep = true;
+        bd.position = rmj_v3(0.0f, 0.0f, 0.0f);
+        rmj_phys_body_h a, b;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bd, &a)));
+        bd.position = rmj_v3(1.0f, 0.0f, 0.0f);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bd, &b)));
+        rmj_phys_joint_desc jd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+        jd.type = RMJ_PHYS_JOINT_DISTANCE;
+        jd.body_a = a; jd.body_b = b; jd.distance = 1.0f;
+        rmj_phys_joint_h jh;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &jd, &jh)));
+        /* Keep b gently moving every frame so it never reaches sleep_time_sec */
+        for (int s = 0; s < 40; ++s) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_set_velocity(w, b, rmj_v3(0.0f, 0.2f, 0.0f), rmj_v3(0,0,0))));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        }
+        rmj_phys_body_state sa, sb;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, a, &sa)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, b, &sb)));
+        ASSERT_TRUE(!sa.sleeping && !sb.sleeping);
+        /* Once calm together, BOTH sleep simultaneously */
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_set_velocity(w, a, rmj_v3(0,0,0), rmj_v3(0,0,0))));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_set_velocity(w, b, rmj_v3(0,0,0), rmj_v3(0,0,0))));
+        bool saw_partial = false;
+        for (int s = 0; s < 40; ++s) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, a, &sa)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, b, &sb)));
+            if (sa.sleeping != sb.sleeping) saw_partial = true;
+        }
+        ASSERT_TRUE(!saw_partial && sa.sleeping && sb.sleeping);
+        rmj_physics_destroy(w);
+    }
+
+    /* 3. Internal substeps=4: 100:1 stack & 1:50 chain at single 60 Hz step + user force persistence + vehicle parity + ENTER preserved */
+    {
+        rmj_physics_world_desc wd = RMJ_DESC_INIT(rmj_physics_world_desc);
+        wd.max_bodies = 32U;
+        wd.max_joints = 32U;
+        wd.solver_iterations = 12U;
+        wd.substeps = 4U;
+        rmj_physics_world* w = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_create(&wd, &w)));
+
+        rmj_phys_body_desc gd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        gd.type = RMJ_PHYS_BODY_STATIC; gd.shape.type = RMJ_PHYS_SHAPE_PLANE;
+        gd.shape.leaf.data.plane.normal = rmj_v3(0, 1, 0); gd.friction = 0.7f;
+        rmj_phys_body_h gr;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &gd, &gr)));
+
+        /* 100:1 stack via single 60 Hz call with substeps=4 */
+        rmj_phys_body_desc b1 = RMJ_DESC_INIT(rmj_phys_body_desc);
+        b1.type = RMJ_PHYS_BODY_DYNAMIC; b1.shape.type = RMJ_PHYS_SHAPE_BOX;
+        b1.shape.leaf.data.box.half_extents = rmj_v3(0.5f, 0.5f, 0.5f);
+        b1.position = rmj_v3(0, 0.5f, 0); b1.mass = 1.0f; b1.restitution = 0.0f; b1.friction = 0.7f;
+        rmj_phys_body_h bot, top;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &b1, &bot)));
+        b1.position = rmj_v3(0, 1.5f, 0); b1.mass = 100.0f;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &b1, &top)));
+        for (int s = 0; s < 180; ++s) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        }
+        rmj_phys_body_state sb, st;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, bot, &sb)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, top, &st)));
+        ASSERT_TRUE(sb.position.y > 0.45f && sb.position.y < 0.55f);
+        ASSERT_TRUE(st.position.y > 1.40f && st.position.y < 1.60f);
+        rmj_physics_stats wst = { 0 };
+        rmj_physics_get_stats(w, &wst);
+        ASSERT_TRUE(wst.step_count == 180U);
+
+        /* Falling sphere hits floor during substep 0 -> CONTACT_ENTER must survive to step output */
+        rmj_phys_body_desc fd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        fd.type = RMJ_PHYS_BODY_DYNAMIC; fd.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+        fd.shape.leaf.data.sphere.radius = 0.5f;
+        fd.position = rmj_v3(10.0f, 0.52f, 0.0f);
+        fd.linear_velocity = rmj_v3(0.0f, -10.0f, 0.0f);
+        fd.mass = 1.0f; fd.restitution = 0.0f;
+        rmj_phys_body_h dropper;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &fd, &dropper)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        const rmj_phys_contact_event* evs = NULL;
+        rmj_u32 ec = rmj_physics_get_contact_events(w, &evs);
+        bool saw_enter = false;
+        for (rmj_u32 e = 0U; e < ec; ++e) {
+            if (evs[e].phase == RMJ_PHYS_CONTACT_ENTER &&
+                (rmj_handle_eq(evs[e].body_a.handle, dropper.handle) ||
+                 rmj_handle_eq(evs[e].body_b.handle, dropper.handle))) {
+                saw_enter = true;
+            }
+        }
+        ASSERT_TRUE(saw_enter);
+
+        /* Lifting dropper out of contact under substeps=4 must emit CONTACT_EXIT */
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_set_pose(w, dropper, rmj_v3(10.0f, 5.0f, 0.0f), rmj_quat_id())));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        ec = rmj_physics_get_contact_events(w, &evs);
+        bool saw_exit = false;
+        for (rmj_u32 e = 0U; e < ec; ++e) {
+            if (evs[e].phase == RMJ_PHYS_CONTACT_EXIT &&
+                (rmj_handle_eq(evs[e].body_a.handle, dropper.handle) ||
+                 rmj_handle_eq(evs[e].body_b.handle, dropper.handle))) {
+                saw_exit = true;
+            }
+        }
+        ASSERT_TRUE(saw_exit);
+
+        /* Fracture deduplication across substeps=4: high-speed impact emits at most 1 BODY_FRACTURED */
+        rmj_phys_body_desc frd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        frd.type = RMJ_PHYS_BODY_DYNAMIC; frd.shape.type = RMJ_PHYS_SHAPE_BOX;
+        frd.shape.leaf.data.box.half_extents = rmj_v3(0.4f, 0.4f, 0.4f);
+        frd.position = rmj_v3(-10.0f, 0.45f, 0.0f);
+        frd.linear_velocity = rmj_v3(0.0f, -25.0f, 0.0f);
+        frd.mass = 2.0f; frd.restitution = 0.0f; frd.break_impulse = 1.0f;
+        rmj_phys_body_h fragile;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &frd, &fragile)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        const rmj_phys_destruction_event* devs = NULL;
+        rmj_u32 dec = rmj_physics_get_destruction_events(w, &devs);
+        rmj_u32 frag_events = 0U;
+        for (rmj_u32 d = 0U; d < dec; ++d) {
+            if (devs[d].type == RMJ_PHYS_DESTRUCT_BODY_FRACTURED &&
+                (rmj_handle_eq(devs[d].body_a.handle, fragile.handle) ||
+                 rmj_handle_eq(devs[d].body_b.handle, fragile.handle))) {
+                frag_events++;
+            }
+        }
+        ASSERT_TRUE(frag_events == 1U);
+
+        /* 1:50 mass-ratio chain under substeps=4 at single 60 Hz step stays tightly coupled */
+        rmj_phys_body_desc anc_d = RMJ_DESC_INIT(rmj_phys_body_desc);
+        anc_d.type = RMJ_PHYS_BODY_STATIC; anc_d.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+        anc_d.shape.leaf.data.sphere.radius = 0.2f; anc_d.position = rmj_v3(20.0f, 10.0f, 0.0f);
+        rmj_phys_body_h ch_anc, ch_l1, ch_l2;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &anc_d, &ch_anc)));
+        rmj_phys_body_desc lkd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        lkd.type = RMJ_PHYS_BODY_DYNAMIC; lkd.shape.type = RMJ_PHYS_SHAPE_BOX;
+        lkd.shape.leaf.data.box.half_extents = rmj_v3(0.15f, 0.4f, 0.15f);
+        lkd.position = rmj_v3(20.0f, 9.5f, 0.0f); lkd.mass = 1.0f; lkd.allow_sleep = false;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &lkd, &ch_l1)));
+        lkd.position = rmj_v3(20.0f, 8.5f, 0.0f); lkd.mass = 50.0f;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &lkd, &ch_l2)));
+        rmj_phys_joint_desc cjd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+        cjd.type = RMJ_PHYS_JOINT_BALL_SOCKET; cjd.collide_connected = false;
+        cjd.body_a = ch_anc; cjd.body_b = ch_l1;
+        cjd.local_anchor_a = rmj_v3(0, 0, 0); cjd.local_anchor_b = rmj_v3(0, 0.5f, 0);
+        rmj_phys_joint_h cj1, cj2;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &cjd, &cj1)));
+        cjd.body_a = ch_l1; cjd.body_b = ch_l2;
+        cjd.local_anchor_a = rmj_v3(0, -0.5f, 0); cjd.local_anchor_b = rmj_v3(0, 0.5f, 0);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &cjd, &cj2)));
+        for (int s = 0; s < 120; ++s) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        }
+        rmj_phys_joint_state cjs1, cjs2;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, cj1, &cjs1)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, cj2, &cjs2)));
+        ASSERT_TRUE(isfinite(cjs1.position_error) && cjs1.position_error < 0.01f && cjs1.reaction_force < 650.0f);
+        ASSERT_TRUE(isfinite(cjs2.position_error) && cjs2.position_error < 0.01f && cjs2.reaction_force < 650.0f);
+
+        /* Failed parallel_for aborts immediately and does NOT break joints */
+        cjd.break_force = 0.01f;
+        cjd.body_a = ch_anc; cjd.body_b = ch_l2;
+        cjd.local_anchor_a = rmj_v3(0, 0, 0); cjd.local_anchor_b = rmj_v3(0, 0.5f, 0);
+        rmj_phys_joint_h brk_j;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &cjd, &brk_j)));
+        ASSERT_TRUE(rmj_physics_step_parallel(w, 1.0f / 60.0f, fail_parallel_for_cb, NULL) == RMJ_ERR_OUT_OF_MEMORY);
+        rmj_phys_joint_state bjs;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, brk_j, &bjs)));
+        ASSERT_TRUE(!bjs.broken);
+        rmj_physics_destroy(w);
+
+        /* User force persistence across substeps=4 matches substeps=1 */
+        rmj_f32 vx[2] = { 0.0f, 0.0f };
+        for (int k = 0; k < 2; ++k) {
+            rmj_physics_world_desc fwd = RMJ_DESC_INIT(rmj_physics_world_desc);
+            fwd.zero_gravity = true; fwd.max_bodies = 4U; fwd.substeps = (k == 0) ? 1U : 4U;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_create(&fwd, &w)));
+            rmj_phys_body_desc ud = RMJ_DESC_INIT(rmj_phys_body_desc);
+            ud.type = RMJ_PHYS_BODY_DYNAMIC; ud.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+            ud.shape.leaf.data.sphere.radius = 0.5f; ud.mass = 2.0f; ud.linear_damping = 0.0f;
+            rmj_phys_body_h ub;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &ud, &ub)));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_add_force(w, ub, rmj_v3(120.0f, 0.0f, 0.0f))));
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+            rmj_phys_body_state us;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_get_state(w, ub, &us)));
+            vx[k] = us.linear_velocity.x;
+            rmj_physics_destroy(w);
+        }
+        /* F/m * dt = 60 * (1/60) = 1.0 m/s for both substeps=1 and substeps=4 */
+        ASSERT_TRUE(fabsf(vx[0] - 1.0f) < 1e-3f && fabsf(vx[1] - 1.0f) < 1e-3f);
+
+        /* Vehicle with substeps=4 matches substeps=1 closely (no 4x force amplification) */
+        rmj_f32 vspd[2] = { 0.0f, 0.0f };
+        for (int k = 0; k < 2; ++k) {
+            rmj_physics_world_desc vwd = RMJ_DESC_INIT(rmj_physics_world_desc);
+            vwd.max_bodies = 8U; vwd.max_vehicles = 2U; vwd.substeps = (k == 0) ? 1U : 4U;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_create(&vwd, &w)));
+            rmj_phys_body_desc vgd = RMJ_DESC_INIT(rmj_phys_body_desc);
+            vgd.type = RMJ_PHYS_BODY_STATIC; vgd.shape.type = RMJ_PHYS_SHAPE_PLANE;
+            vgd.shape.leaf.data.plane.normal = rmj_v3(0, 1, 0); vgd.friction = 1.0f;
+            rmj_phys_body_h vgr, ch;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &vgd, &vgr)));
+            rmj_phys_body_desc cd = RMJ_DESC_INIT(rmj_phys_body_desc);
+            cd.type = RMJ_PHYS_BODY_DYNAMIC; cd.position = rmj_v3(0, 0.7f, 0);
+            cd.shape.type = RMJ_PHYS_SHAPE_BOX; cd.shape.leaf.data.box.half_extents = rmj_v3(0.9f, 0.4f, 2.0f);
+            cd.mass = 1200.0f; cd.allow_sleep = false;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &cd, &ch)));
+            rmj_phys_vehicle_desc vd = RMJ_DESC_INIT(rmj_phys_vehicle_desc);
+            vd.chassis = ch; vd.wheel_count = 4U;
+            const rmj_vec3 hps[4] = { {-0.8f,-0.2f,-1.3f}, {0.8f,-0.2f,-1.3f}, {-0.8f,-0.2f,1.3f}, {0.8f,-0.2f,1.3f} };
+            for (int wi = 0; wi < 4; ++wi) {
+                vd.wheels[wi].hardpoint_local = hps[wi]; vd.wheels[wi].rest_length = 0.5f;
+                vd.wheels[wi].wheel_radius = 0.35f; vd.wheels[wi].suspension_stiffness = 22000.0f;
+                vd.wheels[wi].suspension_damping = 3800.0f; vd.wheels[wi].max_force = 25000.0f;
+                vd.wheels[wi].tire_grip = 1.5f; vd.wheels[wi].driven = (wi >= 2);
+            }
+            rmj_phys_vehicle_h vh;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_vehicle_create(w, &vd, &vh)));
+            rmj_phys_vehicle_input vin = { 0 };
+            vin.throttle = 1.0f; vin.engine_force = 4800.0f;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_vehicle_set_input(w, vh, &vin)));
+            for (int s = 0; s < 60; ++s) ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+            rmj_phys_drivetrain_state dts;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_vehicle_get_drivetrain_state(w, vh, &dts)));
+            vspd[k] = dts.vehicle_speed_ms;
+            rmj_physics_destroy(w);
+        }
+        ASSERT_TRUE(vspd[0] > 1.0f && fabsf(vspd[1] - vspd[0]) < 1.2f);
+    }
+
+    /* 4. Body-local warm start on velocity-rotating FIXED joint + HINGE limit hysteresis clear */
+    {
+        rmj_physics_world_desc wd = RMJ_DESC_INIT(rmj_physics_world_desc);
+        wd.zero_gravity = true; wd.max_bodies = 8U; wd.max_joints = 8U;
+        rmj_physics_world* w = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_create(&wd, &w)));
+        rmj_phys_body_desc bd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        bd.type = RMJ_PHYS_BODY_KINEMATIC; bd.shape.type = RMJ_PHYS_SHAPE_BOX;
+        bd.shape.leaf.data.box.half_extents = rmj_v3(0.4f, 0.2f, 0.2f);
+        rmj_phys_body_h a, b;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bd, &a)));
+        bd.type = RMJ_PHYS_BODY_DYNAMIC; bd.position = rmj_v3(1.0f, 0.0f, 0.0f); bd.mass = 2.0f; bd.allow_sleep = false;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bd, &b)));
+        rmj_phys_joint_desc jd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+        jd.type = RMJ_PHYS_JOINT_FIXED; jd.body_a = a; jd.body_b = b;
+        jd.local_anchor_a = rmj_v3(0.5f, 0.0f, 0.0f); jd.local_anchor_b = rmj_v3(-0.5f, 0.0f, 0.0f);
+        jd.collide_connected = false;
+        rmj_phys_joint_h fj;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &jd, &fj)));
+        /* Use angular velocity (NOT set_pose) so prev_rot_a warm-start rotation runs every frame */
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_set_velocity(w, a, rmj_v3(0, 0, 0), rmj_v3(0, 3.0f, 0))));
+        for (int s = 0; s < 60; ++s) {
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        }
+        rmj_phys_joint_state fjs;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, fj, &fjs)));
+        ASSERT_TRUE(isfinite(fjs.position_error) && fjs.position_error < 0.05f);
+        ASSERT_TRUE(isfinite(fjs.reaction_force) && isfinite(fjs.reaction_torque));
+
+        /* HINGE limit hysteresis: push against upper limit, reverse into interior, confirm clean settle */
+        rmj_phys_body_desc hbd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        hbd.type = RMJ_PHYS_BODY_STATIC; hbd.position = rmj_v3(6.0f, 0.0f, 0.0f);
+        hbd.shape.type = RMJ_PHYS_SHAPE_SPHERE; hbd.shape.leaf.data.sphere.radius = 0.2f;
+        rmj_phys_body_h hp, hd;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &hbd, &hp)));
+        hbd.type = RMJ_PHYS_BODY_DYNAMIC; hbd.position = rmj_v3(7.0f, 0.0f, 0.0f);
+        hbd.shape.type = RMJ_PHYS_SHAPE_BOX; hbd.shape.leaf.data.box.half_extents = rmj_v3(0.4f, 0.1f, 0.1f);
+        hbd.mass = 1.0f; hbd.allow_sleep = false;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &hbd, &hd)));
+        rmj_phys_joint_desc hjd = RMJ_DESC_INIT(rmj_phys_joint_desc);
+        hjd.type = RMJ_PHYS_JOINT_HINGE; hjd.body_a = hp; hjd.body_b = hd;
+        hjd.local_anchor_a = rmj_v3(0.5f, 0, 0); hjd.local_anchor_b = rmj_v3(-0.5f, 0, 0);
+        hjd.local_axis_a = rmj_v3(0, 0, 1); hjd.enable_limits = true;
+        hjd.min_angle_rad = -0.5f; hjd.max_angle_rad = 0.5f; hjd.collide_connected = false;
+        rmj_phys_joint_h hj;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_create(w, &hjd, &hj)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_set_velocity(w, hd, rmj_v3(0, 0, 0), rmj_v3(0, 0, 6.0f))));
+        for (int s = 0; s < 30; ++s) ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_set_velocity(w, hd, rmj_v3(0, 0, 0), rmj_v3(0, 0, -2.0f))));
+        for (int s = 0; s < 15; ++s) ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        rmj_phys_joint_state hjs;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_joint_get_state(w, hj, &hjs)));
+        ASSERT_TRUE(isfinite(hjs.position_error) && hjs.position_error < 0.05f && isfinite(hjs.reaction_torque));
+        rmj_physics_destroy(w);
+    }
+
+    /* 5. Island-buffer OOM fallback runs cleanly with zero leaks and recovers */
+    {
+        fail_alloc_ctx ctx = { rmj_memory_default_allocator(), 0U, UINT32_MAX, 0U };
+        rmj_allocator fa = { fail_alloc_fn, fail_realloc_fn, fail_free_fn, &ctx };
+        rmj_physics_world_desc wd = RMJ_DESC_INIT(rmj_physics_world_desc);
+        wd.alloc = &fa; wd.max_bodies = 16U; wd.max_joints = 8U;
+        rmj_physics_world* w = NULL;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_create(&wd, &w)));
+        rmj_phys_body_desc bd = RMJ_DESC_INIT(rmj_phys_body_desc);
+        bd.type = RMJ_PHYS_BODY_DYNAMIC; bd.shape.type = RMJ_PHYS_SHAPE_SPHERE;
+        bd.shape.leaf.data.sphere.radius = 0.5f; bd.position = rmj_v3(0, 1, 0); bd.mass = 1.0f;
+        rmj_phys_body_h a, b;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bd, &a)));
+        bd.position = rmj_v3(0.4f, 1, 0);
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_body_create(w, &bd, &b)));
+        for (rmj_u32 f = 0U; f < 10U; ++f) {
+            ctx.calls = 0U; ctx.fail_at = f; ctx.failed_count = 0U;
+            ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        }
+        ctx.fail_at = UINT32_MAX;
+        ASSERT_TRUE(rmj_result_is_ok(rmj_physics_step(w, 1.0f / 60.0f)));
+        rmj_physics_stats st = { 0 };
+        rmj_physics_get_stats(w, &st);
+        ASSERT_TRUE(st.island_count == 1U && st.max_island_size == 2U);
+        rmj_physics_destroy(w);
+    }
+    return 0;
+}
+
 int main(void) {
     if (!rmj_result_is_ok(rmj_memory_init())) return 1;
     rmj_log_set_level(RMJ_LOG_WARN);
@@ -1202,6 +1689,7 @@ int main(void) {
     if ((r = test_debug_draw_all_shapes_zero_alloc()) != 0) { fprintf(stderr, "  -> debug_draw failed\n"); fail |= r; }
     if ((r = test_scale_1000_dbvt_and_raycast()) != 0) { fprintf(stderr, "  -> scale_1000 failed\n"); fail |= r; }
     if ((r = test_audit_regressions()) != 0) { fprintf(stderr, "  -> audit_regressions failed\n"); fail |= r; }
+    if ((r = test_b3_plus_upgrades()) != 0) { fprintf(stderr, "  -> b3_plus_upgrades failed\n"); fail |= r; }
     if (fail) {
         rmj_memory_check_leaks(true);
         rmj_memory_shutdown();

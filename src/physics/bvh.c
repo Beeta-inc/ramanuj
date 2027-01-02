@@ -347,12 +347,13 @@ static bool dbvt_push_stack(const rmj_allocator* alloc, rmj_u32** stack, rmj_u32
     return true;
 }
 
-void rmj_dbvt_query_aabb(const rmj_dbvt* tree, rmj_aabb query, rmj_dbvt_visit_fn fn, void* ctx) {
-    if (!tree || !fn || tree->root == RMJ_DBVT_NULL) return;
+bool rmj_dbvt_query_aabb_ex(const rmj_dbvt* tree, rmj_aabb query, rmj_dbvt_visit_fn fn, void* ctx) {
+    if (!tree || !fn || tree->root == RMJ_DBVT_NULL) return true;
     rmj_u32 inline_stack[256];
     rmj_u32* stack = inline_stack;
     rmj_u32 cap = 256U;
     bool heap = false;
+    bool ok = true;
     rmj_u32 sp = 0U;
     stack[sp++] = tree->root;
     while (sp > 0U) {
@@ -362,21 +363,27 @@ void rmj_dbvt_query_aabb(const rmj_dbvt* tree, rmj_aabb query, rmj_dbvt_visit_fn
         if (n->child[0] == RMJ_DBVT_NULL) {
             fn(n->user_id, ctx);
         } else {
-            (void)dbvt_push_stack(tree->alloc, &stack, &cap, &heap, &sp, n->child[0]);
-            (void)dbvt_push_stack(tree->alloc, &stack, &cap, &heap, &sp, n->child[1]);
+            if (!dbvt_push_stack(tree->alloc, &stack, &cap, &heap, &sp, n->child[0])) ok = false;
+            if (!dbvt_push_stack(tree->alloc, &stack, &cap, &heap, &sp, n->child[1])) ok = false;
         }
     }
     if (heap) {
         rmj_free_aligned(tree->alloc, stack, sizeof(rmj_u32) * (rmj_usize)cap, RMJ_ALLOC_SCRATCH, RMJ_MEM_PHYSICS);
     }
+    return ok;
 }
 
-void rmj_dbvt_query_ray(const rmj_dbvt* tree, rmj_ray ray, rmj_f32 max_t, rmj_dbvt_visit_fn fn, void* ctx) {
-    if (!tree || !fn || tree->root == RMJ_DBVT_NULL) return;
+void rmj_dbvt_query_aabb(const rmj_dbvt* tree, rmj_aabb query, rmj_dbvt_visit_fn fn, void* ctx) {
+    (void)rmj_dbvt_query_aabb_ex(tree, query, fn, ctx);
+}
+
+bool rmj_dbvt_query_ray_ex(const rmj_dbvt* tree, rmj_ray ray, rmj_f32 max_t, rmj_dbvt_visit_fn fn, void* ctx) {
+    if (!tree || !fn || tree->root == RMJ_DBVT_NULL) return true;
     rmj_u32 inline_stack[256];
     rmj_u32* stack = inline_stack;
     rmj_u32 cap = 256U;
     bool heap = false;
+    bool ok = true;
     rmj_u32 sp = 0U;
     stack[sp++] = tree->root;
     while (sp > 0U) {
@@ -387,13 +394,18 @@ void rmj_dbvt_query_ray(const rmj_dbvt* tree, rmj_ray ray, rmj_f32 max_t, rmj_db
         if (n->child[0] == RMJ_DBVT_NULL) {
             fn(n->user_id, ctx);
         } else {
-            (void)dbvt_push_stack(tree->alloc, &stack, &cap, &heap, &sp, n->child[0]);
-            (void)dbvt_push_stack(tree->alloc, &stack, &cap, &heap, &sp, n->child[1]);
+            if (!dbvt_push_stack(tree->alloc, &stack, &cap, &heap, &sp, n->child[0])) ok = false;
+            if (!dbvt_push_stack(tree->alloc, &stack, &cap, &heap, &sp, n->child[1])) ok = false;
         }
     }
     if (heap) {
         rmj_free_aligned(tree->alloc, stack, sizeof(rmj_u32) * (rmj_usize)cap, RMJ_ALLOC_SCRATCH, RMJ_MEM_PHYSICS);
     }
+    return ok;
+}
+
+void rmj_dbvt_query_ray(const rmj_dbvt* tree, rmj_ray ray, rmj_f32 max_t, rmj_dbvt_visit_fn fn, void* ctx) {
+    (void)rmj_dbvt_query_ray_ex(tree, ray, max_t, fn, ctx);
 }
 
 rmj_u32 rmj_dbvt_height(const rmj_dbvt* tree) {
